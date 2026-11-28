@@ -1,6 +1,6 @@
 import asyncio
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from unittest.mock import AsyncMock
 
@@ -1740,6 +1740,104 @@ async def test_a_short_turn_shows_what_it_does_a_minute_in(actor):
     await a.inbox.join()
     assert [when - start for when, _ in sent[mid]] == [60, 90]
     assert sent[mid][-1][1].startswith("✅ **Done** · ")
+
+
+async def test_the_summary_shows_the_turns_tokens_in_its_one_edit(actor):
+    """#1099: the turn's usage is in the summary itself, its one final edit; its restore
+    after a restart is the next test."""
+    a, fake, _backend = actor
+    _clock, sent = await on_a_still_clock(a)
+    await send(a, fake, "count my tokens")
+    mid = a.turn["status_message_id"]
+    usage = t.TokenUsage(
+        input_tokens=60 + 15312 + 179471,
+        output_tokens=1388,
+        cache_write_tokens=15312,
+        cache_read_tokens=179471,
+        cost_usd=0.05,
+    )
+    turn_id = a.turn["id"]
+    a.put(
+        t.TurnCompleted(
+            session_id="native", turn_id="turn1", status=t.TurnStatus.COMPLETED, usage=usage
+        )
+    )
+    await a.inbox.join()
+    (summary,) = [content for _, content in sent[mid]]
+    line = "Tokens: in 60 · cache write 15.3k · cache read 179.5k · out 1.4k"
+    assert summary.startswith("✅ **Done** · ") and summary.splitlines()[1] == line
+    assert "0.05" not in summary
+    assert a.store.get(f"completion:{turn_id}") is None  # delivered: nothing kept
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TokenUsageV0222:
+    """`TokenUsage` as v0.2.22 has it, before #1099's two fields."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    context_window: int | None = None
+    cost_usd: float | None = None
+
+
+def restore_v0222(payload: dict) -> t.TurnCompleted:
+    """v0.2.22's restore of `completion:{turn}` (`SessionActor.__init__`), with its own
+    `TokenUsage`: no filter, so an unknown field raises TypeError and the bot can't start."""
+    payload["status"] = t.TurnStatus(payload["status"])
+    if payload.get("error"):
+        payload["error"]["kind"] = t.ErrorKind(payload["error"]["kind"])
+        payload["error"] = t.ErrorInfo(**payload["error"])
+    if payload.get("usage"):
+        payload["usage"] = TokenUsageV0222(**payload["usage"])
+    return t.TurnCompleted(**payload)
+
+
+async def test_a_waiting_completions_tokens_survive_a_restart_and_a_rollback(actor):
+    """#1099, review of #1101: a completion whose answer waits keeps its cache counts apart
+    (`completion_usage:`), so that v0.2.22's restore still reads `completion:` after a
+    rollback; a restart merges them back, and a later zab's field is dropped. A delivered
+    answer clears both keys."""
+    from zab.zulip.client import ZulipError
+
+    a, fake, backend = actor
+    await send(a, fake, "first")
+    turn_id = a.turn["id"]
+    original = a.post
+
+    async def fail_answer(content, *args):
+        if content == "x":
+            raise ZulipError("SERVER_ERROR", 500)
+        return await original(content, *args)
+
+    a.post = fail_answer
+    usage = t.TokenUsage(
+        input_tokens=9, output_tokens=2, total_tokens=11, cache_read_tokens=4, cache_write_tokens=3
+    )
+    await a.complete(
+        t.TurnCompleted(
+            session_id="native", turn_id="turn1", status=t.TurnStatus.COMPLETED,
+            final_text="x", usage=usage,
+        )
+    )  # fmt: skip
+    assert a.store.rows("turns", native_turn_id="turn1")[0]["state"] == "delivery_pending"
+    stored = a.store.get(f"completion:{turn_id}")
+    assert restore_v0222(stored).usage == TokenUsageV0222(
+        input_tokens=9, output_tokens=2, total_tokens=11
+    )
+    later = a.store.get(f"completion_usage:{turn_id}") | {"from_a_later_zab": 1}
+    a.store.set(f"completion_usage:{turn_id}", later)
+    await a.close()
+    restored = SessionActor(
+        a.row.copy(), a.store, backend, a.poster, a.renderer, a.manager, a.context, a.slots,
+        machine="test", resume="resume",
+    )  # fmt: skip
+    assert restored.completion.usage == usage
+    line = "Tokens: in 2 · cache write 3 · cache read 4 · out 2"
+    assert restored.status_text().splitlines()[1] == line
+    await restored.complete(restored.completion)  # delivered now
+    assert a.store.get(f"completion:{turn_id}") is None
+    assert a.store.get(f"completion_usage:{turn_id}") is None
 
 
 async def test_a_refresh_with_nothing_new_edits_nothing(actor):

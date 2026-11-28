@@ -7,8 +7,9 @@ A job is the transient service `zab-job-<id>.service` of the user's systemd mana
 - `job.json` (0600, `schema` 1): the id, the name, the bot, session and Codex thread that
   started it (`ZAB_BOT`, `ZAB_SESSION`, `CODEX_THREAD_ID`), `attached` (the session's id when
   `zab job start` attached the job, else null: decided once, whatever the session does later),
-  its argument list, directory and scrubbed environment, its start time and boot, `report` and
-  `max_hours`;
+  its argument list, directory and scrubbed environment, its start time and boot, `report`,
+  `report_after_s` (the shortest run that has a report turn of its own: `[jobs]
+  report_min_minutes`, or 0 for `--report`; #1097) and `max_hours`;
 - `output.log`, the job's stdout and stderr, at most `LOG_CAP` bytes;
 - `ended.json`, written by `zab job _ended` (`ExecStopPost`): systemd's `SERVICE_RESULT`,
   `EXIT_CODE` and `EXIT_STATUS`, the time, the boot id, the user manager's state (`stopping`
@@ -74,6 +75,9 @@ STATUS_RE = re.compile(r"[A-Z0-9]{1,16}")
 #: How long a job may show no unit and no `ended.json` before it counts as ended: `zab job
 #: start` writes `job.json` just before `systemd-run` (§7.14, "a minute later")
 UNSEEN_GRACE_S = 60.0
+#: A record's `report_after_s` when it has none (one written before #1097): `[jobs]
+#: report_min_minutes`'s default
+REPORT_AFTER_S = 120.0
 
 
 def finite(value: Any) -> bool:
@@ -178,6 +182,9 @@ class Job:
     started_at: float = 0.0
     boot_id: str = ""
     report: bool = True
+    #: A run shorter than this has no report turn of its own: its report waits for the
+    #: session's next turn for a person (§7.14, #1097); 0 for `zab job start --report`
+    report_after_s: float = REPORT_AFTER_S
     max_hours: float = 12.0
     schema: int = SCHEMA
     directory: Path = field(default=Path(), compare=False, repr=False)
@@ -239,6 +246,8 @@ class Job:
             and number(self.max_hours)
             and self.max_hours > 0
             and isinstance(self.report, bool)
+            and number(self.report_after_s)
+            and self.report_after_s >= 0
         )
 
     def ended(self) -> dict[str, Any] | None:

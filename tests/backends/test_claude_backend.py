@@ -66,9 +66,10 @@ async def test_two_turns_session_id_then_resume(home):
     info = await backend.create_session(spec)
     sid = info.native_id
     assert info.cwd == str(home["work"]) and info.settings.model == "haiku"
-    assert (
-        info.resume_hint
-        == f"cd {home['work']} && CLAUDE_CONFIG_DIR={home['account']} claude --resume {sid}"
+    memory = os.path.join(home["account"], cb.MEMORY_DIR, sid)  # #1113, as in the turns below
+    assert info.resume_hint == (
+        f"cd {home['work']} && CLAUDE_CONFIG_DIR={home['account']} claude --settings "
+        f"""'{{"autoMemoryDirectory":"{memory}"}}' --resume {sid}"""
     )
 
     turn_id = await backend.start_turn(sid, UserInput(text="Reply with pong.", client_id="c1"))
@@ -84,11 +85,17 @@ async def test_two_turns_session_id_then_resume(home):
     assert done.final_text == "pong" and done.session_id == sid
     first_call = calls(home)[0]
     assert "--session-id" in first_call["argv"] and sid in first_call["argv"]
-    assert first_call["argv"][-2:] == ["--append-system-prompt", "CTX"]
+    argv = first_call["argv"]
+    assert argv[argv.index("--append-system-prompt") + 1] == "CTX"
+    # #1113: one `--settings`, the session's own memory directory (no zab session id: the native)
+    memory = os.path.join(home["account"], cb.MEMORY_DIR, sid)
+    assert argv.count("--settings") == 1 and argv[-2] == "--settings"
+    assert json.loads(argv[-1]) == {"autoMemoryDirectory": memory}
     assert first_call["stdin"] == "Reply with pong."
     assert first_call["env"]["CLAUDE_CONFIG_DIR"] == str(home["account"])
     assert "ANTHROPIC_API_KEY" not in first_call["env"]["names"]  # scrubbed (§9.1)
     assert "CLAUDE_CONFIG_DIR" in first_call["env"]["names"]
+    assert first_call["env"]["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] == "30000"  # #1095
     assert first_call["cwd"] == str(home["work"])
     transcript = cb.transcript_path(str(home["account"]), str(home["work"]), sid)
     assert await asyncio.to_thread(os.path.exists, transcript)
@@ -97,6 +104,8 @@ async def test_two_turns_session_id_then_resume(home):
     events = await drain(backend, extra=1)
     second_call = calls(home)[1]
     assert "--resume" in second_call["argv"] and "--session-id" not in second_call["argv"]
+    assert second_call["env"]["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] == "30000"  # resumed: #1095
+    assert second_call["argv"][-2:] == argv[-2:]  # the same memory directory, resumed (#1113)
     usage = events[-1]
     assert isinstance(usage, UsageUpdated) and usage.usage.total_tokens is not None
     single = done.usage.total_tokens if done.usage else 0
@@ -1249,7 +1258,10 @@ async def test_a_turn_commits_as_the_agent_and_off_leaves_the_users_git_config(h
     agent = "Claude · alice <claude-alice-bot@example.zulipchat.com>"
     assert _git(work, *last) == f"{agent} | {agent}"
     assert calls(home)[-1]["env"]["GIT_COMMITTER_NAME"] == "Claude · alice"
-    assert calls(home)[-1]["argv"][-2:] == ["--settings", cb.NO_COMMIT_ATTRIBUTION]  # one author
+    argv = calls(home)[-1]["argv"]
+    assert argv.count("--settings") == 1 and argv[-2] == "--settings"
+    attribution = json.loads(cb.NO_COMMIT_ATTRIBUTION)
+    assert json.loads(argv[-1]).items() >= attribution.items()  # one author
     # reopened after a restart without an identity ("off"): the participant's config again
     await backend.open_session(info.native_id, SessionSpec(cwd=str(work), name="t"))
     await backend.start_turn(info.native_id, UserInput(text="again", client_id="c2"))
@@ -1257,7 +1269,8 @@ async def test_a_turn_commits_as_the_agent_and_off_leaves_the_users_git_config(h
     alice = "Alice Participant <alice@example.org>"
     assert _git(work, *last) == f"{alice} | {alice}"
     assert calls(home)[-1]["env"]["GIT_AUTHOR_NAME"] is None
-    assert "--settings" not in calls(home)[-1]["argv"]  # "off": the CLI's own default
+    argv = calls(home)[-1]["argv"]
+    assert "attribution" not in json.loads(argv[argv.index("--settings") + 1])  # "off": the CLI's
 
 
 async def test_a_turn_carries_zab_bot_from_the_spec(home, monkeypatch):

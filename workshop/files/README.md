@@ -11,7 +11,9 @@ repository of `<org>` too (§4).
 
 `https://<host>/<repo>/<sha>/<path>` serves only full 40-hex commit
 SHAs at tips of `refs/zab/turns/*` in `<org>/<repo>`, and share links: tips of
-`refs/zab/shares/*` there, which the server keeps a copy of (*Share links*, below). `<host>` is the files host's name,
+`refs/zab/shares/*` there, which the server keeps a copy of (*Share links*, below).
+`https://<host>/<repo>/live/<token>/<path>`, a live link (#1109), redirects to the same path in
+the share its token names now (*Live links*, below). `<host>` is the files host's name,
 `files.` and your domain, such as `files.mathagents.org` for the MathAgents workshops. There is no
 repository index, branch-name access, or secret URL prefix. Someone with a snapshot URL can
 browse that snapshot's permitted files. Treat these URLs as capabilities.
@@ -415,7 +417,8 @@ of its name now), the share is revoked: its ref deleted from the store, its obje
 its commit recorded in the store's `zab-revoked`, so that no later fetch takes it again.
 - `zab share --revoke` deletes the ref on GitHub, then asks the server to check that share at
   once (`POST /_zab/recheck/<repo>/<sha>`; each share once every 10 seconds, 120 checks an hour
-  in all), so its link answers 404 within seconds. The check answers `revoked` or `kept`, or a
+  in all, at most 30 of them for one repository, so that the holder of one link can't spend the
+  others' revocations), so its link answers 404 within seconds. The check answers `revoked` or `kept`, or a
   503 when GitHub doesn't say (no token, no answer, the limit): never `kept` for a share it
   couldn't decide.
 - The hourly check (*Operations and bounds*) checks every share too: a ref deleted any other way
@@ -448,6 +451,79 @@ sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/pyth
 
 It exits 1, with `not revoked: <name> (…) of <repo>: <why>`, for a share it didn't revoke (the
 store busy for 35 seconds: try again). Its outcome goes to the journal too, without the commit.
+
+## Live links
+
+`zab share --live NAME PATH…` (SPEC §10.7, #1109) gives a **fixed URL that follows the newest
+version**, for a dashboard that changes as work goes on. Each run makes a share as `zab share`
+does, named `live.<NAME>.<time>`, and points the ref `refs/zab/live/<NAME>/<token>` of the
+participant's repository at it. The token, 128 random bits in 32 hex digits, is made at the
+name's first run and read back from GitHub at each later one, on any VM: so the link,
+`https://<host>/<repo>/live/<token>/` and the path, never changes. Like a share's commit, the
+token is the link's capability: no listing shows it, and nothing logs it (`GitError` scrubs it
+from git's messages like a commit).
+
+**The endpoint.** `GET /<repo>/live/<token>/<path>` answers **302** to
+`/<repo>/<sha>/<path>`, the query dropped, with `Cache-Control: no-store`, so that every request
+asks again; the share it leads to keeps its immutable caching. The answer comes from the share
+store alone: no request for a token fetches or asks GitHub. A token unknown, revoked, or whose
+share is revoked, gets the plain `Not found` that any unknown URL gets, alike in body, headers
+and work done.
+
+**The server's copy.** A mirror fetches `refs/zab/live/*` with the turns and the shares. The
+share store keeps each live link as `refs/zab/live/<token>`, at its share, which it holds as any
+share (*Share links*), with the link's name in `zab-share-names` and its repository's GitHub ID
+in `zab-share-ids`. So a live link outlives its VM and its repository, as a share does. A link
+moves only to a share on GitHub now, never to another commit, and only while the repository
+under the name, looked up at each move, is the one it was first taken from: a repository made
+again under the name can't move it, not even to a share of the old one that the store keeps.
+
+**A move** is taken when `zab share --live` asks, right after its share opens:
+`POST /_zab/recheck/<repo>/live/<token>`. That fetches the mirror and moves the link, with one
+lookup of the repository on GitHub. When the fetched mirror no longer has the link's ref, it is
+a revocation instead: every share and live link of the repository is checked with GitHub, as
+the hourly check does. It answers `live` (moved, or where GitHub's ref names already),
+`revoked`, or `kept` (left where it was: a target refused, or the repository gone); 404 when
+neither the store nor the mirror knows the token, and then fetches and asks nothing; 503 past a
+limit, when GitHub doesn't say, or when the fetch fails; 400 for a malformed token.
+
+**Limits.** A move doesn't spend the share rechecks' budget, which revokes: each token moves at
+most once every 10 seconds, each repository 4 times a minute, and 1,200 moves an hour in all,
+each one fetch and one API call, well within the token's 5,000 calls an hour. A revocation
+spends the rechecks' budget, 120 an hour, at most 30 of them for one repository. Past the
+moves' limits, a live recheck makes only that revocation's check, which can revoke the link and
+never moves it. So participants updating their dashboards, or someone holding a link and asking
+every 10 seconds, can't block a revocation elsewhere.
+
+So a move is visible within seconds of the run, about the time of one fetch. A move that wasn't
+announced, and a first run whose own recheck failed, are taken at the hourly check, which also
+revokes a link whose ref is gone; an error in one repository there leaves the others' checked.
+The share the link left keeps working, at its own URL, until it is revoked.
+
+**Revoked.** `zab share --revoke NAME` deletes the live ref and every `live.<NAME>.…` share on
+GitHub, then asks the recheck above: the link, and the versions it led to, answer 404 at once.
+A revoked token is recorded in `zab-revoked` and never taken again. By hand, on the host,
+`shares` lists live links too, one line each, `<repo>  <name>  live  /<repo>/live/<token>/
+/<repo>/<sha>/`; and `unshare <repo> <NAME>`, or the live link, or the token, revokes it with its
+shares at once:
+
+```bash
+sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/python \
+  /opt/zab-files/workshop/files/server.py unshare <repo> '<live link, token, or name>'
+# share revoked repo=<repo>: revoked by hand      (once for the link, once for each share)
+# revoked live link <name> of <repo>
+# revoked live.<name>.<time> (<sha's first 12>) of <repo>
+```
+
+**Upgrading to live links.** A host updated with *Updating a running server* (below) serves
+them from its restart: the first fetch of each mirror after it takes `refs/zab/live/*`, and no
+state changes form. Update the files host **before** rolling out the zab release with
+`zab share --live` to the VMs: an older server answers its recheck 404, and the run fails,
+saying so. A rollback is safe too: an older release ignores the live refs in the store
+and the tokens in its files, and serves every share as before; the first record it writes drops
+the tokens' names and IDs. After a later update, a link without its ID takes its current share's
+as its own, never the ID of whatever repository has the name then, and the next move or hourly
+check writes it again; a link whose share's ID is gone too doesn't move.
 
 ## SSH to the files host: open port 22, then close it
 
@@ -1145,6 +1221,66 @@ rm -rf "$PD"
 In **A**, the listing again prints nothing (the block above, again). A recheck that answers
 `Busy; retry shortly` is GitHub not answering the token: wait a minute, then the recheck again
 (each share once every 10 seconds). Anything else is a failure of step 5: stop, as above.
+
+**A live link, end to end** (#1109), through the tunnel: a share as above, with a live ref at
+it, as `zab share --live` pushes them; the share opened, the recheck, the redirect, then both
+refs deleted, the recheck, and the 404. In **B**, the commit, its names and a token:
+
+```bash
+PD=$(mktemp -d) && git -C "$PD" init -q && printf 'live probe\n' > "$PD/probe.txt" &&
+  git -C "$PD" add probe.txt &&
+  git -C "$PD" -c user.name=probe -c user.email=probe@example.invalid commit -q \
+    -m "zab share probe" -m "Live: probe" -m "Path: probe.txt" -m "Nonce: $(openssl rand -hex 32)" &&
+  PROBE_SHA=$(git -C "$PD" rev-parse HEAD) && LIVE_TOKEN=$(openssl rand -hex 16) &&
+  PROBE_REF="refs/zab/shares/live.probe.$(date +%s)" && LIVE_REF="refs/zab/live/probe/$LIVE_TOKEN" &&
+  echo "$PROBE_REF $LIVE_REF $PROBE_SHA"
+# refs/zab/shares/live.probe.<time> refs/zab/live/probe/<token> <its commit>
+```
+
+The push of both refs, alone (the passphrase):
+
+```bash
+git -C "$PD" push -q "git@github.com:$FILES_ORG/$SCRATCH.git" "HEAD:$PROBE_REF" "HEAD:$LIVE_REF"
+```
+
+Then, in **B**, the share opened, the recheck, and the redirect:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8081/$SCRATCH/$PROBE_SHA/probe.txt"
+# 200    (a 404 or 503 in the first seconds: try again after 10 seconds)
+curl -sS -X POST "http://127.0.0.1:8081/_zab/recheck/$SCRATCH/live/$LIVE_TOKEN"
+# live
+curl -sS -o /dev/null -D - "http://127.0.0.1:8081/$SCRATCH/live/$LIVE_TOKEN/probe.txt" |
+  grep -i -e '^HTTP' -e '^location' -e '^cache-control'
+# HTTP/1.0 302 Found
+# Location: /<scratch>/<its commit>/probe.txt
+# Cache-Control: no-store
+curl -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8081/$SCRATCH/live/$(openssl rand -hex 16)/probe.txt"
+# 404
+```
+
+In **A**, the staged store's listing (the block above, again) shows the share and, last, the
+line `<scratch>  probe  live  /<scratch>/live/<token>/  /<scratch>/<its commit>/`. In **B**,
+both refs deleted, alone (the passphrase again):
+
+```bash
+git -C "$PD" push -q "git@github.com:$FILES_ORG/$SCRATCH.git" ":$PROBE_REF" ":$LIVE_REF"
+```
+
+Then the recheck, the 404s, and the scratch commit gone:
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8081/_zab/recheck/$SCRATCH/live/$LIVE_TOKEN"
+# revoked
+curl -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8081/$SCRATCH/live/$LIVE_TOKEN/probe.txt"
+# 404
+curl -sS -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:8081/$SCRATCH/$PROBE_SHA/probe.txt"
+# 404
+rm -rf "$PD"
+```
+
+The listing in **A** prints nothing again. `Busy; retry shortly` from a recheck: wait 10
+seconds and run it again. Anything else is a failure of step 5: stop, as above.
 
 Back in **A**, stop and remove the staged server, whatever the results:
 

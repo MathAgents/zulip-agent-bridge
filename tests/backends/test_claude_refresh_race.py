@@ -279,6 +279,11 @@ async def test_a_lost_race_is_retried_and_the_core_sees_one_turn(home, races):
     starts = [e for e in events if isinstance(e, TurnStarted)]
     assert {e.turn_id for e in starts} == {tid}
     assert len({e.pgid for e in starts}) == 2  # one process per try; the core keeps the last
+    # each try names the session's model from its spawn on, the retry too (#1085)
+    at_spawn: dict[int | None, str | None] = {}
+    for e in starts:
+        at_spawn.setdefault(e.pgid, e.model)  # a try's first TurnStarted
+    assert list(at_spawn.values()) == ["haiku", "haiku"]
     assert isinstance(events[-1], UsageUpdated)
     first, second = calls(home)
     assert first["stdin"] == second["stdin"] == "Reply with pong."

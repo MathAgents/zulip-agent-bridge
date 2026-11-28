@@ -172,3 +172,30 @@ def test_no_empty_quote_line_when_the_budget_drops_the_first_note():
     header = view.status("running", time.time(), [], R, 10000).splitlines()[0]
     text = view.status("running", time.time(), [], R, len(header) + 300 + 20, notes=notes)
     assert body(text) == ["> second", ">", "> third"]
+
+
+TURN = t.TokenUsage(
+    input_tokens=1200 + 8400 + 96000,
+    output_tokens=600,
+    cache_write_tokens=8400,
+    cache_read_tokens=96000,
+    cost_usd=0.42,
+)
+
+
+def test_a_finished_turn_shows_its_tokens_on_the_second_line():
+    """#1099: the summary's second line, in its one edit; a running turn has none, and the cost
+    never shows. Codex reports no cache write, a turn that made no request only zeros."""
+    now = time.time()
+    actions = [item("a", t.ItemStatus.COMPLETED, "ls")]
+    for state in ("completed", "interrupted", "failed"):
+        text = view.status(state, now - 5, actions, R, 10000, usage=TURN)
+        lines = text.splitlines()
+        assert lines[1] == "Tokens: in 1.2k · cache write 8.4k · cache read 96k · out 600"
+        assert lines[2].startswith("````spoiler Actions") and "0.42" not in text
+    assert "Tokens" not in view.status("running", now, actions, R, 10000, usage=TURN)
+    codex = t.TokenUsage(input_tokens=2700, output_tokens=74, cache_read_tokens=2500)
+    assert view.turn_tokens(codex) == "Tokens: in 200 · cache read 2.5k · out 74"
+    for empty in (None, t.TokenUsage(), t.TokenUsage(input_tokens=0, output_tokens=0)):
+        assert view.turn_tokens(empty) is None
+    assert view.turn_tokens(t.TokenUsage(input_tokens=5, output_tokens=1)) == "Tokens: in 5 · out 1"

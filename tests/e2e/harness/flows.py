@@ -55,13 +55,15 @@ async def set_rule(
     await chat.reply(turn, expected, within=within)
 
 
-RESET_FAILED = "the start-of-run reset to `all` failed: see the first scenario that used `chat`"
+RESET_FAILED = "the start-of-run setting of `all` failed: see the first scenario that used `chat`"
 
 
 async def reset_rule(chat: Chat, tried: list[bool]) -> None:
-    """The run's reset of the rule to `all` (the `chat` fixture's), tried once: `tried` holds
-    whether it succeeded. After a failure each later call fails at once, rather than wait out
-    `ANSWER_S` again for a bridge that didn't answer."""
+    """The run's setting of the rule to `all` (the `chat` fixture's), which every scenario
+    that sends a message without a mention expects, while the workshop VMs' config default is
+    `last` (#1098): tried once, `tried` holding whether it succeeded. After a failure each
+    later call fails at once, rather than wait out `ANSWER_S` again for a bridge that didn't
+    answer."""
     if tried == [False]:
         raise AssertionError(RESET_FAILED)
     if not tried:

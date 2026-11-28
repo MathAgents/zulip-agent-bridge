@@ -244,6 +244,18 @@ EXACT = [
             (f"{STATUS} --only bob", None, ()),
         ],
     ),
+    (  # #1098: push_config.py's own defaults are last and medium
+        "!rollout v0.2.2 bob unmentioned=all claude-effort=xhigh",
+        [
+            (
+                ROLL.format(release=WHL)
+                + f" --unmentioned all --claude-effort xhigh {DEFAULTS} {START} --only bob",
+                PARALLEL_DRY,
+                (),
+            ),
+            (f"{STATUS} --only bob", None, ()),
+        ],
+    ),
     (
         "!rollout v0.2.2 bob steer=on multi-party=on raw-log=off",
         [
@@ -1120,6 +1132,14 @@ def test_adopt_spare_replays_the_fleets_settings(layout):
     assert on.steps[3].argv[-11:] == tuple(
         tail.replace("--only", "--adopt-spare carol --only").split()
     )
+    # #1098's two: a fleet rolled out with them gives the new VM the same
+    words = ("unmentioned=all", "claude-effort=high")
+    both = make(
+        "!adopt-spare carol zab-spare-1", layout, dataclasses.replace(FLEET, settings=words)
+    )
+    assert all(
+        " --unmentioned all --claude-effort high " in " ".join(both.steps[i].argv) for i in (3, 5)
+    )
 
 
 def test_adopt_spare_opts_the_vm_in_to_the_fleets_waker_before_its_idle_stop(layout):
@@ -1201,6 +1221,10 @@ def test_the_workshops_organization_owns_its_file_links(layout):
         ("idle-stop=5",),
         ("idle-stop=1e3",),
         ("raw-log=content",),
+        ("unmentioned",),
+        ("unmentioned=none",),
+        ("claude-effort=extra",),
+        ("claude-effort=high", "claude-effort=low"),
         ("steer=off", "steer=on"),
         ("lean-shared", "lean-shared"),
         ("hold",),

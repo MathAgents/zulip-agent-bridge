@@ -72,6 +72,7 @@ UPLOAD = " [roster.csv](/user_uploads/2/ab/xyzXYZ_-12/roster.csv)"
 PARTICIPANT = frozenset(
     {"!login", "!tools", "!vm", "!restart", "!restart codex", "!session", "!detach", "!new"}
     | {"!unmentioned", "!unmentioned all", "!unmentioned last"}  # #878
+    | {"!effort"}  # a session's, which the workshops' default starts (#1098)
     | {"!stop NAME", "!stop jobs"}  # a topic's background jobs (#655), not the admin bot's !stop
 )
 #: A command named by its verb alone, as prose does: `!teardown`, `!roster import`, `!waker on`;
@@ -749,6 +750,29 @@ def test_the_quickstart_goes_in_two_messages_that_fit() -> None:
     assert "awk '/^## Commands /{exit} {print}' quickstart.md > ~/quickstart-1.md" in item
     assert "awk '/^## Commands /{p=1} p' quickstart.md > ~/quickstart-2.md" in item
     assert "not in `#announcements`, which reaches every workshop in the organization" in item
+
+
+def test_the_quickstart_says_what_a_report_turn_is_and_costs() -> None:
+    """#1097, criterion 4: one sentence on what a report turn is, when it comes (a job of 2
+    minutes or more, at most one in a row without the participant's message), and that one
+    after a job longer than an hour reads the whole conversation again (SPEC §7.14)."""
+    text = " ".join((DOC.parent / "quickstart.md").read_text(encoding="utf-8").split())
+    assert (
+        "when the job ends, zab posts in the topic and, for a job of 2 minutes or more, starts "
+        "one more turn of the agent, a report turn, at most one in a row without a message from "
+        "you; it uses your plan like a message, and after a job longer than an hour it costs as "
+        "much as a long message, since the agent reads the whole conversation again."
+    ) in text
+
+
+def test_the_quickstart_says_how_to_ask_for_a_live_link() -> None:
+    """#1109 criterion 4: one sentence in *Sharing results*, and a row of the commands' table."""
+    text = (DOC.parent / "quickstart.md").read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    assert "ask your agent for a live link to it; it keeps the same URL as it updates." in flat
+    assert "| *a live link to `dashboard/`* | Not a command: ask your agent for it, in words." in (
+        text
+    )
 
 
 def test_the_runbook_names_the_bots_acknowledgement() -> None:

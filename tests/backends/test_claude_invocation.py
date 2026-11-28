@@ -1,18 +1,25 @@
 """How a Claude turn is invoked: argv, environment, ids (SPEC §9.1 to §9.3, §9.8)."""
 
 import json
+import os
 import re
 import uuid
 
 import pytest
 
 from zab.backends.claude import (
+    MCP_STARTUP_WAIT_ENV,
+    MCP_STARTUP_WAIT_MS,
+    MEMORY_DIR,
     NESTING_ENV,
+    NO_COMMIT_ATTRIBUTION,
     SCRUBBED_ENV,
     ClaudeConfig,
     build_argv,
+    copy_memory,
     effective_settings,
     encode_project_dir,
+    memory_dir,
     new_session_id,
     new_turn_id,
     turn_env,
@@ -205,6 +212,17 @@ def test_turn_env_turns_off_claudeai_connectors_unless_asked(monkeypatch):
     assert ClaudeConfig.from_mapping({"claudeai_connectors": True}).claudeai_connectors is True
 
 
+def test_turn_env_waits_for_the_mcp_servers_unless_told_not_to():
+    """#1095: a turn's first request waits for the MCP servers, at most 30 s (the CLI's own
+    connect limit, `MCP_TIMEOUT`'s default); an inherited value never applies."""
+    assert MCP_STARTUP_WAIT_ENV == "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
+    assert MCP_STARTUP_WAIT_MS == 30_000  # bounded: a hung server holds a turn up to this
+    base = {"PATH": "/bin", MCP_STARTUP_WAIT_ENV: "999999999"}
+    assert turn_env("/x", {"PATH": "/bin"})[MCP_STARTUP_WAIT_ENV] == "30000"
+    assert turn_env("/x", base)[MCP_STARTUP_WAIT_ENV] == "30000"  # the inherited value replaced
+    assert MCP_STARTUP_WAIT_ENV not in turn_env("/x", base, mcp_wait=False)  # and removed
+
+
 def test_the_table_steers_unless_steer_is_false():
     """Drew, Oct 15 (issue #310): an absent `steer` key means on; a `ClaudeConfig` built
     directly (the dev tools) keeps the plain invocation."""
@@ -255,6 +273,87 @@ def test_argv_turns_commit_attribution_off_only_when_asked():
     off = build_argv(config, settings, session_id=SID, resume=False, commit_attribution=False)
     assert off == [*plain, "--settings", NO_COMMIT_ATTRIBUTION]
     assert json.loads(NO_COMMIT_ATTRIBUTION) == {"attribution": {"commit": ""}}
+
+
+MEMORY = "/home/u/.claude/zab-memory/0f0e0d0c-0b0a-4908-8706-050403020100"
+
+
+@pytest.mark.parametrize("attribution", [True, False])
+@pytest.mark.parametrize("fork_from", [None, "c0c0c0c0-0000-4000-8000-000000000000"])
+def test_argv_carries_one_settings_with_the_memory_directory(attribution, fork_from):
+    """#1113: a turn's, and a fork's first turn's, one `--settings` names the session's own
+    auto-memory directory, beside the commit attribution when that is off; never two flags."""
+    argv = build_argv(
+        ClaudeConfig(),
+        SessionSettings(model="haiku"),
+        session_id=SID,
+        resume=False,
+        commit_attribution=attribution,
+        fork_from=fork_from,
+        memory=MEMORY,
+    )
+    assert argv.count("--settings") == 1 and argv[-2] == "--settings"
+    expected = {"autoMemoryDirectory": MEMORY}
+    if not attribution:
+        expected |= json.loads(NO_COMMIT_ATTRIBUTION)
+    assert json.loads(argv[-1]) == expected
+    assert ("--fork-session" in argv) == bool(fork_from)
+
+
+def test_memory_dir_is_per_zab_session_under_the_account():
+    """#1113: two topics of one repository (two zab sessions) get two directories; one session
+    gets the same one again (a restart, a reopen, a resume: the same zab session id), whatever
+    its native id. Without a zab session id the native id keys it; an id that is no canonical
+    uuid is hashed, never used as a path component."""
+    a, b = "0f0e0d0c-0b0a-4908-8706-050403020100", "1f1e1d1c-1b1a-4918-8716-151413121110"
+    one = memory_dir("/home/u/.claude", a, SID)
+    assert one == f"/home/u/.claude/{MEMORY_DIR}/{a}"
+    assert memory_dir("/home/u/.claude", b, SID) != one
+    assert memory_dir("/home/u/.claude/", a, new_session_id()) == one
+    assert memory_dir("/home/u/.claude", "", SID) == f"/home/u/.claude/{MEMORY_DIR}/{SID}"
+    odd = memory_dir("/home/u/.claude", "../x", "../../y")
+    assert os.path.dirname(odd) == f"/home/u/.claude/{MEMORY_DIR}"
+    assert uuid.UUID(os.path.basename(odd))
+    # a zab id keys it whatever its form (the review of #1114, N3): hashed, never the native id
+    assert odd == memory_dir("/home/u/.claude", "../x", SID)
+    assert odd != memory_dir("/home/u/.claude", "", SID)
+    assert memory_dir("/h", "", "../../y") == memory_dir("/h", "../../y", SID)
+    assert memory_dir("~/.claude", a, SID) == os.path.expanduser(f"~/.claude/{MEMORY_DIR}/{a}")
+
+
+def test_the_resume_hint_carries_the_memory_directory_quoted():
+    """Codex round 1 on #1114: the card's terminal command resumes with the topic's own memory,
+    the same `--settings` a turn passes for it, quoted for a shell even for an account
+    directory with a quote and spaces; the id stays last, for `SessionChanged` to replace."""
+    import shlex
+
+    from zab.backends.claude import ClaudeBackend
+
+    account = "/home/u/Claude's dir"
+    memory = memory_dir(account, "0f0e0d0c-0b0a-4908-8706-050403020100", SID)
+    hint = ClaudeBackend.resume_hint(account, "/w x", SID, memory)
+    words = shlex.split(hint)
+    assert words[:3] == ["cd", "/w x", "&&"] and words[-2:] == ["--resume", SID]
+    assert words[3:6] == [f"CLAUDE_CONFIG_DIR={account}", "claude", "--settings"]
+    assert json.loads(words[6]) == {"autoMemoryDirectory": memory}  # no commit attribution
+    assert hint.endswith(f"--resume {shlex.quote(SID)}")
+    assert ClaudeBackend.resume_hint(account, "/w", SID).endswith(f"claude --resume {SID}")
+
+
+def test_copy_memory_copies_once_and_only_what_exists(tmp_path):
+    """#1113: a fork starts with a copy of its parent's memory, which then goes its own way."""
+    parent, child = tmp_path / "zab-memory" / "p", tmp_path / "zab-memory" / "c"
+    copy_memory(str(parent), str(child))  # a parent with no memory: nothing
+    assert not child.exists()
+    parent.mkdir(parents=True)
+    (parent / "MEMORY.md").write_text("- [note](note.md)\n")
+    (parent / "note.md").write_text("the parent's note\n")
+    copy_memory(str(parent), str(child))
+    assert (child / "note.md").read_text() == "the parent's note\n"
+    (child / "note.md").write_text("the fork's own\n")
+    copy_memory(str(parent), str(child))  # never over a fork's own
+    assert (child / "note.md").read_text() == "the fork's own\n"
+    assert (parent / "note.md").read_text() == "the parent's note\n"
 
 
 def test_turn_env_names_the_bot_or_removes_an_inherited_one():

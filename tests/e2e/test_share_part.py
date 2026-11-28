@@ -13,7 +13,11 @@ import pytest
 from e2e import test_scenarios_features as features
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
+TOKEN = "abcdabcdabcdabcdabcdabcdabcdabcd"  # noqa: S105 - a test token, low entropy for the export scan
+LIVE = f"https://files.example.org/zab-test/live/{TOKEN}/dash-1.html"
+#: a live link first (#1109), as `zab share --list` prints it, then a share
 LISTING = (
+    f"live dash · 2026-11-03T12:00:00+00:00 · dash-1.html · {LIVE}\n"
     f"20261103-120000-0a1b2c3d · 2026-11-03T12:00:00+00:00 · shared-1.md · "
     f"https://files.example.org/zab-test/{SHA}/shared-1.md"
 )
@@ -75,3 +79,11 @@ def test_no_file_or_a_failed_listing_fails_the_scenario(checkout):
     (checkout.parent / "FAIL").write_text("")
     with pytest.raises(AssertionError, match="zab share --list failed: zab share: no"):
         features.shares_listed(Vm(), SimpleNamespace(), "shared-1.md")
+
+
+def test_the_live_links_are_read_from_the_same_listing(checkout):
+    """#1109's part of scenario 9 reads the live links where the topic made the page."""
+    tree = checkout / ".zab" / "worktrees" / "e2e-9-share-4d5e6f"
+    (tree / "dash-1.html").write_text("VERSION-1\n")
+    assert features.lives_listed(Vm(), SimpleNamespace(), "dash-1.html") == {"dash": LIVE}
+    assert ran(checkout) == [str(tree), "share --list"]

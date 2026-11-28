@@ -30,7 +30,7 @@ ANY_MENTION = re.compile(r"@\*\*[^\n]+?\*\*")
 #: A leading address of no bot: an organization with none.
 NO_ADDRESS = re.compile(r"(?!)")
 CONTROL = re.compile(
-    r"^(?:\*\*zab session\*\*|\*\*Attached session\*\*|Approval:|"
+    r"^(?:~~)?(?:\*\*zab session\*\*|\*\*Attached session\*\*|Approval:|"  # ~~ (#1089)
     r"@[^\n]* approval needed:|@[^\n]* turn (?:completed|failed|interrupted)|"
     r"[^\n]+ · (?:\d+m \d+s|started <time:[^>\n]*>) · \d+ actions|"  # a status (#754)
     r"⏳ Waiting for a free slot|⏹ interrupted by bridge restart|"

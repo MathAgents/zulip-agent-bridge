@@ -33,6 +33,7 @@ class BridgeConfig:
     multi_party: bool = True
     # Where a channel message that mentions no bot goes (SPEC §4.5, #878): `all` of the VM's
     # bots, or the `last` ones its topic's newest mention named. The DM `!unmentioned` overrides it.
+    # The workshop VMs get `last` from push_config.py (#1098); `all` stays the bridge's own.
     unmentioned: str = "all"
     mention_after_s: int = 120
     status_edit_interval_s: int = 300  # at least 60: Zulip Cloud's guidance (SPEC §4.9, #754)
@@ -150,6 +151,13 @@ class LeanConfig:
 JOBS_MAX_RUNNING = 64
 JOBS_MAX_HOURS = 168.0
 JOBS_MEMORY_PERCENT = (10, 90)
+#: `report_min_minutes`'s bound: a week, `JOBS_MAX_HOURS` in minutes
+JOBS_REPORT_MIN_MINUTES = JOBS_MAX_HOURS * 60
+#: `[jobs]`'s keys that take a number, an integer or not, and what their range says
+JOBS_FLOATS = {
+    "max_hours": f"must be above 0 and at most {JOBS_MAX_HOURS:g}",
+    "report_min_minutes": f"must be from 0 to {JOBS_REPORT_MIN_MINUTES:g}",
+}
 
 
 @dataclass
@@ -157,6 +165,10 @@ class JobsConfig:
     # Background jobs that outlive their turn (SPEC §7.14, #655), limited per machine, all bots
     # and sessions together; there is no limit per topic (D44).
     report: bool = True  # a report turn when a job ends; per job: `zab job start --no-report`
+    # A job that ran less than this many minutes gets no report turn of its own: its report
+    # waits for the session's next turn for a person (#1097); per job, `zab job start --report`
+    # has one whatever its length. 0 to JOBS_REPORT_MIN_MINUTES; an integer is accepted
+    report_min_minutes: float = 2.0
     max_running: int = 4  # jobs running at once, 0 to JOBS_MAX_RUNNING; 0 turns jobs off
     max_hours: float = 12.0  # each job's cap, systemd's RuntimeMaxSec; an integer is accepted
     max_memory_percent: int = 75  # all jobs together: zab-jobs.slice's MemoryMax (§13.3)
@@ -197,12 +209,12 @@ def load_config(path: str | Path | None = None) -> Config:
             default = getattr(defaults, name)
             if cls is ProjectConfig and name == "channel":
                 good = type(item) in (str, int)
-            elif cls is JobsConfig and name == "max_hours":
+            elif cls is JobsConfig and name in JOBS_FLOATS:
                 good = type(item) in (int, float)  # `12` as well as `0.05`
                 try:
                     item = float(item) if good else item
                 except OverflowError:  # an integer of some 309 digits, which TOML allows
-                    fail(f"{key}.{name}", f"must be above 0 and at most {JOBS_MAX_HOURS:g}")
+                    fail(f"{key}.{name}", JOBS_FLOATS[name])
             else:
                 good = type(item) is type(default)
             if not good:
@@ -276,7 +288,9 @@ def load_config(path: str | Path | None = None) -> Config:
     if not 0 <= jobs.max_running <= JOBS_MAX_RUNNING:
         fail("jobs.max_running", f"must be from 0 to {JOBS_MAX_RUNNING}")
     if not 0 < jobs.max_hours <= JOBS_MAX_HOURS:  # NaN fails too
-        fail("jobs.max_hours", f"must be above 0 and at most {JOBS_MAX_HOURS:g}")
+        fail("jobs.max_hours", JOBS_FLOATS["max_hours"])
+    if not 0 <= jobs.report_min_minutes <= JOBS_REPORT_MIN_MINUTES:  # NaN fails too
+        fail("jobs.report_min_minutes", JOBS_FLOATS["report_min_minutes"])
     low, high = JOBS_MEMORY_PERCENT
     if not low <= jobs.max_memory_percent <= high:
         fail("jobs.max_memory_percent", f"must be from {low} to {high}")

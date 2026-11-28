@@ -1,16 +1,17 @@
 """`zab job`: a background job, which outlives the agent's turn (SPEC §7.14, #655).
 
-    zab job start [--no-report] --name NAME -- CMD ARG…
+    zab job start [--report | --no-report] --name NAME -- CMD ARG…
     zab job list [--all]
     zab job status NAME
     zab job log NAME [-n N]
     zab job stop NAME
 
 For agents: a computation that takes longer than a few minutes, or one your user needn't wait
-for, runs as a job; then end your turn. zab posts in the topic when it ends and starts a turn
-for you to report on it. The command after `--` is an argument list, run without a shell, with
-stdin `/dev/null`, in the current directory, with your environment less the variables named
-like credentials.
+for, runs as a job; then end your turn. zab posts in the topic when it ends and, for a job that
+ran 2 minutes or more (`[jobs] report_min_minutes`) or one started with `--report`, starts a
+turn for you to report on it; a shorter job's report waits for the next message in the topic.
+The command after `--` is an argument list, run without a shell, with stdin `/dev/null`, in the
+current directory, with your environment less the variables named like credentials.
 
 `status`, `log` and `stop` take this session's newest job of that name (`ZAB_SESSION`; the
 jobs started without it share one). Exit codes: 0 done; 1 the job ended at once with an error,
@@ -110,13 +111,15 @@ class Settings:
     max_hours: float = 12.0
     max_memory_percent: int = 75
     report: bool = True
+    report_min_minutes: float = 2.0
 
 
 def settings(config_path: str | None = None) -> Settings:
     config = load_config(config_path)
     found = Settings(jobs_dir(config.bridge.state_dir))
     table = getattr(config, "jobs", None)
-    for key in ("max_running", "max_hours", "max_memory_percent", "report"):
+    keys = ("max_running", "max_hours", "max_memory_percent", "report", "report_min_minutes")
+    for key in keys:
         if table is not None and hasattr(table, key):
             setattr(found, key, getattr(table, key))
     return found
@@ -270,7 +273,19 @@ def refuse_without_slice(ctx: Context) -> None:
         raise Refused(SLICE_MISSING)
 
 
-def start(ctx: Context, name: str, command: list[str], *, report: bool) -> int:
+def least(seconds: float) -> str:
+    """The report threshold in words: `2 min`, `1 h 30 min` (`span`) when whole minutes, else
+    whole seconds, so that `90 s` isn't written `1 min`."""
+    if seconds % 60 == 0:
+        return span(seconds)
+    return f"{max(1, round(seconds))} s"
+
+
+def start(
+    ctx: Context, name: str, command: list[str], *, report: bool, forced: bool = False
+) -> int:
+    """`forced` (`--report`): a report turn however short the job runs (#1097); `report`
+    False (`--no-report`, or `[jobs] report = false`) has none at all."""
     s = ctx.settings
     if SLICE in ctx.cgroup.split("/"):
         raise Refused(INSIDE_A_JOB)  # a job must not keep the VM up by starting its successor
@@ -322,6 +337,7 @@ def start(ctx: Context, name: str, command: list[str], *, report: bool) -> int:
             started_at=ctx.clock(),
             boot_id=ctx.boot,
             report=report and s.report,
+            report_after_s=0.0 if forced else s.report_min_minutes * 60,
             max_hours=s.max_hours,
             directory=s.jobs / job_id,
         )
@@ -359,10 +375,16 @@ def start(ctx: Context, name: str, command: list[str], *, report: bool) -> int:
             f"This job is unattached ({why}): nothing will be posted about it, and no turn will "
             f"start. Check it with `zab job status {name}`."
         )
-    elif job.report:
+    elif job.report and job.report_after_s <= 0:
         print(
             "zab will post in this topic when it ends and start a turn for you to report on it. "
             "You can end your turn now."
+        )
+    elif job.report:
+        print(
+            f"zab will post in this topic when it ends and, if it ran {least(job.report_after_s)} "
+            "or more, start a turn for you to report on it; a shorter job's report waits for the "
+            "next message in this topic. You can end your turn now."
         )
     else:
         print("zab will post in this topic when it ends.")
@@ -638,7 +660,13 @@ def main(argv: list[str]) -> int:
     sub = parser.add_subparsers(dest="action", required=True)
     p = sub.add_parser("start", help="start a job: zab job start --name NAME -- CMD ARG…")
     p.add_argument("--name", required=True)
-    p.add_argument("--no-report", action="store_true", help="no report turn when it ends")
+    quiet = p.add_mutually_exclusive_group()
+    quiet.add_argument(
+        "--report",
+        action="store_true",
+        help="a report turn when it ends, however short it ran (not under [jobs] report = false)",
+    )
+    quiet.add_argument("--no-report", action="store_true", help="no report turn when it ends")
     p = sub.add_parser("list", help="this session's jobs")
     p.add_argument("--all", action="store_true", dest="everywhere", help="the machine's jobs")
     for action, text in (
@@ -656,7 +684,7 @@ def main(argv: list[str]) -> int:
     try:
         ctx = Context(settings(args.config), "", os.environ, os.getcwd())
         if args.action == "start":
-            return start(ctx, args.name, command, report=not args.no_report)
+            return start(ctx, args.name, command, report=not args.no_report, forced=args.report)
         if args.action == "list":
             return list_jobs(ctx, everywhere=args.everywhere)
         if args.action == "status":

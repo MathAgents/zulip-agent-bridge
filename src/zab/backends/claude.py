@@ -100,11 +100,31 @@ GIT_IDENTITY_ENV = (
     "GIT_COMMITTER_NAME",
     "GIT_COMMITTER_EMAIL",
 )
+#: How long a turn's process waits for the MCP servers to connect before its first request
+#: (#1095). With `--input-format stream-json` the CLI doesn't hold that request for them, so
+#: each turn, a new process, started with lean-lsp still connecting: its tools left the
+#: conversation and came back mid-turn, about 2.4k tokens of cache write each turn (#1094).
+#: An undocumented variable of the CLI: what 2.1.311 does with it is in DECISIONS (#1095's
+#: row), to be checked again at every pin bump. The wait ends once no server is still
+#: connecting, a failed one included; this is only its upper bound. 30 s is the CLI's own
+#: limit for connecting to a server (`MCP_TIMEOUT`'s default), past which it marks the server
+#: failed, so waiting longer would gain nothing.
+MCP_STARTUP_WAIT_ENV = "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
+MCP_STARTUP_WAIT_MS = 30_000
 #: With a `git_identity` the author already says it was Claude, so Claude Code's own commit
 #: attribution (a `Co-Authored-By: Claude … <noreply@anthropic.com>` trailer, which GitHub shows
 #: as a second author) is turned off for the turn. The object form, which every version since
 #: 2.1.283 accepts; `--settings` merges with the user, project and managed settings (DECISIONS).
 NO_COMMIT_ATTRIBUTION = '{"attribution":{"commit":""}}'
+#: Each session's own auto-memory directory (#1113, SPEC §9.1), `<account dir>/zab-memory/<key>`.
+#: Claude Code keys auto memory by the canonical repository, so without it every topic of one
+#: repository, each in its own worktree, reads and writes one `MEMORY.md`. The key is the zab
+#: session's id, which a restart, a reopen and a resume keep; a fork gets a copy (`fork_session`).
+#: Outside the worktree, so never committed and never served by the file server. The CLI takes
+#: `autoMemoryDirectory` from `--settings` and allows its writes there without asking, as in its
+#: own directory (2.1.311, DECISIONS).
+MEMORY_DIR = "zab-memory"
+_MEMORY_NAMESPACE = uuid.UUID("5f0e2c7b-8a4d-4e61-b3c9-7d2a1f6e9c40")
 
 #: `--effort` levels, from `claude --help` (2.1.283 and 2.1.289). The CLI runs any other value
 #: as if no effort were given, without a word (DECISIONS), so the bridge refuses it (§7.9).
@@ -274,6 +294,57 @@ def check_effort(effort: str) -> str:
     raise InvalidSetting("effort", effort, list(EFFORT_LEVELS))
 
 
+def _canonical_uuid(value: str) -> bool:
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def memory_dir(config_dir: str, session: str, native_id: str) -> str:
+    """A session's auto-memory directory (`MEMORY_DIR`, #1113): keyed by the zab session's id
+    (`SessionSpec.session`), else, without one, by the native id. Only a canonical uuid is a
+    path component; any other id is hashed into one, so that a zab id keys the directory
+    whatever its form (the core's are uuid4s)."""
+    source = session or native_id
+    key = source if _canonical_uuid(source) else str(uuid.uuid5(_MEMORY_NAMESPACE, source))
+    return os.path.join(os.path.abspath(os.path.expanduser(config_dir)), MEMORY_DIR, key)
+
+
+def copy_memory(source: str, dest: str) -> None:
+    """A fork's auto memory (#1113): a copy of its parent's as it is now, like its conversation
+    and its files; the two then diverge. Nothing when the parent has none or `dest` exists."""
+    if source == dest or not os.path.isdir(source) or os.path.lexists(dest):
+        return
+    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+    shutil.copytree(source, dest, symlinks=True)
+
+
+def turn_settings(memory: str = "", commit_attribution: bool = True) -> dict[str, Any]:
+    """The `--settings` of a session's process, a turn's and a side question's: its own memory
+    directory, and with `commit_attribution=False` `NO_COMMIT_ATTRIBUTION`. One flag carries
+    them all, so none of them depends on how the CLI would combine two."""
+    settings: dict[str, Any] = {}
+    if memory:
+        settings["autoMemoryDirectory"] = memory
+    if not commit_attribution:
+        settings.update(json.loads(NO_COMMIT_ATTRIBUTION))
+    return settings
+
+
+def _settings_json(settings: Mapping[str, Any]) -> str:
+    return json.dumps(settings, separators=(",", ":"))
+
+
+def resume_settings(memory: str) -> str:
+    """`--settings` for the card's terminal resume command (#1113): the session's own memory
+    directory, shell-quoted, so that a session resumed by hand reads and writes its topic's
+    notes. Only that: the commit attribution is off in a turn because the bridge sets the
+    agent's identity, which a terminal doesn't, so a commit made there is the participant's
+    and Claude's trailer applies."""
+    return f"--settings {shlex.quote(_settings_json(turn_settings(memory)))}"
+
+
 def build_argv(
     config: ClaudeConfig,
     settings: SessionSettings,
@@ -283,12 +354,14 @@ def build_argv(
     context_prompt: str = "",
     commit_attribution: bool = True,
     fork_from: str | None = None,
+    memory: str = "",
 ) -> list[str]:
     """The argument vector of one turn (§9.1). Never a shell string (§10.6).
 
-    `commit_attribution=False` (a session with a `git_identity`, issue #214) adds
-    `--settings NO_COMMIT_ATTRIBUTION`; otherwise the argv is unchanged and the CLI's default
-    applies.
+    One `--settings` (`turn_settings`), when there is anything to set: `memory`, the session's
+    auto-memory directory (`memory_dir`, #1113), which the backend always passes; and with
+    `commit_attribution=False` (a session with a `git_identity`, issue #214)
+    `NO_COMMIT_ATTRIBUTION`. Without either the argv has no `--settings`.
 
     `--permission-prompts none` makes anything that would prompt be denied instead of hanging
     the headless process (DECISIONS, §9.1 permission modes). Settings that are None or empty
@@ -312,6 +385,19 @@ def build_argv(
         argv += ["--resume" if resume else "--session-id", session_id]
     if config.steer:
         argv += ["--input-format", "stream-json", "--replay-user-messages"]
+    argv += _request_flags(config, settings, context_prompt)
+    if flag_settings := turn_settings(memory, commit_attribution):
+        argv += ["--settings", _settings_json(flag_settings)]
+    return argv
+
+
+def _request_flags(
+    config: ClaudeConfig, settings: SessionSettings, context_prompt: str
+) -> list[str]:
+    """The flags that shape a session's API request, a turn's and a side question's alike: the
+    side question must send the turn's tool list and system prompt to read its prefix from the
+    prompt cache (#1096). Settings that are None or empty are not passed (§5.2)."""
+    argv: list[str] = []
     if settings.approval:
         argv += ["--permission-mode", settings.approval]
     if settings.model:
@@ -324,8 +410,6 @@ def build_argv(
         argv += ["--disallowedTools", *config.disallowed_tools]
     if context_prompt:
         argv += ["--append-system-prompt", context_prompt]
-    if not commit_attribution:
-        argv += ["--settings", NO_COMMIT_ATTRIBUTION]
     return argv
 
 
@@ -335,20 +419,56 @@ def build_argv(
 SIDE_QUESTION_FRAME = (
     "[A side question from your user (`!btw`), asked while you work. Answer it in one reply "
     "from what this conversation already holds: the messages, your replies and the tool "
-    "results so far, the running turn's included. You have no tools for this reply, so don't "
-    "try to read files, run commands or search. The question and your answer stay out of the "
-    "conversation, and your work goes on as it was. If the conversation doesn't tell, say "
-    "so.]\n\n"
+    "results so far, the running turn's included. Use no tools for this reply: every tool call "
+    "is refused, so don't try to read files, run commands or search. The question and your "
+    "answer stay out of the conversation, and your work goes on as it was. If the conversation "
+    "doesn't tell, say so.]\n\n"
 )
-#: No hooks in a side question's process, which is no session of its own (DECISIONS).
-SIDE_QUESTION_SETTINGS = '{"disableAllHooks":true}'
+#: A side question's own settings (#716, #1096). No hooks, in a process that is no session of
+#: its own. Every tool use asks (`ask: ["*"]`): unlike a deny rule (`--disallowedTools`, even
+#: `Bash(*)`), an ask rule leaves the tool in the request, so the prefix is the session's and is
+#: read from the prompt cache. The sandbox's own allow is off: with `sandbox.enabled` in any
+#: settings file and its helpers installed, Claude Code allows a sandboxed Bash command without
+#: asking, ask rule or not (`autoAllowBashIfSandboxed`, true by default; the review of #1104).
+#: These `--settings` take precedence over the user's and the workspace's files. What was tried
+#: on 2.1.311, and what wasn't, is in DECISIONS.
+SIDE_QUESTION_SETTINGS: dict[str, Any] = {
+    "disableAllHooks": True,
+    "permissions": {"ask": ["*"]},
+    "sandbox": {"autoAllowBashIfSandboxed": False},
+}
+#: The side question's permission mode, whatever the session's: what asks is refused. Not the
+#: session's own, since in `auto` mode a server-side classifier reviews what would ask, and
+#: `auto` and `plan` send it the session's rules (`safeguards`); the mode is not part of the
+#: cached prefix (DECISIONS, 2026-11-21).
+SIDE_QUESTION_MODE = "dontAsk"
 
 
-def build_side_argv(config: ClaudeConfig, settings: SessionSettings, resume_id: str) -> list[str]:
+def side_question_settings(commit_attribution: bool = True, memory: str = "") -> str:
+    """The side question's `--settings` JSON, with the turn's (`turn_settings`): its commit
+    attribution, a setting that shapes the system prompt a compaction renders again, and its
+    memory directory, whose `MEMORY.md` the system prompt carries (#1113)."""
+    return _settings_json(SIDE_QUESTION_SETTINGS | turn_settings(memory, commit_attribution))
+
+
+def build_side_argv(
+    config: ClaudeConfig,
+    settings: SessionSettings,
+    resume_id: str,
+    *,
+    context_prompt: str = "",
+    commit_attribution: bool = True,
+    memory: str = "",
+) -> list[str]:
     """A side question's argv (`!btw`, #716): a copy of the conversation that is never saved,
-    with no tools. `--tools ""` leaves the tools of MCP servers, `--strict-mcp-config` without
-    `--mcp-config` removes them (verified on 2.1.283 and 2.1.316, DECISIONS). The session's
-    model and effort; no permission mode, since there is nothing to permit."""
+    in which no tool runs (`side_question_settings`).
+
+    It sends the request a turn of the session would send, so that its prefix is read from the
+    prompt cache (#1096): the same tools and MCP servers, and the turn's model, effort, tool
+    rules, context prompt, commit attribution and memory directory, in the permission mode
+    `SIDE_QUESTION_MODE`. With `--tools ""` and `--strict-mcp-config`, as before, a side
+    question wrote the whole context to the cache again (49.6k tokens on a 50k session, #1094).
+    Like a turn's process, it starts the session's MCP servers."""
     argv = [
         config.binary,
         "-p",
@@ -361,16 +481,9 @@ def build_side_argv(config: ClaudeConfig, settings: SessionSettings, resume_id: 
         resume_id,
         "--fork-session",
         "--no-session-persistence",
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--settings",
-        SIDE_QUESTION_SETTINGS,
     ]
-    if settings.model:
-        argv += ["--model", settings.model]
-    if settings.effort:
-        argv += ["--effort", settings.effort]
+    argv += _request_flags(config, replace(settings, approval=SIDE_QUESTION_MODE), context_prompt)
+    argv += ["--settings", side_question_settings(commit_attribution, memory)]
     return argv
 
 
@@ -393,6 +506,7 @@ def turn_env(
     git_identity: GitIdentity | None = None,
     bot: str = "",
     session: str = "",
+    mcp_wait: bool = True,
 ) -> dict[str, str]:
     """The environment of a turn: credential and provider variables removed (§9.1), the
     nested-session markers removed (`nested_ok` is kept for callers and has no effect: the
@@ -413,11 +527,27 @@ def turn_env(
     `bot` (issue #248) becomes `ZAB_BOT`, so that `zab history` in the turn reads as this
     session's bot; without one an inherited `ZAB_BOT` is removed. `session` (issue #655) becomes
     `ZAB_SESSION` the same way, so that `zab job` knows the session that started a job (§5.6).
+
+    With `mcp_wait`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` makes the turn's first request wait for
+    the MCP servers, up to `MCP_STARTUP_WAIT_MS` (#1095); without it an inherited value is
+    removed, so the CLI's own default applies. Turns, forks and `!btw` wait: a side question
+    sends a turn's request, MCP state included, so that its prefix is read from the prompt cache
+    (#1096). Only the model check doesn't: it starts a conversation that isn't kept, so the
+    wait would only slow it. `claude auth` never reads the variable.
     """
     del nested_ok
     env = dict(os.environ if base is None else base)
-    for name in (*SCRUBBED_ENV, *NESTING_ENV, *GIT_IDENTITY_ENV, "CLAUDE_CONFIG_DIR", *ZAB_ENV):
+    for name in (
+        *SCRUBBED_ENV,
+        *NESTING_ENV,
+        *GIT_IDENTITY_ENV,
+        "CLAUDE_CONFIG_DIR",
+        *ZAB_ENV,
+        MCP_STARTUP_WAIT_ENV,
+    ):
         env.pop(name, None)
+    if mcp_wait:
+        env[MCP_STARTUP_WAIT_ENV] = str(MCP_STARTUP_WAIT_MS)
     if git_identity is not None:
         env["GIT_AUTHOR_NAME"] = env["GIT_COMMITTER_NAME"] = git_identity.name
         env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = git_identity.email
@@ -1303,6 +1433,7 @@ class _AuthState:
     probe: asyncio.Task[Check] | None = None  # `auth status`, while it runs
     ran: _Ran | None = None  # its process, or the last one's (#483: the log lines' pid)
     login_ran: _Ran | None = None  # `!login`'s `auth status`, likewise
+    logins: int = 0  # the `!login`s completed, for a turn that began before one (#1085)
     starting: int = 0  # the account's turns between their start and the model's first answer
 
 
@@ -1320,6 +1451,9 @@ class _Session:
     plan: dict[str, tuple[str, str]] = field(default_factory=dict)  # carried across turns
     resolved_model: str | None = None  # from the last `system/init` or model check, for display
     effort_supported: bool | None = None  # ditto (`per_turn_effort_active`); None = unknown
+    # the model the last turn's `system/init` named, while the session's model is unchanged
+    # since: the next turn's first status names it before its own init does (#1085)
+    turn_model: str | None = None
     # made by `create_session` and its settings not yet accepted: the model it was made with, a
     # configured default above all, hasn't been tried (#1074, `update_settings`)
     unchecked: bool = False
@@ -1656,6 +1790,10 @@ class ClaudeBackend:
         if ok:  # perhaps another sign-in: a new session's model is tried afresh (#1074)
             for key in [k for k in self._model_checks if k[0] == config_dir]:
                 del self._model_checks[key]
+            for session in self._sessions.values():  # and may resolve to another (#1085)
+                if session.config_dir == config_dir:
+                    session.turn_model = None
+            state.logins += 1  # nor does a running turn's init, when it ends (Codex round 1)
         log.info(
             "claude: login for account %s %s",
             account or self.config.default_account,
@@ -1681,19 +1819,24 @@ class ClaudeBackend:
             native_id=session.native_id,
             cwd=session.cwd,
             settings=session.settings,
-            resume_hint=self.resume_hint(session.config_dir, session.cwd, session.native_id),
+            resume_hint=self.resume_hint(
+                session.config_dir, session.cwd, session.native_id, self._memory_dir(session)
+            ),
         )
 
     @staticmethod
-    def resume_hint(config_dir: str, cwd: str, session_id: str) -> str:
+    def resume_hint(config_dir: str, cwd: str, session_id: str, memory: str = "") -> str:
         """The terminal command shown on the card (§9.2, Appendix B.1), shell-quoted so that a
-        path with spaces or metacharacters pastes correctly."""
+        path with spaces or metacharacters pastes correctly. With `memory`, the session's own
+        auto-memory directory (`resume_settings`, #1113). It ends with the id, which
+        `SessionChanged` replaces there."""
         prefix = (
             ""
             if is_default_config_dir(config_dir)
             else (f"CLAUDE_CONFIG_DIR={shlex.quote(config_dir)} ")
         )
-        return f"cd {shlex.quote(cwd)} && {prefix}claude --resume {shlex.quote(session_id)}"
+        claude = f"claude {resume_settings(memory)} " if memory else "claude "
+        return f"cd {shlex.quote(cwd)} && {prefix}{claude}--resume {shlex.quote(session_id)}"
 
     async def create_session(self, spec: SessionSpec) -> SessionInfo:
         """Choose the UUID; no process runs until the first turn (§9.3)."""
@@ -1814,8 +1957,17 @@ class ClaudeBackend:
             bot=spec.bot,  # and its turns read other topics as this bot (#248)
             session=spec.session,  # and name the fork's own session to `zab job` (#655)
         )
+        # and a copy of the parent's auto memory, as its conversation and files are (#1113)
+        try:
+            await asyncio.to_thread(copy_memory, self._memory_dir(parent), self._memory_dir(child))
+        except OSError as exc:  # the fork still starts, with a memory of its own to come
+            log.warning("fork %s: auto memory not copied: %s", child_id, exc)
         self._sessions[child_id] = child
         return self._info(child)
+
+    @staticmethod
+    def _memory_dir(session: _Session) -> str:
+        return memory_dir(session.config_dir, session.session, session.native_id)
 
     @staticmethod
     def _drop_fork_copy(session: _Session) -> None:
@@ -1882,6 +2034,7 @@ class ClaudeBackend:
             if not session.busy:
                 if settings.model != session.settings.model:
                     session.resolved_model = session.effort_supported = None
+                    session.turn_model = None
                 session.cwd = spec.cwd
                 session.settings = settings
                 session.config_dir = config_dir
@@ -1937,6 +2090,10 @@ class ClaudeBackend:
         # One snapshot for the argv and for what the turn reports: a `!model`/`!effort` during
         # the awaits below applies to the next turn (codex round 3 on #113, B.2).
         settings = session.settings
+        # What the turn's first status names before `system/init` resolves it (#1085): the model
+        # the last turn's init named, the session's model unchanged since, else the argv's
+        # `--model`, else None, the agent's own default
+        model = session.turn_model or settings.model
         stream_input = StreamInput(text) if self.config.steer else None
         session.stdin = stream_input
         parser = StreamParser(
@@ -1945,6 +2102,7 @@ class ClaudeBackend:
             cwd=session.cwd,
             plan=session.plan,
             effort=settings.effort,
+            model=model,
             multi_result=stream_input is not None,
             steers=stream_input.client_ids if stream_input is not None else None,
         )
@@ -1990,6 +2148,7 @@ class ClaudeBackend:
 
         lost_before = 0  # steers written to a try that lost the refresh race: never taken in
         auth = self._auth.setdefault(session.config_dir, _AuthState())
+        logins = auth.logins  # a `!login` completed during the turn: its model isn't kept
         release_auth = _no_op
         try:
             transcript = await asyncio.to_thread(
@@ -2020,6 +2179,7 @@ class ClaudeBackend:
                     context_prompt=session.context_prompt,
                     commit_attribution=session.git_identity is None,
                     fork_from=None if resume else session.fork_from,
+                    memory=self._memory_dir(session),
                 )
                 env = turn_env(
                     session.config_dir,
@@ -2091,6 +2251,7 @@ class ClaudeBackend:
                     cwd=session.cwd,
                     plan=parser.plan,
                     effort=settings.effort,
+                    model=model,
                     multi_result=stream_input is not None,
                     steers=stream_input.client_ids if stream_input is not None else None,
                 )
@@ -2138,6 +2299,8 @@ class ClaudeBackend:
             ):
                 session.resolved_model = parser.info.model
                 session.effort_supported = parser.info.effort_supported
+                if auth.logins == logins:  # resolved under the account's current sign-in
+                    session.turn_model = parser.info.model
             await self._record_usage(session, parser.info)
             if session.stop_task is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2327,6 +2490,8 @@ class ClaudeBackend:
                     f"{resolved or accepted.model or 'This model'} takes no effort level. Switch "
                     "to a model that does first, for example !model opus.",
                 )
+        if accepted.model != session.settings.model:
+            session.turn_model = None  # the last turn ran another model (#1085)
         session.settings = accepted
         session.resolved_model, session.effort_supported = resolved, supported
         session.unchecked = False
@@ -2383,7 +2548,11 @@ class ClaudeBackend:
             await asyncio.wait_for(
                 run_turn(
                     argv,
-                    env=turn_env(session.config_dir, connectors=self.config.claudeai_connectors),
+                    env=turn_env(
+                        session.config_dir,
+                        connectors=self.config.claudeai_connectors,
+                        mcp_wait=False,  # one request, never saved: no wait (#1095)
+                    ),
                     cwd=cwd,
                     prompt=MODEL_CHECK_PROMPT,
                     on_object=on_object,
@@ -2423,10 +2592,11 @@ class ClaudeBackend:
         tool call in flight reads as never returned), `--fork-session` and never saved, so the
         transcript and the running turn are untouched; a half-written last line is skipped
         (verified on 2.1.283 and 2.1.316, DECISIONS). A fork whose first turn hasn't written
-        its own transcript yet is asked from the copy it starts from. No tools, no MCP servers,
-        no hooks, no claude.ai connectors (`build_side_argv`). The process counts as a turn
-        starting for the account's `auth status` (#307), and a timeout or a cancel stops it
-        the §9.6 way. The answer is the last non-empty `result`: resuming a session that runs a
+        its own transcript yet is asked from the copy it starts from. The turn's tools, MCP
+        servers and connectors, so that the request's prefix is read from the prompt cache, but
+        every tool use refused, and no hooks (`build_side_argv`, #1096). The process counts as
+        a turn starting for the account's `auth status` (#307), and a timeout or a cancel stops
+        it the §9.6 way. The answer is the last non-empty `result`: resuming a session that runs a
         background command adds a `result` of its own for that command's notification.
         """
         self._require_up()
@@ -2441,7 +2611,14 @@ class ClaudeBackend:
         first = session.busy and session.turn_start_size == 0 and session.fork_from is None
         if source is None or first:
             raise ValueError("There is no completed turn to ask about yet.")
-        argv = build_side_argv(self.config, session.settings, source)
+        argv = build_side_argv(
+            self.config,
+            session.settings,
+            source,
+            context_prompt=session.context_prompt,
+            commit_attribution=session.git_identity is None,
+            memory=self._memory_dir(session),
+        )
         results: list[Mapping[str, Any]] = []
         auth = self._auth.setdefault(session.config_dir, _AuthState())
         release = _no_op
@@ -2464,7 +2641,11 @@ class ClaudeBackend:
                 task = asyncio.create_task(
                     run_turn(
                         argv,
-                        env=turn_env(session.config_dir),  # connectors off, no identity
+                        # a turn's env: its connectors, so its tools, and the MCP startup
+                        # wait (#1095), so its MCP state; no identity (#1096)
+                        env=turn_env(
+                            session.config_dir, connectors=self.config.claudeai_connectors
+                        ),
                         cwd=session.cwd,
                         prompt=SIDE_QUESTION_FRAME + question,
                         on_object=on_object,
@@ -2512,7 +2693,9 @@ class ClaudeBackend:
             if info.rate_limits is not None:
                 self._usage.record_limits(session.config_dir, info.rate_limits, model, now)
             if info.result is not None:
-                self._usage.record_turn(session.native_id, info.result, model, now)
+                self._usage.record_turn(
+                    session.native_id, info.result, model, now, models=info.model_counts
+                )
             await self._save_usage()
         except Exception as exc:  # usage is a convenience: the turn must complete regardless
             log.warning("claude: usage not recorded (%s)", type(exc).__name__)
@@ -2596,6 +2779,8 @@ def _add_usage(total: TokenUsage, turn: TokenUsage | None) -> TokenUsage:
         total_tokens=add(total.total_tokens, turn.total_tokens),
         context_window=turn.context_window or total.context_window,
         cost_usd=addf(total.cost_usd, turn.cost_usd),
+        cache_read_tokens=add(total.cache_read_tokens, turn.cache_read_tokens),
+        cache_write_tokens=add(total.cache_write_tokens, turn.cache_write_tokens),
     )
 
 

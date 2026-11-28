@@ -176,13 +176,16 @@ SPECS: dict[str, VerbSpec] = {
     "rollout": VerbSpec(
         "change",
         "!rollout VERSION SEL [steer=on|off] [lean-shared] [idle-stop=N] [restart-codex] "
-        "[multi-party=on|off] [raw-log=off|meta] (defaults: the shared Mathlib; idle stop "
-        "at 60 where the waker is on and none is on)",
+        "[multi-party=on|off] [raw-log=off|meta] [unmentioned=last|all] "
+        "[claude-effort=LEVEL] (defaults: the shared Mathlib; idle stop at 60 where the waker "
+        "is on and none is on; unmentioned=last, claude-effort=medium)",
         ("version",),
         selection=True,
         keywords=("lean-shared", "restart-codex"),
         # steer=on|off: --claude-steer / --no-claude-steer; steering is on by default (#318)
-        settings=("steer", "idle-stop", "multi-party", "raw-log"),
+        # unmentioned= and claude-effort= (#1098): push_config's --unmentioned, default last,
+        # and --claude-effort, default medium; like steer=, each rollout writes them again
+        settings=("steer", "idle-stop", "multi-party", "raw-log", "unmentioned", "claude-effort"),
     ),
     "idle-stop": VerbSpec("change", "!idle-stop N SEL", ("minutes",), selection=True),
     "start": VerbSpec("change", "!start SEL|spares", selection=True, spares=True),
@@ -401,6 +404,8 @@ class Command:
     steer: bool | None = None  # !rollout steer=on|off
     multi_party: bool | None = None  # !rollout multi-party=on|off
     raw_log: str | None = None  # !rollout raw-log=off|meta
+    unmentioned: str | None = None  # !rollout unmentioned=all|last (#1098)
+    claude_effort: str | None = None  # !rollout claude-effort=LEVEL (#1098): CLAUDE_EFFORTS
     slug: str | None = None  # !roster show [slug], remove, restore, rename; !adopt-spare
     new_slug: str | None = None  # !roster rename slug new-slug (#627)
     spare: str | None = None  # !adopt-spare
@@ -584,6 +589,9 @@ def gifts_step(value: str) -> str | None:
     return None if bad else value
 
 
+#: `!rollout claude-effort=`'s levels: the Claude CLI's (`zab.backends.claude.EFFORT_LEVELS`,
+#: SPEC §9.1), copied, since the admin bot imports no backend; a test keeps the two equal.
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 #: `key=value` options: each value's parser (None when invalid) and its rule, for the reason.
 _SETTINGS = {
     "spares": (lambda v: _number(v, 0, 10), "0 to 10"),
@@ -591,6 +599,8 @@ _SETTINGS = {
     "steer": (lambda v: {"on": True, "off": False}.get(v), "on or off"),
     "multi-party": (lambda v: {"on": True, "off": False}.get(v), "on or off"),
     "raw-log": (lambda v: v if v in ("off", "meta") else None, "off or meta"),
+    "unmentioned": (lambda v: v if v in ("all", "last") else None, "all or last"),
+    "claude-effort": (lambda v: v if v in CLAUDE_EFFORTS else None, ", ".join(CLAUDE_EFFORTS)),
     # !new-workshop's (§2.9): shapes only; the bot checks them against admin.toml
     "region": (lambda v: v if _REGION_RE.fullmatch(v) else None, "a region like us-east-2"),
     "like": (lambda v: v if _NAME_RE.fullmatch(v) else None, "a workshop of this server"),

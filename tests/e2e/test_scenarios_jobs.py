@@ -10,6 +10,8 @@
    is left.
 2. **A job that ends during a turn** (Claude). The end post's prompt is steered into the running
    turn (↪, then ✅ on the end post), whose answer holds the job's output, and no turn follows.
+   The 1-minute job is started with `--report` where the build has it (#1097): a shorter job
+   than `[jobs] report_min_minutes` otherwise has no report prompt to steer.
 3. **Stopping a job** (Claude). `!stop` with no turn running says the job keeps running;
    `!stop NAME` stops it within 20 s, a `setsid` grandchild of it included, and its reply,
    "⏹ Stopped background job …", is the end post: no report turn starts.
@@ -24,14 +26,20 @@
    gets "was cut off when the VM stopped", ending with its `(job <id>)` tag, no report turn
    starts, and the next turn's prompt holds the note between `[zab: background jobs]` and
    `[end of background jobs]` (Claude's transcript).
+7. **A short job** (Claude; #1097). A 30-second job, under `[jobs] report_min_minutes` (2), gets
+   its end post, which ends "Send a message to have Claude report on it.", and no report turn;
+   the next message's turn holds its line in the notes block (Claude's transcript), and its
+   answer the job's output.
 
 Scenario 11's part 2 (`test_idle_stop.py`) checks that a running job holds the VM up. Not here
 yet: the 12-hour cap (`[jobs] max_hours`), which needs a way to set it for a test on the VM; the
-cap of 3 report turns in a row is tested offline only, against the fake backends.
+cap of 1 report turn in a row (#1097) is tested offline only, against the hook and the session
+actor (`tests/core/test_jobreport.py`).
 
 Each part skips when the installed zab has no `zab job` (`installed.job_help`), or lacks a later
 part it needs (`NEEDS`: the watcher's end posts, report turns, `!stop NAME`, the jobs' lines
-in `!status` and `!vm`, the jobs' memory limit), each asked of the installed build. On a build
+in `!status` and `!vm`, the jobs' memory limit, the short jobs' threshold), each asked of the
+installed build. On a build
 without report turns (Q4's fallback, J4), parts 1 and 2 skip, so a `--require rc` run of it
 fails scenario 18 unless that is accepted for the release candidate. Each part's clean-up sends
 `!stop` where its turn may run, then stops the jobs whose records name its nonce, each with its
@@ -42,7 +50,7 @@ The topic's `!status` and `!stop` read the jobs the watcher has seen, which it r
 pass, every `PASS_S`: each part waits that long after the job's unit started before sending
 them (`after_a_pass`).
 
-Fast but for part 6: about 25 minutes.
+Fast but for part 6: about 28 minutes.
 """
 
 from __future__ import annotations
@@ -172,7 +180,15 @@ NEEDS = {
     "status": (lambda vm: installed.has(vm, installed.JOB_STATUS),
                "shows no jobs in `!status` or `!vm` (#655 part 6b)"),
     "limits": (slice_limited, "puts no memory limit on jobs (#655 part 3)"),
+    "short": (lambda vm: installed.has(vm, installed.JOB_SHORT),
+              "gives short jobs a report turn of their own (#1097)"),
 }  # fmt: skip
+
+
+def report_flag(help_text: str) -> str:
+    """`--report` where the installed `zab job start` has it (#1097), so that a short job has
+    its report prompt; "" on an older build, which reports every job."""
+    return "--report" if re.search(r"(?<![\w-])--report\b", help_text) else ""
 
 
 def needs_jobs(vm, *needs: str) -> str:
@@ -332,14 +348,15 @@ async def test_job_report(chat: Chat, vm, scenario, nonce, kind):
 @pytest.mark.scenario(18)
 async def test_job_end_during_a_turn(chat: Chat, vm, scenario, nonce):
     """Part 2: a job's end, during a turn of its session, goes into that turn."""
-    needs_jobs(vm, "watcher", "reports")
+    help_text = needs_jobs(vm, "watcher", "reports")
     marker, name, value = f"S18B-{nonce}", name_of("b", nonce), value_of(nonce)
     topic, slow = topic_name(18, nonce, "during"), f"SLOW-{nonce}"
     over = False
     try:
         first, _ = await started_job(
-            chat, "claude", topic, marker, name, computation(60, value, marker)
-        )
+            chat, "claude", topic, marker, name, computation(60, value, marker),
+            flags=report_flag(help_text),
+        )  # fmt: skip
         turn = await chat.say(
             "claude", topic,
             "Now wait about two minutes: run `for i in $(seq 4); do sleep 10; done` three times, "
@@ -425,6 +442,46 @@ async def test_job_survives_restarts(chat: Chat, vm, scenario, nonce):
         await asyncio.sleep(30)
         posts = [m for m in await chat.bot_messages(turn) if re.search(ended(name), m["content"])]
         assert len(posts) == 1, f"its end was posted {len(posts)} times"
+    finally:
+        await clean_up(chat, vm, topic, nonce, marker, stop=not over)
+
+
+#: A short job's end post's last words (#1097): no report turn, a message asked for
+ASKS = re.compile(r"Send a message to have Claude report on it\. \(job [0-9a-f]{12}\)$")
+
+
+@pytest.mark.scenario(18)
+async def test_short_job(chat: Chat, vm, scenario, nonce):
+    """Part 7: a job under `[jobs] report_min_minutes` gets its end post and no report turn;
+    the next message's turn is told of it, in its notes block (#1097)."""
+    needs_jobs(vm, "watcher", "reports", "short")
+    marker, name, value = f"S18G-{nonce}", name_of("g", nonce), value_of(nonce)
+    topic = topic_name(18, nonce, "short")
+    over = False
+    try:
+        turn, _ = await started_job(
+            chat, "claude", topic, marker, name, computation(30, value, marker)
+        )
+        post = await chat.user.wait_reply(
+            turn.narrow, after_id=turn.message_id, senders=[turn.bot], pattern=ended(name),
+            within=180,
+        )  # fmt: skip
+        assert ASKS.search(post["content"]), f"the end post promises a report: {post['content']}"
+        await asyncio.sleep(30)  # a report turn would start within seconds
+        assert len(await chat.statuses(turn)) == 1, "a report turn started for a short job"
+        word = f"NEXT-{nonce}"
+        follow = await chat.say(
+            "claude", topic,
+            f"Reply with exactly `{word}`, followed by the output of any background job you "
+            "were told had ended.",
+            mention_bot=False,
+        )  # fmt: skip
+        reply, _ = await chat.reply(follow, answer(re.escape(word)), within=300)
+        over = True
+        assert str(value) in reply["content"], f"the answer lacks the output: {reply['content']}"
+        entries = await asyncio.to_thread(claude_entries, vm, marker)
+        told = [e for e in entries if e.kind == "user" and noted(e.text, f"`{name}`")]
+        assert told, "the next turn's prompt has no line of the short job in its notes block"
     finally:
         await clean_up(chat, vm, topic, nonce, marker, stop=not over)
 

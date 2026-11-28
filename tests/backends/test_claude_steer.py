@@ -166,6 +166,9 @@ def test_every_result_of_a_steered_turn_is_posted_in_order(name):
     assert done[-1].final_text == texts[0] + "\n\n" + texts[1]
     out = sum(r["usage"]["output_tokens"] for r in results(name))
     assert done[-1].usage.output_tokens == out
+    for field, key in (("cache_read", "cache_read"), ("cache_write", "cache_creation")):
+        counts = [r["usage"][f"{key}_input_tokens"] for r in results(name)]
+        assert getattr(done[-1].usage, f"{field}_tokens") == sum(counts)  # each its loop's (#1099)
     assert done[-1].usage.cost_usd == results(name)[-1]["total_cost_usd"]  # already a total
     assert parser.info.result == results(name)[-1]  # `modelUsage` adds up: for `!usage`
     # without multi_result (the flag off) a second result would stand alone: only the last text
@@ -180,6 +183,13 @@ def test_a_steered_resume_keeps_holding_the_empty_preamble_result():
     _parser, events = replay("steer_resume")
     done = completions(events)
     assert len(done) == 1 and done[0].final_text == answer and "steered" in answer
+    # its counts are the answer's loop: the preamble's `modelUsage`, restored, is left out
+    usage, last = done[0].usage, results("steer_resume")[-1]["usage"]
+    assert (usage.cache_write_tokens, usage.cache_read_tokens, usage.output_tokens) == (
+        last["cache_creation_input_tokens"],
+        last["cache_read_input_tokens"],
+        last["output_tokens"],
+    )
 
 
 def test_a_further_loop_without_a_result_fails_the_turn_with_what_it_had():

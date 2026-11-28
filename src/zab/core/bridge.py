@@ -324,6 +324,7 @@ class BotBridge:
             or self.store.held(sid)
             or self.store.rows("approvals", session_id=sid, state="pending")
             or self.store.get(f"waiting:{sid}")
+            or self.store.get(f"deferred:{sid}")  # commands held for its reopen (#1089)
             or any(p["session_id"] == sid for p in self.store.pending_deliveries(self.bot.name))
         )
 
@@ -930,10 +931,14 @@ class BotBridge:
         native = shlex.quote(row["native_id"])
         prefix = f"cd {shlex.quote(row['workspace'])} && "
         if config.kind == "claude":
+            from zab.backends.claude import memory_dir, resume_settings
+
             account = json.loads(row["settings_json"]).get("account") or config.default_account
-            home = config.accounts.get(account, "~/.claude")
-            directory = shlex.quote(str(Path(home).expanduser()))
-            return prefix + f"CLAUDE_CONFIG_DIR={directory} claude --resume {native}"
+            home = str(Path(config.accounts.get(account, "~/.claude")).expanduser())
+            # the session's own memory directory, as its turns have it (#1113)
+            memory = resume_settings(memory_dir(home, row.get("id", ""), row["native_id"]))
+            directory = shlex.quote(home)
+            return prefix + f"CLAUDE_CONFIG_DIR={directory} claude {memory} --resume {native}"
         home = str(Path(config.codex_home or "~/.codex").expanduser())
         return prefix + f"CODEX_HOME={shlex.quote(home)} codex resume {native}"
 
@@ -1567,7 +1572,7 @@ class BotBridge:
                     and actor.turn["status_message_id"] == event["message_id"]
                     and event["emoji_code"] == "1f6d1"
                 ):
-                    actor.put(("!stop",))
+                    actor.put(("!stop", None, None, None, actor.turn["native_turn_id"]))
                 for approval in self.store.rows(
                     "approvals", session_id=actor.row["id"], state="pending"
                 ):

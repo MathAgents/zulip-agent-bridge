@@ -325,4 +325,7 @@ class EventMapper:
             output_tokens=value.get("outputTokens"),
             total_tokens=value.get("totalTokens"),
             context_window=window,
+            # Part of inputTokens. Not cacheWriteInputTokens: always 0 in 0.157.1's recordings,
+            # and the schema doesn't say whether inputTokens includes it (#1099).
+            cache_read_tokens=value.get("cachedInputTokens"),
         )

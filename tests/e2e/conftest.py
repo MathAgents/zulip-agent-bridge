@@ -313,7 +313,7 @@ async def shared_stream(rig: config.RigConfig, tester) -> int:
     return await tester.stream_id(rig.shared_channel)
 
 
-#: This run's reset of the VM's rule for a message without a mention to `all` (#878): whether
+#: This run's setting of the VM's rule for a message without a mention to `all` (#878): whether
 #: it succeeded, once tried (`flows.reset_rule`).
 _RULE_RESET: list[bool] = []
 
@@ -321,9 +321,12 @@ _RULE_RESET: list[bool] = []
 @pytest.fixture
 async def chat(rig: config.RigConfig, tester, bots, stream):
     """`zab-tester` talking to the two bots: `harness/flows.Chat`. Its first use in a run sets
-    the VM's rule for a message without a mention to `all`, the default the scenarios expect:
-    a run killed in scenario 1's part under `last` (#878) can't leave it to the next run. It is
-    tried once: after a failure, each later use fails at once, rather than wait again."""
+    the VM's rule for a message without a mention to `all`, the rule the scenarios expect,
+    explicitly: the workshop VMs' config says `last` since #1098, which the rule set by a DM
+    beats (SPEC §4.5), and a run killed in scenario 1's part under `last` (#878) can't leave
+    it to the next run. Scenario 1's part for `last` sets that rule itself, and sets `all`
+    again after it. It is tried once: after a failure, each later use fails at once, rather
+    than wait again."""
     from e2e.harness.flows import Chat, reset_rule
 
     chat = Chat(tester, bots, rig.bots, stream)

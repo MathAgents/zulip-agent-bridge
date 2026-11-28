@@ -766,6 +766,8 @@ async def test_a6_rollout(scenario, tester, rigged, server, nonce):
     pushes = [c.split() for c in plan.commands if "push_config" in c]
     assert [mention_after(c) for c in pushes] == [str(MENTION_AFTER_S)], plan.commands
     assert f"\nmention after: {MENTION_AFTER_S} s (" in plan.text, "the dry run's line (#711)"
+    for line in ("unmentioned: last (", "default efforts: codex high, claude medium ("):
+        assert f"\n{line}" in plan.text, f"the dry run's line {line!r} (#1098)"
     started = time.monotonic()
     _, text = await t.approve(plan)
     scenario.timing("rollout of 2 VMs", time.monotonic() - started)
@@ -786,8 +788,13 @@ async def test_a6_rollout(scenario, tester, rigged, server, nonce):
     for slug in (A, B):  # what each VM's bridge reads (#711)
         done = on_vm(server, ip_of(server, slug), "sudo", "cat", VM_CONFIG)
         assert done.ok, f"{VM_CONFIG} on {slug}: exit {done.returncode}: {done.stderr[-300:]}"
-        written = tomllib.loads(done.stdout)["bridge"].get("mention_after_s")
+        config = tomllib.loads(done.stdout)
+        written = config["bridge"].get("mention_after_s")
         assert written == MENTION_AFTER_S, f"{slug}'s [bridge] mention_after_s: {written!r}"
+        # the workshops' defaults (#1098), which no word of these rollouts changed
+        efforts = (config["backends"][k]["defaults"].get("effort") for k in ("codex", "claude"))
+        defaults = (config["bridge"].get("unmentioned"), *efforts)
+        assert defaults == ("last", "high", "medium"), f"{slug}'s rule and efforts: {defaults}"
 
 
 def mention_after(argv: list[str]) -> str:

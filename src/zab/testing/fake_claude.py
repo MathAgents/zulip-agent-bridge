@@ -22,8 +22,8 @@ Environment:
   (#548).
 - `ZAB_FAKE_CLAUDE_LOG`: append one JSON line per invocation (argv, cwd, stdin, and under `env`
   the *names* of the `CLAUDE*`, `ANTHROPIC*` and `AWS_*` variables plus the values of
-  `CLAUDE_CONFIG_DIR`, `ENABLE_CLAUDEAI_MCP_SERVERS` and git's four identity variables, never
-  other values) so a test can assert on how it was called.
+  `CLAUDE_CONFIG_DIR`, `ENABLE_CLAUDEAI_MCP_SERVERS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` and
+  git's four identity variables, never other values) so a test can assert on how it was called.
 - `ZAB_FAKE_CLAUDE_GIT_COMMIT=1`: a turn first runs `git commit --allow-empty` in its cwd, as
   the Bash tool would, with the turn's environment (issue #214).
 - `ZAB_FAKE_CLAUDE_LINGER=<seconds>`: keep running that long after the last record, with stdout
@@ -518,6 +518,9 @@ def main(argv: list[str] | None = None) -> int:
                             "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR"),
                             "ENABLE_CLAUDEAI_MCP_SERVERS": os.environ.get(
                                 "ENABLE_CLAUDEAI_MCP_SERVERS"
+                            ),
+                            "CLAUDE_CODE_MCP_STARTUP_WAIT_MS": os.environ.get(
+                                "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
                             ),
                             **{
                                 k: os.environ.get(k)

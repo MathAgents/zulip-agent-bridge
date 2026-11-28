@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 
 from zab.admin.config import SCOPE_KEY, Workshop
 from zab.admin.grammar import (
+    CLAUDE_EFFORTS,
     MAX_DISK_GB,
     SPECS,
     VERSION_RE,
@@ -1377,13 +1378,16 @@ KEYWORD_FLAGS: dict[str, dict[str, Argv]] = {
     "retire": {"export": (), "unsynced": ()},  # which steps it has (_build_retire): no flag
 }
 #: `key=value` settings → flags. An absent one passes nothing: steering is on by default
-#: (#318, D25), multi-party too, and raw logs are off.
+#: (#318, D25), multi-party too, raw logs are off, and push_config's own defaults are
+#: `unmentioned` last and Claude's effort medium (#1098).
 SETTING_FLAGS: dict[str, Callable[[object], Argv]] = {
     "steer": lambda v: ("--claude-steer",) if _flag(v) else ("--no-claude-steer",),
     "multi-party": lambda v: ("--multi-party",) if _flag(v) else ("--no-multi-party",),
     "raw-log": lambda v: ("--claude-raw-log", _lookup({"off": "off", "meta": "meta"}, v)),
     "idle-stop": lambda v: ("--idle-stop", _minutes(v)),
     "spares": lambda v: ("--spares", _count(v)),
+    "unmentioned": lambda v: ("--unmentioned", _lookup({"all": "all", "last": "last"}, v)),
+    "claude-effort": lambda v: ("--claude-effort", _lookup({e: e for e in CLAUDE_EFFORTS}, v)),
 }
 #: A recorded `!rollout` setting's word → its value, which `SETTING_FLAGS` checks and maps.
 _RECORDED: dict[str, Callable[[str], object]] = {
@@ -1391,6 +1395,8 @@ _RECORDED: dict[str, Callable[[str], object]] = {
     "multi-party": lambda w: {"on": True, "off": False}.get(w),
     "raw-log": lambda w: w,
     "idle-stop": lambda w: int(w) if w.isascii() and w.isdigit() and len(w) <= 3 else None,
+    "unmentioned": lambda w: w,
+    "claude-effort": lambda w: w,
 }
 
 

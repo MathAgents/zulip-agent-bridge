@@ -58,9 +58,16 @@ from zab.zulip.poster import ACK, APPROVAL, FINAL, Poster
 JOB_STOP = "job_stop:"
 #: How many of a session's jobs `!stop jobs` stops at once (the machine runs 4 by default)
 STOPS_AT_ONCE = 4
+#: The `TokenUsage` fields that zab before #1099 restores from `completion:{turn}` with no filter,
+#: so a rollback can still start with a completion waiting; the others go in
+#: `completion_usage:{turn}` (review of #1101).
+STORED_USAGE = ("input_tokens", "output_tokens", "total_tokens", "context_window", "cost_usd")
 
 # The notice under messages held before a turn can start (§7.3).
 WAITING = "⏳ Waiting for a free slot or backend."
+#: Its last edit when only commands waited under it, and they have run (`finish_waiting`, #1089):
+#: what it showed, struck out
+WAITED = f"~~{WAITING}~~"
 #: Marked as the bridge's (`SessionActor.note`, #677).
 NEEDS_RECOVERY = "This session needs recovery; use !status to retry."
 #: Under a status message's last edit before its summary (`ZulipClient.edit`, #754).
@@ -98,6 +105,23 @@ class Delivery:
 @dataclass(frozen=True)
 class StopTimeout:
     turn_id: str
+
+
+@dataclass(frozen=True)
+class Waited:
+    """A command that waited for its session to open (`SessionActor.defer`), now run."""
+
+    command: tuple
+
+
+def needs_session(command: str) -> bool:
+    """Whether a command calls the backend for its session, which must be open in this process
+    for it (#1089): `!model` and `!effort` (`update_settings`: Claude raised `KeyError` for a
+    session it hadn't opened, and Codex took a value before its thread's reopen), and `!stop`
+    (whether a turn runs is known only after the reopen, and Codex interrupts only a turn it
+    tracks). Not an approval's answer: `respond` needs the pending request, which the actor
+    holds only from the backend's connection, also when a reopen failed after it came."""
+    return command == "!stop" or command.split(maxsplit=1)[:1] in (["!model"], ["!effort"])
 
 
 @dataclass(eq=False)
@@ -199,13 +223,56 @@ class SessionActor:
                 payload["error"]["kind"] = t.ErrorKind(payload["error"]["kind"])
                 payload["error"] = t.ErrorInfo(**payload["error"])
             if payload.get("usage"):
-                payload["usage"] = t.TokenUsage(**payload["usage"])
+                # with the fields kept apart (`STORED_USAGE`); a later zab's, after a rollback,
+                # are dropped
+                more = store.get(f"completion_usage:{self.turn['id']}", None) or {}
+                usage = payload["usage"] | more
+                known = t.TokenUsage.__dataclass_fields__
+                payload["usage"] = t.TokenUsage(**{k: v for k, v in usage.items() if k in known})
             self.completion = t.TurnCompleted(**payload)
         self.metric_completion_id = self.turn["id"] if self.turn and self.completion else None
         self.ready = True
+        # The commands waiting for the session to open, in the order they came (`defer`):
+        # each (command, decision, request_id, delivery[, turn_id]), as the inbox has them.
+        # Those of a message are in the store, as held messages are (§7.5): a restart keeps them.
+        self.deferred: list[tuple] = self.restored()
         self.waiting_message_id = self.store.get(f"waiting:{row['id']}")
         self.runner = asyncio.create_task(self._run())
         self.timer = asyncio.create_task(self._ticks())
+
+    def restored(self) -> list[tuple]:
+        """The held commands the store keeps (`save_deferred`), each from its named fields and
+        only from an allowed sender, as `BotBridge.make_actor` restores a pending delivery: one
+        that isn't is dropped, with a log line, never a failed start (review of #1090, N3)."""
+        kept: list[tuple] = []
+        stored = self.store.get(f"deferred:{self.row['id']}", [])
+        entries = stored if isinstance(stored, list) else []
+        for d in entries:
+            try:
+                delivery = Delivery(
+                    int(d["message_id"]),
+                    int(d["sender_id"]),
+                    str(d["sender"]),
+                    str(d["text"]),
+                    quiet=bool(d.get("quiet", False)),
+                    first=bool(d.get("first", True)),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                self.log_error("Held command restore", exc)
+                continue
+            if delivery.sender_id not in self.allowed_senders:
+                logging.getLogger("zab.session").warning(
+                    "Held command dropped: sender not allowed",
+                    extra={"bot": self.row["bot"], "session": self.row["id"]},
+                )
+                continue
+            kept.append((delivery.text, None, None, delivery))
+        if len(kept) != len(entries) or entries is not stored:
+            if kept:
+                self.store.set(f"deferred:{self.row['id']}", [asdict(e[3]) for e in kept])
+            else:  # as `save_deferred` (review of #1090): never a null read back at each start
+                self.store.delete(f"deferred:{self.row['id']}")
+        return kept
 
     def put(self, event: Any) -> None:
         self.inbox.put_nowait(event)
@@ -235,56 +302,74 @@ class SessionActor:
         while True:
             event = await self.inbox.get()
             try:
-                if isinstance(event, Delivery):
-                    await self.deliver(event)
-                elif isinstance(event, Reopen):
-                    await self.reopen(event)
-                elif isinstance(event, t.SessionInfo):
-                    from zab.core.recovery import recover
-
-                    await recover(self, event)
-                elif isinstance(event, t.BackendEvent):
-                    await self.event(event)
-                elif event == "begin":
-                    await self.begin()
-                elif event == "tick":
-                    await self.tick()
-                elif event == "redeliver":
-                    # Zulip answers again (BotBridge.listen): the automatic `!status` retry.
-                    # A turn whose stop was never confirmed keeps waiting for `!status`.
-                    if self.completion and not self.unconfirmed_turn:
-                        await self.complete(self.completion)
-                elif (
-                    isinstance(event, StopTimeout)
-                    and self.turn
-                    and event.turn_id == self.turn["native_turn_id"]
-                ):
-                    self.unconfirmed_turn = self.turn
-                    await self.complete(
-                        t.TurnCompleted(
-                            session_id=self.row["native_id"],
-                            turn_id=self.turn["native_turn_id"],
-                            status=t.TurnStatus.INTERRUPTED,
-                            final_text=self.note("No stop confirmation after 30 seconds."),
-                        ),
-                        drain=False,
-                        release_slot=False,
-                    )
-                    self.state(state="error")
-                elif isinstance(event, tuple):
-                    await self.command(*event)
-            except ReadOnlySession:
-                if self.completion:
-                    await self.complete(self.completion)
-            except Exception as exc:
-                # A failed operation cannot kill the actor or expose request contents.
-                self.log_error("Session operation", exc)
-                if self.row["state"] not in ("readonly", "detached"):
-                    self.state(state="error")
-                with contextlib.suppress(Exception):
-                    await self.post(self.note(f"{type(exc).__name__}; use !status to retry."))
+                await self.handle(event)
+                # then each command that waited for the session to open, as soon as it may run
+                # (`due`): after the event that opened it, or began the turn of a prompt sent
+                # before it (#1089)
+                while (entry := self.due()) is not None:
+                    self.deferred.pop(0)
+                    self.save_deferred()  # once: a restart while it runs doesn't run it again
+                    await self.handle(Waited(entry))
             finally:
                 self.inbox.task_done()
+
+    async def handle(self, event: Any) -> None:
+        try:
+            if isinstance(event, Delivery):
+                await self.deliver(event)
+            elif isinstance(event, Reopen):
+                await self.reopen(event)
+            elif isinstance(event, t.SessionInfo):
+                from zab.core.recovery import recover
+
+                await recover(self, event)
+            elif isinstance(event, t.BackendEvent):
+                await self.event(event)
+            elif event == "begin":
+                await self.begin()
+            elif event == "tick":
+                await self.tick()
+            elif event == "redeliver":
+                # Zulip answers again (BotBridge.listen): the automatic `!status` retry.
+                # A turn whose stop was never confirmed keeps waiting for `!status`.
+                if self.completion and not self.unconfirmed_turn:
+                    await self.complete(self.completion)
+            elif (
+                isinstance(event, StopTimeout)
+                and self.turn
+                and event.turn_id == self.turn["native_turn_id"]
+            ):
+                self.unconfirmed_turn = self.turn
+                await self.complete(
+                    t.TurnCompleted(
+                        session_id=self.row["native_id"],
+                        turn_id=self.turn["native_turn_id"],
+                        status=t.TurnStatus.INTERRUPTED,
+                        final_text=self.note("No stop confirmation after 30 seconds."),
+                    ),
+                    drain=False,
+                    release_slot=False,
+                )
+                self.state(state="error")
+            elif isinstance(event, Waited):
+                try:
+                    await self.command(*event.command, waited=True)
+                finally:  # also after one that raised (review of #1090, N6)
+                    if not self.deferred:  # the prompts sent after them may start (`begin`)
+                        self.schedule()
+                        await self.finish_waiting()
+            elif isinstance(event, tuple):
+                await self.command(*event)
+        except ReadOnlySession:
+            if self.completion:
+                await self.complete(self.completion)
+        except Exception as exc:
+            # A failed operation cannot kill the actor or expose request contents.
+            self.log_error("Session operation", exc)
+            if self.row["state"] not in ("readonly", "detached"):
+                self.state(state="error")
+            with contextlib.suppress(Exception):
+                await self.post(self.note(f"{type(exc).__name__}; use !status to retry."))
 
     async def refresh(self) -> None:
         try:
@@ -426,19 +511,85 @@ class SessionActor:
                 self.ready = False
                 raise
         error = self.row["state"] == "error"  # held until `!status` recovers it (§7.3)
-        if self.turn and not error:
-            await self.react(delivery.message_id, "hourglass")
+        if self.turn or error or self.slots.locked() or not self.ready:
+            await self.wait_notice(delivery.message_id)
+        self.schedule()
+
+    async def wait_notice(self, message_id: int, *, notice: bool = True) -> None:
+        """⏳ on a message that waits, and the notice under those that wait (§7.3), unless a
+        turn's status message says why: what they wait for, or, in error, what unblocks them,
+        also while its turn's row is still running, as after a reopen refused while the turn
+        ran (review of #854, B1)."""
+        await self.react(message_id, "hourglass")
+        error = self.row["state"] == "error"
+        if notice and (error or not self.turn) and not self.waiting_message_id:
+            text = self.note(NEEDS_RECOVERY) if error else WAITING
+            self.waiting_notice(await self.post(text, ACK), text)
+
+    def waiting_notice(self, message_id: int | None, text: str | None = None) -> None:
+        """The notice under the messages that wait, in the store too, and what it shows, which
+        `finish_waiting` strikes out (review of #1090, N6); None once a turn's status message
+        took it over, or it was struck out."""
+        self.waiting_message_id = message_id
+        self.store.set(f"waiting:{self.row['id']}", message_id)
+        self.store.set(f"waiting_text:{self.row['id']}", text)
+
+    async def defer(self, entry: tuple) -> None:
+        """Hold a command that calls the backend for its session (`needs_session`) while the
+        session isn't open in this process (`ready` false: the startup catch-up of the message
+        that woke the VM, a backend reconnect), or behind another held so (#1089). It runs once
+        the reopen has opened the session (`due`), never before, as a prompt waits (§7.3), with
+        the same ⏳ and notice, which a failed reopen edits to say what unblocks it (`reopen`).
+        Unmentioned, it posts no notice: it may not be this bot's (§4.6)."""
+        self.deferred.append(entry)
+        self.save_deferred()
+        if (delivery := entry[3]) is not None:
+            await self.wait_notice(delivery.message_id, notice=not delivery.quiet)
+
+    def save_deferred(self) -> None:
+        """The held commands of a message in the store, for a restart (Codex round 1 on #1090):
+        its message is claimed, and the catch-up doesn't read it again. A command's delivery
+        text is the command. A 🛑's `!stop` has no message, and isn't kept: its turn, which a
+        restart ends, would be gone anyway."""
+        key = f"deferred:{self.row['id']}"
+        if kept := [asdict(entry[3]) for entry in self.deferred if entry[3] is not None]:
+            self.store.set(key, kept)
         else:
-            # in error with its turn's row still running too, as a reopen refused while the
-            # turn ran (review of #854, B1): the note says what unblocks it
-            if error or self.slots.locked() or not self.ready:
-                await self.react(delivery.message_id, "hourglass")
-                if not self.waiting_message_id:
-                    self.waiting_message_id = await self.post(
-                        self.note(NEEDS_RECOVERY) if error else WAITING, ACK
-                    )
-                    self.store.set(f"waiting:{self.row['id']}", self.waiting_message_id)
-            self.schedule()
+            self.store.delete(key)
+
+    def due(self) -> tuple | None:
+        """The first command held for the session (`defer`), once it may run: the session is
+        open, and the prompts sent before it have begun their turn (`begin` takes those alone),
+        as they would have before it came, live. Unless a turn runs: they wait for that turn,
+        and the command doesn't, as it wouldn't live (it may be that turn's `!stop`)."""
+        if not self.deferred or not self.ready:
+            return None
+        entry = self.deferred[0]
+        delivery = entry[3]
+        if delivery is not None and not self.turn:
+            if any(m["message_id"] < delivery.message_id for m in self.store.held(self.row["id"])):
+                return None
+        return entry
+
+    async def finish_waiting(self) -> None:
+        """Once the commands held for the session have run, strike out the notice they waited
+        under, as it showed (`waiting_notice`), if no prompt waits under it: no turn's status
+        message takes it over, as `begin` makes it a prompt's (#1089). A turn that runs has a
+        status message of its own. An ordinary edit, within the message's gap and cap (§4.9;
+        review of #1090, N5): held back if the notice was edited less than a gap before."""
+        mid = self.waiting_message_id
+        if (
+            mid is None
+            or self.store.held(self.row["id"])
+            or self.row["state"] in ("error", "readonly", "detached")
+        ):
+            return
+        text = self.store.get(f"waiting_text:{self.row['id']}") or WAITING
+        self.waiting_notice(None)
+        try:
+            await self.poster.edit(mid, f"~~{text}~~", ACK)
+        except Exception as exc:  # cosmetic, as a status refresh is (`refresh`)
+            self.log_error("Waiting notice", exc)
 
     def user_input(self, text: str, sender: str) -> t.UserInput:
         client_id = str(uuid4())
@@ -518,6 +669,10 @@ class SessionActor:
             self.release()
             return
         held = self.store.held(self.row["id"])
+        if self.deferred and (first := self.deferred[0][3]) is not None:
+            # a command held for the session runs after the prompts sent before it, and
+            # before those sent after it (`due`, #1089)
+            held = [m for m in held if m["message_id"] < first.message_id]
         if not self.ready or not held or self.row["state"] in ("readonly", "detached", "error"):
             self.release()
             return
@@ -573,8 +728,7 @@ class SessionActor:
             mid, content = self.waiting_message_id, self.status_text()
             if mid:
                 await self.poster.edit(mid, content, ACK)
-                self.waiting_message_id = None
-                self.store.set(f"waiting:{self.row['id']}", None)
+                self.waiting_notice(None)
             else:
                 mid = await self.post(content, ACK)
             self.last_status = content  # a refresh with nothing new edits nothing (#754)
@@ -816,7 +970,11 @@ class SessionActor:
                 # Native turn IDs deduplicate replay; Claude's running total resets on reopen.
                 self.store.set(f"turn_tokens:{self.turn['id']}", event.usage.total_tokens)
             if release_slot:
-                self.store.set(f"completion:{self.turn['id']}", asdict(event))
+                payload = asdict(event)
+                usage = payload["usage"] or {}
+                more = {k: usage.pop(k) for k in list(usage) if k not in STORED_USAGE}
+                self.store.set(f"completion_usage:{self.turn['id']}", more or None)
+                self.store.set(f"completion:{self.turn['id']}", payload)
             if self.row["state"] not in ("readonly", "detached"):
                 await self.publish_completion(event)
                 if release_slot and self.row.get("parent_session_id"):
@@ -856,6 +1014,7 @@ class SessionActor:
                     self.state(state="error" if failed else "idle")
                     if not failed:
                         self.store.set(f"completion:{self.turn['id']}", None)
+                        self.store.delete(f"completion_usage:{self.turn['id']}")
                         self.store.delete(f"restart_notice:{self.turn['id']}")
                         self.store.delete(f"diff_overlap:{self.turn['id']}")
                         # Its status message is edited no more: the store forgets its edits (#757).
@@ -1004,6 +1163,7 @@ class SessionActor:
             self.plan,
             list(self.notes.values()),
             ended=self.turn.get("ended_at"),
+            usage=self.completion.usage if self.completion else None,  # shown once finished
             **self.store.get(f"turn_settings:{self.turn['id']}", {}),
         )
 
@@ -1107,8 +1267,16 @@ class SessionActor:
         decision: t.ApprovalDecision | None = None,
         request_id: str | None = None,
         delivery: Delivery | None = None,
+        turn_id: str | None = None,
+        *,
+        waited: bool = False,
     ) -> None:
+        """`turn_id`: the turn a 🛑's `!stop` was for (its status message's). `waited`: one held
+        for the session (`defer`), which is now open (`due`)."""
         if self.row["state"] in ("readonly", "detached"):
+            return
+        if not waited and (self.deferred or not self.ready) and needs_session(command):
+            await self.defer((command, decision, request_id, delivery, turn_id))
             return
         if await run_command(self, command, delivery):
             return
@@ -1136,6 +1304,8 @@ class SessionActor:
             )
             self.state(state="detached")
             self.ready = False
+            self.deferred.clear()  # held commands, as held messages, will not run
+            self.save_deferred()
             if self.waiter:
                 self.waiter.cancel()
                 self.waiter = None
@@ -1145,6 +1315,15 @@ class SessionActor:
             await self.post("This topic already has a session; use !detach first.")
         elif (target := stop_target(command)) is not None:
             await self.stop_jobs(target, delivery)
+        elif (
+            command == "!stop" and turn_id and self.turn and turn_id != self.turn["native_turn_id"]
+        ):
+            # a 🛑 on a turn that has ended, held or not: never the stop of the turn that runs
+            # now, such as one a prompt held behind it began (review of #1090, N2)
+            logging.getLogger("zab.session").info(
+                "Stop for an ended turn dropped",
+                extra={"bot": self.row["bot"], "session": self.row["id"]},
+            )
         elif command == "!stop" and self.turn:
             for rid in list(self.pending):
                 await self.backend.respond(rid, t.ApprovalDecision.CANCEL)
@@ -1391,13 +1570,19 @@ class SessionActor:
             logging.getLogger("zab.runtime").warning(
                 "Session recovery failed: %s", type(exc).__name__, extra={"session": self.row["id"]}
             )
-            if self.waiting_message_id and self.store.held(self.row["id"]):
-                # A message held before this round, such as one caught up at startup, waits
-                # under "⏳ Waiting…", which no longer ends: say what unblocks it (§7.3).
-                try:
-                    await self.poster.edit(self.waiting_message_id, self.note(NEEDS_RECOVERY), ACK)
-                except Exception as edit:
-                    self.log_error("Waiting notice", edit)
+            # A message held before this round, such as one caught up at startup, or a command
+            # held for this reopen (`defer`, #1089), waits under "⏳ Waiting…", which no longer
+            # ends: say what unblocks it (§7.3). A command held without that notice (unmentioned,
+            # or beside a turn) gets it now: it would wait unanswered.
+            try:
+                text = self.note(NEEDS_RECOVERY)
+                if self.waiting_message_id and (self.store.held(self.row["id"]) or self.deferred):
+                    await self.poster.edit(self.waiting_message_id, text, ACK)
+                    self.waiting_notice(self.waiting_message_id, text)
+                elif self.deferred:
+                    self.waiting_notice(await self.post(text, ACK), text)
+            except Exception as edit:
+                self.log_error("Waiting notice", edit)
             return
         request.info = info
         await recover(self, info)

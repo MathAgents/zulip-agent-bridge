@@ -6,6 +6,7 @@ The routers share one store, as the VM's bridges do (`zab run`); `route` compute
 `addressees` and `siblings` as `BotBridge.route_message` does, sign-ins aside, which the bridge's
 own tests below cover."""
 
+import json
 import time
 
 import pytest
@@ -521,6 +522,34 @@ async def test_last_on_the_vm_and_back_to_all(make_pair):
     await pair.say("and you?", "u")
     await pair.turns(1, "u", kinds=("codex",))
     await pair.turns(2, "u", kinds=("claude",))
+
+
+async def test_the_workshops_defaults_and_their_overrides(make_pair):
+    """#1098: the defaults `push_config.py` writes for a workshop VM, `bridge.unmentioned =
+    "last"` and Claude's effort `medium` (its tests check the config it writes). With no DM
+    `!unmentioned` yet, a follow-up without a mention stays with the agent the topic's last
+    mention named, and a new Claude session starts at `medium`. The participant's DM
+    `!unmentioned all` still sends the next one to both, and `!effort high` in the topic changes
+    that session's effort alone."""
+    pair = await make_pair()
+    config = pair.bridges["claude"].config  # the VM's one config, which both bridges read
+    config.bridge.unmentioned = "last"
+    config.backends["claude"].defaults = {"model": "claude-fable-5-2", "effort": "medium"}
+    claude = f"@**{BOTS['claude'][1]}**"
+    await pair.say(f"{claude} remember orchid", "t")
+    await pair.turns(1, "t", kinds=("claude",))
+    await pair.say("which flower?", "t")
+    await pair.turns(2, "t", kinds=("claude",))
+    assert set(pair.rows("t")) == {"claude"}  # Codex left it alone
+    settings = lambda: json.loads(pair.rows("t")["claude"]["settings_json"])  # noqa: E731
+    assert settings()["effort"] == "medium"
+    await pair.say(f"{claude} !effort high", "t")
+    await pair.until(lambda: settings()["effort"] == "high", "the session's effort high")
+    assert config.backends["claude"].defaults["effort"] == "medium"  # the default unchanged
+    assert (await dm_to(pair, "codex", "!unmentioned all")).startswith("Done.")
+    await pair.say("and you?", "t")
+    await pair.turns(1, "t", kinds=("codex",))
+    await pair.turns(3, "t", kinds=("claude",))
 
 
 async def test_a_fork_topic_starts_with_the_bots_that_forked(make_pair):

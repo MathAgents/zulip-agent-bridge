@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 
 from zab.core import presentation as view
 from zab.core import types as t
+from zab.core.presentation import number
 from zab.core.settings import display_setting, effective_settings
-from zab.core.usage import number
 
 if TYPE_CHECKING:
     from zab.core.session import SessionActor

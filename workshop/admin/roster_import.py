@@ -106,6 +106,7 @@ SCRIPT_COLUMNS = frozenset(
 RESERVED_SLUGS = frozenset(
     {"all", "spares", "hold", "protect", "lean-shared", "restart-codex"}
     | {"invites-only", "no-invite", "unsynced", "steer", "idle-stop", "multi-party", "raw-log"}
+    | {"unmentioned", "claude-effort"}  # !rollout's (#1098)
     | {"export"}  # !retire's (#559)
     | {"every-workshop"}  # the server's bot's selection of every workshop (#995)
 )

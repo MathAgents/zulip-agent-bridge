@@ -8,8 +8,10 @@ The CLI reports usage only during a turn, so this keeps what the last turns said
   whose reset has passed shows no figure (issue #647);
 - per session: the context of the turn's last API call (the last `usage.iterations` entry,
   input + cache read + cache write) against that model's `contextWindow`, and cumulative
-  per-model totals from each turn's `modelUsage`. Never `costUSD`: it is a list-price
-  estimate (`costBasis: "list"`), not money spent on a subscription.
+  per-model totals of each turn's own counts (its last `result`'s `modelUsage` less what the CLI
+  restored on `--resume`, #1105), since the first turn counted (`since`, #1099). Never
+  `costUSD`: it is a list-price estimate (`costBasis: "list"`), not money spent on a
+  subscription.
 
 Everything is kept in a small JSON file (`ClaudeBackend` passes its path), so a bridge restart
 does not lose it. It holds counts and percentages only, no prompts and no credentials.
@@ -86,9 +88,41 @@ def parse_windows(windows: Any) -> dict[str, list[float | None]]:
     return out
 
 
-def parse_turn(result: Mapping[str, Any], model: str | None) -> dict[str, Any]:
-    """Per-model counts, the context and its window from one turn's `result`."""
-    models: dict[str, list[int]] = {}
+#: `modelUsage`'s counts, in the order a session's totals keep them
+MODEL_COUNTS = (
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+    "thinkingTokens",
+)
+
+
+def model_counts(result: Mapping[str, Any]) -> dict[str, list[int]]:
+    """Each model's counts in a `result`'s `modelUsage`, as `MODEL_COUNTS`; odd entries are
+    skipped. They add up over the process, from what the CLI restored on `--resume`: a turn's
+    own are `StreamParser`'s (`TurnInfo.model_counts`, #1105)."""
+    usage_by_model = result.get("modelUsage")
+    if not isinstance(usage_by_model, Mapping):
+        return {}
+    return {
+        name: [_count(mu.get(key)) for key in MODEL_COUNTS]
+        for name, mu in usage_by_model.items()
+        if isinstance(name, str) and isinstance(mu, Mapping)
+    }
+
+
+def parse_turn(
+    result: Mapping[str, Any], model: str | None, models: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Per-model counts, the context and its window from one turn's `result`. The counts are
+    `models`, the turn's own (`TurnInfo.model_counts`); without them, the result's
+    `modelUsage`, which are the turn's own only for a process's one result in a session it
+    didn't resume (#1105)."""
+    if models is None:
+        counts = model_counts(result)
+    else:
+        counts = {name: _five(c) for name, c in models.items() if isinstance(name, str)}
     windows: dict[str, int] = {}
     canonical: dict[str, str] = {}
     usage_by_model = result.get("modelUsage")
@@ -96,13 +130,6 @@ def parse_turn(result: Mapping[str, Any], model: str | None) -> dict[str, Any]:
         for name, mu in usage_by_model.items():
             if not isinstance(name, str) or not isinstance(mu, Mapping):
                 continue
-            models[name] = [
-                _count(mu.get("inputTokens")),
-                _count(mu.get("outputTokens")),
-                _count(mu.get("cacheReadInputTokens")),
-                _count(mu.get("cacheCreationInputTokens")),
-                _count(mu.get("thinkingTokens")),
-            ]
             if (w := _count(mu.get("contextWindow"))) > 0:
                 windows[name] = w
             if isinstance(mu.get("canonicalModel"), str):
@@ -126,7 +153,7 @@ def parse_turn(result: Mapping[str, Any], model: str | None) -> dict[str, Any]:
             _count(last.get(k))
             for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
         )
-    return {"models": models, "context_tokens": context, "context_window": context_window}
+    return {"models": counts, "context_tokens": context, "context_window": context_window}
 
 
 def _pair(value: Any) -> tuple[float | None, float | None]:
@@ -139,6 +166,21 @@ def _pair(value: Any) -> tuple[float | None, float | None]:
 def _five(value: Any) -> list[int]:
     items = list(value)[:5] if isinstance(value, list) else []
     return [_count(v) for v in items] + [0] * (5 - len(items))
+
+
+#: `!usage` for a session whose totals are from before #1105, until its next turn
+RESTART = (
+    "Earlier token totals counted resumed turns more than once, so they restart at this "
+    "session's next turn"
+)
+
+
+def _own_totals(entry: Mapping[str, Any]) -> bool:
+    """Whether a session's totals add up turns' own counts (#1105): this release marks its
+    last turn counted with `counted`, its `as_of`. An entry without it, or whose `as_of`
+    another release moved since (a rollback), may count restored counts again."""
+    counted = _number(entry.get("counted"))
+    return counted is not None and counted == _number(entry.get("as_of"))
 
 
 @contextlib.contextmanager
@@ -256,8 +298,18 @@ class UsageStore:
                 self.accounts[account] = {"windows": parsed, "model": model, "at": at}
                 self._changed_accounts.add(account)
 
-    def record_turn(self, session_id: str, result: Mapping[str, Any], model: str | None, at: float):
-        turn = parse_turn(result, model)
+    def record_turn(
+        self,
+        session_id: str,
+        result: Mapping[str, Any],
+        model: str | None,
+        at: float,
+        *,
+        models: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Add a finished turn's own counts per model, `models` (`TurnInfo.model_counts`), to
+        the session's totals, and keep its context (`parse_turn`)."""
+        turn = parse_turn(result, model, models)
         if not turn["models"] and turn["context_tokens"] is None:
             return
         with self._guard:
@@ -265,14 +317,20 @@ class UsageStore:
 
     def _record_turn(self, session_id: str, turn: dict[str, Any], at: float) -> None:
         self.load()
-        entry = self.sessions.setdefault(session_id, {"models": {}})
-        totals = entry.setdefault("models", {})
+        entry = self.sessions.get(session_id)
+        if entry is None or not _own_totals(entry):
+            # `since`: the session's first turn counted. Totals that a release before #1105
+            # kept added each resumed turn's restored counts again, many times over: they
+            # restart from this turn, rather than stay wrong
+            entry = {**(entry or {}), "models": {}, "since": at}
+            self.sessions[session_id] = entry
+        totals = entry["models"]
         for name, counts in turn["models"].items():
             totals[name] = [a + b for a, b in zip(_five(totals.get(name)), counts, strict=True)]
         if turn["context_tokens"] is not None:
             entry["context_tokens"] = turn["context_tokens"]
             entry["context_window"] = turn["context_window"]
-        entry["as_of"] = at
+        entry["as_of"] = entry["counted"] = at
         self._changed_sessions.add(session_id)
 
     def rename(self, old: str, new: str) -> None:
@@ -314,7 +372,9 @@ class UsageStore:
                 )
         models: list[UsageTokens] = []
         unavailable: list[str] = []
-        if entry is not None:
+        if entry is not None and not _own_totals(entry):
+            unavailable.append(RESTART)
+        elif entry is not None:
             for name, counts in (entry.get("models") or {}).items():
                 inp, out, read, write, thinking = _five(counts)
                 models.append(
@@ -337,4 +397,5 @@ class UsageStore:
             as_of=entry.get("as_of") if entry else None,
             limits_as_of=_number(limits.get("at")) if limits else None,
             unavailable=tuple(unavailable),
+            totals_since=_number(entry.get("since")) if entry else None,
         )

@@ -189,6 +189,90 @@ async def test_scenario_10_reads_claude_sign_in_from_vm(monkeypatch):
     assert not re.search(slow.VM_SIGN_IN_RE, sentinel)
 
 
+def test_scenario_10_reads_codex_sign_in_from_vm():
+    """#1089's part runs Codex's command only where `!vm` says Codex is signed in."""
+    from e2e.test_scenarios_slow import agent_sign_in
+
+    line = "Codex and Claude signed in"
+    assert agent_sign_in(NEW_VM, "Codex") is True
+    assert agent_sign_in(NEW_VM.replace(line, "Codex not signed in · Claude signed in"),
+                         "Codex") is False  # fmt: skip
+    unknown = NEW_VM.replace(line, "Codex sign-in status unavailable · Claude signed in")
+    assert agent_sign_in(unknown, "Codex") is None and agent_sign_in(unknown, "Claude") is True
+    assert agent_sign_in(OLD_VM, "Codex") is True  # the older line: `· Codex signed in`
+    assert agent_sign_in(OLD_VM.replace("Codex signed", "Codex not signed"), "Codex") is False
+
+
+class WakeChat:
+    """A `Chat` whose bot posted `served` after the command, each message's edit history
+    ending with its entry in `edited` (Zulip may serve an older version, #877), and whose waits
+    take `rounds` polls: the edits each poll finds."""
+
+    def __init__(self, rounds: list[list[str]]) -> None:
+        self.rounds, self.polls = rounds, 0
+        self.user = self
+
+    async def bot_messages(self, turn) -> list[dict]:
+        return [{"id": i, "content": "stale"} for i in range(len(self.rounds[self.polls]))]
+
+    async def history(self, message_id: int) -> list[dict]:
+        return [{"content": "first"}, {"content": self.rounds[self.polls][message_id]}]
+
+    async def wait_for(self, probe, *, within: float, what: str):
+        while self.polls < len(self.rounds):
+            if (found := await probe()) is not None:
+                return found
+            self.polls += 1
+        raise TimeoutError(what)
+
+
+async def test_scenario_10_checks_what_follows_a_waking_command():
+    """#1089's part: after a command that woke the VM, a bot's messages, as their last edits
+    have them, hold its reply, at most the struck-out waiting notice, and in a topic with a
+    prompt held after the command that prompt's turn; never a bridge warning. A plain waiting
+    notice is waited out: struck out, or taken over by the held prompt's status."""
+    from e2e import test_scenarios_slow as slow
+    from zab.core.session import WAITED, WAITING
+
+    reply, token = "effort: ` high `", "HELD-n"
+    status = "✅ **Done** · 0m 04s · 0 actions · ` claude-opus-4-7 ` · effort high"
+    assert slow.wake_leftovers([WAITED, reply], reply=reply) == [WAITED]
+    assert slow.wake_leftovers([status, reply, token], reply=reply, token=token) == []
+    # the held turn's "turn completed" mention, after 120 s or more (#1090's review, E1)
+    ping = "@**zab-tester|20** turn completed"
+    assert slow.wake_leftovers([status, reply, token, ping], reply=reply, token=token) == []
+    assert slow.wake_leftovers([WAITED, reply, ping], reply=reply) == [WAITED, ping]
+    assert slow.wake_leftovers([reply, "(no final message)"], reply=reply) == ["(no final message)"]
+    assert re.match(slow.EFFORT_HIGH, reply) and not re.match(slow.EFFORT_HIGH, "effort: ` low `")
+    warning = "⚠️ **Bridge** (not Claude): KeyError; use !status to retry."
+    assert slow.bridge_errors([reply, warning, WAITED]) == [warning]
+    assert slow.bridge_errors(["KeyError somewhere"]) == ["KeyError somewhere"]
+    # the reply's wait ends at the reply, or at once at v0.2.22's warning, as `wait_reply` reads
+    either = re.compile(f"{slow.EFFORT_HIGH}|{slow.FAILED_COMMAND}", re.S)
+    assert either.search(reply) and either.search(warning) and not either.search(WAITED)
+
+    turn = SimpleNamespace()
+    chat = WakeChat([[WAITING, reply], [WAITED, reply]])  # struck out at the second look
+    await slow.after_command(chat, turn, "Codex's topic")
+    assert chat.polls == 1
+    held = [[WAITING], [WAITING, reply], [status, reply, token]]  # the prompt's status took it
+    await slow.after_command(WakeChat(held), turn, "Claude's topic", token=token)
+    for contents, wrong in (([warning, reply], "KeyError"), ([WAITED, reply, "more"], "more")):
+        with pytest.raises(AssertionError, match=wrong):
+            await slow.after_command(WakeChat([contents]), turn, "a topic")
+    with pytest.raises(TimeoutError, match="the notice settled"):
+        await slow.after_command(WakeChat([[WAITING, reply]]), turn, "a topic")
+    # a warning after the reply, the notice not yet settled: quoted at once (review, E3)
+    late = WakeChat([[WAITING, reply, warning], [WAITED, reply, warning]])
+    with pytest.raises(AssertionError, match="KeyError"):
+        await slow.after_command(late, turn, "a topic")
+    assert late.polls == 0
+    # a run without Codex says why: not signed in, or a status `!vm` couldn't tell (E4)
+    line = "1 turn running · up 2 hours · Codex sign-in status unavailable · Claude signed in"
+    assert "sign-in status unknown" in slow.codex_left_out(None, line)
+    assert "Codex not signed in" in slow.codex_left_out(False, line)
+
+
 WORKSHOP = Path(__file__).resolve().parents[2] / "workshop"
 
 

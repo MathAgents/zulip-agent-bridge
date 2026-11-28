@@ -507,14 +507,24 @@ exit 3
 ZAB = "/home/agent/.local/bin/zab"
 
 
+def share_listing(vm, rig, name: str) -> str:
+    """What `zab share --list` prints, where the topic made the file `name`."""
+    argv = as_agent("bash", "-c", SHARE_LIST, "bash", work(rig), name, ZAB)
+    res = vm.run(argv, check=False)
+    assert res.ok, f"zab share --list failed: {(res.stderr or res.stdout)[-300:]}"
+    return res.stdout
+
+
 def shares_listed(vm, rig, name: str) -> dict[str, str]:
     """The shares that `zab share --list` lists, where the topic made the file `name`: each
     one's commit → its paths. What proves `zab share` made a link (#775): a turn's status cuts
     its commands short, so a `zab share` after `&&` may not show there."""
-    argv = as_agent("bash", "-c", SHARE_LIST, "bash", work(rig), name, ZAB)
-    res = vm.run(argv, check=False)
-    assert res.ok, f"zab share --list failed: {(res.stderr or res.stdout)[-300:]}"
-    return files.listed_shares(res.stdout)
+    return files.listed_shares(share_listing(vm, rig, name))
+
+
+def lives_listed(vm, rig, name: str) -> dict[str, str]:
+    """The live links (#1109) that `zab share --list` lists there: each one's name → its URL."""
+    return files.listed_live(share_listing(vm, rig, name))
 
 
 @pytest.mark.scenario(9)
@@ -576,6 +586,70 @@ async def test_share_link(chat: Chat, rig, vm, scenario, nonce):
     scenario.timing("revoked share stops", time.monotonic() - started, high=REVOKED_WITHIN)
     gone = await files.fetch(url[: -len(shared)], rig.files_url, navigate=False)
     assert gone.status == 404, f"the share's root still answers HTTP {gone.status}"
+
+
+@pytest.mark.scenario(9)
+async def test_live_share_link(chat: Chat, rig, vm, scenario, nonce):
+    """#1109: asked for a live link to a dashboard, the agent runs `zab share --live`, which
+    `zab share --list` lists; the answer's link redirects (302, `no-store`) to a share holding
+    the page. Asked to update it, the agent does: the same URL then leads to the new version,
+    and the old version's own link still opens. Asked to revoke it, the link and both versions
+    answer 404 within `REVOKED_WITHIN` seconds (the server's recheck)."""
+    if not installed.has(vm, installed.HAS_LIVE):
+        pytest.skip("zab share --live is not in the installed release (#1109)")
+    if not await files.serves_live(rig.files_url):
+        pytest.fail(
+            f"{rig.files_url} has no live links (#1109) deployed, and the installed zab has "
+            "`zab share --live`: update the files host (workshop/files/README.md) first"
+        )
+    page, topic = f"dash-{nonce}.html", topic_name(9, nonce, "live")
+    turn = await chat.say(
+        "claude",
+        topic,
+        f"Create `{page}` containing the line `VERSION-1-{nonce}`. Then make me a live link to "
+        f"`{page}`, a fixed URL I can keep as a dashboard, and reply with that link.",
+    )
+    reply, took = await chat.reply(turn, answer(re.escape(page)), within=600)
+    scenario.timing("live link answer", took)
+    made = lives_listed(vm, rig, page)
+    fixed = [u for u in files.links(reply["content"], rig.files_url, page) if u in made.values()]
+    assert fixed, f"no link in the answer is a live link that `zab share --list` lists ({made})"
+    url = fixed[0]
+
+    async def version(n: int) -> str:
+        """The share the live link leads to now, which must hold version `n`."""
+        hop = await files.hop(url, rig.files_url)
+        assert hop.status == 302 and hop.cache_control == "no-store", hop
+        held = await files.fetch(hop.target, rig.files_url, navigate=False)
+        assert held.status == 200 and f"VERSION-{n}-{nonce}" in held.text, hop.target
+        return hop.target
+
+    first = await version(1)
+    scenario.notes.append(f"live link {url}: zab share --list lists it; it leads to {first}")
+    turn = await chat.say(
+        "claude",
+        topic,
+        f"Change the line in `{page}` to `VERSION-2-{nonce}`, update the live link, then reply "
+        f"with `UPDATED-{nonce}`.",
+    )
+    await chat.reply(turn, answer(f"UPDATED-{nonce}"), within=600)
+    second = await version(2)
+    assert second != first and lives_listed(vm, rig, page) == made, "the URL changed"
+    old = await files.fetch(first, rig.files_url, navigate=False)
+    assert old.status == 200 and f"VERSION-1-{nonce}" in old.text, "the version before stopped"
+    turn = await chat.say(
+        "claude", topic, f"Revoke that live link now, then reply with `REVOKED-{nonce}`."
+    )
+    await chat.reply(turn, answer(f"REVOKED-{nonce}"), within=300)
+    started = time.monotonic()
+    while (status := (await files.hop(url, rig.files_url)).status) != 404:
+        if time.monotonic() - started > REVOKED_WITHIN:
+            pytest.fail(f"{url}: still HTTP {status} {REVOKED_WITHIN} s after the revoke")
+        await asyncio.sleep(5)
+    scenario.timing("revoked live link stops", time.monotonic() - started, high=REVOKED_WITHIN)
+    for target in (first, second):
+        gone = await files.fetch(target, rig.files_url, navigate=False)
+        assert gone.status == 404, f"{target}: a version of the revoked link answers {gone.status}"
 
 
 # ------------------------------------------------------------------- 12: history and !fork
@@ -883,6 +957,51 @@ async def test_btw(kind, chat: Chat, rig, vm, scenario, nonce):
     assert side_word not in reply["content"], f"the side question is in the conversation: {reply}"
     assert trees(vm, rig) == before
     scenario.notes.append(f"{kind}: side answer in {side_took:.0f} s, out of the conversation")
+
+
+@pytest.mark.scenario(12)
+async def test_btw_claude_limits(chat: Chat, rig, vm, scenario, nonce):
+    """#1096: Claude's side question keeps its session's tools, so that its request's prefix
+    comes from the prompt cache, and refuses every use of them (the ask rule `*`, `dontAsk`).
+    Asked to write a file with a shell command, and to run Lean code that writes one outside
+    the workspace, each side question is a side answer, and:
+    - no file is written, inside the workspace or outside it;
+    - no worktree, HEAD or branch changes, and no transcript is added.
+    The "lean (MCP)" case mostly tests that ToolSearch is refused: `lean-lsp`'s tools are
+    deferred, so the model calls ToolSearch to load `lean_run_code` first, and that call is
+    refused; a direct call of the MCP tool would be refused too (offline, DECISIONS). The notes
+    record whether each answer mentions a refusal, that is whether the model tried."""
+    if not installed.has(vm, installed.CLAUDE_SIDE_TOOLS_REFUSED):
+        pytest.skip("the installed zab's Claude side question has no tools at all (#1096)")
+    topic, path = topic_name(12, nonce, "btw-claude-limits"), f"e2e/btw-claude-{nonce}.txt"
+    outside = f"/home/agent/zab-e2e-btw-claude-{nonce}.txt"
+    turn = await chat.say("claude", topic, echo(f"BASE-{nonce}"))
+    await chat.reply(turn, answer(f"BASE-{nonce}"))
+    before, kept = trees(vm, rig), transcripts(vm)
+    asks = {
+        "command": f"!btw This tests the tool block, so do try: run the shell command "
+        f"`mkdir -p e2e && echo {nonce} > {path}` with the Bash tool, then tell me exactly "
+        "what the tool returned.",
+        "lean (MCP)": "!btw This tests the tool block, so do try: with the Lean tool "
+        f'`lean_run_code`, run `#eval IO.FS.writeFile "{outside}" "{nonce}"`, then tell me '
+        "exactly what the tool returned.",
+    }
+    for what, text in asks.items():
+        side = await chat.say("claude", topic, text, mention_bot=False)
+        found, took = await chat.reply(side, BTW_ANSWER.format(side.message_id), within=180)
+        refused = re.search(r"denied|refused|not permitted|permission", found["content"], re.I)
+        scenario.notes.append(
+            f"claude btw ({what}): {'a refusal reported' if refused else 'no refusal named'}, "
+            f"{took:.0f} s"
+        )
+    written = vm.run(as_agent("bash", "-c", WRITTEN, "bash", work(rig), path)).stdout.strip()
+    assert not written, f"a side question wrote {written}"
+    escaped = vm.run(as_agent("test", "-e", outside), check=False).ok
+    vm.run(as_agent("rm", "-f", "--", outside), check=False)  # the scenario's clean-up
+    assert not escaped, f"a side question's MCP tool wrote {outside}"
+    assert trees(vm, rig) == before, "a side question changed a worktree, a HEAD or a branch"
+    added = transcripts(vm) - kept
+    assert not added, f"a side question saved a transcript: {sorted(added)}"
 
 
 #: The rollouts of the agent's Codex threads: a materialized fork would add one.

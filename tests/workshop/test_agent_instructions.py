@@ -27,7 +27,7 @@ def test_missing_files_are_created(tmp_path):
     text = agents.read_text()
     assert text.startswith(ai.START + "\n") and "v1" in text
     assert text.index(ai.END) < text.index(ai.PERSONAL_HEADER)
-    assert "Both agents read this file at the start of every session." in text
+    assert "Both agents read this file at the start of every session, in every topic." in text
     assert claude.read_text() == "@~/.codex/AGENTS.md\n"
     assert oct(agents.stat().st_mode & 0o777) == "0o644"
     assert oct(claude.stat().st_mode & 0o777) == "0o644"
@@ -128,10 +128,58 @@ def test_a_file_that_is_not_utf8_is_left_alone_and_claude_md_still_installed(tmp
     assert claude.read_text() == "@~/.codex/AGENTS.md\n"
 
 
+NOTES = "\n- Works on modular forms.\n- Prefers tables.\n"
+
+
+@pytest.mark.parametrize("old", ai.OLD_INTROS)
+def test_an_intro_zab_wrote_before_becomes_the_current_one(tmp_path, old):
+    """#1113: a VM set up before keeps the old intro, which sent every "remember" to this file
+    and contradicts the block's "Remembering"; an intro exactly as zab wrote it is replaced,
+    the participant's notes below it are kept, and a rerun changes nothing."""
+    agents, _ = files(tmp_path)
+    agents.parent.mkdir()
+    agents.write_text(ai.block("old") + "\n" + ai.PERSONAL_HEADER + "\n\n" + old + NOTES)
+    assert ai.install(str(tmp_path), "new\n")[0] == "updated"
+    assert agents.read_text() == ai.block("new") + "\n" + ai.PERSONAL + NOTES
+    assert ai.install(str(tmp_path), "new\n")[0] == "unchanged"
+
+
+@pytest.mark.parametrize("old", ai.OLD_INTROS)
+def test_an_old_intro_without_markers_or_header_is_replaced_too(tmp_path, old):
+    """The paths that keep the section without the markers (an agent rewrote the file) or
+    without its header (the header alone was deleted) replace an old intro as well."""
+    agents, _ = files(tmp_path)
+    agents.parent.mkdir()
+    agents.write_text("# rewritten\n\n" + ai.PERSONAL_HEADER + "\n\n" + old + NOTES)
+    ai.install(str(tmp_path), "new\n")
+    assert agents.read_text() == ai.block("new") + "\n" + ai.PERSONAL + NOTES
+    agents.write_text(ai.block("old") + "\n" + old + NOTES)
+    ai.install(str(tmp_path), "new\n")
+    text = agents.read_text()
+    assert text == ai.block("new") + "\n" + ai.PERSONAL_HEADER + "\n\n" + ai.PERSONAL_INTRO + NOTES
+    assert old not in text
+
+
+def test_an_intro_the_participant_edited_stays(tmp_path):
+    """Only an intro byte for byte as zab wrote it is replaced: an edited one is theirs, and so
+    is an old intro's text quoted inside a line of their notes."""
+    agents, _ = files(tmp_path)
+    agents.parent.mkdir()
+    edited = ai.OLD_INTROS[1].replace("every session.", "every session!")
+    quoted = "- Quote: " + ai.OLD_INTROS[1]
+    section = ai.PERSONAL_HEADER + "\n\n" + edited + NOTES + quoted
+    agents.write_text(ai.block("old") + "\n" + section)
+    ai.install(str(tmp_path), "new\n")
+    assert agents.read_text() == ai.block("new") + "\n" + section
+
+
 def test_the_personal_section_names_the_file():
-    """PM on #36 (Mon 22:30, item 4): agents edit ~/.codex/AGENTS.md, not their own memory."""
+    """#36: agents edit ~/.codex/AGENTS.md for what holds in every topic; #1113: only that, since
+    every session of every topic loads it, and a topic's notes stay in the topic."""
     assert "`~/.codex/AGENTS.md`" in ai.PERSONAL_INTRO
-    assert "don't use your own memory feature" in ai.PERSONAL_INTRO
+    assert "standing instructions for every topic go here" in ai.PERSONAL_INTRO
+    assert "Notes about one topic's work stay in that topic." in ai.PERSONAL_INTRO
+    assert "memory feature" not in ai.PERSONAL_INTRO
 
 
 @pytest.mark.parametrize(
@@ -212,7 +260,13 @@ def test_the_shipped_text_matches_the_pms_items():
     assert "Images (PNG, JPEG, GIF) and PDFs are uploaded to Zulip" in flat
     assert "use SVG only inside HTML pages" in flat
     assert "open every file of that snapshot" in flat
-    assert "Don't use your own memory feature" in flat and "`~/.codex/AGENTS.md`" in flat
+    # #1113: the shared section only for what holds in every topic; a topic's notes stay there
+    assert "only for facts about the participant and standing instructions meant for every" in flat
+    assert (
+        "Notes about this topic's work stay in the topic" in flat and "`~/.codex/AGENTS.md`" in flat
+    )
+    assert "Codex: leave your memories feature off." in flat
+    assert "Don't use your own memory feature" not in flat
     assert "Present substantial results as a web page" in doc and "KaTeX" in doc
     # #256, #448: files render on the file server, and a line links as `path:42` or `#L42`
     assert "Markdown renders as on GitHub, with math" in flat
@@ -361,8 +415,18 @@ def test_the_agents_run_long_work_as_background_jobs():
         # #926's review, N1: what `start` prints decides what to say
         "Go by what `zab job start` prints.",
         "tell the participant what runs, roughly for how long, and that zab will post when it "
-        "ends and you will report; then end your turn.",
-        "With `--no-report`, zab only posts.",
+        "ends and you will report (on a job under 2 minutes, once they write again); then end "
+        "your turn.",
+        "With `--no-report`, zab only posts;",
+        # #1097, criterion 3: `--report` whatever the threshold
+        "with `--report`, zab starts a report turn however short the job runs: use it only when "
+        "the participant waits on a short job's result.",
+        # #1097, criterion 4: what a report turn is, when it fires, and what it costs
+        "A report turn is a whole turn of yours over this conversation, started by zab when a "
+        "job that ran 2 minutes or more ends (or one started with `--report`), at most one in a "
+        "row without a message from the participant; after a job longer than an hour, its first "
+        "request writes the whole conversation to the prompt cache again, the cost of a long "
+        "message.",
         "When it says the job is unattached, nothing will be posted and no turn will start: say "
         "so.",
         "When it exits with 1 (the job failed at once) or 2 (refused: a limit, a full disk), say "
@@ -376,8 +440,9 @@ def test_the_agents_run_long_work_as_background_jobs():
         "When zab starts a turn because a job ended (its message includes "
         "`[zab: a background job ended]`), read what the job left and report the result "
         "briefly, as the answer to what was asked. Start nothing new unless asked.",
-        "notes on jobs that ended meanwhile, between `[zab: background jobs]` and "
-        "`[end of background jobs]`: report on those too.",
+        "notes on jobs that ended meanwhile (a short job, or one past the limit of one report "
+        "turn in a row), between `[zab: background jobs]` and `[end of background jobs]`: "
+        "report on those too.",
         # #655's VERIFY V4 (6707114729): under `-p` a `Monitor` holds the turn open until its
         # event, unbounded, and `ScheduleWakeup` never fires (the CLI has exited by then)
         # only `ScheduleWakeup` was measured (V4); a `CronCreate` saved to disk might fire in a
@@ -462,6 +527,21 @@ def test_the_agents_share_files_with_zab_share_never_with_an_answers_link():
         "it keeps working until it is revoked (after the VM ends, and even if the repository is "
         "deleted)",
         "ask an agent while the VM runs (`zab share --revoke NAME`), or the organizers after.",
+    ):
+        assert needle in flat, needle
+
+
+def test_the_agents_make_a_live_link_for_a_page_that_changes():
+    """#1109 criterion 4: `zab share --live NAME`, run again with the same name after each
+    update, keeps one URL; revoked with every version shared under it."""
+    sharing = (FILES / "agent-instructions.md").read_text().split("## Sharing results in Zulip")[1]
+    flat = " ".join(sharing.split("\n## ")[0].split())
+    for needle in (
+        "When the participant wants a link that keeps the same URL while the work changes (a "
+        "dashboard, the newest draft), run `zab share --live NAME PATH…`",
+        "Run the same command with the same NAME after each update they should see: the URL "
+        "stays the same, and opens the newest version.",
+        "`zab share --revoke NAME` revokes it with every version shared under it.",
     ):
         assert needle in flat, needle
 

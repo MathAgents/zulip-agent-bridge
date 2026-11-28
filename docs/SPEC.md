@@ -1,6 +1,6 @@
 # zab — Zulip Agent Bridge: specification
 
-Status: describes v0.2.22.
+Status: describes v0.2.23.
 
 This document is the source of truth for the bridge. Section numbers are stable: cite them in commits and pull requests ("SPEC §7.4"). `#NNN` is an issue or pull request of the private repository where zab is developed (CONTRIBUTING.md; D37). The words *must*, *should* and *may* are used in the RFC 2119 sense. *Phase 1* is the bridge as first built, for a workshop in October 2026, with the amendments since folded in; §18 lists what is deferred, and §16 the history.
 
@@ -224,7 +224,7 @@ For each `message` event received by bot **B** with sender **S**, channel **C**,
 1. **Ignore** the message if S is B, if S is any bot, or if S is not in B's allowlist (§5.2).
 2. **Direct message** to B: handle DM control commands only (§4.6), then stop.
 3. **Public channel** with `allow_public_channels = false`: if B was mentioned, reply once per topic with the refusal (§4.3), then stop.
-4. Normalize: let **M′** be M with its leading list of bot mentions, completed or typed ("Mention detection", below), and the whitespace after them removed. M′ is a **command** if it starts with `!`, and an **aside** if it starts with `//`. Under the VM's rule `all`, the default, nothing about a topic's earlier messages decides who gets M (#713); under `last`, the topic's addressee record decides who gets a message without a mention (#878, "The rule `last`", below). Before #713, each bot kept the topic's last addressees (`topic_addressing:<bot>:<stream>:<topic>`, which nothing reads or writes now).
+4. Normalize: let **M′** be M with its leading list of bot mentions, completed or typed ("Mention detection", below), and the whitespace after them removed. M′ is a **command** if it starts with `!`, and an **aside** if it starts with `//`. Under the VM's rule `all`, the bridge's default, nothing about a topic's earlier messages decides who gets M (#713); under `last`, the workshop VMs' default (§5.3, #1098), the topic's addressee record decides who gets a message without a mention (#878, "The rule `last`", below). Before #713, each bot kept the topic's last addressees (`topic_addressing:<bot>:<stream>:<topic>`, which nothing reads or writes now).
 5. Look up B's session **X** whose card is currently in (C, T). Detached sessions are excluded.
 6. If X exists:
    1. An aside is ignored; it stays in the transcript for humans.
@@ -259,8 +259,8 @@ Mention detection:
 - Bot names should be unique in the org; the workshop names them by the participant's slug (`workshop/admin/README.md` §1).
 - Before forwarding M′ to the agent, remove any remaining completed mention of B from it, except in a quote, which arrives as it was, together with a leading `!new …` options line (§4.6).
 
-**A message without a mention (#687, #713).** Under the VM's rule `all`, the default (`last`:
-"The rule `last`", below), in a single-human channel (below), an allowed user's message that
+**A message without a mention (#687, #713).** Under the VM's rule `all`, the bridge's default
+(`last`, the workshop VMs' default: "The rule `last`", below), in a single-human channel (below), an allowed user's message that
 mentions no bot, completed or typed, goes to each of the VM's bots (the
 bridges of B's process) that is subscribed to the channel (the membership read for the
 multi-party rule, below) and whose allowlist has the sender, whatever earlier messages in the
@@ -295,9 +295,13 @@ queue, whose subscription events went with it.
 
 **The rule `last` (#878).** Who gets a message without a mention is the VM's rule, one for
 all its bots (the bridges of one process, which share one store) in every channel: `all`, the
-paragraph above and the default, or `last`. `bridge.unmentioned` (§5.2) gives the default, and a
+paragraph above and the bridge's default, or `last`. `bridge.unmentioned` (§5.2) gives the default, and a
 DM `!unmentioned all` or `!unmentioned last` to either bot sets it for all of them (§4.6), in the
-store (`kv` key `unmentioned`), so that it holds across a restart, a stop and a wake.
+store (`kv` key `unmentioned`), so that it holds across a restart, a stop and a wake, and beats
+the config's default whatever a later config says. **The workshop VMs' default is `last`** (#1098):
+`push_config.py` writes `unmentioned = "last"`, to save the participants' usage (§5.3), so that a
+follow-up stays with the agent the participant last named; a participant who wants both agents on
+every message without a mention sends `!unmentioned all`.
 - **The record.** Each topic has one addressee record for the VM's bots (`kv` key
   `topic_addressees:<stream>:<topic>`, in `zab.core.unmentioned`), kept under both rules, so
   that a switch to `last` starts from the topic's last mention. Each allowed prompt there (a
@@ -570,7 +574,16 @@ cell for any nonzero utilization. `!vm` uses the same bar function
 (`zab.render.bars`, issue #204). Use Zulip `<time:…>` reset and observation
 timestamps. Claude cache hit = cache read / (input + cache read
 + cache write). Codex columns are Input / Cached / Output / Reasoning; Claude's
-are Input / Output / Cache read / Cache write. Unknown fields are omitted with
+are Input / Output / Cache read / Cache write, Input being the fresh input, and
+after them one line: "Input is the fresh input, apart from the cache's reads and writes.
+Cache writes cost most: a new session, or a pause over an hour, rewrites the context;
+`!btw` reads the session's cache." (§9.10, #1096). Claude's totals add up each turn's own
+counts per model, as its tokens line has them summed (Appendix B.2; issue #1105), count from
+the session's first turn that the backend recorded, and say so ("Token totals since the first
+turn recorded, which ended <time>"). Totals kept before issue #1105 counted every resumed
+turn's restored counts again: they are not shown, `!usage` says they restart, and the session's
+next turn starts them again. That turn is then the first recorded, the one the line names.
+Unknown fields are omitted with
 an explanation, not replaced with zeros. Do not display credits or subscription
 list-price cost. End every table with a blank line before any following paragraph.
 The asynchronous `Backend.usage` returns
@@ -652,7 +665,7 @@ The add-reaction API needs `emoji_name`. Look up the names for these codes in th
 Exact templates for the card, status, approval and final messages are in Appendix B. The shapes:
 
 - **Card.** One friendly anchor line, posted once and never edited. Preserve the `**zab session**` marker (D7). `!session` posts current session details separately.
-- **Status message.** Posted when a turn starts. While running, it shows the state, when the turn started (a Zulip time, `<time:…>`), the last eight actions, plan progress and the agent's last three notes (its interim texts), newest last, in one quote, a paragraph each. Nothing in it changes only because time passes: no elapsed time, and no running step's time (issue #754). Each note is redacted (§11.6), then put on one line and cut after a word to at most 500 characters, with `…` (issue #654), never inside such a Zulip time as §11.1 defines (issue #673). When the turn ends, it becomes a one-line summary with the turn's duration, followed by the action log in a spoiler. The log is capped at the last 50 actions and truncated so that the whole message fits in `max_message_length − 200`.
+- **Status message.** Posted when a turn starts. While running, it shows the state, when the turn started (a Zulip time, `<time:…>`), the last eight actions, plan progress and the agent's last three notes (its interim texts), newest last, in one quote, a paragraph each. Nothing in it changes only because time passes: no elapsed time, and no running step's time (issue #754). Each note is redacted (§11.6), then put on one line and cut after a word to at most 500 characters, with `…` (issue #654), never inside such a Zulip time as §11.1 defines (issue #673). When the turn ends, it becomes a one-line summary with the turn's duration, then the turn's tokens on a line of their own when the backend reported them (B.2, issue #1099), followed by the action log in a spoiler. The log is capped at the last 50 actions and truncated so that the whole message fits in `max_message_length − 200`.
 - **Status edits (issue #754; D41).** Zulip keeps every earlier version of an edited message, and Zulip Cloud's guidance is to edit a message only when something changes in an important way, about once a minute at most. The status message is edited when the turn's model becomes known, when an approval is requested or answered, when the turn is stopping, when the backend is reconnecting or recovers, and with the summary when the turn ends. Its action list, plan and notes are refreshed only when they changed. From one edit gap (60 s) after the turn starts, the bridge looks every 30 s, and the first look that finds them changed edits the message once, the early view: most turns end within five minutes, and one early view of what the agent does costs one edit, even when the agent is slow to report its first action. An edit of the model, effort or state alone is not the early view. After it, a refresh comes at the first look that finds a change at least `status_edit_interval_s` after the last (default 300, at least 60: a lower value is a configuration error). Every edit of a message, whatever its path, goes through one place (`ZulipClient.edit`), which bounds each message:
   - two edits of a message are at least 60 s apart. A final edit may come sooner, the first for its message: the turn's summary (or the restart notice in its place, §7.8.1), and the answer on an approval request. Each is meant as its message's last edit, and holding a summary back would show a finished turn as running. Once a final edit went out, a repeat waits for its gap like any other edit (issue #806). The message shows it already, unless the first never landed. A repeat is a summary sent again at the next start of a bridge that died delivering the turn's answer, as at each start of such a crash loop, or one tried again after a failure: at a look at most once a gap, and by `redeliver`, `!status` and a reconnect, each try counted, since it may have landed. The store records that a message's final edit went out (`message_finals`, §6.2). A repeat held back is kept there too until it is sent, since the earlier one may have been counted without landing (#806): the answer and the end of the turn don't wait for it, a failure tries it again a gap later, and a start sends what an earlier run held, once its gap has passed. Only Zulip refusing it (a 4xx: it never lands) or the cap drops it;
   - a message gets at most 20 edits, a final one included. The others stop at 19, so that the final edit always has its slot; the 19th says that updates are paused, that `!status` shows the turn's progress, and that the summary comes when the turn ends. A summary whose edit can't be made, its slot spent by a failed one that may have landed, is posted as a new status message, and the post counts as that message's final edit: its repeat waits for the gap after it;
@@ -729,7 +742,7 @@ default_project = ""             # path used for channels without a [[projects]]
 auto_clone = false               # clone `repo:` from the channel description (§5.4)
 allow_public_channels = false
 multi_party = true                 # owner-only mentions and shared context in multi-human channels
-unmentioned = "all"              # "all" | "last": who gets a message without a mention (§4.5, #878)
+unmentioned = "all"              # "all" | "last": who gets a message without a mention (§4.5, #878); workshop VMs: "last" (§5.3)
 mention_after_s = 120            # §4.8
 status_edit_interval_s = 300     # §4.9: at least 60
 max_concurrent_turns = 3         # per backend; extra turns wait with ⏳ (§7.10)
@@ -795,6 +808,7 @@ reap_idle_minutes = 30           # stop Codex's idle Lean servers after this lon
 
 [jobs]                           # background jobs (§7.14)
 report = true                    # a report turn when a job ends; per job: --no-report
+report_min_minutes = 2           # a shorter job's report waits for a person's turn; per job: --report
 max_running = 4                  # jobs running on the machine, all bots together: 0 to 64; 0 = off
 max_hours = 12                   # each job's cap (RuntimeMaxSec): above 0, at most 168
 max_memory_percent = 75          # all jobs together (zab-jobs.slice's MemoryMax): 10 to 90
@@ -837,7 +851,7 @@ profile's name is not written to the config, so a config written under either na
 
 - **personal**: shared workspaces by default and worktree mode per project. Codex runs in daemon mode with `approval = "never"` and the `workspace-write` sandbox. Claude uses `bypassPermissions` and one account, `main`, which is the CLI's default directory `~/.claude` (§9.2). `zab init` asks for no account: it writes that `[backends.claude]` table when it adds a Claude bot (`--backend claude`) and the config has no such table yet, and otherwise leaves that table as it is, accounts, `default_account`, `binary` and `defaults` included. Other accounts are added to `accounts` by editing the config (§5.2).
 - **workshop**: the shared workspace; `default_project` set to the participant's repo; Codex with `approval = "never"` and `sandbox = "danger-full-access"` (the VM is disposable, and agents need `sudo`); Claude with `bypassPermissions`; `max_concurrent_turns = 2`; `allow_user_ids` set to the participant.
-  The workshop VMs themselves get their config from `workshop/admin/push_config.py`, which differs: `default_workspace = "worktree"`, a worktree per topic (issue #36: in one shared checkout the agents overwrote each other's files and the turn diff mixed topics; `!new --shared` opts out); `max_concurrent_turns = 10` (§7.10); `mention_after_s`, the workshop's (`--mention-after-s`, from `admin.toml`; #711); `allow_public_channels = true`, since participants may make their sandboxes public; `service_path_prepend` and `service_env` with the agent's venv and elan; `worktree_post_create` running `lean-project --repair-all` (which `--lean-shared` installs) to link committed Lean projects to the shared Mathlib; default models, `model = "gpt-6.2-astra"` for Codex and `model = "claude-fable-5-2"` for Claude (the full name: Claude Code 2.1.311 resolves `fable` to `claude-fable-5-1`), both at `effort = "high"` (Drew, Nov 18, #1074), which new sessions take (§7.2 step 2), on the agent's own default where it can't use its model (§7.9). The models are the release's, its `zab/pins.py`'s `CODEX_MODEL` and `CLAUDE_MODEL`, read from the release being installed: a release that names none gets no `model`, and `effort = "high"` alone; Claude's `steer` and `bridge.multi_party`, written out (`--no-claude-steer`, `--no-multi-party`); and the `[render] refserve_url` of the deployment's file server, with `refserve_owner`, the workshop's `github_org` (`--refserve-owner`; #693).
+  The workshop VMs themselves get their config from `workshop/admin/push_config.py`, which differs: `default_workspace = "worktree"`, a worktree per topic (issue #36: in one shared checkout the agents overwrote each other's files and the turn diff mixed topics; `!new --shared` opts out); `max_concurrent_turns = 10` (§7.10); `mention_after_s`, the workshop's (`--mention-after-s`, from `admin.toml`; #711); `allow_public_channels = true`, since participants may make their sandboxes public; `service_path_prepend` and `service_env` with the agent's venv and elan; `worktree_post_create` running `lean-project --repair-all` (which `--lean-shared` installs) to link committed Lean projects to the shared Mathlib; default models, `model = "gpt-6.2-astra"` for Codex and `model = "claude-fable-5-2"` for Claude (the full name: Claude Code 2.1.311 resolves `fable` to `claude-fable-5-1`), Codex's at `effort = "high"` (Drew, Nov 18, #1074) and Claude's at `effort = "medium"` (#1098, to save the participants' usage; `--claude-effort` takes another level), which new sessions take (§7.2 step 2), on the agent's own default where it can't use its model (§7.9). The models are the release's, its `zab/pins.py`'s `CODEX_MODEL` and `CLAUDE_MODEL`, read from the release being installed: a release that names none gets no `model`, and the efforts alone; Claude's `steer` and `bridge.multi_party`, written out (`--no-claude-steer`, `--no-multi-party`); `bridge.unmentioned = "last"` (#1098; §4.5, "The rule `last`"; `--unmentioned all` writes the other), for a release that has the key (0.2.19 and later); and the `[render] refserve_url` of the deployment's file server, with `refserve_owner`, the workshop's `github_org` (`--refserve-owner`; #693).
 
 ### 5.4 Resolving a channel to a project
 
@@ -1130,7 +1144,7 @@ Approvals come only from backends that declare `capabilities.approvals` (Codex i
 
 ### 7.7 Stopping
 
-- `!stop`, or 🛑 on the status message, calls `backend.interrupt(session)`. Neither stops a background job: `!stop NAME` and `!stop jobs` do (§7.14).
+- `!stop`, or 🛑 on the status message, calls `backend.interrupt(session)`. Neither stops a background job: `!stop NAME` and `!stop jobs` do (§7.14). A 🛑 is for its status message's turn: one handled when another turn runs, as after waiting for a reopen (§7.8.1), is dropped (review of #1090).
 - The status message immediately shows "⏹ stopping…".
 - If no `TurnCompleted` arrives within 30 s, the bridge marks the turn `interrupted` itself, posts a warning, and sets the session state to `error`. A later `!status` probes the backend and clears the error once the backend reports the session idle.
 - **With no turn of the session running** (#847), `!stop` calls `backend.stop_subagents(session)` when `capabilities.stop_subagents` is on (Codex, §8.4): a turn can end while a sub-agent it spawned runs on (§8.5), and its answer would never be posted. The backend stops those sub-agents without loading or resuming the session, and the bot says how many it stopped. Codex finds them among the daemon's loaded threads (§8.4), which hold every running sub-agent, one started before the bridge's last restart included (#858). A backend that can't rule one out, because it can't see them all or a look failed in part after it stopped some, reports `unseen`, and the bot adds that not every one could be checked; with none stopped it then says that no sub-agent the bridge saw start is running, never that none was, and unmentioned that zero is gated like any other (§4.6). Codex reports `unseen` only for a look that failed in part (Codex round 2 on #861). When it stopped none of a thread it started, the bot answers "No turn is running, and no sub-agent was"; a backend that couldn't stop or check every one, and stopped none, raises, and the bot says that one may still run. A turn the core doesn't drive, such as a terminal client's on a thread it loaded (§8.6), may run on the session: its sub-agents are that turn's, so the backend stops nothing and raises `TurnElsewhere`, and the bot says that a turn started outside Zulip is running there. Claude has no such hook: a background sub-agent belongs to its turn's process, which runs until the sub-agent ends or the CLI stops it (§9.7), so it is stopped as a running turn, and with no turn running `!stop` answers "No turn is running". Never "Unknown command". Unmentioned, §4.6 says which bot answers.
@@ -1201,6 +1215,23 @@ refuses one session raises `SessionRefused` (Codex: a thread its app-server had
 already loaded, with an unverified commit identity, §5.5, §8.6): only that session goes to
 `error`, and the round continues. `!status` reopens a session in `error`, or a
 backend-down one if its backend answers, and shows a refusal's reason (issue #306).
+
+Until that step has opened a session in this process (at startup, or after
+`BackendStatus(up=False)`), the commands that call the backend for it, `!model`,
+`!effort` and `!stop`, wait as its messages do (§7.3): ⏳, and the same notice, which
+an unmentioned one doesn't post (§4.6). Claude knew no such session, and the `!effort`
+that woke a VM got "KeyError; use !status to retry" (issue #1089). They run once the
+session is open, in the order they came, each after the messages sent before it have
+begun their turn, unless a turn is running: those messages wait for it, and the command
+doesn't. A message sent after one waits for it. Those of a message are kept in the store
+(`deferred:<session>`), as held messages are (§7.5), so a restart keeps them, the 🛑
+reaction's `!stop` excepted, and each runs at most once. A failed reopen leaves them waiting
+under the notice, which then says what unblocks it, as for a held message; one held
+without the notice (unmentioned, or beside a turn) gets it then. When the last has run
+and no message waits under the notice, the notice is struck out as it showed, by an
+ordinary edit within its gap (§4.9). The other commands answer at once: `!status` reopens
+the session itself, `!session` and `!usage` show what is recorded, and an approval's
+answer needs only its pending request.
 
 **Detached sessions.** Reattaching a live turn atomically creates the replacement turn row and
 marks prior running copies `superseded`, with an end timestamp for the old binding. Recovery
@@ -1495,13 +1526,15 @@ and 2026-11-05). So an agent that waits on a
 long computation stays in its turn and polls it, and a message sent meanwhile waits for its next
 step (#653). A **background job** is a command that outlives its turn, supervised by zab: the
 agent starts it with `zab job start` and ends its turn; `!status` and `!vm` list it; when it ends,
-zab posts in the topic and starts a turn for the agent to report on it (D44).
+zab posts in the topic and, for a job that ran 2 minutes or more, starts a turn for the agent to
+report on it (D44, D45).
 
 **Starting one.** The agent runs, as any command:
 
 ```sh
 zab job start --name rank-search -- python3 -u search.py --bound 1e7
 zab job start --name build --no-report -- lake build
+zab job start --name check --report -- lake env lean Check.lean   # a report turn however short
 zab job list [--all]        # this session's jobs; --all: the machine's
 zab job status NAME         # state, times, exit status, the log's path and its last 20 lines
 zab job log NAME [-n N]     # the log's last N lines (default 100)
@@ -1520,10 +1553,14 @@ zab job stop NAME
 - **No sudo inside a job:** its unit has `NoNewPrivileges=yes` (below), so `sudo` and every other
   setuid program fail in it. The agent installs what a job needs before `zab job start`.
 - **What `start` prints:** the name, the log's path and the limits, then, for a job attached to
-  a topic (below), "zab will post in this topic when it ends and start a turn for you to report
-  on it. You can end your turn now." (with no report turn due: "zab will post in this topic when
-  it ends."). It waits 3 s first, so that a command that fails at once (a typo, a missing file)
-  is reported there, with its exit status and the log's end, and `start` exits 1; the job then
+  a topic (below), "zab will post in this topic when it ends and, if it ran 2 min or more, start
+  a turn for you to report on it; a shorter job's report waits for the next message in this
+  topic. You can end your turn now." (the threshold as `[jobs] report_min_minutes` sets it; with
+  `--report`, or a threshold of 0: "zab will post in this topic when it ends and start a turn
+  for you to report on it. You can end your turn now."; with no report turn at all: "zab will
+  post in this topic when it ends."). It waits 3 s first, so that a command that fails at once
+  (a typo, a missing file) is reported there, with its exit status and the log's end, and
+  `start` exits 1; the job then
   counts as `seen` (below). Whether the job is attached, `start` decides once, by the rule of
   *Which topic it belongs to* (below), reading the bridge's store read-only as `zab status` does,
   and records it in `job.json`; for a job that isn't, it promises nothing and prints "This job is
@@ -1617,7 +1654,9 @@ expansion), so `start` refuses a `<dir>` of other characters than letters, digit
 
 - `job.json`, mode 0600, `schema: 1`: the id, the name, the bot (`ZAB_BOT`), the session
   (`ZAB_SESSION`), `attached` (the session's id when `start` attached the job, else null; below),
-  the argument list, the directory, the environment, the start time, the boot id, `report` and
+  the argument list, the directory, the environment, the start time, the boot id, `report`,
+  `report_after_s` (the shortest run with a report turn of its own, in seconds: `[jobs]
+  report_min_minutes` at the start, 0 with `--report`; 120 in a record written before #1097) and
   `max_hours`. A rollout during a job leaves it the old install's `_exec`, and
   its `_ended` comes from the new one, which reads the file by its `schema`;
 - `output.log`;
@@ -1687,13 +1726,15 @@ made meanwhile as a stop. The watcher alone decides the end post (above).
    The other endings are ⚠️ notes: `failed: exit 1`, `was killed by signal SIGKILL`, `reached
    its 12-hour limit and was stopped`, `ran out of memory and was stopped`, `was cut off when the
    VM stopped` and `ended, but zab couldn't tell how`. The last sentence says what follows:
-   "Claude will report on it.", nothing when no report turn is due, or past the cap (below) "Send
-   a message to have Claude report on it."
+   "Claude will report on it.", nothing when no report turn is due, or, for a short job or past
+   the cap (below), "Send a message to have Claude report on it."
    - **Only zab's own words** reach Zulip: the job's name, which the pattern allows, and numbers.
      No log and no command line.
    - **Several jobs** of one session whose ends one pass of the watcher finds share one post, a
-     line each, and one report prompt. An end found while the report turn runs reaches it as any
-     message does (step 3).
+     line each, and one report prompt. An end found while a report turn runs, or while its
+     prompt is on its way, is past the cap: its prompt waits as a note (step 3). One due a
+     report turn and found while a turn that a person's message started runs reaches that turn
+     as any message does (step 3).
    - **A job that ends while the turn that started it still runs** is the agent's to see: it is
      posted when that turn ends, unless `zab job status`, `log` or `list` showed the agent its end
      first (`seen`). So a loop of short jobs that the agent checks posts nothing.
@@ -1714,6 +1755,14 @@ made meanwhile as a stop. The watcher alone decides the end post (above).
    boot, whose note
    (Appendix A.3) waits for the next turn a person's message starts (below), so that the agent
    learns of it.
+   - **A short job** (#1097, D45): one that ran less than `[jobs] report_min_minutes` (2 by
+     default; recorded in `job.json` at its start, as `report_after_s`) has no report turn of
+     its own. Its end post still goes out, asking for a message (above), and its prompt waits
+     as a note (below). `zab job start --report` gives a job a report turn however short it
+     runs; the cap still holds for it, and `[jobs] report = false` still means no report turn
+     at all. A short job whose end shares its post with one that is
+     due a report turn is reported in that turn, which runs anyway. A job that left no end
+     time (it "ended, but zab couldn't tell how") isn't short.
    - **Never lost to a crash:** the prompt's pending delivery (which a restart delivers again,
      as any message's), or its note, is written in the transaction that marks the jobs' ends
      handled, so both commit or neither does; a failed write leaves the end for the post's next
@@ -1726,14 +1775,16 @@ made meanwhile as a stop. The watcher alone decides the end post (above).
      id, so a later part's prompt, when one is due, waits as a note (below) if the post's
      message is pending already or the session has taken it (Codex round 3 on #970). It goes to
      the session with the post's id otherwise: when the earlier parts delivered no prompt
-     (their jobs `--no-report`, or past the cap), or theirs reached a session that took no turn
+     (their jobs `--no-report`, short, or past the cap), or theirs reached a session that took no turn
      and waits as a note itself. So no job's report is dropped or given twice: one that waits
      comes with the next turn a person's message starts, and the watcher logs it
      (`event="job_report"`).
-   - **The cap:** at most 3 report turns in a row in a session with no message from a person in
-     between. Past it, the end post asks for a message (above), and the prompt waits the same way.
+   - **The cap:** at most 1 report turn in a row in a session with no message from a person in
+     between (D45; 3 before #1097). Past it, the end post asks for a message (above), and the
+     prompt waits the same way.
    - **Notes that wait** (`job_notes:<session id>` in the store's `kv`, a JSON list): a lost job's
-     note, a prompt past the cap, and one whose post went to the session already (above). They
+     note, a short job's prompt, a prompt past the cap, and one whose post went to the session
+     already (above). They
      never start a turn: not by themselves, nor at
      `!status`, a start of the bridge or a reopen, and they survive restarts. The next turn the
      session starts for a person's message, a `!handover` included (a person's command, with its
@@ -1760,10 +1811,10 @@ and one with no finite `RuntimeMaxUSec` (`infinity`: not a unit `zab job` made) 
 both with `systemctl --user show -p RuntimeMaxUSec,ActiveEnterTimestampMonotonic`, an argument
 list (#924). **The bound per VM** counts from the
 end of the last turn that a person's message started. A job can't start another (`zab job start`
-refuses inside a job, above), and at most 3 report turns follow one another without a person's
-message (the cap), each able to start jobs. So from then on, report turns can keep the VM up for
-at most about 3 × `max_hours`, plus the last job's `max_hours`: about 4 × `max_hours`
-VM-hours, 48 at the default 12, then the VM's idle timeout, at AWS's on-demand price of its type
+refuses inside a job, above), and at most 1 report turn follows without a person's message (the
+cap), able to start jobs. So from then on, the jobs of that last turn and of the report turn
+can keep the VM up for at most about 2 × `max_hours` VM-hours, 24 at the default 12, then the
+VM's idle timeout, at AWS's on-demand price of its type
 (`zab.admin.costs`). Time spent inside a turn
 isn't capped, and comes on top: a turn runs as long as its agent works, and can start and wait
 on one capped job after another meanwhile. A unit the
@@ -1824,11 +1875,14 @@ participant often works in one topic at a time).
   same way.
 
 **The cost on the participants' plans.** A running job costs the plan nothing: it is a process on
-the VM. A report turn costs about one short message: the conversation is read again, by then
-usually past the prompt cache's life, and the log's end. Waiting in the turn instead costs one
-model call every 30 to 50 s: 150 to 240 for a 2-hour job. The bounds: one report turn per end,
-with ends combined; at most 3 in a row; `--no-report`. The instructions tell the agent to say that
-a report turn uses the plan.
+the VM. A report turn is a whole turn of the agent over the conversation, usually several model
+calls, and reads the log's end. After a job longer than an hour, the prompt cache's life, its
+first call writes the whole conversation to the cache again (#1094), the cost of a long message.
+Waiting in the turn instead costs one model call every 30 to 50 s: 150 to 240 for a 2-hour job.
+The bounds: one report turn per end, with ends combined; none of its own for a job under `[jobs]
+report_min_minutes` (2); at most 1 in a row without a person's message; `--no-report` (D45). The
+instructions tell the agent what a report turn is, when it comes and what it costs, and to say
+that it uses the plan.
 
 **Security** (§12.1).
 
@@ -2132,8 +2186,9 @@ env: CLAUDE_CONFIG_DIR=<account dir> (left unset for the default `~/.claude`, se
      removed: the API-key, token and provider variables (ANTHROPIC_API_KEY,
      ANTHROPIC_AUTH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_BASE_URL, CLAUDE_CODE_USE_BEDROCK,
      …), CLAUDE_CODE_EFFORT_LEVEL and the nested-session markers;
-     set: the commit identity, ZAB_BOT and ZAB_SESSION (§5.5, §5.6), and
-     ENABLE_CLAUDEAI_MCP_SERVERS=false unless `claudeai_connectors = true`
+     set: the commit identity, ZAB_BOT and ZAB_SESSION (§5.5, §5.6),
+     ENABLE_CLAUDEAI_MCP_SERVERS=false unless `claudeai_connectors = true`, and
+     CLAUDE_CODE_MCP_STARTUP_WAIT_MS=30000 (below)
 cwd: <workspace>
 claude -p --output-format stream-json --verbose --permission-prompts none
        (--session-id <uuid> | --resume <uuid>
@@ -2142,17 +2197,24 @@ claude -p --output-format stream-json --verbose --permission-prompts none
        [--permission-mode <mode>] [--model <model>] [--effort <level>]
        [--allowedTools <…>] [--disallowedTools <…>]
        --append-system-prompt "<Appendix A.1>"
-       [--settings '{"attribution":{"commit":""}}']                  with a commit identity, §5.5
+       --settings '{"autoMemoryDirectory":"<account dir>/zab-memory/<zab session id>"
+                   [,"attribution":{"commit":""}]}'     the memory below; with a commit identity, §5.5
 stdin: the turn's text (UTF-8), then EOF; with steering, one stream-json line per message (§9.7)
 ```
 
 - **Start the process in its own session and process group** (`start_new_session=True`), so that stop and shutdown can kill the whole tree.
 - **Scrub the API-key variables, always.** In `-p` mode an `ANTHROPIC_API_KEY` in the environment takes precedence over the subscription login. Phase 1 has no API-key mode for Claude.
+- **Wait for the MCP servers (#1095).** With stream-json input Claude Code 2.1.311 sends a process's first request without waiting for the MCP servers to connect, so a turn, a new process, started without lean-lsp's tools, and the conversation recorded their removal and return: about 2.4k tokens of cache write a turn (#1094). `CLAUDE_CODE_MCP_STARTUP_WAIT_MS=30000` makes it wait until no server is still connecting, a failed one included, for at most 30 s, the CLI's own connect limit. The variable is undocumented, so its behaviour is checked at every pin bump (DECISIONS, #1095's row; `tests/live/test_claude_mcp_wait_live.py`). The model check (below) runs without it; `!btw` (§9.10) waits like a turn.
+- **Auto memory per topic (#1113).** Claude Code keeps auto memory (`MEMORY.md`, loaded into every session's system prompt, and the notes beside it) per canonical repository, so every topic of one repository, each in its own worktree, would read and write the same notes. Each session gets its own directory instead, `<account dir>/zab-memory/<zab session id>` (the native id for a session without a zab id; an id that is no canonical uuid, either one, is hashed into one), outside the worktree, so it is never committed or served. A restart, a reopen and a resume keep the zab session id, so the topic keeps its memory; a new session in a topic, after `!detach` (`!new` starts none where the bot has a session, §4) or by `!attach`, starts with an empty one, and so does a session that a reopen moves to another account's directory. A fork (§7.11) starts with a copy of its parent's, as it does with its conversation and files, and the two then diverge. The memory directory and the commit attribution go in one `--settings`, never two flags. Claude Code 2.1.311 takes `autoMemoryDirectory` from `--settings` and allows writes there without a prompt under `--permission-prompts none`, in `bypassPermissions`, and in `dontAsk` with no allowed tools, also with `sandbox.enabled` set but the sandbox's helpers (`socat`) not installed, which governs Bash, not the Write and Edit tools the memory uses (DECISIONS, #1113's row). The agent can still read another topic's directory; it doesn't by default. The repository's shared directory of earlier versions is left as it is.
 - **Settings (§7.9).** `--effort` takes `low`, `medium`, `high`, `xhigh` or `max`. The CLI silently ignores any other value, and `CLAUDE_CODE_EFFORT_LEVEL` overrides the flag, so the backend validates the level and scrubs that variable (DECISIONS, 2026-10-04).
   - `--model` takes one of the CLI's aliases or a full `claude-…` name.
   - Before a new model is stored, the backend tries it with one short turn: `claude -p --no-session-persistence --tools "" [--model M]`, in a fixed empty directory, on the session's account. A model the account can't use is refused: a missing one (404, "There's an issue with the selected model"), or one that needs usage credits there (#1077: a failed result whose text starts with a name, such as a model family and version, then "requires usage credits", other than fast mode's, as Claude Code 2.1.311 answers `claude-fable-5-2` on an account without them), whose refusal quotes the CLI's sentence. Any other failed answer, a 429 limit reached among them, is one the check can't tell from the model. Claude Code 2.1.312 (read, not run; the pin 2.1.311 not checked for this) also writes the credits sentence for some 429s that carry a usage window, which passes; the kept answer (next item) then lasts until a restart or a `!login`, and `!model` checks again. Otherwise the check's `system/init` gives the resolved name and `per_turn_effort_active`, which is false for models that take no effort, such as haiku.
   - So is the model a new session was created with, a configured default above all, at the core's first settings for it (§7.9, #1074), but once per account and model in the bridge process: the answer is kept when the check could tell, the model available or not, so that only the first new session waits for it. An effort the model takes none of (haiku) is refused there, not cleared, so that the core clears a configured effort and refuses `!new --effort` (§7.9). A check that couldn't tell (network, usage limit, timeout) accepts the model, as at `!model`, and is not kept. A completed `!login` drops the account's kept answers; a sign-in at the terminal doesn't, until the bridge restarts.
-  - Each turn's `system/init` repeats `TurnStarted` with the resolved model (Appendix B.2 amendment). A turn that still fails on its model says so, as an `other` error with the CLI's sentence when the model needs usage credits, never `usage_limit`, and points to `!model`.
+  - The `TurnStarted` sent at spawn names the model zab expects (#1085), chosen when the turn starts, so a `!login` completed before its spawn doesn't change it: the model named by the last `system/init` of the most recent turn in this bridge process that meets all of the conditions below; else the argv's `--model`, as after a restart; else none (`model default`, the agent's own).
+    - Its init named a model, and the turn didn't fail on it.
+    - The session's model was the same at the turn's end as at its start, and hasn't changed since.
+    - The turn began after the account's last completed `!login`. A turn that began before one is excluded, even when its init came after the sign-in.
+  - Each turn's `system/init` repeats `TurnStarted` with the model it resolved, which replaces it when it names one (Appendix B.2 amendment). A turn that still fails on its model says so, as an `other` error with the CLI's sentence when the model needs usage credits, never `usage_limit`, and points to `!model`.
 - **stdout** is newline-delimited JSON. Parse each line independently; log non-JSON lines and otherwise ignore them.
 - **stderr**: keep the last 100 lines per turn for classifying errors (§9.4) and for the log.
 - Checked on the pinned version (DECISIONS, 2026-09-27):
@@ -2167,13 +2229,13 @@ stdin: the turn's text (UTF-8), then EOF; with steering, one stream-json line pe
 - `accounts` maps a name to a `CLAUDE_CONFIG_DIR`. A session records its account at creation.
 - For the CLI's default directory, `~/.claude`, the backend does **not** set `CLAUDE_CONFIG_DIR`: with the variable set, the CLI keeps its global config in `<dir>/.claude.json` rather than `~/.claude.json`, so bridge sessions would not see the MCP servers, settings and onboarding state of the interactive `claude` on the same machine (the workshop VMs). Any other directory is passed as before.
 - Session transcripts live under that account's directory, so a session can only be resumed with the same account in Phase 1. Moving a session between accounts is M4 (§18).
-- The card shows the terminal resume command: `cd <workspace> && CLAUDE_CONFIG_DIR=<dir> claude --resume <uuid>` (without the variable for the default directory). It carries a warning not to resume the session in a terminal while zab is using it; the two copies of the context would diverge.
+- The card shows the terminal resume command: `cd <workspace> && CLAUDE_CONFIG_DIR=<dir> claude --settings '{"autoMemoryDirectory":"<dir>/zab-memory/<zab session id>"}' --resume <uuid>` (without the variable for the default directory), shell-quoted. The `--settings` gives a session resumed by hand its topic's own memory (§9.1, #1113), and only that: the commit attribution is off in a turn because the bridge sets the agent's identity, which a terminal doesn't. A session listed for `!attach` has no zab session yet, so its listing's command has no `--settings`; the card of the attached session has it. It carries a warning not to resume the session in a terminal while zab is using it; the two copies of the context would diverge.
 
 ### 9.3 Session ids
 
 - For the first turn, zab chooses a UUID and passes `--session-id`. Later turns pass `--resume <uuid>`.
 - The backend reads `session_id` from the `system/init` event and from the `result` event. If it differs from the stored id, emit `SessionChanged(session_id=<old>, new_session_id=<new>)`; the core updates the store.
-- Never pass `--fork-session`, except for a fork's first turn (`!fork`, #202, §8.8): `--resume <cut copy> --fork-session --session-id <child>`. The copy holds the parent's transcript up to the size it had when its running turn started (all of it when idle), with the parent worktree's paths pointing at the child's, under a fresh id derived from the child's. It is deleted once the child has its own transcript. The parent's transcript is never written.
+- Never pass `--fork-session`, except for a fork's first turn (`!fork`, #202, §8.8): `--resume <cut copy> --fork-session --session-id <child>`. The copy holds the parent's transcript up to the size it had when its running turn started (all of it when idle), with the parent worktree's paths pointing at the child's, under a fresh id derived from the child's. It is deleted once the child has its own transcript. The parent's transcript is never written. The child's auto memory starts as a copy of the parent's (§9.1).
 
 ### 9.4 Event mapping
 
@@ -2255,12 +2317,17 @@ With `steer = false`, `capabilities.steer = false` and a turn runs as it did bef
 workspace, on its account:
 
 ```
-env: as a turn's (§9.1), without the commit identity, ZAB_BOT and ZAB_SESSION, and with
-     ENABLE_CLAUDEAI_MCP_SERVERS=false whatever `claudeai_connectors` says
+env: as a turn's (§9.1), its claude.ai connectors and the MCP startup wait
+     (`CLAUDE_CODE_MCP_STARTUP_WAIT_MS`) included, without the commit identity,
+     ZAB_BOT and ZAB_SESSION
 claude -p --output-format stream-json --verbose --permission-prompts none
        --resume <session> --fork-session --no-session-persistence
-       --tools "" --strict-mcp-config --settings '{"disableAllHooks":true}'
-       [--model <model>] [--effort <level>]                            the session's
+       --permission-mode dontAsk
+       [--model <model>] [--effort <level>] [--allowedTools …] [--disallowedTools …]
+       [--append-system-prompt <context>]                         all as the session's turn
+       --settings '{"disableAllHooks":true,"permissions":{"ask":["*"]},
+                   "sandbox":{"autoAllowBashIfSandboxed":false},
+                   "autoMemoryDirectory":…[,"attribution":…]}'          as the turn's, §9.1
 stdin: the frame (`SIDE_QUESTION_FRAME`), then the question
 ```
 
@@ -2270,10 +2337,43 @@ stdin: the frame (`SIDE_QUESTION_FRAME`), then the question
   whose first turn hasn't written its own transcript is asked from the cut copy it starts from
   (§9.3). A session whose first turn still runs has no ended turn: refused. (DECISIONS,
   2026-11-01.)
-- **What it can do.** Nothing but answer. `--tools ""` removes the built-in tools but keeps the
-  tools of MCP servers, which a side question would then call; `--strict-mcp-config` without
-  `--mcp-config` loads none. `disableAllHooks` keeps the user's hooks from running for a process
-  that is no session of its own.
+- **What it can do.** Answer, with every tool call refused, as far as tested on 2.1.311
+  (DECISIONS, 2026-11-21). The ask rule `*` makes every tool use ask for approval, and the
+  permission mode `dontAsk` (and `--permission-prompts none`) refuse what asks: the model gets
+  the refusal as the tool's result. The side question's own mode, not the session's: in `auto`
+  a server-side classifier reviews what would ask. Claude Code's sandbox would allow a sandboxed
+  Bash command without asking, ask rule or not, wherever a settings file turns the sandbox on
+  and its helpers are installed; `autoAllowBashIfSandboxed: false` turns that allow off. These
+  `--settings` take precedence over the user's and the workspace's settings files. What was
+  tried: each of the 24 tools a session had, refused, or stopped first at its own input check
+  with nothing to act on (NotebookEdit, TaskStop, CronDelete, ExitWorktree), with the
+  user's and the workspace's settings files allowing every tool, setting `bypassPermissions` as
+  their default mode, adding directories, turning the sandbox and its allow on, and adding a
+  hook that allows; and Bash's read-only commands, reads in the working directory and in Claude
+  Code's own directories, and WebFetch to its preapproved domains. Claude Code may have allow
+  paths not tried; a move of the pin tries these again. Not tried either: managed settings
+  (`/etc/claude-code/managed-settings.json`), which outrank `--settings`, and which on the
+  fleet's VMs a turn could write, the agent having `sudo` without a password; whether a managed
+  `autoAllowBashIfSandboxed: true` or `allowManagedPermissionRulesOnly` beats the side
+  question's settings is unknown. Nor plugins and their hooks, or a real auto-mode classifier. `disableAllHooks` keeps the user's and
+  the workspace's hooks from running for a process that is no session of its own.
+- **What it starts.** As a turn's process does, it starts the MCP servers a turn of the session
+  would, and connects to the account's claude.ai connectors when `claudeai_connectors` is on;
+  what a server does when it starts, it does for a side question too. Their tools are
+  refused like the others. Before #1096 a side question started none. Its first request waits
+  for them as a turn's does (`CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, §9.1): a single-shot process
+  waits about 2 s by default, and a server still connecting then would add the removal and
+  re-adding of its tools to the request, which a turn's wouldn't have.
+- **Its request is the turn's** (#1096). The prompt cache reads a prefix only when the tools,
+  the system prompt and the messages are the same, so the side question keeps the session's tools
+  and MCP servers, and passes every flag of a turn that shapes the request (`_request_flags`), the
+  turn's commit attribution and its memory directory, whose `MEMORY.md` is in the system prompt. A deny rule or `--disallowedTools` would take the tool out of the
+  request, and the old `--tools "" --strict-mcp-config` emptied it: the side question then wrote
+  the whole context to the cache again, 23k tokens on a 34k session where this argv writes about
+  500. The `--append-system-prompt` matters only after a compaction, which renders the system
+  prompt again. The permission mode is not part of the prefix; in `auto` and `plan` a turn's
+  request also carries its rules for the server-side classifier, which the side question's
+  doesn't.
 - **The frame goes in the prompt.** On resume the CLI sends the conversation's recorded system
   prompt (`--system-prompt-snapshot`), and an `--append-system-prompt` never reaches the model.
 - **The process** waits for a running `auth status` of its account and counts as a turn starting
@@ -2410,6 +2510,24 @@ once, and withdraws the share if the server doesn't serve it. The server keeps i
 each share, apart from its mirrors, so that a share outlives its VM and its repository, until
 its ref is deleted from the repository it came from (`zab share --revoke`, which asks the server
 to check it at once, or a deployer: `workshop/files/README.md`, *Share links*).
+
+**Live links** (#1109). For a page whose content changes, such as a project dashboard,
+`zab share --live NAME PATH…` makes a share as above, named `live.<NAME>.<time>`, and points
+`refs/zab/live/<NAME>/<token>` of the repository at it. Its link, `{refserve_url}/{repo}/live/
+<token>/` and the path, never changes: the token, 128 random bits, is made at the name's first
+run and read from GitHub at each later one, so it survives a VM's restart and a spare's
+hand-over and is never in a file that could be committed; another name gets another token. The
+URL keeps the path of the name's first version, so a later run that doesn't share it again is
+refused. The
+file server answers the link with a 302, marked `Cache-Control: no-store`, to the same path in
+the share that the token names now; the shares keep their immutable caching. It keeps its own
+copy of each link with its shares, so a live link outlives its VM and its repository too.
+`zab share --live` asks the server to follow at once (`POST /_zab/recheck/<repo>/live/<token>`),
+after the share opens, so a move shows within seconds; the server's hourly check takes any
+other. A token unknown or revoked gets the server's plain 404. `zab share --revoke NAME` deletes
+the live ref and every `live.<NAME>.…` share, then asks the same check, so the link and the
+versions it led to stop at once. Until then, a version that a move leaves keeps its own link
+(`workshop/files/README.md`, *Live links*).
 
 ## 11. Rendering agent text
 
@@ -2628,8 +2746,8 @@ On a machine where the agent runs under its own account without sudo, real isola
 | `zab setup-repo OWNER/REPO [--path DIR]` | Deploy-key flow for machines without GitHub credentials (the workshop VMs). Details below. |
 | `zab preflight [--json]` | Workshop readiness checks (§13.1). Details below. |
 | `zab history (--list-topics [--match TEXT] \| --channel C --topic T) [--limit N] [--before ID] [--bot NAME]` | An agent's read-only view of another topic, as the session's bot (§5.6, §12.2). |
-| `zab share PATH… \| --list \| --revoke LINK\|NAME` | An agent's share link: some files or folders alone, served by the file server until revoked (§10.7, #710). |
-| `zab job start [--no-report] --name NAME -- CMD ARG… \| list [--all] \| status NAME \| log NAME [-n N] \| stop NAME` | An agent's background job, which outlives its turn (§7.14). Linux, under a systemd user manager. `zab job _exec` and `_ended` are its unit's own. |
+| `zab share PATH… \| --live NAME PATH… \| --list \| --revoke LINK\|NAME` | An agent's share link: some files or folders alone, served by the file server until revoked (§10.7, #710); `--live`, a fixed URL that follows the newest share made under NAME (#1109). |
+| `zab job start [--report \| --no-report] --name NAME -- CMD ARG… \| list [--all] \| status NAME \| log NAME [-n N] \| stop NAME` | An agent's background job, which outlives its turn (§7.14). Linux, under a systemd user manager. `zab job _exec` and `_ended` are its unit's own. |
 | `zab version` | Prints the version. |
 | `waker run \| status \| selfcheck [--config PATH]` | The waker (§13.4): the package's second console script, run by its service on the waker's host. |
 
@@ -3357,7 +3475,8 @@ The quote holds the agent's last three notes, newest last, a paragraph each, so 
 When finished:
 
 ````
-✅ **Done** · 3m 02s · 9 actions · 3 files changed (+40 −12) · 85k tokens
+✅ **Done** · 3m 02s · 9 actions · ` claude-fable-5-2 ` · effort ` high `
+Tokens: in 60 · cache write 15.3k · cache read 179.5k · out 1.4k
 ```spoiler Actions
 1. ✅ `rg -n parse_header` …
 …
@@ -3374,9 +3493,32 @@ backends may repeat it for the same turn when initialization resolves the values
 Persist a per-turn snapshot. Later `!model`/`!effort` changes affect `!session` and the
 next turn, never a previous turn's status. Unknown model/effort display as
 `model default`/`effort default`; `effort_supported=False` omits effort entirely.
-For Claude, model and effort support come from that turn's `system/init`; effort
+For Claude, model and effort support come from that turn's `system/init`, and until
+it names a model, the model zab expects (§9.1, #1085); effort
 comes from the actual CLI argument, not the model's prose. For Codex, use the
 turn's reported model/effort and resolved thread values where needed.
+
+The tokens line (issue #1099) is the turn's own counts, from `TurnCompleted.usage`, in the
+summary's one final edit, never an edit of its own. `in` is the fresh input: the input less the
+cache's reads and writes. Claude's come from the turn's last `result`'s `modelUsage`
+(`inputTokens`, `cacheCreationInputTokens`, `cacheReadInputTokens`, `outputTokens`), summed over
+its models: unlike `usage`, the main loop's alone, it has the sub-agents' calls (review of #1101).
+It adds up over the process, a turn's, from what the CLI restored on `--resume`, which the turn's
+counts leave out, per model (#1105): at the process's first `result`, a model's input counts
+restored are its `modelUsage`'s less those of the API calls it made streamed so far (each
+`assistant` record's `message.usage`, by message id, and `message.model`). For a model with
+restored input, the output (and thinking) restored is its `modelUsage`'s less that result's
+`usage`'s (the whole main loop's) when every main-loop call streamed so far was that model's,
+and otherwise less what its calls streamed (review of #1107). The counts are exact unless,
+before that result, a sub-agent of a restored model or a main loop that changed models ran, or
+the CLI made calls it doesn't stream (its own helper calls, such as a title or a
+classification on a small model): those count as restored, so the error is an undercount,
+never an overcount. Without `modelUsage` counts, `usage`, summed over a steered turn's
+results. Codex's from its `thread/tokenUsage/updated` totals at the turn's end less those at
+its start, with no cache write (its `cacheWriteInputTokens` was 0 in every 0.157.1 recording, and
+the schema doesn't say whether `inputTokens` includes it). No line when the backend reported no
+counts, or only zeros. Never a cost: `total_cost_usd` is a list-price estimate, and a subscription
+isn't billed per token.
 
 ### B.2a Diff message
 

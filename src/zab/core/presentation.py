@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from zab.core.types import InvalidSetting, ItemInfo, ItemKind, Renderer
+from zab.core.types import InvalidSetting, ItemInfo, ItemKind, Renderer, TokenUsage
 from zab.render.links import ZULIP_TIME
 from zab.render.markdown import normalize, redact_secrets
 
@@ -20,6 +20,32 @@ def code(text: str) -> str:
     width = max((len(x) for x in re.findall(r"`+", text)), default=0) + 1
     fence = "`" * width
     return f"{fence} {text} {fence}"
+
+
+def number(value: int) -> str:
+    for scale, suffix in ((1_000_000, "M"), (1_000, "k")):
+        if value >= scale:
+            return f"{value / scale:.1f}".rstrip("0").rstrip(".") + suffix
+    return str(value)
+
+
+def turn_tokens(usage: TokenUsage | None) -> str | None:
+    """A finished turn's token line (#1099): `Tokens: in 60 · cache write 15.3k · cache read
+    179.5k · out 1.4k`, the fresh input being the input less the cache's reads and writes.
+    None when the backend reported no input or output count, or only zeros (a turn that made
+    no request). Never a cost: a subscription isn't billed per token."""
+    if usage is None or usage.input_tokens is None or usage.output_tokens is None:
+        return None
+    read, write = usage.cache_read_tokens, usage.cache_write_tokens
+    if usage.input_tokens + usage.output_tokens <= 0:
+        return None
+    parts = [f"in {number(max(0, usage.input_tokens - (read or 0) - (write or 0)))}"]
+    if write is not None:
+        parts.append(f"cache write {number(write)}")
+    if read is not None:
+        parts.append(f"cache read {number(read)}")
+    parts.append(f"out {number(usage.output_tokens)}")
+    return "Tokens: " + " · ".join(parts)
 
 
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
@@ -102,10 +128,12 @@ def status(
     effort: str | None = None,
     effort_supported: bool | None = None,
     ended: float | None = None,
+    usage: TokenUsage | None = None,
 ) -> str:
     """The status message (SPEC §4.9, B.2). `notes` are the agent's interim texts, oldest
     first. Nothing in it changes only because time passes (#754): while the turn runs it shows
-    when it started, as a Zulip time, and once it ended, how long it took, until `ended`."""
+    when it started, as a Zulip time, and once it ended, how long it took, until `ended`. A
+    finished turn's `usage` is a second line (`turn_tokens`), part of the summary's one edit."""
     heading = {
         "running": "⏳ **Working**",
         "awaiting_approval": "⏸ **Waiting for approval**",
@@ -125,6 +153,8 @@ def status(
     lines[0] += " · " + (code(model) if model else "model default")
     if effort_supported is not False:
         lines[0] += " · effort " + (code(effort) if effort else "default")
+    if finished and (tokens := turn_tokens(usage)):
+        lines.append(tokens)
     selected = actions[-50:] if finished else actions[-8:]
     detail = []
     for item in selected:
@@ -151,7 +181,7 @@ def status(
         detail += [
             (">\n> " if i else "> ") + renderer.render_inline(note) for i, note in enumerate(notes)
         ]
-    budget = max(0, limit - 200 - len(lines[0]) - 100)
+    budget = max(0, limit - 200 - len("\n".join(lines)) - 100)
     # Drop whole lines so code spans/mention neutralization cannot be cut open.
     while detail and len("\n".join(detail)) > budget:
         detail.pop(0)

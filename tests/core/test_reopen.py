@@ -48,7 +48,7 @@ async def world(tmp_path):
     )
     actors = []
 
-    async def make(sid, state="idle"):
+    async def make(sid, state="idle", **options):
         card = await client.send(1, sid, "**zab session**")
         store.insert(
             "sessions",
@@ -78,11 +78,14 @@ async def world(tmp_path):
             slots,
             machine="test",
             resume="codex resume",
+            **options,
         )
         actors.append(actor)
         return actor
 
-    yield SimpleNamespace(make=make, fake=fake, backend=backend, slots=slots, path=str(tmp_path))
+    yield SimpleNamespace(
+        make=make, fake=fake, backend=backend, slots=slots, path=str(tmp_path), store=store
+    )
     for actor in actors:
         await actor.close()
     await poster.close()

@@ -7,7 +7,7 @@ from test_session import actor as actor
 from test_session import send
 
 from zab.core import types as t
-from zab.core.usage import render_usage, stamp
+from zab.core.usage import CACHE_WRITES, render_usage, stamp
 from zab.render.bars import bar
 
 pytestmark = pytest.mark.integration
@@ -60,7 +60,9 @@ def test_claude_models_cache_hit_and_unknowns():
     assert "Some token counters unavailable" in reply
     assert "`" not in reply.splitlines()[-1]
     assert "Model: ` model-a `" in reply
-    assert "Credits" not in reply and "cost" not in reply.lower()
+    # the cache line's "cost" is the limits', no price (#1099)
+    assert "Credits" not in reply and "cost" not in reply.replace(CACHE_WRITES, "").lower()
+    assert CACHE_WRITES in reply and "Token totals" not in reply  # no `since` known
     assert "Context: 0" not in reply
 
 

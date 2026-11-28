@@ -116,8 +116,8 @@ async def test_listed_shares_reads_what_zab_share_list_prints(monkeypatch):
         other: ("2026-11-03T12:05:00+00:00", ["notes/", "a.md"]),
     }
 
-    async def on_github(ws, top, remote):
-        return refs
+    async def on_github(ws, top, remote, prefix=share.SHARE_REFS):
+        return refs if prefix == share.SHARE_REFS else {}
 
     async def describe(ws, top, sha):
         return made.get(sha, ("(made elsewhere)", []))
@@ -130,3 +130,61 @@ async def test_listed_shares_reads_what_zab_share_list_prints(monkeypatch):
     refs.clear()
     none = await share.listing(None, "/repo", BASE, "zab-test", "origin")
     assert none == "This repository has no share links." and files.listed_shares(none) == {}
+
+
+TOKEN = "abcdabcdabcdabcdabcdabcdabcdabcd"  # noqa: S105 - a test token, low entropy for the export scan
+
+
+async def test_listed_live_reads_the_live_links_zab_share_list_prints(monkeypatch):
+    """#1109: `zab share --list` prints the live links first, which `listed_live` reads and
+    `listed_shares` leaves out; the shares made under one are listed as shares."""
+    from zab.tools import share
+
+    refs = {
+        share.SHARE_REFS: {"live.dash.20261121-120000-0a1b2c3d": SHA},
+        share.LIVE_REFS: {f"dash/{TOKEN}": SHA},
+    }
+
+    async def on_github(ws, top, remote, prefix=share.SHARE_REFS):
+        return refs[prefix]
+
+    async def describe(ws, top, sha):
+        return "2026-11-21T12:00:00+00:00", ["dash.html"]
+
+    async def opened_before(ws, top, remote, label, token, sha):
+        return "dash.html"  # the path the URL was given out with (its `Opens:` line)
+
+    monkeypatch.setattr(share, "on_github", on_github)
+    monkeypatch.setattr(share, "describe", describe)
+    monkeypatch.setattr(share, "opened_before", opened_before)
+    text = await share.listing(None, "/repo", BASE, "zab-test", "origin")
+    assert files.listed_live(text) == {"dash": f"{BASE}/zab-test/live/{TOKEN}/dash.html"}, text
+    assert files.listed_shares(text) == {SHA: "dash.html"}
+
+
+@pytest.mark.parametrize("status,serves", [(400, True), (404, False), (501, False)])
+async def test_a_file_server_with_live_links_refuses_a_malformed_token(status, serves):
+    seen = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, str(request.url)))
+        return httpx.Response(status)
+
+    assert await files.serves_live(BASE, transport=httpx.MockTransport(answer)) is serves
+    assert seen == [("POST", f"{BASE}/_zab/recheck/zab-e2e/live/probe")]
+
+
+async def test_a_live_links_hop_is_read_without_following_it():
+    def answer(request: httpx.Request) -> httpx.Response:
+        if "/live/" in request.url.path:
+            headers = {"location": f"/zab-test/{SHA}/dash.html", "cache-control": "no-store"}
+            return httpx.Response(302, headers=headers)
+        return httpx.Response(200, text="followed")
+
+    transport = httpx.MockTransport(answer)
+    hop = await files.hop(f"{BASE}/zab-test/live/{TOKEN}/dash.html", BASE, transport=transport)
+    assert hop == files.Hop(302, f"{BASE}/zab-test/{SHA}/dash.html", "no-store")
+    gone = httpx.MockTransport(lambda r: httpx.Response(404))
+    assert (await files.hop(f"{BASE}/zab-test/live/{TOKEN}/", BASE, transport=gone)).target == ""
+    with pytest.raises(ValueError):
+        await files.hop(f"https://evil.example/zab-test/live/{TOKEN}/", BASE)

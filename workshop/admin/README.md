@@ -412,7 +412,9 @@ independently:
    participant (`allow_emails` set
    to the roster e-mail, and `allow_user_ids` to the participant's id once `zulip_provision.py`
    has recorded it), Codex `never` +
-   `danger-full-access`, Claude `bypassPermissions`, both at effort `high`, with the default
+   `danger-full-access` at effort `high`, Claude `bypassPermissions` at effort `medium` (#1098;
+   `--claude-effort`, §2.4), `bridge.unmentioned = "last"` (#1098; `--unmentioned`, §2.4), with
+   the default
    models the release names in its `zab/pins.py`, 0.2.22's `gpt-6.2-astra` and
    `claude-fable-5-2` (#1074: new sessions take them, on the agent's own default where it can't
    use its model; existing ones keep theirs; a release naming none gets none), and `[render]
@@ -536,7 +538,9 @@ In step 5, in this order:
   `workshop/ami/files/agent-instructions.md`, whose line `<!-- zab:tools -->` becomes the tools
   section, made from that list, so that the instructions never name a tool the VM lacks. Below
   the block is the participant's own section, *About me and standing instructions*, where the
-  agents note what the participant asks them to remember. A rerun replaces only the block.
+  agents note facts about the participant and standing instructions for every topic (#1113: a
+  topic's notes stay in the topic). A rerun replaces only the block, and the section's intro
+  if it is still, byte for byte, one zab wrote before; an intro the participant edited stays.
   `~/.claude/CLAUDE.md` becomes `@~/.codex/AGENTS.md`, so both agents read one file. The splice
   runs on the VM as `agent` (`agent_instructions.py`, uploaded with the text); a file with broken
   markers, or that is not UTF-8, is left alone and reported (`agent instructions: …`). Every
@@ -576,6 +580,17 @@ and its limits; `--uninstall` removes it.
   starting the session of one without a session in the topic (SPEC §4.5); with it off, such a
   message goes only to the agents with a session in its topic, in any channel, and starts none,
   so new topics need a mention (ORGANIZERS §4.1).
+- `--unmentioned last|all` (#1098) writes `bridge.unmentioned`, who gets a message without a
+  mention (SPEC §4.5, "The rule `last`", #878), where the release has it (0.2.19 and later);
+  without it, `last`: such a message goes to the agent that the topic's last mention named, or to
+  both in a topic where none has been named yet. `all` sends it to both agents. A participant's
+  DM `!unmentioned all` or `!unmentioned last` sets their VM's own rule, which beats this
+  default whatever a rollout writes. Named for a release without the key, the run is refused;
+  otherwise such a release gets no key. One line says the value: `unmentioned: last (…)`.
+- `--claude-effort LEVEL` (#1098), one of `low`, `medium`, `high`, `xhigh` and `max`, default
+  `medium`, writes the effort new Claude sessions start at (Codex's stays `high`). A session
+  keeps the effort it was created with, and `!effort` changes it. One line gives both:
+  `default efforts: codex high, claude medium (…)`.
 - `--mention-after-s SECONDS` (#711), 0 to 86400, default 120, writes `[bridge] mention_after_s`
   (SPEC §4.8): a turn that ends after running SECONDS or more mentions its owner, as a failed
   turn and an approval do, so the topic shows **@** in Zulip's left sidebar; at 0, every turn
@@ -721,7 +736,8 @@ start, with their Zulip name in `name`.
   digits and inner hyphens, 1 to 32 characters. **Reserved**, since the admin commands read
   them as keywords or settings (`RESERVED_SLUGS` in `roster_import.py`, which `roster_sync.py`
   shares): `all`, `spares`, `hold`, `protect`, `lean-shared`, `restart-codex`, `invites-only`,
-  `no-invite`, `unsynced`, `export`, `steer`, `idle-stop`, `multi-party` and `raw-log`; and
+  `no-invite`, `unsynced`, `export`, `steer`, `idle-stop`, `multi-party`, `raw-log`,
+  `unmentioned` and `claude-effort`; and
   `zab-spare-N`, the spares' names.
 - the names, `first_name` and `last_name`, and `email` (required): the address the organizers
   invite to Zulip (ORGANIZERS §1.5), which the bots also allow (`allow_emails`), and git's

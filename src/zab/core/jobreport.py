@@ -11,15 +11,22 @@
 - **No report turn** for a job started with `--no-report` or under `[jobs] report = false`
   (`job.json`'s `report`), for a session detached since the job started, and for a job lost
   at boot, whose note waits (below).
-- **The cap:** at most `CAP` report turns in a row in a session with no message from a person in
-  between (`job_reports:<session id>`: a turn of report prompts alone adds one when it starts,
-  and a person's message delivered to the session sets it back to 0). Past it, the post ends
-  "Send a message to have Claude report on it.", and the prompt waits as a note.
+- **A short job** (#1097): one that ran less than its `report_after_s` (`[jobs]
+  report_min_minutes`, 2 by default, recorded at its start; 0 for `zab job start --report`)
+  has no report turn of its own. Its post ends "Send a message to have Claude report on it.",
+  and its prompt waits as a note. A short job whose end shares its post with one that is due
+  a report turn is reported in that turn, which runs anyway. A job with no end time (it ended
+  but left no `ended.json`) isn't short.
+- **The cap:** at most `CAP` (1) report turn in a row in a session with no message from a
+  person in between (`job_reports:<session id>`: a turn of report prompts alone adds one when
+  it starts, and a person's message delivered to the session sets it back to 0; #1097, from
+  3). Past it, the post ends "Send a message to have Claude report on it.", and the prompt
+  waits as a note.
 - **Notes that wait** (`job_notes:<session id>`, a JSON list): a lost job's note, a prompt past
-  the cap, a prompt whose end post couldn't go out, one that reached a read-only or detached
-  session (`not_taken`), and a later part's whose end post went to the session already
-  (`ReportHook.record`, logged). They never start a turn. The next turn
-  the session starts for a person's message carries them at its head (`notes_block`), between
+  the cap or of a short job, a prompt whose end post couldn't go out, one that reached a
+  read-only or detached session (`not_taken`), and a later part's whose end post went to the
+  session already (`ReportHook.record`, logged). They never start a turn. The next turn the
+  session starts for a person's message carries them at its head (`notes_block`), between
   `[zab: background jobs]` and `[end of background jobs]`; a steer doesn't. They are passed on
   once, when that turn's start is accepted.
 
@@ -48,8 +55,9 @@ if TYPE_CHECKING:
     from zab.core.store import Store
 
 LOG = logging.getLogger("zab.jobs")
-#: Report turns in a row in a session with no message from a person (§7.14, D44)
-CAP = 3
+#: Report turns in a row in a session with no message from a person (§7.14, D44; #1097: each
+#: is a turn over the whole conversation, often past the prompt cache's life)
+CAP = 1
 #: The command line as a prompt line gives it, cut after this many characters (A.3)
 COMMAND_CHARS = 200
 #: The endings whose line gives how long the job ran, as the end post does
@@ -119,6 +127,14 @@ def prompt(ends: Sequence[JobEnd]) -> str:
     return "\n".join([*(job_line(end) for end in ends), REQUEST])
 
 
+def short(end: JobEnd) -> bool:
+    """Whether the job ran less than its `report_after_s`, so that it has no report turn of its
+    own (#1097). One that left no end time isn't: how long it ran is unknown."""
+    if end.ended_at is None:
+        return False
+    return end.ended_at - end.job.started_at < end.job.report_after_s
+
+
 def notes_block(notes: Sequence[str]) -> str:
     """The notes that wait, as the head of a person's turn (§7.14)."""
     return "\n".join([NOTES_OPEN, *notes, NOTES_CLOSE]) + "\n"
@@ -140,9 +156,11 @@ class ReportHook:
         return [e for e in batch.ends if e.ending.kind != "lost" and e.job.report]
 
     def decide(self, batch: EndBatch) -> str:
-        """`report`, `wait` (past the cap) or `none`."""
+        """`report`, `wait` (only short jobs, no owner, or past the cap) or `none`."""
         if not self.reportable(batch) or batch.session.get("state") == "detached":
             return "none"
+        if all(short(e) for e in self.reportable(batch)):
+            return "wait"  # no report turn of their own: the next person's turn carries them
         if not any(e.owner_id for e in self.reportable(batch)):
             return "wait"  # no person to report to: the next one's turn will carry it
         session_id = batch.session["id"]
@@ -319,7 +337,7 @@ def turn_started(
     prompts no longer need telling apart. Only those notes go: the watcher may have added one
     while the start was awaited, which waits for the next turn (Codex round 1 on #942). Notes
     are only added at the end, so the ones the turn carried are the list's head. A turn of
-    report prompts alone is a report turn, and counts against the cap (§7.14: "3 report turns
+    report prompts alone is a report turn, and counts against the cap (§7.14: "1 report turn
     in a row"; review round 1 on #942)."""
     with store.transaction():
         if notes:

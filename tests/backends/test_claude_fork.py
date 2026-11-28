@@ -79,6 +79,7 @@ async def test_a_fork_of_an_idle_parent_starts_from_its_history(home):
         child.native_id,
     ]
     assert calls(home)[-1]["cwd"] == child_cwd
+    assert calls(home)[-1]["env"]["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] == "30000"  # #1095
     mine = cb.find_transcript(account, child.native_id, child_cwd)
     assert [r["message"]["content"] for r in lines(mine) if r["type"] == "user"] == [
         f"read {child_cwd}/notes.txt",

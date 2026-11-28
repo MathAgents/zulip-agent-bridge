@@ -72,6 +72,25 @@ def listed_shares(text: str) -> dict[str, str]:
     return out
 
 
+#: A live link's fixed URL (#1109), `<base>/<repo>/live/<token>/…`.
+_LIVE = re.compile(r"/[^/]+/live/[0-9a-f]{32}(?:/|$)")
+
+
+def listed_live(text: str) -> dict[str, str]:
+    """The live links that `zab share --list` printed (#1109), each a line `live <name> · <date>
+    · <paths> · <link>`: each one's name → its fixed URL."""
+    out = {}
+    for line in text.splitlines():
+        parts = line.split(" · ")
+        if (
+            len(parts) >= 4
+            and parts[0].startswith("live ")
+            and _LIVE.match(urlsplit(parts[-1]).path)
+        ):
+            out[parts[0].removeprefix("live ")] = parts[-1]
+    return out
+
+
 def within(url: str, base: str) -> bool:
     u, b = urlsplit(url), urlsplit(base)
     return u.scheme == "https" and u.netloc == b.netloc and not u.username and not u.password
@@ -112,6 +131,34 @@ async def serves_shares(base: str, *, transport: httpx.AsyncBaseTransport | None
     async with httpx.AsyncClient(transport=transport, timeout=30) as http:
         response = await http.post(f"{base}/_zab/recheck/zab-e2e/{'0' * 40}")
     return response.status_code == 404
+
+
+async def serves_live(base: str, *, transport: httpx.AsyncBaseTransport | None = None) -> bool:
+    """Whether the file server has #1109's live links: its live recheck answers 400 for a
+    malformed token, where a server without them answers 404 to anything there."""
+    async with httpx.AsyncClient(transport=transport, timeout=30) as http:
+        response = await http.post(f"{base}/_zab/recheck/zab-e2e/live/probe")
+    return response.status_code == 400
+
+
+@dataclass(frozen=True)
+class Hop:
+    """One answer to a live link (#1109), its redirect not followed."""
+
+    status: int
+    target: str  # the absolute URL its `Location` names, or ""
+    cache_control: str
+
+
+async def hop(url: str, base: str, *, transport: httpx.AsyncBaseTransport | None = None) -> Hop:
+    """GET the live link `url` on the file server, without following its redirect."""
+    if not within(url, base):
+        raise ValueError(f"not on the file server {base}: {url[:100]}")
+    async with httpx.AsyncClient(transport=transport, timeout=60) as http:
+        response = await http.get(url)
+    where = response.headers.get("location", "")
+    target = str(httpx.URL(url).join(where)) if where else ""
+    return Hop(response.status_code, target, response.headers.get("cache-control", ""))
 
 
 def renders_math(page: Page) -> bool:

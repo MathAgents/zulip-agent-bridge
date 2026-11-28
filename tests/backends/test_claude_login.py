@@ -211,17 +211,25 @@ async def test_a_missing_cli_is_unavailable_not_a_failed_sign_in(signed_out, tmp
 
 async def test_a_sign_in_drops_the_account_s_kept_model_checks(signed_out):
     """Review of #1075 (N4): after a `!login`, which may sign another account in, a new
-    session's model is tried afresh (#1074); a failed sign-in keeps the answers, and another
+    session's model is tried afresh (#1074), and a turn's first status no longer names what
+    the last turn's `system/init` resolved (#1085); a failed sign-in keeps both, and another
     account's stay."""
-    from zab.backends.claude import ModelCheck
+    from zab.backends.claude import ModelCheck, _Session
+    from zab.core.types import SessionSettings
 
     backend = make_backend(signed_out)
     mine = (backend.config.config_dir(None), "claude-fable-5-2")
     other = ("/elsewhere", "claude-fable-5-2")
     backend._model_checks.update({mine: ModelCheck(unavailable=True), other: ModelCheck()})
+    for sid, config_dir in (("a", mine[0]), ("b", other[0])):
+        backend._sessions[sid] = _Session(
+            sid, str(signed_out["work"]), SessionSettings(), "", config_dir, turn_model="m"
+        )
     dm = Dm("wrong-code#not-it")
     assert await asyncio.wait_for(backend.login(None, dm.send, dm.receive), 30) is False
     assert set(backend._model_checks) == {mine, other}
+    assert [s.turn_model for s in backend._sessions.values()] == ["m", "m"]
     dm = Dm(GOOD)
     assert await asyncio.wait_for(backend.login(None, dm.send, dm.receive), 30) is True
     assert set(backend._model_checks) == {other}
+    assert [s.turn_model for s in backend._sessions.values()] == [None, "m"]

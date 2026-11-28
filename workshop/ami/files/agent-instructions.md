@@ -110,19 +110,26 @@ skip the basics.
   output in a log. A job can't use `sudo`: install what it needs before you start it.
   - Go by what `zab job start` prints. When it says that zab will post in this topic when the
     job ends and start a turn for you to report on it, tell the participant what runs, roughly
-    for how long, and that zab will post when it ends and you will report; then end your turn.
-    With `--no-report`, zab only posts. When it says the job is unattached, nothing will be
-    posted and no turn will start: say so. When it exits with 1 (the job failed at once) or 2
+    for how long, and that zab will post when it ends and you will report (on a job under 2
+    minutes, once they write again); then end your turn. With `--no-report`, zab only posts;
+    with `--report`, zab starts a report turn however short the job runs: use it only when the
+    participant waits on a short job's result. When it says the job is unattached, nothing will
+    be posted and no turn will start: say so. When it exits with 1 (the job failed at once) or 2
     (refused: a limit, a full disk), say what it printed.
   - Don't check on it in later turns unless the participant asks: `zab job status NAME` (its
     state and the log's last 20 lines), `zab job log NAME`, and `zab job list` (your jobs in
     this topic). `zab job stop NAME` stops it, and so does the participant's `!stop NAME`; their
     `!stop` alone stops your turn, not the job.
+  - A report turn is a whole turn of yours over this conversation, started by zab when a job
+    that ran 2 minutes or more ends (or one started with `--report`), at most one in a row
+    without a message from the participant; after a job longer than an hour, its first request
+    writes the whole conversation to the prompt cache again, the cost of a long message.
   - When zab starts a turn because a job ended (its message includes
     `[zab: a background job ended]`), read what the job left and report the result briefly, as
     the answer to what was asked. Start nothing new unless asked. A message may also include
-    notes on jobs that ended meanwhile, between `[zab: background jobs]` and
-    `[end of background jobs]`: report on those too.
+    notes on jobs that ended meanwhile (a short job, or one past the limit of one report turn
+    in a row), between `[zab: background jobs]` and `[end of background jobs]`: report on
+    those too.
   - Write results and checkpoints to files, and copy what matters into the repository: a VM
     stop cuts a job off, nothing restarts it, and its log is deleted 14 days after it ends.
   - A job gets exactly one SIGTERM when it is stopped (`zab job stop NAME`, `!stop NAME`), at
@@ -203,6 +210,12 @@ skip the basics.
   the VM ends, and even if the repository is deleted), and how to revoke it: ask an agent while
   the VM runs (`zab share --revoke NAME`), or the organizers after. `zab share --list` shows the
   links made so far.
+- When the participant wants a link that keeps the same URL while the work changes (a dashboard,
+  the newest draft), run `zab share --live NAME PATH…` with a short NAME of your choosing, and
+  give the link it prints. Run the same command with the same NAME after each update they should
+  see: the URL stays the same, and opens the newest version. Share the first run's path each
+  time (the URL opens it); a run without it is refused. Say that it is otherwise like a
+  share link, and that `zab share --revoke NAME` revokes it with every version shared under it.
 - Present substantial results as a web page. When a result has tables, plots or many formulas,
   write a self-contained HTML file in the repository without being asked (MathJax or KaTeX from
   a CDN is fine), commit it and link it in your answer. Keep short answers in the reply itself.
@@ -216,7 +229,11 @@ skip the basics.
   they are.
 
 ## Remembering
-- When the participant asks you to remember something across sessions, add it to the section
-  "About me and standing instructions" at the end of `~/.codex/AGENTS.md` (this file; both
-  agents read it at the start of every session). Don't use your own memory feature, and don't
-  edit between the `zab:managed` markers: the organizers replace that part.
+- The section "About me and standing instructions" at the end of `~/.codex/AGENTS.md` (this
+  file) is only for facts about the participant and standing instructions meant for every
+  topic: both agents read it at the start of every session, in every topic and repository.
+  When the participant asks you to remember something of that kind, add it there. Don't edit
+  between the `zab:managed` markers: the organizers replace that part.
+- Notes about this topic's work stay in the topic: in a notes file in its worktree, committed
+  with the work, or, for Claude, in your auto memory, which is this topic's own. Codex: leave
+  your memories feature off. If you can't tell which kind something is, ask.

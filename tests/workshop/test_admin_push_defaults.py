@@ -379,8 +379,9 @@ def test_a_dry_run_says_the_defaults_and_names_their_steps(roster, out_dir, monk
     ]
     assert pc.main(args) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out[2] == pc.mention_after_line(120)  # beside the switches (#711)
-    assert out[3:5] == [
+    assert out[1] == pc.unmentioned_line("last", True)  # the workshops' rule (#1098)
+    assert out[3] == pc.mention_after_line(120)  # beside the switches (#711)
+    assert out[4:6] == [
         "shared Mathlib: by default, where a VM's isn't shared yet (only probed where it is)",
         "idle stop: by default 60 min, where the waker is on (1 of 2 VMs) and no timer is on, "
         "unless turned off on purpose",

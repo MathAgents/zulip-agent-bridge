@@ -97,6 +97,16 @@ VALID = [
         "!rollout v0.2.3 all steer=on",
         Command("rollout", version="v0.2.3", selection=ALL, steer=True),
     ),
+    (  # #1098: the workshops' defaults are last and medium; these write the others
+        "!rollout v0.2.23 all claude-effort=high unmentioned=all",
+        Command(
+            "rollout",
+            version="v0.2.23",
+            selection=ALL,
+            unmentioned="all",
+            claude_effort="high",
+        ),
+    ),
     (
         "!rollout v10.20.30 all raw-log=off multi-party=on idle-stop=0",
         Command(
@@ -568,6 +578,10 @@ REJECTED = [
     "!rollout v0.2.2 all idle-stop=",
     "!rollout v0.2.2 all raw-log=content",  # left out on purpose (§2.2)
     "!rollout v0.2.2 all multi-party=yes",
+    "!rollout v0.2.23 all unmentioned=none",  # #1098
+    "!rollout v0.2.23 all unmentioned=Last",
+    "!rollout v0.2.23 all claude-effort=extra",  # not a level of the Claude CLI
+    "!rollout v0.2.23 all claude-effort=",
     "!rollout v0.2.2 all spares=1",
     "!launch all spares=11",
     "!idle-stop 9 all",

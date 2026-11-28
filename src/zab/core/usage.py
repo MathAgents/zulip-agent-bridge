@@ -10,13 +10,27 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from zab.core import types as t
-from zab.core.presentation import code
+from zab.core.presentation import code, number
 from zab.render.bars import bar
 from zab.render.markdown import redact_secrets
 from zab.render.mentions import disarm_mentions
 
 if TYPE_CHECKING:
     from zab.core.session import SessionActor
+
+
+#: What Claude's columns mean for the limits, in a line (#1099, #1094's measurements): the CLI
+#: caches for an hour, and `!btw` sends its session's request (#1096, SPEC §9.10), so it reads
+#: the session's cache rather than writing the context again.
+CACHE_WRITES = (
+    "Input is the fresh input, apart from the cache's reads and writes. Cache writes cost most: "
+    "a new session, or a pause over an hour, rewrites the context; `!btw` reads the session's "
+    "cache."
+)
+
+
+#: Before the end of the session's first recorded turn (`Usage.totals_since`)
+SINCE = "Token totals since the first turn recorded, which ended "
 
 
 def stamp(value: float | None) -> str:
@@ -26,13 +40,6 @@ def stamp(value: float | None) -> str:
         return "<time:" + datetime.fromtimestamp(value, UTC).isoformat() + ">"
     except (TypeError, ValueError, OverflowError, OSError):  # TypeError: an odd value in a file
         return "unknown time"
-
-
-def number(value: int) -> str:
-    for scale, suffix in ((1_000_000, "M"), (1_000, "k")):
-        if value >= scale:
-            return f"{value / scale:.1f}".rstrip("0").rstrip(".") + suffix
-    return str(value)
 
 
 def cell(text: str) -> str:
@@ -87,6 +94,8 @@ def render_usage(usage: t.Usage, backend: str, machine: str, now: float | None =
         lines.append(f"Context: {number(usage.context_tokens)} tokens; window size unavailable")
     else:
         missing.append("Context usage unavailable")
+    if usage.models and usage.totals_since is not None:
+        lines.append(SINCE + stamp(usage.totals_since))
     for tokens in usage.models:
         if tokens.model:
             lines.append("\nModel: " + code(tokens.model))
@@ -118,6 +127,8 @@ def render_usage(usage: t.Usage, backend: str, machine: str, now: float | None =
             )
     if not usage.models:
         missing.append("Session token totals unavailable")
+    elif backend == "claude":
+        lines.append("\n" + CACHE_WRITES)
     if missing:
         lines.append("\n" + "; ".join(cell(reason) for reason in dict.fromkeys(missing)) + ".")
     return "\n".join(lines)

@@ -1,6 +1,6 @@
 """The report turn after a background job's end (SPEC §7.14 step 3, Appendix A.3; #655 PR 5):
-the prompt, when a report turn is due, the cap, and the notes that wait, through the watcher's
-hook and the session actor."""
+the prompt, when a report turn is due, the cap, the short jobs' threshold (#1097), and the notes
+that wait, through the watcher's hook and the session actor."""
 
 from __future__ import annotations
 
@@ -205,17 +205,17 @@ async def test_past_the_cap_the_post_asks_for_a_message_and_the_prompt_waits(tmp
     session(store)
     bridge, actor_ = bridge_with_actor()
     hook = jr.ReportHook(store, [bridge])
-    for i, job_id in enumerate(("aaaaaaaaaaa1", "aaaaaaaaaaa2", "aaaaaaaaaaa3")):
-        b = batch(store, end(job(tmp_path, job_id)))
+    for i in range(jr.CAP):
+        b = batch(store, end(job(tmp_path, f"aaaaaaaaaaa{i + 1}")))
         assert await hook.sentence(b) == "Claude will report on it."
         hook.record(b, 910 + i)()
         jr.turn_started(store, SESSION, [910 + i], [])  # its report turn starts (the actor)
-    fourth = job(tmp_path, "aaaaaaaaaaa4")
-    b = batch(store, end(fourth))
+    past = job(tmp_path, "aaaaaaaaaaa9")
+    b = batch(store, end(past))
     assert await hook.sentence(b) == "Send a message to have Claude report on it."
-    hook.record(b, 913)()
+    hook.record(b, 919)()
     assert len(actor_.put_items) == jr.CAP
-    assert jr.take_notes(store, SESSION) == [jr.prompt([end(fourth)])]
+    assert jr.take_notes(store, SESSION) == [jr.prompt([end(past)])]
     jr.person_spoke(store, SESSION)  # a person's message: report turns may follow again
     assert await hook.sentence(batch(store, end(job(tmp_path, B)))) == "Claude will report on it."
 
@@ -241,7 +241,7 @@ async def test_record_keeps_the_decision_the_post_announced(tmp_path, store):  #
     hook = jr.ReportHook(store, [bridge])
     b = batch(store, end(job(tmp_path, A)))
     assert await hook.sentence(b) == "Claude will report on it."
-    store.set(jr.count_key(SESSION), jr.CAP)  # say, three report turns began meanwhile
+    store.set(jr.count_key(SESSION), jr.CAP)  # say, a report turn began meanwhile
     hook.record(b, 930)()
     assert len(actor_.put_items) == 1 and jr.take_notes(store, SESSION) == []
 
@@ -290,6 +290,146 @@ async def test_the_watcher_ends_its_post_with_the_hooks_sentence(tmp_path, store
     assert "finished: exit 0 after 57 min. Claude will report on it." in text
     (delivery,) = actor_.put_items
     assert delivery.report and delivery.message_id == 901
+
+
+# ------------------------------------------- fewer report turns: the cap and the threshold
+
+#: Both backends' bots: the hook's words name each one's agent (#1097's criterion 5)
+KINDS = pytest.mark.parametrize(
+    ("bot", "kind", "agent"),
+    [("claude-alice", "claude", "Claude"), ("codex-alice", "codex", "Codex")],
+)
+
+
+def hooked(store_, bot: str, kind: str) -> tuple[jr.ReportHook, Actor]:
+    session(store_, bot=bot)
+    bridge, actor_ = Bridge(bot=bot, kind=kind), Actor()
+    bridge.actors["n1"] = actor_
+    return jr.ReportHook(store_, [bridge]), actor_
+
+
+def ran(tmp_path, job_id: str, seconds: float, bot: str, after=zjobs.REPORT_AFTER_S) -> JobEnd:
+    """The end of a job that ran `seconds`, recorded with `report_after_s` `after`."""
+    made = job(tmp_path, job_id, bot=bot, started=NOW - 100 - seconds)
+    made.report_after_s = after
+    return end(made, ended_at=NOW - 100)
+
+
+def bot_batch(store_, bot: str, *ends: JobEnd) -> EndBatch:
+    return EndBatch(bot, store_.rows("sessions", id=SESSION)[0], list(ends))
+
+
+@KINDS
+async def test_one_report_turn_in_a_row_then_the_prompts_wait(tmp_path, store, bot, kind, agent):  # noqa: F811
+    """#1097, criterion 1: at most one report turn in a row without a person's message; a job
+    started with `--report` waits past the cap too, and a person's message lifts it."""
+    assert jr.CAP == 1
+    hook, actor_ = hooked(store, bot, kind)
+    first = bot_batch(store, bot, ran(tmp_path, "aaaaaaaaaaa1", 3000, bot))
+    assert await hook.sentence(first) == f"{agent} will report on it."
+    hook.record(first, 940)()
+    jr.turn_started(store, SESSION, [940], [])  # its report turn starts (the actor)
+    late = ran(tmp_path, "aaaaaaaaaaa2", 3000, bot)
+    forced = ran(tmp_path, "aaaaaaaaaaa3", 5, bot, after=0.0)
+    for i, ends in enumerate(([late], [forced])):
+        b = bot_batch(store, bot, *ends)
+        assert await hook.sentence(b) == f"Send a message to have {agent} report on it."
+        hook.record(b, 941 + i)()
+    assert len(actor_.put_items) == 1
+    assert jr.take_notes(store, SESSION) == [jr.prompt([late]), jr.prompt([forced])]
+    jr.person_spoke(store, SESSION)
+    b = bot_batch(store, bot, ran(tmp_path, "aaaaaaaaaaa4", 3000, bot))
+    assert await hook.sentence(b) == f"{agent} will report on it."
+
+
+@KINDS
+async def test_a_short_job_has_no_report_turn_its_prompt_waits(tmp_path, store, bot, kind, agent):  # noqa: F811
+    """#1097, criterion 2: a job shorter than its threshold has its end post, which asks for a
+    message, and no report turn; its prompt waits as a note, and it doesn't count against the
+    cap, so a long job after it still has its report turn."""
+    hook, actor_ = hooked(store, bot, kind)
+    quick = ran(tmp_path, A, 60, bot)
+    b = bot_batch(store, bot, quick)
+    assert await hook.sentence(b) == f"Send a message to have {agent} report on it."
+    hook.record(b, 950)()
+    assert actor_.put_items == [] and jr.take_notes(store, SESSION) == [jr.prompt([quick])]
+    assert store.get(jr.count_key(SESSION), 0) == 0 and not jr.is_report(store, SESSION, 950)
+    b = bot_batch(store, bot, ran(tmp_path, B, 3000, bot))
+    assert await hook.sentence(b) == f"{agent} will report on it."
+    hook.record(b, 951)()
+    assert len(actor_.put_items) == 1
+
+
+@KINDS
+@pytest.mark.parametrize(
+    ("seconds", "after", "due"),
+    [
+        (119, 120.0, False),
+        (120, 120.0, True),  # the threshold itself: not shorter
+        (300, 600.0, False),  # `[jobs] report_min_minutes = 10`, recorded at the start
+        (5, 0.0, True),  # `zab job start --report`
+    ],
+)
+async def test_the_threshold_is_the_jobs_own(
+    tmp_path,
+    store,  # noqa: F811
+    bot,
+    kind,
+    agent,
+    seconds,
+    after,
+    due,
+):
+    """#1097, criteria 2 and 3: the job's `report_after_s`, as `zab job start` recorded it."""
+    hook, _ = hooked(store, bot, kind)
+    b = bot_batch(store, bot, ran(tmp_path, A, seconds, bot, after=after))
+    assert (hook.decide(b) == "report") is due
+
+
+@KINDS
+async def test_a_short_job_shares_a_long_ones_report_turn(tmp_path, store, bot, kind, agent):  # noqa: F811
+    """#1097: a short job whose end shares its post with a long one's is reported in that
+    report turn, which runs anyway, and leaves no note."""
+    hook, actor_ = hooked(store, bot, kind)
+    quick, slow = ran(tmp_path, A, 30, bot), ran(tmp_path, B, 3000, bot)
+    b = bot_batch(store, bot, quick, slow)
+    assert await hook.sentence(b) == f"{agent} will report on it."
+    hook.record(b, 960)()
+    (delivery,) = actor_.put_items
+    assert delivery.text == jr.prompt([quick, slow]) and jr.take_notes(store, SESSION) == []
+
+
+def test_a_job_without_an_end_time_isnt_short(tmp_path):
+    """One that ended but left no `ended.json` ran for a time unknown: not short (#1097)."""
+    made = job(tmp_path, A, started=NOW - 10)
+    assert jr.short(end(made, ended_at=NOW))
+    assert not jr.short(end(made, "unknown", "ended, but zab couldn't tell how", ended_at=None))
+
+
+@KINDS
+async def test_the_watcher_posts_a_short_jobs_end_and_starts_no_turn(
+    tmp_path,
+    store,  # noqa: F811
+    bot,
+    kind,
+    agent,
+):
+    """Through #940's watcher, on each backend's bot: a 1-minute job's end post asks for a
+    message, and no prompt goes to the session; its note waits (#1097)."""
+    session(store, bot=bot)
+    turn(store, started=NOW - 200, ended=NOW - 150)
+    made = job(tmp_path, A, bot=bot, started=NOW - 160)
+    ended(made, NOW - 100)
+    bridge, actor_ = Bridge(bot=bot, kind=kind), Actor()
+    bridge.actors["n1"] = actor_
+    w = watcher(tmp_path, store, [bridge], hook=jr.ReportHook(store, [bridge]))
+    await w.pass_once()
+    ((_, _, text, _),) = bridge.poster.sent
+    assert text.startswith(f"🔧 **Bridge** (not {agent}): @**Alice|7** background job `rank`")
+    assert text.endswith(f"after 1 min. Send a message to have {agent} report on it. (job {A})")
+    assert actor_.put_items == [] and store.get(f"pending_delivery:{bot}:901") is None
+    (note,) = jr.take_notes(store, SESSION)
+    assert note.startswith("[zab: a background job ended] `rank`") and note.endswith(jr.REQUEST)
 
 
 # ------------------------------------------------------------------------------- the actor
@@ -451,13 +591,14 @@ async def test_a_restart_delivers_a_report_prompt_again_as_a_report(tmp_path):
             await agen.__anext__()
 
 
-async def test_no_fourth_report_turn_while_the_third_is_starting(actor, tmp_path):  # noqa: F811
-    """Review round 2 on #942: with two report turns in a row, prompt A starts the third; prompt
-    B, decided while A's start is awaited (the count still 2), must wait, since A, held until
-    its start is accepted, is a report turn to come. Counted at the start alone, B made a
-    fourth in a row."""
+async def test_no_report_turn_past_the_cap_while_the_last_is_starting(actor, tmp_path):  # noqa: F811
+    """Review round 2 on #942: with `CAP - 1` report turns in a row, prompt A starts the last
+    one the cap allows; prompt B, decided while A's start is awaited (the count still `CAP -
+    1`), must wait, since A, held until its start is accepted, is a report turn to come.
+    Counted at the start alone, B made one past the cap (with `CAP` 1, #1097: a second report
+    turn in a row)."""
     a, _fake, backend = actor
-    a.store.set(jr.count_key("s"), 2)
+    a.store.set(jr.count_key("s"), jr.CAP - 1)
     hook = jr.ReportHook(a.store, [])
     made = job(tmp_path, B)
     decided: list[str] = []
@@ -472,7 +613,7 @@ async def test_no_fourth_report_turn_while_the_third_is_starting(actor, tmp_path
     a.store.set(jr.reports_key("s"), [mid_a])
     a.put(Delivery(mid_a, 20, "Tester", "prompt A", report=True))
     await settle(a)
-    assert decided == ["wait"] and a.store.get(jr.count_key("s")) == 3
+    assert decided == ["wait"] and a.store.get(jr.count_key("s")) == jr.CAP
 
 
 def test_a_prompt_on_its_way_to_the_actor_is_a_turn_to_come(tmp_path, store):  # noqa: F811
@@ -480,7 +621,7 @@ def test_a_prompt_on_its_way_to_the_actor_is_a_turn_to_come(tmp_path, store):  #
     id left over by a steer (neither held nor pending) doesn't."""
     session(store)
     hook = jr.ReportHook(store, [Bridge()])
-    store.set(jr.count_key(SESSION), 2)
+    store.set(jr.count_key(SESSION), jr.CAP - 1)
     store.set(jr.reports_key(SESSION), [801, 802])
     b = batch(store, end(job(tmp_path, A)))
     assert hook.decide(b) == "report"  # 801 and 802: steered long ago
@@ -488,9 +629,11 @@ def test_a_prompt_on_its_way_to_the_actor_is_a_turn_to_come(tmp_path, store):  #
     assert hook.decide(b) == "wait"
 
 
-def test_each_report_prompt_to_come_counts_as_a_turn(tmp_path, store):  # noqa: F811
+def test_each_report_prompt_to_come_counts_as_a_turn(tmp_path, store, monkeypatch):  # noqa: F811
     """Review of #942, N2a: two prompts to come are two report turns, not one; a held one whose
-    start is under way and a pending one that reaches the actor after it make two."""
+    start is under way and a pending one that reaches the actor after it make two. Under a cap
+    of 3, which tells one from two (#1097 made it 1)."""
+    monkeypatch.setattr(jr, "CAP", 3)
     session(store)
     hook = jr.ReportHook(store, [Bridge()])
     store.set(jr.count_key(SESSION), 1)
@@ -575,14 +718,19 @@ async def split(tmp_path, store_, bridge: Bridge, between=None, *, sid=SESSION, 
     return first, second
 
 
-async def test_a_post_found_for_its_jobs_on_two_tries_reports_each_once(actor, tmp_path):  # noqa: F811
+async def test_a_post_found_for_its_jobs_on_two_tries_reports_each_once(
+    actor,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
     """Codex 6721684520 on #970: a `(jobs A, B)` post landed unseen, and the watcher found it
     for B on one try and for A, whose record didn't read then, on a later one (`split`), with
     the same message. The session took B's prompt and dropped A's, a second message with the
     post's id, whose pending delivery stayed, a report turn "to come" for good. A's prompt now
     waits as a note, which the next person's turn carries: one end post, each job reported
     once, nothing left pending. Through the real watcher, hook and actor (review round 2 on
-    #970, N5)."""
+    #970, N5). Under a cap of 3: at #1097's 1, the cap alone would make A's prompt wait."""
+    monkeypatch.setattr(jr, "CAP", 3)
     a, fake, backend = actor
     a.store.update("sessions", {"id": "s"}, id=SESSION)  # `attached` is a uuid4 (SESSION_RE)
     a.row["id"] = SESSION
@@ -622,11 +770,13 @@ async def test_a_later_part_leaves_the_first_parts_pending_prompt_as_it_was(
     tmp_path,
     store,  # noqa: F811
     caplog,
+    monkeypatch,
 ):
     """Codex 6721684520 on #970, with the session's actor not loaded yet (`split`): the first
     part's prompt waits as its pending delivery, which the later part's no longer overwrites,
     and the later part's waits as a note, which the journal tells of, without the prompt
-    (review round 2 on #970, N5 and N6)."""
+    (review round 2 on #970, N5 and N6). Under a cap of 3, as above."""
+    monkeypatch.setattr(jr, "CAP", 3)
     caplog.set_level(logging.INFO, logger="zab.jobs")
     session(store)
     bridge = Bridge()

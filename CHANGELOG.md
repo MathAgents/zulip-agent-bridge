@@ -1,5 +1,222 @@
 # Changelog
 
+## 0.2.23
+
+What is new since 0.2.22: what a workshop's participants met on Nov 21, above all their usage
+limits. A Claude turn waits for its MCP servers, so that their tools no longer leave and rejoin
+the prompt cache at every turn (#1095); a session runs at most one report turn in a row, and
+none for a job under 2 minutes (#1097); `!btw` reads its session's context from the prompt
+cache rather than writing it again (#1096); a message without a mention goes to the agent the
+topic last named, and new Claude sessions start at effort `medium` (#1098); each turn's tokens
+show in its ✅ Done line, and `!usage` counts each turn once (#1099, #1105). Also `!model`,
+`!effort` and `!stop` that wake a sleeping VM (#1089); Claude's auto memory per topic (#1113);
+live share links, a fixed URL that opens the newest version of a share, once the files host is
+updated (#1109; upgrade notes); a Claude turn's first status that names its model (#1085); the
+console without the rows `!roster remove` took out (#1083); and documentation. Each change cites its issue and then its pull request.
+
+**Upgrade notes.**
+
+- **The files host is not updated in this release** (#1109, #993): it keeps v0.2.19's code,
+  which serves no live links, until #993 updates it in-band, from Zulip. Until then
+  `zab share --live` gets a 404 from the host's recheck and fails, saying the files host may not
+  serve live links yet; a plain `zab share` works as before. The agents' instructions mention
+  live links, so an agent may try one and report that message. #1110's code for the host (*The
+  files host*, below) is in this release's tree, deployed later.
+- **The upgrade from 0.2.22 is in-band, and published in one command** (#991; ADMIN §1.6,
+  BOOTSTRAP §13.4), as 0.2.22's was: 0.2.22's own `workshop/adminserver/upgrade.py v0.2.23
+  --commit <commit> --review-sha256 <the review's SHA-256> --publish`, from its checkout, then
+  `!upgrade-server v0.2.23 sha256=<the review's SHA-256>` to the global admin bot, whose plan
+  names the plans in flight on every bot and takes one deployer's approval. The deploy takes no
+  new `admin.toml` key, and changes no IAM policy and no unit: `workshop/adminserver/` is
+  unchanged, and so is the list of release paths.
+- **Two workshop defaults change for participants at the rollout** (#1098, PR #1103; SPEC
+  §4.5, §5.3), to save their usage:
+  - **A message without a mention goes to the agent the topic's last mention named,** or to both
+    in a topic where none has been named yet, such as a new topic's first message
+    (`bridge.unmentioned = "last"`, #878). Until now it went to both agents. So after
+    `@claude …`, a participant's follow-ups stay with Claude until they name Codex, and Codex
+    starts no session of its own in that topic. A participant who wants the old behavior sends
+    `!unmentioned all` to either bot in a direct message, which holds for their VM across stops,
+    wakes and later rollouts; one who has already sent `!unmentioned last` or `!unmentioned all`
+    keeps that choice. Channels with other people still need a mention, as before.
+  - **New Claude sessions start at effort `medium`** in place of `high`. Codex's stay at `high`.
+    A session started before the rollout keeps the effort it had, and `!effort high` in a topic
+    changes that session's.
+
+  An organizer who wants the old defaults for a workshop gives `!rollout` the new words
+  `unmentioned=all` and `claude-effort=high` (ORGANIZERS §3.5), at every rollout: like `steer=`,
+  they don't stick, and `!adopt-spare` replays the last rollout of `all`'s. The defaults are
+  `push_config.py`'s, which runs from the admin server's release: from the server's upgrade on,
+  a VM that `!adopt-spare` gives a late joiner gets them even before the fleet's `!rollout`, and
+  so does a rollout of an older release that has the key (0.2.19 and later).
+- **Claude's auto memory is now per topic** (#1113, PRs #1114 and #1115). Each topic's session
+  starts with an empty memory directory of its own, sessions already open at the upgrade
+  included: their next turn no longer sees the notes they shared. The repository's shared
+  directory of earlier versions, `~/.claude/projects/<repository>/memory/`, is left as it is: it
+  can't be split by topic after the fact, and no session reads it any more. The rollout also
+  replaces the agents' instructions' managed block, and the participant's section's intro where
+  it is still, byte for byte, one zab wrote before (below).
+- **A Claude turn waits up to 30 seconds for its MCP servers** before its first request (#1095,
+  PR #1100). The wait ends as soon as every server has connected or failed, so it costs a turn
+  the time its servers take to connect; only a server that hangs makes every turn
+  of its sessions wait the 30 seconds. `!btw` waits the same way, and now starts the session's
+  MCP servers (#1096).
+- **Claude's `!usage` token totals restart** (#1105, PR #1107): the totals recorded before the
+  upgrade counted a resumed session's earlier turns again at every turn. Until a session's next
+  turn, `!usage` shows no totals for it and says why; from that turn on it counts each turn once,
+  and says since when.
+- **Background jobs** (#1097, PR #1102): a job that ran less than 2 minutes now gets no report
+  turn of its own (`[jobs] report_min_minutes`, new, default 2), and at most one report turn
+  runs in a row. A job that runs across the upgrade takes the default threshold.
+- **A rollout of an older release after the server's upgrade** writes the new defaults too
+  (above), and keeps the new agents' instructions, which the server's release writes. A bridge
+  older than 0.2.23 reads the repository's shared memory again, as before, and leaves the topics'
+  directories, `~/.claude/zab-memory/`, as they are; a completion waiting to be posted across
+  such a rollout is still posted, without its tokens line (#1099).
+
+**Changes since 0.2.22**
+
+**The bridge, on the participants' VMs and your own machines**
+
+- **Claude turns wait for their MCP servers** (#1095, PR #1100; SPEC §9.1, §9.10). With
+  stream-json input, Claude Code 2.1.311 sends a process's first request without waiting for the
+  MCP servers to connect, so a short turn ran without lean-lsp's tools, and each turn's
+  conversation recorded their removal and return: about 2.4k tokens of cache write a turn. A
+  turn, a resumed one and a fork's included, now runs with `CLAUDE_CODE_MCP_STARTUP_WAIT_MS=30000`,
+  which holds the first request until no server is still connecting, for at most 30 s, the CLI's
+  own connect limit; a failed server ends the wait at once. The model check runs without it. The
+  variable is undocumented, so DECISIONS' verification log has a row to check again at every
+  pin bump, and a live test fails if a pin stops honouring it.
+- **Fewer report turns** (#1097, PR #1102; SPEC §7.14, §5.2; DECISIONS D45, superseding D44 J1's
+  cap). At most one report turn runs in a row in a session without a person's message, in place
+  of three: further reports wait as the `[zab: background jobs]` note at the head of the person's
+  next turn. A batch of jobs that all ran less than `[jobs] report_min_minutes` (default 2, from
+  0 to 10080) gets no report turn of its own: its end post still goes out, and ends "Send a
+  message to have <the agent> report on it." A short job that ends with a long one is reported
+  in the long one's turn. `zab job start --report` asks for a report turn however short the job runs
+  (the cap still holds); what `start` prints names the threshold. The agents' instructions and
+  the quickstart say what a report turn is and costs.
+- **`!btw` reads its session's context from the prompt cache** (#1096, PR #1104; SPEC §9.10,
+  §7.13). Claude's side question ran with `--tools "" --strict-mcp-config`, which changes the
+  request's tool list, the head of the cached prefix, so it wrote the whole context to the cache
+  again: about 50k tokens on a 50k session. It now sends the request of its session's turn, with
+  the same tools, MCP servers, connectors and request flags, and still runs no tool: its
+  `--settings` add the ask rule `*` and turn off the sandbox's automatic allow, it runs in
+  `dontAsk` with `--permission-prompts none`, and every tool use is refused. Measured on the
+  pinned CLI: a cache write of 513 tokens where it was 23,052. What was tried, and what wasn't
+  (managed settings, plugins), is in DECISIONS (2026-11-21). `!usage`'s line on cache writes
+  (#1099) no longer counts `!btw` among what rewrites the context.
+- **Each turn's tokens in its summary** (#1099, PR #1101; SPEC §4.9, §4.6, Appendix B.2). The ✅
+  Done status, and ⏹ Stopped and ❌ Failed, get a second line in the same final edit, such as
+  `Tokens: in 60 · cache write 15.3k · cache read 179.5k · out 1.4k`, where `in` is the fresh
+  input. Claude's counts are the turn's own, its sub-agents' calls included; Codex's are the
+  thread's totals at the turn's end less those at its start, with no cache write. No line comes
+  when the backend reported nothing. Claude's `!usage` says since when its totals count, and
+  that cache writes cost most. `TokenUsage` gains `cache_read_tokens` and `cache_write_tokens`,
+  and `Usage` `totals_since`, all optional (`src/zab/core/types.py`).
+- **`!usage` counts each turn once** (#1105, PR #1107; SPEC §4.6, Appendix B.2). Claude Code
+  restores a session's earlier counts into a resumed process's `modelUsage`, which the session's
+  totals added again at every turn. The parser now takes, per model, what was restored at the
+  process's first result, and the totals add each turn's own counts. Totals written before are
+  left out, and restart at the session's next turn (*Upgrade notes*).
+- **`!model`, `!effort` and `!stop` on a sleeping VM** (#1089, PRs #1090 and #1092; SPEC §7.8.1,
+  §7.3, §4.6). A command that woke the VM reached a session the bridge hadn't reopened yet:
+  Claude's answered "KeyError; use !status to retry" and put the session in `error`. The three
+  commands now wait for the session's reopen under the waiting notice a prompt gets, then answer
+  in send order with the prompts caught up beside them; the notice ends struck out. A failed
+  reopen gives the notice that says what unblocks it, and a backend down keeps the command
+  waiting. Held commands from a message survive a restart of the bridge, and `!detach` drops
+  them.
+- **Each Claude topic has its own auto memory** (#1113, PRs #1114 and #1115; SPEC §9.1). Claude
+  Code keeps auto memory, whose `MEMORY.md` every session loads into its system prompt, per
+  repository, so what the agent noted in one topic showed up in every other topic of that
+  repository, each in its own worktree. A turn now passes `autoMemoryDirectory` = `<account
+  dir>/zab-memory/<zab session id>` in its one `--settings`, beside the commit attribution:
+  outside the worktree, so never committed or served, and the same across a bridge restart, a
+  reopen and a resume. A new session in a topic (after `!detach`, or by `!attach`) starts with an
+  empty one; a `!fork` starts with a copy of its parent's, as with its conversation and files.
+  `!btw` passes the turn's directory too, and so does the card's terminal resume command
+  (`claude --settings '{"autoMemoryDirectory":…}' --resume <id>`). Claude Code 2.1.311 writes
+  there without a prompt in `bypassPermissions` and in `dontAsk` (DECISIONS). Codex's memories
+  feature is off in its pinned version (0.169.1), and stays off.
+- **Live share links** (#1109, PR #1111; SPEC §10.7): `zab share --live NAME PATH…` makes a share
+  and moves the live link NAME to it, a fixed URL, `…/<repo>/live/<token>/…`, that always opens
+  the newest version, for a project dashboard. The token is made at the name's first run, as a
+  ref of the repository, and read back from GitHub at each later one, on any VM. `--revoke NAME`
+  revokes the link with every version shared under it; `--list` shows the live links first. The
+  agents' instructions and the quickstart say how to ask for one.
+- **A Claude turn's first status names its model** (#1085, PR #1086; SPEC §9.1, Appendix B.2).
+  It read `model default` until `system/init` named one, a repeat the edits' gap (§4.9) could
+  hold for a minute, while Codex's named its model from the start. It now names the model zab
+  expects: the last turn's resolved name while the session's model is unchanged, else the
+  argv's `--model`; init's name still replaces it.
+
+**The files host**, deployed later, with #993 (upgrade notes)
+
+- **Live links** (#1109, PR #1110): `GET /<repo>/live/<token>/<path>` redirects (302,
+  `no-store`) to the share the link names now, from the server's own copy; an unknown or revoked
+  token gets the plain 404. `POST /_zab/recheck/<repo>/live/<token>` moves or revokes a link at
+  once; the hourly check does too. A move has limits of its own (4 a minute for each
+  repository), and no repository spends more than 30 of the share rechecks' 120 an hour, so that
+  revocations elsewhere always work. `server.py shares` lists live links, and `unshare` revokes
+  one with its shares. *Updating a running server*'s step 5 probes a live link.
+
+**Workshop scripts and the admin bot**
+
+- **The agents' instructions keep a topic's notes in the topic** (#1113, PRs #1114 and #1115).
+  The participant's section of `~/.codex/AGENTS.md`, which every session of every topic and
+  repository loads, is now only for facts about the participant and standing instructions meant
+  for every topic; notes about one topic's work go in a notes file in its worktree, committed
+  with the work, or, for Claude, in its auto memory, now the topic's own. The old line "Don't use
+  your own memory feature" goes; Codex is told to leave its memories off. The managed block
+  changes at the next `!rollout`, and so does the participant's section's intro where it is
+  still, byte for byte, one zab wrote before (`OLD_INTROS` in `agent_instructions.py`), which
+  sent every "remember" to that file; an intro the participant edited, and their notes, stay as
+  they are. The instructions also say what a report turn is (#1097) and how to ask for a live
+  link (#1109).
+- **The workshop VMs default to `unmentioned = "last"` and Claude's effort `medium`** (#1098, PR
+  #1103). `push_config.py` writes `bridge.unmentioned = "last"` for a release that has the key
+  (0.2.19 and later) and `[backends.claude].defaults.effort = "medium"`; the dry run, and so a
+  `!rollout` plan, says both: `unmentioned: last (…)` and `default efforts: codex high, claude
+  medium (…)`. `--unmentioned all|last` and `--claude-effort LEVEL` (`low`, `medium`, `high`,
+  `xhigh`, `max`) write others; `--unmentioned` named for a release without the key is refused.
+  `!rollout` takes them as `unmentioned=` and `claude-effort=`, which `!adopt-spare` replays, so
+  `unmentioned` and `claude-effort` are now reserved slugs. The bridge's own default stays `all`,
+  for machines outside the workshops.
+- **The console leaves out the rows `!roster remove` took out** (#1083, PR #1084; ADMIN §3.1a),
+  while they have no VM, as it does a retired row: their `no VM` entries, and their `!launch`
+  helpers, are gone from its tables and counts. A row with a VM is still listed from EC2.
+  `!roster show` and the bots' fleet read the mark through the same function, unchanged.
+
+**Docs**
+
+- SPEC and ADMIN describe v0.2.23.
+- The quickstart describes the new defaults (#1098, PRs #1091 and #1103): a message without an
+  @ goes to the agent last named in the topic, or to both where none has been named yet; a
+  bullet **To have both agents answer** gives `!unmentioned all`, and the commands table has a
+  row for both values, `last` the default; a command without an @ goes where a message without
+  one would; new Claude sessions start at `medium`; and a wake's ⏰ may come from a bot that then
+  stays silent, the other having been named last. It also says what `!usage`'s numbers mean
+  (#1099), what a report turn costs (#1097), and how to ask for a live link (#1109).
+- DECISIONS: D45 (#1097); the decisions on `!btw` (#1096) and on live links (#1109), both
+  2026-11-21; verification-log rows for the MCP wait (#1095), `!btw`'s request and its refused
+  tools (#1096), Claude's auto memory and Codex's memories (#1113), and an open one on the
+  `modelUsage` key of a `[1m]` model (#1105).
+
+**Tests and CI**
+
+- **End-to-end parts for this release's changes,** run on a test VM: scenario 10's
+  `test_waker_command`, `!effort` to both bots of a stopped VM, each answered after its wake,
+  with a held prompt after it (#1089, PRs #1090 and #1092); scenario 18's part 7, a short job
+  with no report turn, and part 2 with `--report` (#1097); scenario 12's `test_btw_claude_limits`,
+  a `!btw` asked to write files that writes none (#1096); scenario 1's memory part, a note in one
+  topic that another topic of the same repository doesn't see, with a control (#1113); and
+  scenario 9's `test_live_share_link`, a live link the agent makes, moves and revokes (#1109),
+  which fails against the files host until #993 updates it, and is accepted so for this release.
+- **A live test of the MCP wait** (#1095, PR #1100; `ZAB_LIVE=claude`): two turns in a scratch
+  project whose MCP server takes 4 s to connect, which find it `connected` with the bridge's
+  environment and `pending` without the variable.
+
 ## 0.2.22
 
 What is new since 0.2.21: newer agent CLIs on the participants' VMs, Codex 0.169.1 and Claude Code

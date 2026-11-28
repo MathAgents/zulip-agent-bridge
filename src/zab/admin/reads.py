@@ -209,7 +209,7 @@ def _cell(row: dict[str, str], key: str) -> str:
         first_last = " ".join(filter(None, (row.get("first_name"), row.get("last_name"))))
         return row.get("name") or first_last or "-"
     if key == "excluded":
-        return "excluded" if row.get("excluded") else "-"
+        return "excluded" if fleet.is_excluded(row) else "-"
     if key == "zulip":
         return row.get("zulip_user_id") or row.get("zulip_invite") or "-"
     return row.get(key) or "-"

@@ -468,3 +468,29 @@ def test_every_order_of_a_subagents_events_against_its_parents(end):
         for event, params in order:
             mapper.notification(event, params)
         assert mapper.running_subagents("s") == ([] if end else ["c"]), order
+
+
+def test_a_recorded_turn_reports_its_cached_input():
+    """#1099: the recorded `tool_use` turn (0.157.1) replayed through the mapper, its thread
+    started as `thread/start` seeds it: the turn's usage has the cached input as part of its
+    input, no cache write, and gives the ✅ Done line's token line."""
+    import json
+    from pathlib import Path
+
+    from zab.core.presentation import turn_tokens
+
+    fixture = Path(__file__).parents[1] / "fixtures/codex/0.157.1/tool_use.jsonl"
+    mapper, events = EventMapper(), []
+    for line in fixture.read_text().splitlines():
+        record = json.loads(line)
+        message = record.get("message") or {}
+        if record.get("direction") != "receive" or "method" not in message:
+            continue
+        if message["method"] == "turn/started":
+            mapper.totals.setdefault(message["params"]["threadId"], {})  # as thread/start does
+        events += mapper.notification(message["method"], message["params"])
+    (done,) = [e for e in events if isinstance(e, t.TurnCompleted)]
+    usage = done.usage
+    assert (usage.input_tokens, usage.cache_read_tokens, usage.output_tokens) == (29068, 26368, 74)
+    assert usage.cache_write_tokens is None
+    assert turn_tokens(usage) == "Tokens: in 2.7k · cache read 26.4k · out 74"

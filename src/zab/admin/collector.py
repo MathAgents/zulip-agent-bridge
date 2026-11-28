@@ -748,7 +748,8 @@ class Collector:
         }
 
     def _workshop(self, ws: Workshop, opted: dict[str, Any] | None, now: float) -> dict[str, Any]:
-        """One workshop's section: its VMs, its rows without one, its plans and its cost."""
+        """One workshop's section: its VMs, its rows without one (but those a `!retire` ended,
+        #559, or `!roster remove` excluded, #1083), its plans and its cost."""
         listed: list[dict[str, Any]] = []
         for vm in self.vms.get(ws.name, []):
             entry = self.history.seen.get(vm["instance"])
@@ -768,10 +769,11 @@ class Collector:
         state = self.ledger.workshop(ws.name)
         retired = state.retired if state else {}
         for row in self.rows.get(ws.name, []):
-            if row["slug"] not in launched and row["slug"] not in retired:
-                status = self.status.get(f"{ws.name}/{row['slug']}")
-                listed.append({"slug": row["slug"], "kind": "participant", "state": "no VM",
-                               "status": status})  # fmt: skip
+            if row["slug"] in launched or row["slug"] in retired or fleet.is_excluded(row):
+                continue
+            status = self.status.get(f"{ws.name}/{row['slug']}")
+            listed.append({"slug": row["slug"], "kind": "participant", "state": "no VM",
+                           "status": status})  # fmt: skip
         present = {vm["instance"] for vm in self.vms.get(ws.name, [])}
         # the spares apart (#715): `!status`'s line and the console say them on their own
         spares = [vm for vm in listed if vm["kind"] == "spare"]

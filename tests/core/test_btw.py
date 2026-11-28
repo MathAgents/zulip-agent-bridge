@@ -7,6 +7,7 @@ context or in a fork's answer."""
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -117,8 +118,11 @@ async def test_btw_answers_and_leaves_no_trace(make_rig, kind):
         assert call["stdin"] == cb.SIDE_QUESTION_FRAME + "what was the word?"
         argv = call["argv"]
         assert argv[argv.index("--resume") + 1] == row["native_id"]
-        assert {"--fork-session", "--no-session-persistence", "--strict-mcp-config"} <= set(argv)
-        assert argv[argv.index("--tools") + 1] == ""
+        assert {"--fork-session", "--no-session-persistence"} <= set(argv)
+        assert "--tools" not in argv and "--strict-mcp-config" not in argv  # the turn's (#1096)
+        side_settings = json.loads(argv[argv.index("--settings") + 1])
+        assert cb.SIDE_QUESTION_SETTINGS.items() <= side_settings.items()
+        assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
     else:
         (fork,) = rig.server.requests("thread/fork")
         assert fork["ephemeral"] and fork["sandbox"] == "read-only"

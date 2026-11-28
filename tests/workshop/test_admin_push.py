@@ -150,8 +150,8 @@ def test_render_config_toml_round_trips_and_matches_the_profile(tmp_path):
     assert [b["name"] for b in data["bots"]] == ["codex", "claude"]
     assert all(b["allow_user_ids"] == [101] for b in data["bots"])
     assert data["bots"][0]["zuliprc"] == "~/.config/zab/codex.zuliprc"
-    # the workshops' default models, as this release names them, at effort high (Drew, Nov 18,
-    # #1074; SPEC §5.3)
+    # the workshops' default models, as this release names them (Drew, Nov 18, #1074; SPEC
+    # §5.3), Codex's at effort high, Claude's at medium (#1098)
     assert data["backends"]["codex"]["defaults"] == {
         "approval": "never",
         "sandbox": "danger-full-access",
@@ -163,7 +163,7 @@ def test_render_config_toml_round_trips_and_matches_the_profile(tmp_path):
     assert data["backends"]["claude"]["defaults"] == {
         "approval": "bypassPermissions",
         "model": "claude-fable-5-2",  # the full name: Claude Code 2.1.311's `fable` is 5.1
-        "effort": "high",
+        "effort": "medium",
     }
     assert data["backends"]["claude"]["accounts"] == {"main": "~/.claude"}
     # A's loader accepts it (SPEC §5.2 schema)
@@ -2200,8 +2200,8 @@ def test_the_default_models_are_the_release_s(tmp_path):
     ids=["this release", "a release naming none", "a release naming one"],
 )
 def test_the_config_names_the_models_the_release_names(tmp_path, out_dir, models):
-    """Each beside `effort = "high"`, which stays, whatever the release; the VM's zab loads it,
-    and a rollout sends it."""
+    """Each beside its effort, Codex's `high` and Claude's `medium` (#1098), which stay,
+    whatever the release; the VM's zab loads it, and a rollout sends it."""
     from zab.config import load_config
 
     row = {"slug": "alice", "email": "alice@example.org", "repo": ""}
@@ -2210,7 +2210,7 @@ def test_the_config_names_the_models_the_release_names(tmp_path, out_dir, models
     config = load_config(path)
     for kind in ("codex", "claude"):
         assert config.backends[kind].defaults.get("model") == models.get(kind)
-        assert config.backends[kind].defaults["effort"] == "high"
+        assert config.backends[kind].defaults["effort"] == EFFORTS[kind]
 
     class Reading(FakeRunner):
         def __init__(self) -> None:
@@ -2277,6 +2277,125 @@ def test_main_stops_at_a_release_s_model_that_isn_t_one(tmp_path, monkeypatch, c
     wheel = pins_wheel(tmp_path, "r.whl", PINS_ONLY + "CODEX_MODEL = 'two words'\n")
     assert pc.main(["--roster", "r.csv", "--wheel", wheel, "--dry-run"]) == 2
     assert "the release's zab/pins.py: CODEX_MODEL is not a model name" in capsys.readouterr().err
+
+
+# ------------------------------------------ the workshops' rule and Claude's effort (#1098)
+
+#: The efforts new sessions start at on the workshop VMs (#1098)
+EFFORTS = {"codex": "high", "claude": "medium"}
+#: A release's config.py with `bridge.unmentioned` (0.2.19 and later); CONFIG_WITH has none
+UNMENTIONED_WITH = CONFIG_WITH + "    unmentioned: str = 'all'\n"
+
+
+def test_the_rule_and_claude_s_effort_reach_the_config_and_the_vm_loads_them(tmp_path):
+    """`unmentioned` is written where given (main gives it for a release with the key), and
+    Claude's effort always, `medium` unless told otherwise; Codex's stays `high`."""
+    from zab.config import load_config
+
+    row = {"slug": "alice", "email": "a@example.org", "repo": ""}
+    path = tmp_path / "config.toml"
+    for rule in pc.UNMENTIONED_RULES:
+        for effort in pc.CLAUDE_EFFORTS:
+            path.write_text(pc.render_config_toml(row, unmentioned=rule, claude_effort=effort))
+            config = load_config(path)
+            assert config.bridge.unmentioned == rule
+            assert config.backends["claude"].defaults["effort"] == effort
+            assert config.backends["codex"].defaults["effort"] == "high"
+    plain = tomllib.loads(pc.render_config_toml(row))
+    assert "unmentioned" not in plain["bridge"]
+    assert {k: plain["backends"][k]["defaults"]["effort"] for k in EFFORTS} == EFFORTS
+    assert pc.Options().unmentioned is None and pc.Options().claude_effort == "medium"
+    for bad in ({"unmentioned": "none"}, {"claude_effort": "extra"}):
+        with pytest.raises(ValueError, match="is not"):
+            pc.render_config_toml(row, **bad)
+
+
+def test_the_choices_are_the_bridge_s():
+    """The levels are the Claude backend's and the admin grammar's, the rules the bridge's."""
+    from zab.admin import grammar
+    from zab.backends.claude import EFFORT_LEVELS
+    from zab.core import unmentioned
+
+    assert pc.CLAUDE_EFFORTS == EFFORT_LEVELS == grammar.CLAUDE_EFFORTS
+    assert pc.UNMENTIONED_RULES == unmentioned.RULES
+    assert pc.UNMENTIONED in pc.UNMENTIONED_RULES and pc.CLAUDE_EFFORT in pc.CLAUDE_EFFORTS
+
+
+@pytest.mark.parametrize(
+    "source,flags,rule,effort",
+    [
+        (UNMENTIONED_WITH, [], "last", "medium"),
+        (UNMENTIONED_WITH, ["--unmentioned", "all", "--claude-effort", "high"], "all", "high"),
+        (UNMENTIONED_WITH, ["--unmentioned", "last", "--no-multi-party"], "last", "medium"),
+        (CONFIG_WITH, ["--claude-effort", "low"], None, "low"),  # before 0.2.19: left out
+        (CONFIG_WITH, ["--unmentioned", "last"], 2, None),  # named: refused, as --claude-steer
+    ],
+)
+def test_main_writes_the_rule_and_the_effort_and_says_so(
+    tmp_path, monkeypatch, capsys, source, flags, rule, effort
+):
+    """#1098, criterion 1: what main gives `Options`, and the dry run's two lines, which a
+    `!rollout` plan shows beside `multi_party` and the default models."""
+    captured = {}
+    real = pc.Options
+    monkeypatch.setattr(pc, "artifact_config", REAL_ARTIFACT_CONFIG)
+
+    def options(**kw):
+        captured.update(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(pc, "Options", options)
+    monkeypatch.setattr(pc, "load_roster", lambda path: [])
+    wheel = fake_wheel(tmp_path, source)
+    result = pc.main(["--roster", "r.csv", "--wheel", wheel, *flags, "--dry-run"])
+    out, err = capsys.readouterr()
+    assert pc.supports_unmentioned(UNMENTIONED_WITH) and not pc.supports_unmentioned(CONFIG_WITH)
+    if rule == 2:
+        assert result == 2 and not captured and "no bridge.unmentioned key" in err
+        return
+    assert result == 0
+    assert captured["unmentioned"] == rule and captured["claude_effort"] == effort
+    lines = out.splitlines()
+    multi_party = "--no-multi-party" not in flags
+    assert [x for x in lines if x.startswith("unmentioned: ")] == [
+        pc.unmentioned_line(rule, multi_party)
+    ]
+    assert [x for x in lines if x.startswith("default efforts: ")] == [
+        f"default efforts: codex high, claude {effort} (new sessions; !effort changes a session's)"
+    ]
+    said = pc.unmentioned_line(rule, multi_party)
+    assert ("no effect while multi_party is OFF" in said) is (not multi_party)
+    if rule == "last":
+        assert said.startswith("unmentioned: last (a message without a mention goes to the agent")
+        assert "!unmentioned all|last overrides it" in said
+
+
+def test_main_refuses_a_rule_or_effort_that_isn_t_one(capsys):
+    for flags in (["--unmentioned", "some"], ["--claude-effort", "extra"]):
+        with pytest.raises(SystemExit) as exc:
+            pc.main(["--roster", "r.csv", "--tag", "v0.2.23", *flags, "--dry-run"])
+        assert exc.value.code == 2 and "invalid choice" in capsys.readouterr().err
+
+
+def test_a_rollout_sends_the_rule_and_the_effort(out_dir):
+    """The config a rollout stages for the VM has both (criterion 1)."""
+
+    class Reading(FakeRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sent: list[dict] = []
+
+        def __call__(self, argv, **kw):
+            staged = [w for w in argv if w.endswith("/config.toml") and os.path.isfile(w)]
+            self.sent += [tomllib.loads(pathlib.Path(w).read_text()) for w in staged]
+            return super().__call__(argv, **kw)
+
+    runner = Reading()
+    opts = pc.Options(tag="v0.2.23", out_dir=out_dir, known_hosts=KH, unmentioned="last")
+    assert pc.rollout_vm(ALICE_ROW, opts, runner).ok
+    [sent] = runner.sent
+    assert sent["bridge"]["unmentioned"] == "last"
+    assert {k: sent["backends"][k]["defaults"]["effort"] for k in EFFORTS} == EFFORTS
 
 
 # ------------------------------------------------------------------- --idle-stop (issue #207)

@@ -1109,6 +1109,13 @@ def test_a_rollout_keeps_what_push_config_keeps(site):
     assert fleet.read_fleet(srv.config, ws, ledger).settings == (
         "multi-party=off", "idle-stop=0", "lean-shared",
     )  # fmt: skip
+    # #1098's two go back to push_config's defaults (last, medium) as the others do
+    ledger.observe(_end("rollout", ["v0.2.23", "all", "unmentioned=all", "claude-effort=high"]))
+    assert fleet.read_fleet(srv.config, ws, ledger).settings == (
+        "unmentioned=all", "claude-effort=high", "idle-stop=0", "lean-shared",
+    )  # fmt: skip
+    ledger.observe(_end("rollout", ["v0.2.23", "all"]))
+    assert fleet.read_fleet(srv.config, ws, ledger).settings == ("idle-stop=0", "lean-shared")
 
 
 @pytest.mark.parametrize(

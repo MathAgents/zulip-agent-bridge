@@ -71,6 +71,9 @@ def test_only_a_thread_id_is_a_thread():
      {"started_at": float("nan")}, {"started_at": float("inf")}, {"max_hours": float("nan")},
      {"started_at": 10**400}, {"max_hours": 10**400},
      {"max_hours": float("-inf")}, {"max_hours": 0}, {"started_at": True},
+     # #1097: the shortest run with a report turn of its own, a number from 0
+     {"report_after_s": -1}, {"report_after_s": float("nan")}, {"report_after_s": "120"},
+     {"report_after_s": True},
      # B2: identifiers have their forms, so that no markup reaches a post
      {"name": "x` @**all** `y"}, {"name": "Rank"}, {"name": ""}, {"session": "7"},
      {"attached": "x` @**all**"}, {"attached": ""}, {"codex_thread": "@**all**"},
@@ -90,6 +93,18 @@ def test_a_record_with_a_wrong_type_is_no_job(tmp_path, change, caplog, monkeypa
     caplog.clear()
     assert [j.id for j in jobs.all_jobs(tmp_path)] == [good.id]
     assert "0123456789ab" not in caplog.text
+
+
+def test_a_record_from_before_the_threshold_reads_with_its_default(tmp_path):
+    """#1097: a `job.json` written before `report_after_s` existed (a job running across the
+    upgrade) reads, with `[jobs] report_min_minutes`'s default; 0 (`--report`) is a value."""
+    job = make(tmp_path)
+    data = json.loads((job.directory / "job.json").read_text())
+    del data["report_after_s"]
+    jobs.write_json(job.directory / "job.json", data)
+    assert jobs.Job.load(job.directory).report_after_s == jobs.REPORT_AFTER_S == 120.0
+    jobs.write_json(job.directory / "job.json", {**data, "report_after_s": 0})
+    assert jobs.Job.load(job.directory).report_after_s == 0
 
 
 def test_concurrent_writers_never_leave_half_a_file(tmp_path):

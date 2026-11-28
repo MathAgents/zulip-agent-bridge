@@ -11,11 +11,12 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from zab.backends.claude import WAITED_TASK_TYPES, StreamInput, run_turn, shorten
+from zab.backends.claude_usage import MODEL_COUNTS, model_counts
 from zab.core import presentation as view
 from zab.core.types import (
     BackendEvent,
@@ -197,17 +198,76 @@ def _as_int(value: Any) -> int:
         return 0
 
 
-def _usage_from_result(obj: Mapping[str, Any]) -> TokenUsage:
-    """Token counts, context window and cost from a `result`; an odd shape in any field (a
-    string `usage`, a list `modelUsage`, a non-numeric cost) leaves that part empty instead of
-    failing the turn (PM review on PR #44)."""
+#: A turn's counts: (`usage` key, `modelUsage` key) for fresh input, cache write and read, output
+_COUNTS = (
+    ("input_tokens", "inputTokens"),
+    ("cache_creation_input_tokens", "cacheCreationInputTokens"),
+    ("cache_read_input_tokens", "cacheReadInputTokens"),
+    ("output_tokens", "outputTokens"),
+)
+
+
+def _result_counts(obj: Mapping[str, Any]) -> tuple[list[int], bool]:
+    """A `result`'s [fresh input, cache write, cache read, output], and whether they come from
+    `modelUsage`, summed over its models: it has the sub-agents' calls, which `usage`, the main
+    loop's alone, leaves out (`subagent_background_quick`: a cache write of 25,121 against
+    11,228; review of #1101). `modelUsage` adds up over the process, from what the CLI restored
+    for a resumed session (`StreamParser._restored`). Without a count in `modelUsage`, they come
+    from `usage`, the result's own loop. An odd shape counts as zero (PM review on PR #44)."""
+    model_usage = obj.get("modelUsage")
+    models = model_usage.values() if isinstance(model_usage, Mapping) else []
+    counted = [m for m in models if isinstance(m, Mapping) and any(k in m for _, k in _COUNTS)]
+    if counted:
+        return [sum(_as_int(m.get(key)) for m in counted) for _, key in _COUNTS], True
     u = obj.get("usage")
     u = u if isinstance(u, Mapping) else {}
-    inp = _as_int(u.get("input_tokens"))
-    cached = _as_int(u.get("cache_read_input_tokens")) + _as_int(
-        u.get("cache_creation_input_tokens")
-    )
-    out = _as_int(u.get("output_tokens"))
+    return [_as_int(u.get(key)) for key, _ in _COUNTS], False
+
+
+#: An `assistant` record's `message.usage` keys, as `MODEL_COUNTS` but thinking, not reported
+_CALL_COUNTS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+
+
+@dataclass(slots=True)
+class _Call:
+    """An API call streamed before a process's first `result` (`StreamParser._count_call`)."""
+
+    model: str | None
+    main: bool  # the main loop's, not a sub-agent's
+    counts: list[int]  # as `MODEL_COUNTS`: the output as streamed so far, no thinking
+
+
+def _usage_key(model: str | None, model_usage: Any, names: Collection[str]) -> str | None:
+    """The `modelUsage` entry, among `names`, that counts a call to `model`: the same name, or
+    the one whose name before any `[…]`, or whose `canonicalModel`, is the call's; else the
+    only entry; else none."""
+    names = list(names)
+    if model in names:
+        return model
+    base = (model or "").split("[")[0]
+    entries = model_usage if isinstance(model_usage, Mapping) else {}
+
+    def canonical(name: str) -> Any:
+        entry = entries.get(name)
+        return entry.get("canonicalModel") if isinstance(entry, Mapping) else None
+
+    hits = [n for n in names if base and base in (n.split("[")[0], canonical(n))]
+    if len(hits) == 1:
+        return hits[0]
+    return names[0] if len(names) == 1 else None
+
+
+def _usage_from_result(obj: Mapping[str, Any], counts: list[int]) -> TokenUsage:
+    """The turn's `counts` (`_result_counts`, less what was restored), with the context window
+    and cost from a `result`; an odd shape in any field (a string `usage`, a list `modelUsage`,
+    a non-numeric cost) leaves that part empty instead of failing the turn (PM review on PR
+    #44)."""
+    inp, write, read, out = counts
     model_usage = obj.get("modelUsage")
     windows = [
         _as_int(m.get("contextWindow"))
@@ -220,21 +280,26 @@ def _usage_from_result(obj: Mapping[str, Any]) -> TokenUsage:
     except (TypeError, ValueError):
         cost_usd = None
     return TokenUsage(
-        input_tokens=inp + cached,
+        input_tokens=inp + read + write,
         output_tokens=out,
-        total_tokens=inp + cached + out,
+        total_tokens=inp + read + write + out,
         context_window=max(windows) if windows else None,
         cost_usd=cost_usd,
+        cache_read_tokens=read,
+        cache_write_tokens=write,
     )
 
 
-def _sum_usage(total: TokenUsage | None, more: TokenUsage) -> TokenUsage:
-    """Two results of one process: `usage` counts each result's own loop, while
-    `total_cost_usd` and `modelUsage` already add up over the process (2.1.283, DECISIONS)."""
+def _sum_usage(total: TokenUsage | None, more: TokenUsage, cumulative: bool) -> TokenUsage:
+    """Two results of one process: `total_cost_usd` and `modelUsage` already add up over the
+    process (2.1.283, DECISIONS), so counts from `modelUsage` (`cumulative`) are the later
+    result's, while those from `usage`, each result's own loop, add up."""
     if total is None:
         return more
 
     def add(a: int | None, b: int | None) -> int | None:
+        if cumulative:
+            return b if b is not None else a
         return None if a is None and b is None else (a or 0) + (b or 0)
 
     return TokenUsage(
@@ -243,6 +308,8 @@ def _sum_usage(total: TokenUsage | None, more: TokenUsage) -> TokenUsage:
         total_tokens=add(total.total_tokens, more.total_tokens),
         context_window=more.context_window or total.context_window,
         cost_usd=more.cost_usd if more.cost_usd is not None else total.cost_usd,
+        cache_read_tokens=add(total.cache_read_tokens, more.cache_read_tokens),
+        cache_write_tokens=add(total.cache_write_tokens, more.cache_write_tokens),
     )
 
 
@@ -325,6 +392,9 @@ class TurnInfo:
     usage: TokenUsage | None = None
     rate_limits: Mapping[str, Any] | None = None  # the last `rate_limit_event`'s unifiedWindows
     result: Mapping[str, Any] | None = None  # the `result` object, for `claude_usage`
+    #: the turn's own counts per model, as `MODEL_COUNTS`: its last `result`'s `modelUsage` less
+    #: what the CLI restored on `--resume` (`StreamParser._restored`, #1105)
+    model_counts: dict[str, list[int]] | None = None
     num_tool_calls: int = 0
     denials: list[str] = field(default_factory=list)
 
@@ -368,10 +438,14 @@ class StreamParser:
         clock: Callable[[], float] = time.monotonic,
         plan: Mapping[str, PlanStep] | None = None,
         effort: str | None = None,
+        model: str | None = None,
         multi_result: bool = False,
         steers: Mapping[str, str] | None = None,
     ) -> None:
         self.info = TurnInfo(session_id=session_id, turn_id=turn_id, effort=effort)
+        # the model zab expects, which `TurnStarted` names until `system/init` names its own
+        # (#1085): the first status names a configured model, not `model default`
+        self._model = model
         self._steers: Mapping[str, str] = steers if steers is not None else {}
         self._taken_in: set[str] = set()  # the steers reported taken in (#654)
         #: called once, at the first object that shows the model answering (`model_answered`)
@@ -381,6 +455,8 @@ class StreamParser:
         self._loop_text: str | None = None  # the last agent text since the previous result
         self._loop_open = False  # multi_result: a loop started after the last result
         self._usage_total: TokenUsage | None = None  # multi_result: summed over the results
+        self._calls: dict[str, _Call] = {}  # by message id, until the first result
+        self._restored_models: dict[str, list[int]] | None = None  # `_restored`, at that result
         self._providers: set[str] = set()  # third-party providers already reported
         self._reasons: dict[str, str] = {}  # tool_use_id → Claude Code's reason for a denial
         self._denied: set[str] = set()  # the tool_use_ids of denials already reported
@@ -434,6 +510,7 @@ class StreamParser:
             if kind == "system":
                 return self._system(obj)
             if kind == "assistant":
+                self._count_call(obj)
                 return self._assistant(obj)
             if kind == "user":
                 return self._user(obj)
@@ -507,12 +584,13 @@ class StreamParser:
         return [self._turn_started()]
 
     def _turn_started(self) -> TurnStarted:
-        """The turn's actual settings so far: the argv's effort, then init's model (B.2)."""
+        """The turn's actual settings so far: the argv's effort, and the model zab expects
+        until init names the one it resolved (B.2, #1085)."""
         return TurnStarted(
             session_id=self._expected_session,
             turn_id=self.info.turn_id,
             pgid=self.pgid,
-            model=self.info.model,
+            model=self.info.model or self._model,
             effort=self.info.effort,
             effort_supported=self.info.effort_supported,
         )
@@ -768,6 +846,71 @@ class StreamParser:
         if isinstance(reset, int | float) and info.get("status") not in (None, "allowed"):
             self._usage_reset_at = float(reset)
 
+    def _count_call(self, obj: Mapping[str, Any]) -> None:
+        """An API call's model, whether the main loop made it, and its counts as `MODEL_COUNTS`
+        (the output as streamed so far), the sub-agents' calls included, until the first
+        result: each `assistant` record of a call repeats them, under the call's message id."""
+        message = obj.get("message")
+        if self._restored_models is not None or not isinstance(message, Mapping):
+            return
+        usage = message.get("usage")
+        if isinstance(usage, Mapping) and isinstance(message.get("id"), str):
+            model = message.get("model")
+            self._calls[message["id"]] = _Call(
+                model=model if isinstance(model, str) else None,
+                main=obj.get("parent_tool_use_id") is None,
+                counts=[*(_as_int(usage.get(key)) for key in _CALL_COUNTS), 0],  # no thinking
+            )
+
+    def _restored(
+        self, obj: Mapping[str, Any], models: Mapping[str, list[int]]
+    ) -> dict[str, list[int]]:
+        """What the process's first `result`'s `modelUsage` holds per model besides this
+        process's work, as `MODEL_COUNTS`. On `--resume`, the CLI restores the session's
+        earlier counts (the `resume` fixture's `modelUsage` has 11,627 cache writes against its
+        only loop's 104; the `background_resume` preamble has counts with no API call), so a
+        turn's own are the last result's less these (review of #1101, #1105).
+
+        The input counts are exact: each model's in `modelUsage` less those of the calls
+        streamed so far that it made (`_usage_key`). A model none of whose input was restored
+        had nothing restored: a new session's, a sub-agent's of another model, or the model a
+        `!model` switched to. Outputs and thinking are not streamed in full, so a model with
+        restored input has its output less the result's own loop's (`usage`, the whole main
+        loop's, whatever its models), when every main-loop call streamed so far was that
+        model's (or no call was streamed and it is the only model); otherwise less what its
+        calls streamed. The error is never an overcount: when a sub-agent of a restored model,
+        or a main loop that changed models, ran before the first result of a resumed process,
+        what that model's calls output and did not stream yet is left out of the turn's
+        (review of #1107: subtracting the whole loop's `usage` from the last call's model
+        counted the earlier model's output twice)."""
+        streamed = {name: [0] * len(MODEL_COUNTS) for name in models}
+        mains: set[str | None] = set()  # the models of the main loop's calls, None: unmatched
+        for call in self._calls.values():
+            name = _usage_key(call.model, obj.get("modelUsage"), models)
+            if name is not None:
+                streamed[name] = [a + b for a, b in zip(streamed[name], call.counts, strict=True)]
+            if call.main:
+                mains.add(name)
+        main = next(iter(mains)) if len(mains) == 1 else None
+        if not self._calls and len(models) == 1:
+            main = next(iter(models))
+        usage = obj.get("usage")
+        usage = usage if isinstance(usage, Mapping) else {}
+        details = usage.get("output_tokens_details")
+        details = details if isinstance(details, Mapping) else {}
+        loop = [_as_int(usage.get("output_tokens")), _as_int(details.get("thinking_tokens"))]
+        restored: dict[str, list[int]] = {}
+        for name, counts in models.items():
+            left = [max(0, a - b) for a, b in zip(counts, streamed[name], strict=True)]
+            inp, _out, read, write, _thinking = left
+            if not (inp or read or write):
+                restored[name] = [0] * len(MODEL_COUNTS)
+                continue
+            out, thinking = loop if name == main else (streamed[name][1], 0)
+            restored[name] = [inp, max(0, counts[1] - out), read, write]
+            restored[name].append(max(0, counts[4] - thinking))
+        return restored
+
     def _result(self, obj: Mapping[str, Any], *, hold: bool = True) -> list[BackendEvent]:
         subtype = str(obj.get("subtype") or "")
         failed = bool(obj.get("is_error")) or subtype.startswith("error")
@@ -808,7 +951,23 @@ class StreamParser:
         final_text = self._last_agent_text
         if not failed and isinstance(text, str) and text.strip():
             final_text = text
-        usage = _usage_from_result(obj)
+        counts, cumulative = _result_counts(obj)
+        models = model_counts(obj)
+        if cumulative:
+            if self._restored_models is None:
+                self._restored_models = self._restored(obj, models)
+            none = [0] * len(MODEL_COUNTS)
+            models = {
+                name: [
+                    max(0, a - b)
+                    for a, b in zip(c, self._restored_models.get(name, none), strict=True)
+                ]
+                for name, c in models.items()
+            }
+            # the turn's own [fresh input, cache write, cache read, output], over its models
+            counts = [sum(c[i] for c in models.values()) for i in (0, 3, 2, 1)]
+        self.info.model_counts = models  # the last result's, for `!usage`'s totals (#1105)
+        usage = _usage_from_result(obj, counts)
         if self._multi:
             # every result of a steered turn, in order (PM on issue #36, Fri Oct 9): a steer
             # that came too late for one loop gets its own loop and result. A failed loop keeps
@@ -818,7 +977,7 @@ class StreamParser:
             if part:
                 self._texts.append(part)
             final_text = "\n\n".join(self._texts) if self._texts else self._last_agent_text
-            usage = _sum_usage(self._usage_total, usage)
+            usage = _sum_usage(self._usage_total, usage, cumulative)
             self._usage_total = usage
             self._loop_text = None
             self._loop_open = False

@@ -166,3 +166,54 @@ def test_without_its_repositorys_id_no_link_is_made(rig, capsys, monkeypatch):
     captured = capsys.readouterr()
     assert base not in captured.out and "didn't serve the new share (HTTP 503)" in captured.err
     assert run_git(repo, "for-each-ref", "refs/zab/shares/") == ""
+
+
+def test_a_live_link_follows_each_share_and_is_revoked_with_them(rig, capsys, monkeypatch):
+    """#1109 end to end: `zab share --live` twice keeps one URL, which redirects (no-store) to
+    the newest share while the one before still opens; `--revoke NAME` stops all of them."""
+    repo, _store, base, zab_share = rig
+    monkeypatch.setattr(server, "RECHECK_EVERY", 0.0)  # two runs within its 10 seconds
+    assert zab_share("--live", "dash", "README.md") == 0, capsys.readouterr().err
+    out = capsys.readouterr().out.splitlines()
+    fixed, first = out[0], out[2].split()[-1]
+    assert fixed.startswith(base + "/alice/live/") and fixed.endswith("/README.md")
+    response = httpx.get(fixed, follow_redirects=False, timeout=10)
+    assert response.status_code == 302 and response.headers["cache-control"] == "no-store"
+    assert base + response.headers["location"] == first
+    assert httpx.get(fixed, follow_redirects=True, timeout=10).content == b"the whole repository\n"
+    (repo / "README.md").write_text("version 2\n")
+    assert zab_share("--live", "dash", "README.md") == 0, capsys.readouterr().err
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == fixed and out[2].split()[-1] != first
+    assert httpx.get(fixed, follow_redirects=True, timeout=10).content == b"version 2\n"
+    assert get(first) == (200, b"the whole repository\n")
+    assert zab_share("--revoke", "dash") == 0
+    assert "the link no longer opens" in capsys.readouterr().out
+    for url in (fixed, first, out[2].split()[-1]):
+        assert get(url)[0] == 404, url
+
+
+def test_a_live_link_revoked_on_the_server_is_made_again_as_told(rig, capsys, monkeypatch):
+    """The review of #1111 (F7) against the real server: after a deployer's `unshare` of the
+    live link, a run says it was revoked there; `--revoke NAME` then a run make a new URL."""
+    repo, store, _base, zab_share = rig
+    monkeypatch.setattr(server, "RECHECK_EVERY", 0.0)
+    monkeypatch.setattr(server, "journal", lambda message: None)
+    assert zab_share("--live", "dash", "README.md") == 0, capsys.readouterr().err
+    fixed = capsys.readouterr().out.splitlines()[0]
+    args = ["--cache", str(store.cache), "--shares", str(store.shares)]
+    assert server.main([*args, "unshare", "alice", "dash"]) == 0
+    capsys.readouterr()
+    assert get(fixed)[0] == 404
+    assert zab_share("--live", "dash", "README.md") == 1
+    err = capsys.readouterr().err
+    assert "it was revoked there, by the organizers" in err
+    made = err.split("The new version alone: ")[1].split()[0]
+    assert get(made)[0] == 200
+    assert zab_share("--revoke", "dash") == 0
+    # the revoked token's recheck checks nothing: each version's own does (Codex, after the review)
+    assert "the link no longer opens" in capsys.readouterr().out and get(made)[0] == 404
+    (repo / "README.md").write_text("made again\n")
+    assert zab_share("--live", "dash", "README.md") == 0, capsys.readouterr().err
+    again = capsys.readouterr().out.splitlines()[0]
+    assert again != fixed and httpx.get(again, follow_redirects=True).content == b"made again\n"

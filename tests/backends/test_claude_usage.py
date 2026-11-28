@@ -13,7 +13,7 @@ from backends.claude_backend_helpers import FAKE, FIXTURES, drain
 from zab.backends import claude as cb
 from zab.backends import claude_usage as cu
 from zab.core.types import SessionSettings, SessionSpec, UserInput
-from zab.core.usage import render_usage, stamp
+from zab.core.usage import CACHE_WRITES, SINCE, render_usage, stamp
 
 pytestmark = [
     pytest.mark.integration,
@@ -145,7 +145,11 @@ async def test_the_card_renders_with_the_core_formatter(home, tmp_path, monkeypa
     assert "| Weekly · all models | 🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ 23% |" in text
     assert "| Weekly · Fable | 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 43% |" in text
     assert "Context: 25.2k of 200k tokens (13%)" in text
-    assert "Cache hit:" in text and "cost" not in text.lower() and "$" not in text
+    assert "Cache hit:" in text and "$" not in text
+    # the cache line's "cost" is the limits', no price (#1099)
+    assert CACHE_WRITES in text and "cost" not in text.replace(CACHE_WRITES, "").lower()
+    assert usage.totals_since is not None and usage.totals_since == usage.as_of  # one turn
+    assert SINCE + stamp(usage.totals_since) in text
     await backend.close()
 
 
@@ -245,6 +249,52 @@ def test_store_rename_prune_and_a_corrupt_file(tmp_path, caplog):
     many.save()
     kept = json.loads((tmp_path / "many.json").read_text())["sessions"]
     assert len(kept) == cu.KEEP_SESSIONS and "s0" not in kept and f"s{cu.KEEP_SESSIONS + 4}" in kept
+
+
+def test_totals_count_from_the_first_recorded_turn(tmp_path):
+    """#1099: `since` is the session's first recorded turn, kept by later turns, a rename and a
+    restart."""
+    path = tmp_path / "u.json"
+    store = cu.UsageStore(str(path))
+    for at in (5.0, 9.0):
+        store.record_turn("s", result_of("simple"), None, at)
+    store.rename("s", "s2")
+    store.save()
+    again = cu.UsageStore(str(path))
+    usage = again.usage("s2", "acct")
+    assert usage.totals_since == 5.0 and usage.as_of == 9.0
+    assert usage.models[0].input_tokens == 20  # two turns of `simple`'s 10
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        # v0.2.22's: no `since`, and totals that counted resumed turns again
+        {"models": {"m": [1, 2, 3, 4, 0]}, "as_of": 3.0, "context_tokens": 7},
+        # #1101's alone: `since`, the same totals
+        {"models": {"m": [1, 2, 3, 4, 0]}, "since": 1.0, "as_of": 3.0},
+        # this release's, then a turn on a release rolled back to, which moved `as_of` alone
+        {"models": {"m": [1, 2, 3, 4, 0]}, "since": 1.0, "as_of": 3.0, "counted": 2.0},
+    ],
+)
+def test_inflated_totals_restart_at_the_sessions_next_turn(tmp_path, entry):
+    """#1105: totals that a release before it kept, adding each resumed turn's restored counts
+    again, are never shown: `!usage` says they restart, and the session's next turn starts them
+    again from its own counts, with `since` then."""
+    path = tmp_path / "u.json"
+    path.write_text(json.dumps({"sessions": {"old": entry}}))
+    store = cu.UsageStore(str(path))
+    before = store.usage("old", "acct")
+    assert before.models == () and before.unavailable == (cu.RESTART,)
+    assert before.as_of == 3.0
+    text = render_usage(before, "claude", "box")
+    assert cu.RESTART in text and SINCE not in text and "| 1 |" not in text
+    store.record_turn("old", result_of("simple"), None, 5.0, models={"m": [10, 1, 0, 0, 0]})
+    store.save()
+    after = cu.UsageStore(str(path)).usage("old", "acct")
+    assert after.unavailable == () and after.totals_since == 5.0
+    assert [(t.model, t.input_tokens, t.output_tokens) for t in after.models] == [("m", 10, 1)]
+    assert SINCE + stamp(5.0) in render_usage(after, "claude", "box")
 
 
 def test_a_save_with_nothing_recorded_keeps_the_file(tmp_path):

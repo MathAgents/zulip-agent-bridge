@@ -186,6 +186,9 @@ class TokenUsage:
     """Token counts as reported by the agent; not comparable across backends.
 
     TurnCompleted.usage covers that turn only. UsageUpdated.usage is the session's running total.
+    input_tokens counts all input, the cache's reads and writes included; cache_read_tokens and
+    cache_write_tokens are the parts of it that the agent reports (None: not reported). The turn's
+    ✅ Done status shows them (#1099), never cost_usd.
     """
 
     input_tokens: int | None = None
@@ -193,6 +196,8 @@ class TokenUsage:
     total_tokens: int | None = None
     context_window: int | None = None
     cost_usd: float | None = None
+    cache_read_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -238,6 +243,7 @@ class Usage:
     limits_as_of: float | None = None
     credits: tuple[UsageCredit, ...] = ()
     unavailable: tuple[str, ...] = ()  # Safe explanations, never raw exceptions
+    totals_since: float | None = None  # when models' totals began to be counted, if known
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

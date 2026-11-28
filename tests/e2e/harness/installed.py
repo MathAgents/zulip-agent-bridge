@@ -57,10 +57,18 @@ SIDE_QUESTIONS = {
     "print(getattr(B.capabilities, 'side_question', False))",
     "codex": "from zab.backends.codex import CodexBackend as B; print(hasattr(B, 'side_question'))",
 }
+#: ... and Claude's keeps its session's tools, every use refused (#1096)
+CLAUDE_SIDE_TOOLS_REFUSED = (
+    "import zab.backends.claude as c; print(hasattr(c, 'side_question_settings'))"
+)
+#: Each Claude session's own auto-memory directory (#1113)
+CLAUDE_TOPIC_MEMORY = "import zab.backends.claude as c; print(hasattr(c, 'memory_dir'))"
 #: file-server links to a rendered source file keep their `#L` line anchor (#448)
 LINE_ANCHORS = "import zab.render.links as l; print(hasattr(l, 'SERVED_LINE_EXT'))"
 #: `zab share` (#710): share links, which the file server serves once it is updated too.
 HAS_SHARE = "import importlib.util as u; print(u.find_spec('zab.tools.share') is not None)"
+#: `zab share --live` (#1109): live links, which the file server serves once it is updated too.
+HAS_LIVE = "import zab.tools.share as s; print(hasattr(s, 'share_live'))"
 #: Sub-agents across a turn's end (#660): Claude's stdin stays open while a background
 #: sub-agent runs (#814); a Codex turn that ends with one running says so (#822); and `!stop`
 #: stops a Codex thread's sub-agents (#825)
@@ -112,6 +120,8 @@ JOB_WATCHER = _source("job_ended")
 JOB_REPORTS = _source("report the result to the user briefly")
 JOB_STOP_NAME = _source("No background job is running here.")
 JOB_STATUS = _source(" · running since ")
+#: #1097: the short jobs' threshold, recorded in `job.json` (SPEC §7.14)
+JOB_SHORT = _source("report_after_s")
 
 
 def job_help(vm) -> str:

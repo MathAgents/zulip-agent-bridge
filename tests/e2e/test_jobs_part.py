@@ -18,6 +18,11 @@ END_POST = (
     "🔧 **Bridge** (not Claude): @**Alice|7** background job `rank-search` finished: exit 0 "
     "after 2 h 13 min. Claude will report on it. (job 3f9c2a7b1d4e)"
 )
+#: A short job's end post (#1097): no report turn, a message asked for
+SHORT = (
+    "🔧 **Bridge** (not Claude): @**Alice|7** background job `rank-search` finished: exit 0 "
+    "after 30 s. Send a message to have Claude report on it. (job 3f9c2a7b1d4e)"
+)
 CUT_OFF = (
     "⚠️ **Bridge** (not Claude): @**Alice|7** background job `rank-search` was cut off when the "
     "VM stopped. (job 3f9c2a7b1d4e)"
@@ -39,7 +44,7 @@ STATUS = (
 
 def test_the_names_are_job_names_and_the_values_come_from_the_nonce():
     nonce = "121748-a1b2c3"
-    for part in ("cl", "co", "b", "c", "d", "e0", "e5", "f"):
+    for part in ("cl", "co", "b", "c", "d", "e0", "e5", "f", "g"):
         assert re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", s18.name_of(part, nonce))
     with pytest.raises(ValueError):
         s18.name_of("X", nonce)
@@ -58,6 +63,8 @@ def test_the_prompt_gives_the_exact_command():
 
 def test_the_patterns_match_the_bridges_words():
     assert re.search(s18.ended("rank-search"), END_POST) and s18.TAG.search(END_POST)
+    assert re.search(s18.ended("rank-search"), SHORT) and s18.TAG.search(SHORT)
+    assert s18.ASKS.search(SHORT) and not s18.ASKS.search(END_POST)
     assert s18.TAG.search(CUT_OFF) and not s18.TAG.search(STOPPED)
     assert REPORT.startswith(s18.REPORT_PROMPT)
     notes = (
@@ -95,6 +102,19 @@ class Vm:
         return SimpleNamespace(ok=True, returncode=0, stdout="", stderr="")
 
 
+def test_part_2_asks_for_a_report_where_the_build_has_the_flag():
+    """#1097: part 2's 1-minute job is short; `--report` gives it the report prompt that the
+    running turn takes in, where the installed `zab job start --help` lists the flag."""
+    import inspect
+
+    new = "usage: zab job start [-h] --name NAME [--report | --no-report]"
+    assert s18.report_flag(new) == "--report"
+    assert s18.report_flag("usage: zab job start [-h] --name NAME [--no-report]") == ""
+    assert s18.report_flag("") == ""
+    assert "flags=report_flag(help_text)" in inspect.getsource(s18.test_job_end_during_a_turn)
+    assert 'needs_jobs(vm, "watcher", "reports", "short")' in inspect.getsource(s18.test_short_job)
+
+
 def test_the_parts_skip_where_the_build_lacks_what_they_test(monkeypatch):
     asked = []
 
@@ -111,6 +131,9 @@ def test_the_parts_skip_where_the_build_lacks_what_they_test(monkeypatch):
     assert asked == [installed.JOB_STATUS]
     with pytest.raises(pytest.skip.Exception, match="no report turn"):
         s18.needs_jobs(with_cli, "watcher", "reports")
+    asked.clear()
+    s18.needs_jobs(with_cli, "short")
+    assert asked == [installed.JOB_SHORT]
     with pytest.raises(pytest.skip.Exception, match="no memory limit"):
         s18.needs_jobs(with_cli, "limits")  # no slice: `MemoryMax` unread
     limited = Vm({"start --help": (0, "usage"), "zab-jobs.slice": (0, "MemoryMax=24000000000\n")})
@@ -124,7 +147,13 @@ def test_the_parts_skip_where_the_build_lacks_what_they_test(monkeypatch):
 
 @pytest.mark.parametrize(
     "snippet",
-    [installed.JOB_WATCHER, installed.JOB_REPORTS, installed.JOB_STOP_NAME, installed.JOB_STATUS],
+    [
+        installed.JOB_WATCHER,
+        installed.JOB_REPORTS,
+        installed.JOB_STOP_NAME,
+        installed.JOB_STATUS,
+        installed.JOB_SHORT,
+    ],
 )
 def test_the_job_probes_run_against_this_build(snippet, capsys):
     """Each probe runs against this checkout and prints `True` or `False`, as `installed.has`

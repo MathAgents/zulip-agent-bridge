@@ -604,10 +604,12 @@ async def test_claude_creation_uses_own_defaults_and_resume_hint(bridge):
     await user_message(b, fake, "@**Test Bot** hello")
     settings = backend.create_session.call_args.args[0].settings
     assert settings.approval == "dontAsk" and settings.sandbox is None
+    row = b.actors["native"].row
+    memory = f'{{"autoMemoryDirectory":"/isolated/claude/zab-memory/{row["id"]}"}}'
     assert (
-        b.resume_hint(b.actors["native"].row) == f"cd {b.config.bridge.default_project} && "
-        "CLAUDE_CONFIG_DIR=/isolated/claude claude --resume native"
-    )
+        b.resume_hint(row) == f"cd {b.config.bridge.default_project} && "
+        f"CLAUDE_CONFIG_DIR=/isolated/claude claude --settings '{memory}' --resume native"
+    )  # the session's own memory directory, as its turns have it (#1113)
 
 
 async def test_attachments_from_nonowners_and_public_topics_are_not_downloaded(bridge):

@@ -92,6 +92,43 @@ def test_simple_turn():
     assert not any(isinstance(e, SessionChanged) for e in events)
 
 
+def test_a_turn_reports_its_cache_reads_and_writes():
+    """#1099: the recorded `tool_use` result's usage (seven API calls, summed by the CLI) gives
+    the turn's counts, the cache's reads and writes as parts of its input, and the ✅ Done
+    line's token line; never the cost, which the result carries too."""
+    from zab.core.presentation import turn_tokens
+
+    _parser, events = replay("tool_use")
+    usage = events[-1].usage
+    assert (usage.cache_read_tokens, usage.cache_write_tokens) == (179471, 15312)
+    assert usage.input_tokens == 60 + 179471 + 15312 and usage.output_tokens == 1388
+    assert usage.cost_usd is not None  # in the event, not shown
+    line = turn_tokens(usage)
+    assert line == "Tokens: in 60 · cache write 15.3k · cache read 179.5k · out 1.4k"
+
+
+@pytest.mark.parametrize(
+    ("name", "counts"),
+    [
+        # `usage` has the main loop's alone: a cache write of 11,228, its output 320
+        ("subagent_background_quick", (28, 25121, 38029, 449)),
+        # `--resume`: `modelUsage` starts from what the CLI restored, here 11,523 cache writes
+        ("resume", (10, 104, 25212, 52)),
+        # the preamble result, no API call, has only what was restored
+        ("background_resume", (10, 423, 24376, 154)),
+    ],
+)
+def test_a_turn_counts_its_sub_agents_and_not_what_a_resume_restored(name, counts):
+    """Review of #1101: the turn's counts are `modelUsage`'s, which has the sub-agents' calls,
+    less what the CLI restored for a resumed session: [fresh input, cache write, cache read,
+    output] of the turn's first completion."""
+    _parser, events = replay(name)
+    usage = next(e for e in events if isinstance(e, TurnCompleted)).usage
+    fresh = usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens
+    assert (fresh, usage.cache_write_tokens, usage.cache_read_tokens, usage.output_tokens) == counts
+    assert usage.total_tokens == usage.input_tokens + usage.output_tokens
+
+
 def test_session_id_mismatch_is_reported():
     _parser, events = replay("simple", session_id="00000000-0000-4000-8000-000000000000")
     changed = [e for e in events if isinstance(e, SessionChanged)]

@@ -120,11 +120,65 @@ def test_start_writes_the_record_attached_and_starts_the_unit(ctx, capsys):
     assert (job.bot, job.session, job.attached) == ("claude-bot", S1, S1)
     assert (job.boot_id, job.started_at) == ("boot-1", 1000.0)
     assert job.env == {"PATH": "/usr/bin", "ZAB_BOT": "claude-bot", "ZAB_SESSION": S1}
-    assert job.report and job.max_hours == 12
+    assert job.report and job.max_hours == 12 and job.report_after_s == 120
     assert ctx.runner.calls[-1] == jobs.unit_argv(ZAB, job.id, 12, ctx.settings.jobs)
     assert f"Started background job `search` (id {job.id})." in out and str(job.log) in out
-    assert "start a turn for you to report on it. You can end your turn now." in out
+    assert (
+        "zab will post in this topic when it ends and, if it ran 2 min or more, start a turn for "
+        "you to report on it; a shorter job's report waits for the next message in this topic. "
+        "You can end your turn now."
+    ) in out
     assert oct(job.directory.stat().st_mode & 0o777) == "0o700"
+
+
+def test_start_with_report_has_a_report_turn_however_short(ctx, capsys):
+    """#1097: `--report` records no threshold, and `start` promises the report turn as before;
+    `[jobs] report_min_minutes` sets the threshold, in what `start` prints too."""
+    ctx.settings.max_running = 8  # each job below runs on (the fake systemd)
+    code = cli.start(ctx, "forced", ["true"], report=True, forced=True)
+    out = capsys.readouterr().out
+    (job,) = [j for j in jobs.all_jobs(ctx.settings.jobs) if j.name == "forced"]
+    assert code == 0 and job.report and job.report_after_s == 0
+    assert out.rstrip().endswith(
+        "zab will post in this topic when it ends and start a turn for you to report on it. "
+        "You can end your turn now."
+    )
+    ctx.settings.report_min_minutes = 0.5
+    _, out, job = started(ctx, capsys, "half")
+    assert job.report_after_s == 30 and "if it ran 30 s or more, start a turn" in out
+    ctx.settings.report_min_minutes = 1.5
+    _, out, job = started(ctx, capsys, "ninety")
+    assert job.report_after_s == 90 and "if it ran 90 s or more, start a turn" in out
+    ctx.settings.report_min_minutes = 90
+    _, out, job = started(ctx, capsys, "long")
+    assert "if it ran 1 h 30 min or more, start a turn" in out
+    ctx.settings.report_min_minutes = 0
+    _, out, job = started(ctx, capsys, "zero")
+    assert job.report_after_s == 0 and "and start a turn for you to report on it." in out
+
+
+def test_report_and_no_report_on_the_command_line(tmp_path, monkeypatch, capsys):
+    """`--report` and `--no-report` reach `start`, and not together (#1097); `[jobs]
+    report_min_minutes` is read from the config."""
+    config = tmp_path / "config.toml"
+    config.write_text(
+        f'[bridge]\nstate_dir = "{tmp_path / "state"}"\n[jobs]\nreport_min_minutes = 5\n'
+    )
+    calls = []
+    monkeypatch.setattr(cli, "start", lambda ctx, name, command, **kw: calls.append(
+        (ctx.settings.report_min_minutes, name, command, kw)) or 0)  # fmt: skip
+    base = ["--config", str(config), "start", "--name", "x"]
+    assert cli.main([*base, "--", "true"]) == 0
+    assert cli.main([*base, "--report", "--", "true"]) == 0
+    assert cli.main([*base, "--no-report", "--", "true"]) == 0
+    assert calls == [
+        (5.0, "x", ["true"], {"report": True, "forced": False}),
+        (5.0, "x", ["true"], {"report": True, "forced": True}),
+        (5.0, "x", ["true"], {"report": False, "forced": False}),
+    ]
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*base, "--report", "--no-report", "--", "true"])
+    assert exc.value.code == 2 and "not allowed with" in capsys.readouterr().err
 
 
 def test_start_without_a_report(ctx, capsys):

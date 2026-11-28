@@ -16,7 +16,9 @@ between `<!-- zab:managed:start -->` and `<!-- zab:managed:end -->`, taken from
 replaces only the block and keeps everything else, including text after the end marker on its
 line. A file without markers (the AMI's copy) is replaced by the block plus an empty personal
 section, unless it still has the personal section's header (an agent rewrote the file and
-dropped the markers): then everything from the header on is kept. A missing file is created;
+dropped the markers): then everything from the header on is kept. An intro of the personal
+section that is, byte for byte, one zab wrote before (`OLD_INTROS`) becomes the current one; one
+the participant changed stays as it is (#1113). A missing file is created;
 one whose markers are broken, or that is not UTF-8, is left alone and reported (exit 2), so
 nobody's notes are lost, and CLAUDE.md is still installed (PM on issue #36, Mon 22:30).
 `~/.claude/CLAUDE.md` is the single line `@~/.codex/AGENTS.md`: Claude Code loads that import
@@ -42,14 +44,32 @@ NOTE = (
     "Do not edit between these markers; write notes in the section below. -->"
 )
 PERSONAL_HEADER = "## About me and standing instructions"
-#: The file is named, so that neither agent reaches for its own memory feature (PM, Mon 22:30).
+#: The file is named, so that an agent knows where to write. Only what holds for every topic
+#: goes here, since every session loads it; a topic's notes stay in the topic (#1113). An intro
+#: already in a file is the participant's and stays as it is, unless it is one of `OLD_INTROS`.
 PERSONAL_INTRO = (
+    "This section belongs to the participant. Notes about them (field, home page, how they like "
+    "answers) and standing instructions for every topic go here. When they ask you to remember "
+    "something of that kind across sessions, edit `~/.codex/AGENTS.md` (this file) and add it "
+    "here. Notes about one topic's work stay in that topic. Both agents read this file at the "
+    "start of every session, in every topic.\n"
+)
+PERSONAL = f"{PERSONAL_HEADER}\n\n{PERSONAL_INTRO}"
+#: Every intro zab wrote before, exactly (the git history of this file): a file that still has
+#: one gets the current intro in its place (#1113). The second sends every "remember" to this
+#: file, which every topic loads, and says not to use the agent's own memory, which for Claude
+#: is now the topic's own.
+OLD_INTROS = (
+    # 2026-10-05 (#36)
+    "This section belongs to the participant. Notes about them (field, home page, how they like "
+    "answers) and standing instructions go here. When they ask you to remember something across "
+    "sessions, add it here. Both agents read this file at the start of every session.\n",
+    # 2026-10-06 to 2026-11-21 (#36, #169 item 4)
     "This section belongs to the participant. Notes about them (field, home page, how they like "
     "answers) and standing instructions go here. When they ask you to remember something across "
     "sessions, edit `~/.codex/AGENTS.md` (this file) and add it here; don't use your own memory "
-    "feature. Both agents read this file at the start of every session.\n"
+    "feature. Both agents read this file at the start of every session.\n",
 )
-PERSONAL = f"{PERSONAL_HEADER}\n\n{PERSONAL_INTRO}"
 _INTRO_START = "This section belongs to the participant."
 _HEADER_LINE = re.compile(rf"^{re.escape(PERSONAL_HEADER)}", re.MULTILINE)
 IMPORT = "@~/.codex/AGENTS.md"
@@ -80,9 +100,23 @@ def block(managed: str) -> str:
     return f"{START}\n{NOTE}\n\n{managed.strip()}\n{END}\n"
 
 
+def _current_intro(text: str) -> str:
+    """`text` with an intro of `OLD_INTROS`, on lines of its own, replaced by the current one,
+    once; anything else, an intro the participant edited among it, as it is."""
+    for old in OLD_INTROS:
+        at = text.find(old)
+        while at > 0 and text[at - 1] != "\n":  # inside a line: not the intro
+            at = text.find(old, at + 1)
+        if at >= 0:
+            return text[:at] + PERSONAL_INTRO + text[at + len(old) :]
+    return text
+
+
 def _personal(rest: str) -> str:
-    """What follows the block: `rest` as it is if it has the personal header; otherwise the
-    header goes first, with the intro only if `rest` lacks it (the header alone was deleted)."""
+    """What follows the block: `rest` as it is if it has the personal header, but for an old
+    intro (`_current_intro`); otherwise the header goes first, with the intro only if `rest`
+    lacks it (the header alone was deleted)."""
+    rest = _current_intro(rest)
     if _HEADER_LINE.search(rest):
         return rest
     body = rest.strip("\n")
@@ -99,7 +133,7 @@ def merge_agents(existing: str | None, managed: str) -> str:
         header = _HEADER_LINE.search(existing or "")
         if header is None:
             return new_block + "\n" + PERSONAL
-        return new_block + "\n" + existing[header.start() :]
+        return new_block + "\n" + _current_intro(existing[header.start() :])
     if existing.count(START) != 1 or existing.count(END) != 1:
         raise Malformed("expected one start and one end marker")
     start, end = existing.index(START), existing.index(END)

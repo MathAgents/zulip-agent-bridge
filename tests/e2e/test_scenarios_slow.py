@@ -1,5 +1,6 @@
 """Scenarios 3, 4 and 10 of issue #263 (the watchdog, a Zulip outage, the waker; 10's
-follow-ups after the stop, #683 and #713) and 14 (a turn begun while the bridge starts).
+follow-ups after the stop, #683 and #713, and a command that wakes the VM, #1089) and 14 (a
+turn begun while the bridge starts).
 
 3, 4 and 10 freeze the bridge, cut the VM off Zulip or stop the VM, and take 3 to 15 minutes
 each, so they run in the `slow` group, once per batch (`run.py --scenarios slow`), never
@@ -19,8 +20,18 @@ import pytest
 
 from e2e.harness import flows, installed
 from e2e.harness.cleanup import BRIDGE_STOPPED, UNBLOCK, VM_STOPPED, ZULIP_BLOCKED, undo
-from e2e.harness.flows import ANSWER_S, DM_STATUS_RE, Chat, Turn, answer, echo, topic_name
+from e2e.harness.flows import (
+    ANSWER_S,
+    DM_STATUS_RE,
+    STATUS_RE,
+    Chat,
+    Turn,
+    answer,
+    echo,
+    topic_name,
+)
 from e2e.harness.zulip_user import dm_narrow, mention, topic_narrow
+from zab.core.session import WAITED, WAITING
 
 pytestmark = pytest.mark.e2e
 INTERRUPTED = "⏹ interrupted by bridge restart; send a message to continue"
@@ -325,6 +336,136 @@ async def test_waker_follow_ups(chat: Chat, ec2, instance_id, scenario, nonce):
         await undo(VM_STOPPED, lambda: running_again(ec2, instance_id), attempts=1)
 
 
+#: The reply to `!effort high` (`SessionActor.command`): `effort: ` and the value as code.
+EFFORT_HIGH = r"^effort: `\s*high\s*`"
+#: The bridge's own warning in a conversation (`zab.core.presentation.bridge_note`, #677)
+BRIDGE_NOTE = "⚠️ **Bridge**"
+#: What a command's reply must never be: #1089's `KeyError`, or another bridge warning
+FAILED_COMMAND = r"KeyError|^" + re.escape(BRIDGE_NOTE)
+
+
+def bridge_errors(contents: list[str]) -> list[str]:
+    """What, of a bot's messages, is the failure #1089 posted, or any other bridge warning."""
+    return [c[:160] for c in contents if "KeyError" in c or c.startswith(BRIDGE_NOTE)]
+
+
+#: The mention under a turn's answer when it took `mention_after_s` (120 s) or more (SPEC §4.8,
+#: `SessionActor.publish_completion`): the held prompt's, after a slow wake
+TURN_PING = r"^@\*\*[^*]+\*\* turn completed$"
+
+
+def wake_leftovers(contents: list[str], *, reply: str, token: str | None = None) -> list[str]:
+    """What a bot posted after a command that woke the VM besides its reply, each message as
+    its last edit has it: with `token`, a prompt held after the command too, whose turn's
+    status messages, answer and "turn completed" mention are its own. What may be left is the
+    struck-out waiting notice (`zab.core.session.WAITED`), which no turn's status took over
+    (#1089)."""
+    turn = answer(token) if token else None
+
+    def its_turn(c: str) -> bool:
+        return bool(turn and (STATUS_RE.match(c) or re.search(turn, c) or re.match(TURN_PING, c)))
+
+    return [c for c in contents if c != reply and not its_turn(c)]
+
+
+async def as_edited(chat: Chat, turn: Turn) -> list[str]:
+    """The bot's messages after the turn's, each as the last entry of its edit history has it:
+    Zulip may serve an edited message's older version (#877)."""
+    return [str((await chat.user.history(m["id"]))[-1].get("content", m["content"]))
+            for m in await chat.bot_messages(turn)]  # fmt: skip
+
+
+async def after_command(chat: Chat, turn: Turn, what: str, *, token: str | None = None) -> None:
+    """The bot's messages after a command that woke the VM, once the waiting notice is no
+    longer the plain one (struck out, or a held prompt's status): no bridge warning, and
+    nothing besides the reply (and the held prompt's turn) but the struck-out notice."""
+
+    async def settled() -> list[str] | None:
+        contents = await as_edited(chat, turn)
+        # a bridge warning ends the wait at once, quoted below, not as a timeout
+        return contents if WAITING not in contents or bridge_errors(contents) else None
+
+    contents = await chat.user.wait_for(settled, within=120, what=f"{what}: the notice settled")
+    assert not bridge_errors(contents), f"{what}: {bridge_errors(contents)}"
+    reply = next(c for c in contents if re.match(EFFORT_HIGH, c))
+    left = wake_leftovers(contents, reply=reply, token=token)
+    assert left in ([], [WAITED]), f"{what}: more than the struck-out notice: {left}"
+
+
+def codex_left_out(state: bool | None, line: str) -> str:
+    """The note of a `test_waker_command` run without Codex: not signed in, or `!vm` couldn't
+    tell (`agent_sign_in`'s None), which is no evidence of a sign-out."""
+    why = "not signed in" if state is False else "sign-in status unknown"
+    return f"Codex {why} on the VM (`!vm`: {line}): Claude alone"
+
+
+@pytest.mark.scenario(10)
+async def test_waker_command(chat: Chat, ec2, instance_id, scenario, nonce):
+    """A command that wakes the VM (#1089, SPEC §7.8.1). With the VM up, zab-tester mentions
+    Claude in one topic and Codex in another, and each answers, so that each topic has its
+    session. Once the VM is stopped through AWS, zab-tester sends `!effort high` to Claude in
+    its topic and, at once, to Codex in its own, so that both wait on the same wake, then a
+    prompt without a mention in Claude's topic.
+    - Claude's command gets its ⏰. Codex's gets its own if it reached the waker before the
+      start request, else none, which the report notes: then its check did not run.
+    - Each command gets its reply, `effort: high`, after the reopen: never the `KeyError`
+      warning v0.2.22 posted, nor any other bridge warning. Besides it, the bot's messages hold
+      at most the struck-out waiting notice, and in Claude's topic the prompt's turn.
+    - The prompt, held behind the command, gets its answer after the command's reply.
+    Claude must be signed in on the VM (`signed_in`), or the part is skipped; without Codex
+    signed in, the part runs for Claude alone, which the report notes."""
+    probe = topic_name(10, nonce, "vm")
+    if await signed_in(chat, scenario, probe) != "claude":
+        pytest.skip("Claude not signed in on the VM: the prompt after the command needs it")
+    _, line = await vm_sign_in(chat, probe, within=300)
+    codex_in = agent_sign_in(line, "Codex")
+    kinds = ["claude"] + (["codex"] if codex_in else [])
+    if not codex_in:
+        scenario.notes.append(codex_left_out(codex_in, line))
+    topics = {kind: topic_name(10, nonce, f"effort-{kind}") for kind in kinds}
+    started = [await chat.say(k, topics[k], echo(f"{k.upper()}-{nonce}")) for k in kinds]
+    for kind, turn in zip(kinds, started, strict=True):
+        await chat.reply(turn, answer(f"{kind.upper()}-{nonce}"))
+    await stop(ec2, instance_id)  # after a waker poll has dropped what it saw meanwhile
+    try:
+        await until_stopped(ec2, instance_id)
+        commands = await asyncio.gather(*(chat.say(k, topics[k], "!effort high") for k in kinds))
+        token = f"HELD-{nonce}"
+        held = await chat.say("claude", topics["claude"], echo(token), mention_bot=False)
+        claude = commands[0]
+
+        async def claude_alarm() -> list[int] | None:
+            return await alarm_clocks(chat, claude.message_id) or None
+
+        found = await chat.user.wait_for(claude_alarm, within=120, what="a ⏰ on the command")
+        assert found == [claude.bot], f"⏰ on Claude's command from {found}, not [{claude.bot}]"
+        await asyncio.sleep(10)  # the other ⏰, if any, comes in the same pass
+        if len(commands) > 1:
+            codex = commands[1]
+            alarms = await alarm_clocks(chat, codex.message_id)
+            assert alarms in ([codex.bot], []), f"⏰ on Codex's command from {alarms}"
+            if not alarms:
+                scenario.notes.append("Codex's command reached the waker after the start "
+                                      "request: no ⏰, by design (SPEC §13.4)")  # fmt: skip
+        # both replies awaited together, so that each timing is its own command's alone, never
+        # Claude's held turn too; a bridge warning ends a wait as well: v0.2.22's KeyError
+        # fails at once, quoted
+        replies = await asyncio.gather(
+            *(chat.reply(turn, f"{EFFORT_HIGH}|{FAILED_COMMAND}", within=600) for turn in commands)
+        )
+        for kind, (reply, took) in zip(kinds, replies, strict=True):
+            assert re.match(EFFORT_HIGH, reply["content"]), f"{kind}: {reply['content'][:160]}"
+            name = "" if kind == "claude" else " (Codex)"
+            scenario.timing(f"wake: command to its reply{name}", took, high=120, target=True)
+        answered, _ = await chat.reply(held, answer(token), within=600)
+        assert replies[0][0]["id"] < answered["id"], "the held prompt answered before the command"
+        await after_command(chat, claude, "Claude's topic", token=token)
+        if len(commands) > 1:
+            await after_command(chat, commands[1], "Codex's topic")
+    finally:
+        await undo(VM_STOPPED, lambda: running_again(ec2, instance_id), attempts=1)
+
+
 async def alarm_clocks(chat: Chat, message_id: int) -> list[int]:
     """The VM's bots that reacted ⏰ to the message."""
     bots = set(chat.bots.values())
@@ -388,9 +529,14 @@ async def running_again(ec2, instance_id: str) -> None:
 def claude_sign_in(report: str) -> bool | None:
     """Claude's state in `!vm`'s status line (`zab.core.vm.sign_in_text`, or the older
     `bridge … · Claude signed in · …`): True when signed in, False when not, None unknown."""
+    return agent_sign_in(report, "Claude")
+
+
+def agent_sign_in(report: str, agent: str) -> bool | None:
+    """The state of `agent` (`Claude`, `Codex`) in `!vm`'s status line, as `claude_sign_in`."""
     for line in report.splitlines():
         for part in line.split(" · "):
-            if "Claude" in part:
+            if agent in part:
                 if part.endswith("not signed in"):
                     return False
                 return True if part.endswith("signed in") else None

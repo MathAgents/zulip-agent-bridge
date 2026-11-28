@@ -120,6 +120,7 @@ async def test_a_new_model_is_checked_once_and_reports_its_resolved_name(home, m
     assert check["cwd"] == cb.MODEL_CHECK_DIR != str(home["work"])  # one fixed empty directory
     assert check["env"]["CLAUDE_CONFIG_DIR"] == str(home["account"])  # the session's account
     assert "ANTHROPIC_API_KEY" not in check["env"]["names"]  # the turn environment
+    assert check["env"]["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] is None  # but no MCP wait (#1095)
     assert backend.effective_settings(sid).model == resolved
     # the same model again, or an effort change, needs no new check
     await backend.update_settings(sid, replace(STORED, model=model))
@@ -173,12 +174,64 @@ async def test_each_turn_reports_the_model_and_effort_it_ran_with(home):
     await backend.update_settings(sid, replace(accepted, effort="xhigh"))
     events = await turn(backend, sid)
     first, second = (e for e in events if isinstance(e, TurnStarted))
-    assert first.pgid and first.model is None and first.effort == "xhigh"  # at spawn
+    assert first.pgid and first.model == "opus" and first.effort == "xhigh"  # at spawn (#1085)
     assert second.pgid == first.pgid and second.turn_id == first.turn_id
     assert second.model == "claude-opus-5-5" and second.effort == "xhigh"  # after system/init
     assert second.effort_supported is True
     argv = calls(home)[-1]["argv"]
     assert argv[argv.index("--effort") + 1] == "xhigh"
+
+
+def started_models(events: list) -> list[str | None]:
+    """The model of each `TurnStarted`: at spawn, then after `system/init`."""
+    return [e.model for e in events if isinstance(e, TurnStarted)]
+
+
+async def test_a_turns_first_status_names_the_model_zab_knows(home):
+    """#1085: the `TurnStarted` at spawn, which the first status shows, names the model the
+    last turn's `system/init` resolved while the session's model is unchanged since, else the
+    argv's `--model`, else None (`model default`); init's model then replaces it. Four turns
+    and three model checks in one session, each a run of the fake: each case needs the turns
+    before it."""
+    backend, sid = await session(home, defaults=SessionSettings(model="opus"))
+    # no turn yet: the argv's alias, then the name init resolved
+    assert started_models(await turn(backend, sid)) == ["opus", "claude-opus-5-5"]
+    # the model unchanged since (an effort is no model): that name from the start
+    await backend.update_settings(sid, replace(STORED, model="opus", effort="high"))
+    assert started_models(await turn(backend, sid)) == ["claude-opus-5-5"] * 2
+    # `!model sonnet`: never the stale name, nor the check's, which no turn has run yet
+    await backend.update_settings(sid, replace(STORED, model="sonnet"))
+    assert backend.effective_settings(sid).model == "claude-sonnet-5-5"  # the check's
+    assert started_models(await turn(backend, sid)) == ["sonnet", "claude-sonnet-5-5"]
+    # `!model ""`: the agent's own default, `model default` until init names it
+    await backend.update_settings(sid, replace(STORED, model=None))
+    assert started_models(await turn(backend, sid)) == [None, "claude-haiku-4-5-20251001"]
+    assert "--model" not in calls(home)[-1]["argv"]
+    assert len(checks(home)) == 3
+
+
+async def test_a_model_given_on_reopening_replaces_the_last_turns(home):
+    """#1085: a reopen (`open_session`) with another model changes it as `!model` does, so the
+    next turn starts with the argv's, not the last turn's resolved name."""
+    backend, sid = await session(home, defaults=SessionSettings(model="opus"))
+    assert started_models(await turn(backend, sid))[-1] == "claude-opus-5-5"
+    spec = SessionSpec(cwd=str(home["work"]), name="t", settings=replace(STORED, model="sonnet"))
+    await backend.open_session(sid, spec)
+    assert started_models(await turn(backend, sid)) == ["sonnet", "claude-sonnet-5-5"]
+
+
+def test_init_replaces_the_expected_model_and_none_keeps_it():
+    """#1085 at the parser: `TurnStarted` names the expected model until `system/init` names
+    its own; an init without one leaves the expected model, never `model default`."""
+    init = next(r for r in cs_records("simple") if r.get("subtype") == "init")
+    parser = cs.StreamParser("s", "s:t", model="opus", effort="high")
+    [first] = parser.start()
+    assert (first.model, first.effort) == ("opus", "high")
+    second = parser.feed({**init, "model": "claude-opus-5-5"})[0]
+    assert isinstance(second, TurnStarted) and second.model == "claude-opus-5-5"
+    bare = cs.StreamParser("s", "s:t", model="opus")
+    assert bare.feed({**init, "model": ""})[0].model == "opus"
+    assert cs.StreamParser("s", "s:t").start()[0].model is None  # no model known: the default
 
 
 async def test_a_turn_without_overrides_shows_the_default_model_after_it_ran(home):
@@ -335,6 +388,61 @@ async def test_a_setting_changed_while_the_turn_starts_applies_to_the_next_turn(
     await turn(backend, sid)
     argv = calls(home)[-1]["argv"]
     assert argv[argv.index("--effort") + 1] == "max"  # the next turn
+
+
+async def held_turn(backend, sid, monkeypatch):
+    """Start a turn that waits in its transcript lookup, before its process starts, as in the
+    test above, until the returned event is set."""
+    import asyncio
+    import threading
+
+    gate = threading.Event()
+    real = cb.find_transcript
+
+    def slow(*args):
+        gate.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(cb, "find_transcript", slow)
+    await backend.start_turn(sid, UserInput(text="Reply with pong.", client_id="c"))
+    await asyncio.sleep(0.1)  # the turn is in its transcript lookup
+    return gate
+
+
+async def test_a_model_changed_during_a_turn_starts_the_next_turn(home, monkeypatch):
+    """#1085 (review round 1): a `!model` during a turn leaves that turn's statuses on the
+    model it runs, and the next turn's first status names the new model, never the name the
+    earlier turn's `system/init` resolved."""
+    backend, sid = await session(home, defaults=SessionSettings(model="opus"))
+    await turn(backend, sid)  # the last init's name: claude-opus-5-5
+    gate = await held_turn(backend, sid, monkeypatch)
+    await backend.update_settings(sid, replace(STORED, model="sonnet"))
+    gate.set()
+    assert started_models(await drain(backend)) == ["claude-opus-5-5"] * 2  # it ran opus
+    assert started_models(await turn(backend, sid)) == ["sonnet", "claude-sonnet-5-5"]
+
+
+async def test_a_turn_across_a_sign_in_leaves_no_name_for_the_next(home, monkeypatch):
+    """#1085 (Codex round 1): a `!login` completed during a turn, which may sign another
+    account in, leaves that turn's init's name out of the next turn's first status, which
+    names the argv's model; the sign-in itself is the fake's success, not run."""
+    from zab.backends import claude_login
+
+    async def signed_in(*args, **kwargs) -> bool:
+        return True
+
+    async def nothing(*args) -> None:
+        return None
+
+    monkeypatch.setattr(claude_login, "run_login", signed_in)
+    backend, sid = await session(home, defaults=SessionSettings(model="opus"))
+    await turn(backend, sid)  # the last init's name: claude-opus-5-5
+    gate = await held_turn(backend, sid, monkeypatch)
+    assert await backend.login(None, nothing, nothing) is True
+    gate.set()
+    assert started_models(await drain(backend)) == ["claude-opus-5-5"] * 2
+    assert started_models(await turn(backend, sid)) == ["opus", "claude-opus-5-5"]
+    assert started_models(await turn(backend, sid)) == ["claude-opus-5-5"] * 2  # kept again
 
 
 async def test_a_new_sessions_model_is_checked_once_per_account_and_model(home, monkeypatch):

@@ -917,3 +917,21 @@ def test_a_retired_row_without_a_vm_is_left_out(site):
         f.write(json.dumps(record) + "\n")
     listed = [row["slug"] for row in make(site).tick()["workshops"]["harvard-2026"]["vms"]]
     assert "carol" not in listed and "alice" in listed and "bob" in listed
+
+
+def test_an_excluded_row_without_a_vm_is_left_out(site):
+    """#1083: a row `!roster remove` excluded is left out once it has no VM, as a retired row is:
+    carol, whose mark is not `yes` (`fleet.is_excluded`, which `read_fleet` reads it with too:
+    any mark at all, #627). One with a VM is listed from EC2 as before (alice); a row with no
+    VM, neither excluded nor retired, still shows `no VM` (dave)."""
+    (site.tmp / "ws" / "harvard-2026" / "roster.csv").write_text(
+        "slug,email,ip,region,excluded\n"
+        "alice,alice@example.com,198.51.100.1,us-west-2,yes\n"
+        "bob,bob@example.com,198.51.100.2,us-west-2,\n"
+        "carol,carol@example.com,,,2026-11-19\n"
+        "dave,dave@example.com,,,\n"
+    )
+    vms = {vm["slug"]: vm for vm in make(site).tick()["workshops"]["harvard-2026"]["vms"]}
+    assert list(vms) == ["alice", "bob", "zab-spare-1", "zed", "dave"]
+    assert vms["alice"]["kind"] == "participant" and vms["alice"]["instance"] == "i-a"
+    assert vms["dave"]["state"] == "no VM"

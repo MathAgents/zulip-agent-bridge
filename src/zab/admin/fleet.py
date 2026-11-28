@@ -140,6 +140,13 @@ def _rows(text: str) -> list[dict[str, str]]:
     return rows
 
 
+def is_excluded(row: dict[str, str]) -> bool:
+    """Whether `!roster remove` excluded a roster row (`read_roster`'s): its `excluded` cell holds
+    any mark at all, so that `all` leaves the row out (#627), `!roster show` marks it, and the
+    console leaves it out while it has no VM (#1083)."""
+    return bool(row.get("excluded"))
+
+
 def scope_label(ws: Workshop) -> str:
     """The workshop's name in `spares.json` keys (`aws_common.scope_label`): its tag's value
     when it has one tag, else every `key=value`, sorted and comma-joined; `zab-scope`, the same
@@ -188,13 +195,13 @@ def read_fleet(
     others = tuple(other for other in config.workshops if other.name != ws.name)
     base = {
         "workshop": ws,
-        "rows": tuple(  # `excluded`: any mark at all, so that `all` leaves the row out (#627)
+        "rows": tuple(
             Row(
                 r["slug"],
                 r.get("ip", ""),
                 r.get("region", ""),
                 r.get("host", ""),
-                excluded=bool(r.get("excluded")),
+                excluded=is_excluded(r),
                 keep_until=r.get("keep_until", ""),  # a kept VM's end (#570)
             )
             for r in rows
@@ -346,7 +353,8 @@ def _words(value: object) -> tuple[str, ...] | None:
 
 #: The settings `push_config.py` leaves as they are when a rollout omits them: the idle-stop
 #: timer (`idle_stop` None) and the shared Mathlib, which nothing uninstalls. The others
-#: (`steer=`, `multi-party=`, `raw-log=`) are written back to their defaults by every rollout.
+#: (`steer=`, `multi-party=`, `raw-log=`, `unmentioned=`, `claude-effort=`) are written back to
+#: their defaults by every rollout.
 #: Since #704 a rollout without them applies their defaults where a VM lacks them (the shared
 #: Mathlib; idle stop where the waker is on, unless turned off on purpose), and `!adopt-spare`
 #: gives a new VM those defaults where nothing was recorded (`actions.IDLE_STOP_DEFAULT`).

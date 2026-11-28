@@ -146,6 +146,17 @@ OUT_DIR = pathlib.Path(__file__).resolve().parent / "out"
 #: to a day, as admin.toml does. Every release push_config installs has the key: it came before
 #: `allow_emails` (#92), which the config always holds.
 MENTION_AFTER_S, MENTION_AFTER_MAX = 120, 86400
+#: `[bridge] unmentioned`, the workshops' rule for a message without a mention (SPEC §4.5, "The
+#: rule `last`"; #1098): `last`, so that a follow-up stays with the agent the topic's last
+#: mention named, to save the participants' usage. A participant's DM `!unmentioned all` sets
+#: their VM's own rule, which beats this default; `--unmentioned all` writes the other one.
+UNMENTIONED, UNMENTIONED_RULES = "last", ("all", "last")
+#: The effort new sessions start at (`[backends.<kind>].defaults.effort`, SPEC §5.3, §7.2 step
+#: 2): Claude `medium` (#1098, to save the participants' usage; `high` from Drew, Oct 4, to
+#: #1098), Codex `high`. `!effort` changes a session's. `--claude-effort` takes another of the
+#: Claude CLI's levels (SPEC §9.1, `zab.backends.claude.EFFORT_LEVELS`; a test ties the two).
+CLAUDE_EFFORT, CODEX_EFFORT = "medium", "high"
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 #: The agents' standing instructions (PM on issue #36, Mon 19:00): push_config, not the AMI, owns
 #: `~/.codex/AGENTS.md` (a managed block from this text, then the participant's own section) and
 #: `~/.claude/CLAUDE.md` (`@~/.codex/AGENTS.md`). The splice runs on the VM, as agent, in
@@ -554,6 +565,39 @@ def supports_multi_party(config_source: str | None) -> bool:
     )
 
 
+def supports_unmentioned(config_source: str | None) -> bool:
+    """Whether that release has `bridge.unmentioned` (#878, 0.2.19)."""
+    return config_source is not None and "unmentioned" in config_fields(
+        config_source, "BridgeConfig"
+    )
+
+
+def unmentioned_line(rule: str | None, multi_party: bool | None) -> str:
+    """The one line push_config prints about `bridge.unmentioned` (#1098), which a plan's dry
+    run shows. `multi_party` False: the kill switch, under which neither rule applies (§4.5)."""
+    if rule is None:
+        return "unmentioned: absent from this release (key left out of config.toml)"
+    what = {
+        "last": "a message without a mention goes to the agent the topic's last mention named, "
+        "or to both where none has been named yet",
+        "all": "a message without a mention goes to both agents",
+    }[rule]
+    off = "; no effect while multi_party is OFF" if multi_party is False else ""
+    return (
+        f"unmentioned: {rule} ({what}; a participant's DM !unmentioned all|last overrides it "
+        f"on their VM{off})"
+    )
+
+
+def default_efforts_line(claude_effort: str) -> str:
+    """The one line push_config prints about the efforts new sessions start at (#1098), which a
+    plan's dry run shows."""
+    return (
+        f"default efforts: codex {CODEX_EFFORT}, claude {claude_effort} (new sessions; "
+        "!effort changes a session's)"
+    )
+
+
 def supports_claude_steer(config_source: str | None) -> bool:
     """Whether that release has `[backends.claude] steer` (PM on issue #36, Fri Oct 9)."""
     return config_source is not None and "steer" in config_fields(config_source, "BackendConfig")
@@ -648,6 +692,8 @@ def render_config_toml(
     worktree_hook: bool = False,
     mention_after_s: int = MENTION_AFTER_S,
     models: Mapping[str, str] | None = None,
+    unmentioned: str | None = None,
+    claude_effort: str = CLAUDE_EFFORT,
 ) -> str:
     """The workshop profile (SPEC §5.2, §5.3) for one participant, round-trippable by tomllib.
 
@@ -655,9 +701,11 @@ def render_config_toml(
     so a participant who joins Zulip after the push is admitted without another push (issue #36; the
     key and its semantics are A's, PR on #36), plus `allow_user_ids` once `zulip_provision.py` has
     recorded the Zulip id. Codex runs with approvals off and full access, Claude with
-    `bypassPermissions` (§5.3, §9.5: the VM is dedicated to the agent). Both start at effort
-    `high` (Drew, Oct 4): the Claude CLI never reports the effort it defaults to, so zab passes
-    one and the status line can show it. `models`, by backend kind, are the default models the
+    `bypassPermissions` (§5.3, §9.5: the VM is dedicated to the agent). Codex starts at effort
+    `high` (Drew, Oct 4), Claude at `claude_effort`, `medium` by default (#1098): the Claude CLI
+    never reports the effort it defaults to, so zab passes one and the status line can show it.
+    `unmentioned`, `bridge.unmentioned` (#1098), is left out when None, for a release without
+    the key. `models`, by backend kind, are the default models the
     release names (`release_models`, #1074), each written beside the effort; a kind without one
     gets none, and runs its agent's own default. Everything is named after
     the slug; the checkout is `~/work/<slug>` (README.md §4). The services get the workshop venv and
@@ -670,6 +718,10 @@ def render_config_toml(
     """
     slug = slug_of(dict(row))
     models = models or {}
+    if unmentioned is not None and unmentioned not in UNMENTIONED_RULES:
+        raise ValueError(f"unmentioned {unmentioned!r} is not all or last")
+    if claude_effort not in CLAUDE_EFFORTS:
+        raise ValueError(f"claude effort {claude_effort!r} is not one of {CLAUDE_EFFORTS}")
     uid = (row.get("zulip_user_id") or "").strip()
     email = (row.get("email") or "").strip()
     if uid and not uid.isdigit():
@@ -711,6 +763,10 @@ def render_config_toml(
         # fleet-wide kill switch. None (the release has no such key) leaves it out: zab
         # refuses unknown keys
         bridge["multi_party"] = multi_party
+    if unmentioned is not None:
+        # who gets a message without a mention (#878): the workshops' `last` (#1098). None
+        # (the release has no such key, before 0.2.19) leaves it out: zab refuses unknown keys
+        bridge["unmentioned"] = unmentioned
     if worktree_hook:
         # issue #205: committed Lean projects in a new topic's worktree link the shared
         # Mathlib (`push_config.py --lean-shared` installs lean-project; without it the hook
@@ -739,7 +795,7 @@ def render_config_toml(
                 "approval": "never",
                 "sandbox": "danger-full-access",
                 **({"model": models["codex"]} if "codex" in models else {}),
-                "effort": "high",
+                "effort": CODEX_EFFORT,
             },
         },
     )
@@ -754,7 +810,7 @@ def render_config_toml(
             "defaults": {
                 "approval": "bypassPermissions",
                 **({"model": models["claude"]} if "claude" in models else {}),
-                "effort": "high",
+                "effort": claude_effort,
             },
             # mid-turn steering (PM on issue #36, Fri Oct 9). `main()` passes True unless
             # `--no-claude-steer` (Drew, Oct 15, issue #310), written either way since releases
@@ -808,6 +864,8 @@ class Options:
     refserve_url: str = REFSERVE_URL
     refserve_owner: str = REFSERVE_OWNER  # the workshop's github_org (#693)
     multi_party: bool | None = None  # None: the installed release has no such key
+    unmentioned: str | None = None  # bridge.unmentioned (#1098); None: left out (main decides)
+    claude_effort: str = CLAUDE_EFFORT  # [backends.claude].defaults.effort (#1098)
     claude_raw_log: str = "off"  # off | meta | content (ZAB_CLAUDE_RAW_LOG)
     claude_steer: bool | None = None  # [backends.claude] steer; None: left out (main decides)
     idle_stop: int | None = None  # minutes; 0 removes the timer; None leaves it as it is
@@ -1310,6 +1368,8 @@ def rollout_vm(row: Mapping[str, str], opts: Options, runner: Runner) -> VmResul
             worktree_hook=opts.worktree_hook,
             mention_after_s=opts.mention_after_s,
             models=opts.default_models,
+            unmentioned=opts.unmentioned,
+            claude_effort=opts.claude_effort,
         )
     except ValueError as exc:
         result.failures.append(str(exc))
@@ -2252,6 +2312,20 @@ def main(argv: list[str] | None = None) -> int:
         "--no-multi-party is the fleet-wide kill switch",
     )
     parser.add_argument(
+        "--unmentioned",
+        choices=UNMENTIONED_RULES,
+        help=f"bridge.unmentioned, who gets a message without a mention (SPEC §4.5, #878); "
+        f"default {UNMENTIONED} (#1098). A participant's DM !unmentioned overrides it on their "
+        "VM. Named, a release without the key is refused rather than left without it",
+    )
+    parser.add_argument(
+        "--claude-effort",
+        choices=CLAUDE_EFFORTS,
+        default=CLAUDE_EFFORT,
+        help=f"the effort new Claude sessions start at; default {CLAUDE_EFFORT} (#1098), Codex's "
+        f"is {CODEX_EFFORT}. A participant's !effort changes a session's",
+    )
+    parser.add_argument(
         "--refserve-url",
         default=REFSERVE_URL,
         help="the central file server for turn snapshots (SPEC §10.7); '' leaves links off",
@@ -2428,8 +2502,18 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
         claude_steer = None
+    unmentioned: str | None = args.unmentioned or UNMENTIONED
+    if not no_release and not supports_unmentioned(source):
+        if args.unmentioned:  # asked for by name: never rolled out silently without it
+            print(
+                "--unmentioned: the release being installed has no bridge.unmentioned key",
+                file=sys.stderr,
+            )
+            return 2
+        unmentioned = None
     if not no_release:
         print(multi_party_line(multi_party))
+        print(unmentioned_line(unmentioned, multi_party))
         print(claude_steer_line(claude_steer))
         print(mention_after_line(mention_after_s))
         selected = {slug_of(r) for r in rows}
@@ -2438,6 +2522,7 @@ def main(argv: list[str] | None = None) -> int:
             print(line)
         print(agent_clis_line(pins))
         print(default_models_line(models))
+        print(default_efforts_line(args.claude_effort))
     opts = Options(
         tag=args.tag,
         wheel=args.wheel,
@@ -2450,6 +2535,8 @@ def main(argv: list[str] | None = None) -> int:
         refserve_url=args.refserve_url.rstrip("/"),
         refserve_owner=refserve_owner,
         multi_party=multi_party,
+        unmentioned=unmentioned,
+        claude_effort=args.claude_effort,
         claude_raw_log=args.claude_raw_log,
         claude_steer=claude_steer,
         idle_stop=args.idle_stop,

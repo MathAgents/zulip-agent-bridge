@@ -1153,7 +1153,9 @@ async def claude_turn(
 
     began = time.monotonic()
     stream_input = StreamInput(prompt) if claude.steer else None
-    parser = StreamParser(  # as `ClaudeBackend._run` builds it: several results joined
+    # as `ClaudeBackend._run` builds it, several results joined, but without its `model=`, the
+    # model expected before `system/init` (#1085): this probe reads no `TurnStarted.model`
+    parser = StreamParser(
         session,
         new_turn_id(session),
         cwd=cwd,

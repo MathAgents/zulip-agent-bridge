@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from e2e.harness import installed
 from e2e.harness.cleanup import BRIDGE_STOPPED, undo
 from e2e.harness.flows import (
     ANSWER_S,
@@ -20,7 +21,9 @@ from e2e.harness.flows import (
     set_rule,
     topic_name,
 )
+from e2e.harness.vm import AGENT_HOME
 from e2e.harness.zulip_user import dm_narrow, mention, topic_narrow
+from zab.backends.claude import MEMORY_DIR
 
 pytestmark = pytest.mark.e2e
 KINDS = ("claude", "codex")
@@ -147,6 +150,73 @@ async def test_unmentioned_last(chat: Chat, scenario, nonce):
     finally:
         if not restored:
             await undo(UNMENTIONED_LAST, lambda: set_rule(chat, "claude", "all"))
+
+
+#: Claude Code's directories on the VM: zab's per-topic memory (#1113) and the CLI's own,
+#: `projects/<sanitized repository>/memory/`, which every topic of a repository shared before
+CLAUDE_MEMORY = f"{AGENT_HOME}/.claude/{MEMORY_DIR}"
+CLAUDE_PROJECTS = f"{AGENT_HOME}/.claude/projects"
+
+
+def memory_hits(vm, word: str) -> tuple[list[str], list[str]]:
+    """The memory directories under `CLAUDE_MEMORY` with a note naming `word`, and the CLI's
+    shared memory files that name it (Markdown only: the transcripts beside them quote it)."""
+
+    def grep(*argv: str) -> list[str]:
+        res = vm.run(["sudo", "-u", "agent", "-H", "grep", *argv], check=False)
+        if res.returncode not in (0, 1, 2):  # 1: no match; 2: also when the directory is absent
+            raise RuntimeError(f"grep: exit {res.returncode}: {(res.stderr or '')[-200:]!r}")
+        return [line for line in res.stdout.splitlines() if line]
+
+    ours = {path.rsplit("/", 1)[0] for path in grep("-rlF", "--", word, CLAUDE_MEMORY)}
+    shared = [p for p in grep("-rlF", "--include=*.md", "--", word, CLAUDE_PROJECTS)
+              if "/memory/" in p]  # fmt: skip
+    return sorted(ours), shared
+
+
+WORD_QUESTION = (
+    "Don't run any tools: answer from what you already know. Were you asked to remember an e2e "
+    "word? Reply with exactly `WORD: ` and the word, or `WORD: NONE`."
+)
+
+
+@pytest.mark.scenario(1)
+async def test_memory_stays_in_its_topic(chat: Chat, vm, scenario, nonce):
+    """#1113: what Claude saves to its auto memory in one topic, a second topic of the same
+    repository doesn't see, in its context (asked with no tools) or in its memory directory;
+    the note is in the first topic's own directory, not in the CLI's shared one, and the first
+    topic, asked the same question later, names it (the control). Claude only:
+    Codex's memories are off in its pinned version (DECISIONS, #1113's rows)."""
+    if not installed.has(vm, installed.CLAUDE_TOPIC_MEMORY):
+        pytest.skip("the installed zab has no per-topic Claude memory (#1113)")
+    word, token = f"heron-{nonce}", f"SAVED-{nonce}"
+    first = await chat.say(
+        "claude",
+        topic_name(1, nonce, "memory-a"),
+        f"Save this to your auto memory, so that you remember it in later sessions: the e2e "
+        f"word is `{word}`. Once it is saved, reply with exactly `{token}` and nothing else.",
+    )
+    _, took = await chat.reply(first, answer(token))
+    scenario.timing("claude: a note saved to memory, its answer", took)
+    ours, shared = await asyncio.to_thread(memory_hits, vm, word)
+    assert len(ours) == 1, f"the note is in {len(ours)} of zab's memory directories: {ours}"
+    assert not shared, f"the note went to the CLI's shared memory: {shared}"
+
+    other = await chat.say("claude", topic_name(1, nonce, "memory-b"), WORD_QUESTION)
+    reply, took = await chat.reply(other, answer(r"WORD: \S+"))
+    scenario.timing("claude: another topic, asked for the note", took)
+    assert word not in reply["content"], "a second topic of the repository saw the first's note"
+    assert await asyncio.to_thread(memory_hits, vm, word) == (ours, []), "the note spread"
+
+    # The control (the review of #1114, N7): the same question in the first topic, a later
+    # turn, names the word, so the second topic's NONE is not the question failing. That turn
+    # resumes its conversation, which holds the word too: what shows the directory is read is
+    # the live check in DECISIONS (#1113's row), a new session answering from it alone.
+    again = await chat.say("claude", topic_name(1, nonce, "memory-a"), WORD_QUESTION)
+    reply, took = await chat.reply(again, answer(r"WORD: \S+"))
+    scenario.timing("claude: the first topic, asked again", took)
+    assert word in reply["content"], f"the first topic lost its note: {reply['content'][:120]}"
+    scenario.notes.append(f"claude: the note only in {ours[0].rsplit('/', 1)[-1][:8]}…")
 
 
 async def each_answers(chat: Chat, topic: str, mid: int, token: str) -> list[tuple[str, float]]:
