@@ -74,9 +74,16 @@ def build_fleetwide(
             raise ActionError(f"{fleet.workshop.name}: {exc}") from None
     if not parts:
         raise ActionError("no workshop has a row with a VM: nothing to do")
-    notes = [note for note in parts[0].notes if all(note in p.notes for p in parts)]
+    # a part's notes on the five settings (#1147) are its own whatever their words, its rows'
+    # counts among them: never one line for all (Codex round 1 on #1157)
+    # first, as in each workshop's own plan, where a cut keeps them (Codex round 2 on #1157)
+    noted = tuple(f"**{part.workshop}:** {n}" for part in parts for n in part.noted)
+    common = [n for n in parts[0].notes
+              if n not in parts[0].noted and all(n in p.notes for p in parts)]  # fmt: skip
+    notes = [*noted, *common]
     for part in parts:  # what differs, by workshop: rows without the waker, say
-        notes += [f"**{part.workshop}:** {n}" for n in part.notes if n not in notes]
+        notes += [f"**{part.workshop}:** {n}" for n in part.notes
+                  if n not in common and n not in part.noted]  # fmt: skip
     if left:
         notes.append(f"Left out, with no row in service that has a VM: {', '.join(left)}.")
     notes += [HALTS] * (len(parts) > 1) + [LOCKS]
@@ -91,4 +98,5 @@ def build_fleetwide(
         inputs=tuple(dict.fromkeys(path for part in parts for path in part.inputs)),
         notes=tuple(notes),
         parts=tuple(parts),
+        noted=noted,
     )

@@ -63,6 +63,7 @@ SAMPLES = {
     "YOUR_USER_ID": "101",
     "ORGANIZER_USER_ID": "102",
     "HOST": "admin.example.org",
+    "FILES_HOST": "files.example.org",
     "RELEASE_OWNER": "ExampleOrg",  # release_repo, !upgrade-server's (#569)
     "RELEASE_REPO": "zulip-agent-bridge",
     "SCOPE": "example",

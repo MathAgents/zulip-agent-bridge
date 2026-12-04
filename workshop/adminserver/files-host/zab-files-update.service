@@ -1,0 +1,65 @@
+# The files host's update helper (#993; design §3, §4; workshop/adminserver/files-host/update.py),
+# started by zab-files-update.timer every minute: it reads the admin server's request, and for one
+# addressed to this host, checks, fetches and stages the signed release it names, tests the staged
+# release, switches, checks, and rolls back by itself. Privileged (D31): this file decides what
+# root runs on the files host.
+# What root runs: the system interpreter with -I -B -S, never a venv's; the launcher picks
+# /opt/zab-files, or /opt/zab-files.old when a switch or rollback was cut between its renames
+# (update.LAUNCHER, which tests/workshop/test_adminserver_files_units.py holds this line to).
+# The sandbox: it writes only /opt (the release's directories and their renames), the service's
+# unit and the staged server's (/etc/systemd/system, /run/systemd/system), the staged server's
+# cache and store, and its own state (StateDirectory, 0711: root's files in it are 0600 or 0700,
+# but status/status.json, 0644, which Caddy serves). It never reads the server's GitHub token:
+# hidden, and so are systemd's copies of the units' credentials (/run/credentials, the token's
+# as LoadCredential= gives it to zab-files and the staged server). This keeps the helper from
+# reading it; it is no boundary against the helper itself, which writes units PID 1 runs.
+# A contract between releases (switch.py's module doc): these units ship with the bootstrap
+# alone, and every later release's helper lives within this sandbox and these capabilities.
+# A first install runs under this [Service] section too, all of it but ExecStart, given to a
+# transient unit by systemd-run (first.py, #1148): each setting here is one that systemd-run's
+# --property takes, or no first install starts.
+# Its capabilities, each for what uses it (tests/workshop/test_adminserver_files_units.py,
+# CAPABILITIES): SETUID and SETGID, to run the import check as zab-files and the selftest and the
+# share probe as zab-files-selftest (subprocess's user=, group=, extra_groups=); KILL, to end
+# one of those that outlives its timeout; CHOWN, to give the probe's files to that user;
+# DAC_READ_SEARCH, to list the staged server's cache and reach the selftest's key, other users'
+# 0700. No DAC_OVERRIDE: what root removes under another user's directory, that user empties
+# first (staged.probing, staged.stop). No FOWNER: root changes the mode of its own files. systemctl
+# (daemon-reload, restart, stop) reaches PID 1 over D-Bus as uid 0, which needs none.
+# TimeoutStartSec covers a whole update: the fetch, the venv, the selftests, the first checks
+# 5½ minutes after the switch (design §4: about 12 minutes), with room.
+[Unit]
+Description=zab files host update helper (#993)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B -S -c "import os, runpy, sys; opt = sys.argv.pop(1); tree = opt + '/zab-files' if os.path.isdir(opt + '/zab-files') else opt + '/zab-files.old'; runpy.run_path(tree + '/workshop/adminserver/files-host/update.py', run_name='__main__')" /opt
+StateDirectory=zab-files-update
+StateDirectoryMode=0711
+ReadWritePaths=/opt /etc/systemd/system /run/systemd/system
+ReadWritePaths=-/var/cache/zab-files-staged -/var/lib/zab-files-staged
+InaccessiblePaths=-/etc/zab-files/github-token -/run/credentials -/var/lib/zab-files -/var/cache/zab-files -/var/lib/caddy -/etc/shadow -/etc/gshadow
+TimeoutStartSec=3600
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectKernelLogs=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_DAC_READ_SEARCH

@@ -1,5 +1,354 @@
 # Changelog
 
+## 0.2.24
+
+What is new since 0.2.23: the files host is updated from Zulip (#993). `!upgrade-files vX.Y.Z`,
+on the global admin bot, has the files host install the release the admin server runs. The
+host's own update helper reads the request, verifies the signed release against the host's own
+`allowed_signers`, stages and tests it beside the running service, switches, checks again, and
+rolls back by itself. After a one-time bootstrap, which installs the release itself on a host
+that has no helper yet (#1139), in a systemd unit of its own under the helper's limits, which a
+lost SSH session doesn't end (#1148), nothing reaches the host over SSH. `!version` says what
+the files host runs, and `!upgrade-server`'s plan says whether a release changes its code. The
+host's address goes into `admin.toml` from Zulip too, with `!set-server` (#1142). Live
+share links (#1109), whose files-host half 0.2.23 carried without deploying it, are served once
+the files host runs this release (upgrade notes). The bridge is 0.2.23's, unchanged. Of a
+row's `steer`, `multi-party`, `raw-log`, `unmentioned` and `claude-effort`, a rollout that
+doesn't name one keeps the value the row's record still marks as named (a row with no record
+takes the workshop's, from its rollouts of `all`), and gives the others the release's default;
+its plan says first whether any of the five would change, from the record (#1147). Each change
+cites its issue and then its pull request.
+
+**Upgrade notes.**
+
+- **The upgrade from 0.2.23 is in-band, and published in one command** (#991; ADMIN §1.6,
+  BOOTSTRAP §13.4), as 0.2.23's was: 0.2.23's own `workshop/adminserver/upgrade.py v0.2.24
+  --commit <commit> --review-sha256 <the review's SHA-256> --publish`, from its checkout, then
+  `!upgrade-server v0.2.24 sha256=<the review's SHA-256>` to the global admin bot. The
+  privileged files to read at signing are many this time: the files host's update helper and
+  its units, all new under `workshop/adminserver/files-host/`, and `src/zab/admin/tagcheck.py`,
+  which joins the privileged list, beside the changes to `deploy.sh`, the Caddyfile,
+  `tmpfiles.conf` and the bot's unit. The deploy changes no IAM policy: `render_policy.py` is
+  unchanged. It installs two more release paths, `workshop/admin/upgrade_files.py` and
+  `workshop/admin/set_server.py`, whose root half is a new case of the privileged
+  `src/zab/admin/confighelper.py` (#1142); a new
+  directory, `/var/lib/zab-files-request` (zab-admin's, 0755, from `tmpfiles.conf`), which the
+  bot's unit may write; and a Caddyfile that serves the one file there at
+  `/_zab/files-host/request.json` (ADMIN §1.3, §4.3). 0.2.23's plan helper makes this
+  upgrade's plan, so the plan's new line, `files host: its code changes since <running>`,
+  first shows at the upgrade after this one.
+- **`files_host_url`, a new key of `admin.toml`, is optional** (#993, PR #1126; ADMIN §1.6,
+  §2.1; BOOTSTRAP §7.2): the files host's address, `https://<host>`. The upgrade doesn't need
+  it. A server without it runs as before, with two things off: `!upgrade-files` is refused,
+  saying that `admin.toml` has no `files_host_url`, and `!version` has no files-host line. To
+  turn them on, set the key from Zulip after the server's upgrade, since 0.2.23's loader
+  refuses it as unknown, and once the files host's bootstrap is done (next note):
+  `!set-server files_host_url=https://<host>` to the global admin bot, approved by one
+  deployer (#1142; ADMIN §2.11). No SSH session is needed. The server also needs
+  `console_url`, since its Caddy serves the request. `!set-server files_host_url=none` removes
+  the key, which a downgrade to an earlier release needs first.
+- **The files host moves to in-band updates once, in one SSH session, with no update by hand**
+  (#993, #1139; `workshop/files/README.md`, *The in-band update's bootstrap (once)*). A host
+  that runs zab 0.2.18 or later and has no update helper, as one last updated by hand, gets this
+  release from the bootstrap's block itself: from its signed public tag, verified twice, and
+  installed by the release's own helper, with an in-band update's staged checks, switch and
+  rollback. With port 22 open to the deployer's address alone, and a private scratch repository
+  of the organization kept for this alone, never a participant's (the host gets a deploy key
+  that writes to all of it):
+  1. a fresh login as `ubuntu` with the dedicated key, and the block, pasted with its values,
+     `RELEASE` being the release the admin server runs. It checks them and the tag, makes the
+     selftest's user and key, writes `update.toml` and `allowed_signers`, and ends with that
+     key: add it to the scratch repository's deploy keys, with write access;
+  2. the block, pasted again. It installs the release, about 7 minutes on a small host, the
+     service restarting once at the switch; then it installs the helper's units and the
+     Caddyfile that serves the helper's status (Caddy restarts once), and leaves the dedicated
+     key alone in `authorized_keys`;
+  3. a new login with that key alone, from another terminal, then port 22 closed, for good.
+
+  The block takes SECURITY.md's line as `ALLOWED`, and stops at another: as written it serves a
+  host that takes the public repository's releases, not a deployment that signs its own
+  (BOOTSTRAP §9). A host that runs a release before 0.2.18 is updated by hand first (*Updating
+  a running server*, which stays as the route by hand, for break-glass). An update by hand
+  records no `files_tree`, so a server with `files_host_url` says `· unknown` for that host in
+  `!version` until its next in-band update. From the bootstrap on, the host's own status,
+  `https://<host>/_zab/update/status.json`, says what it runs, and `!upgrade-files vX.Y.Z`
+  updates it, after an `!upgrade-server` whose plan says that its code changes, on a server
+  that has `files_host_url` (above).
+- **Live share links are served once the files host runs this release** (#1109, PR #1110).
+  Until its update, `zab share --live` fails as under 0.2.23, saying the files host may not
+  serve live links yet. After it, 0.2.23's bridges make live links too: the VMs need no rollout
+  for them.
+- **The participants' VMs:** the bridge and the agent CLIs' pins are 0.2.23's, so a rollout of
+  0.2.24 changes the version alone, and needs no `restart-codex`.
+- **The rollout keeps each row's settings, and its plan says so** (#1147, PRs #1153 and #1157):
+  the first plan of each workshop's `!rollout v0.2.24 all` reads the records of every earlier
+  rollout, and its first note says whether any of the five settings would change on a row:
+  `**Settings** (kept since 0.2.24, #1147): no change on any row from the record.` where
+  nothing does. A line under it names each change, a row with no readable rollout on record,
+  a value not confirmed on its
+  VM, and, once, a value an organizer named that came back to its default after an earlier
+  rollout. No search of
+  past rollouts' commands is needed before it.
+
+**Changes since 0.2.23**
+
+**The files host**
+
+- **Updated from Zulip, by its own helper** (#993; ADMIN §1.6; `workshop/adminserver/files-host/`,
+  privileged). Root runs `update.py` from the running release, with the system `python3 -I -B
+  -S` and the standard library alone, each minute, from a timer. As root it runs no file of
+  `workshop/files`, no apt, and nothing of Caddy's: the release's own code runs as `zab-files`
+  and `zab-files-selftest` (below). Its parts:
+  - **The request and the release** (PRs #1118 and #1119). The helper reads the admin server's
+    request over HTTPS, with no proxy or redirect, and checks it: its host, a plan and nonce
+    taken once, an expiry at most 30 minutes ahead, a release of `update.toml`'s kind and newer
+    than the one that runs. It fetches that one tag from the public repository over HTTPS,
+    anonymously, verifies it against `/etc/zab-files/allowed_signers`, which no release
+    changes, and holds its commit and `files_tree` to the request's. Then it stages the
+    release's files into `/opt/zab-files.new`, as the hand update does.
+  - **The staged checks** (PR #1120): README steps 4 and 5, unattended. It builds the venv from
+    `requirements.txt`'s hash-pinned wheels (`--require-hashes --only-binary :all:`), runs the
+    import and render check as `zab-files`, then starts the staged server on port 8081 from the
+    release's own unit. Against that server it runs the selftest as `zab-files-selftest`, which
+    pushes with that user's deploy key (`/etc/zab-files/selftest/id_ed25519`) to
+    `update.toml`'s `scratch` repository, GitHub's host keys pinned
+    (`workshop/adminserver/github-known-hosts`); then the gone check, and a share's round trip.
+    The staged server is removed whatever the result, and the running service is never
+    touched.
+  - **The switch, and the rollback** (PR #1121): README steps 6 and 7. It saves the running
+    unit, swaps the directories and restarts the service once. It then checks the unit,
+    `files.css`, the journal and the selftest against `https://<host>`, and rolls back by
+    itself if any of them fails; a rollback that fails is `broken`, the one case left for
+    break-glass SSH. 5½ minutes later it reports the first gone and share checks, and never
+    rolls back over them. Every run first finishes a switch or rollback that was cut between
+    its renames.
+  - **Its record and its status** (PRs #1121 and #1123). Each request leaves a line in
+    `/var/lib/zab-files-update/deploys.jsonl`. `status/status.json`, which the host's Caddy
+    serves at `/_zab/update/status.json`, holds the running release, its commit and
+    `files_tree`, and the last plan's phase, in fixed words; a host with the helper and no plan
+    yet says `ready`. It holds no snapshot SHA, repository name or token.
+  - **Its units** (PR #1123): `zab-files-update.service`, a oneshot in a sandbox that writes
+    only `/opt`, the two unit directories, the staged server's cache and store, and its own
+    state, with the capabilities its operations use, and never reads the GitHub token (no
+    boundary against the helper itself, which writes units); `zab-files-update.timer`, every
+    minute; and `zab-files-update.conf` (tmpfiles.d), which keeps the staged server's
+    directories in place.
+- **`zab-files.service` moved to `workshop/adminserver/files-host/`** (#993, PR #1120;
+  DECISIONS D31): root starts what it says, the staged server's too, so it is a privileged file
+  now, which the deployer reads at signing. The files host README installs it from there (§2,
+  and *Updating a running server*, steps 5 and 6). An update by hand from a release before
+  this one takes the new release's path, which its own README names.
+- **The one-time bootstrap** (#993, PR #1124; #1132, PR #1134; `workshop/files/README.md`, *The
+  in-band update's bootstrap (once)*): one block to paste in the last SSH session, with its
+  expected output.
+  - It checks every value as the helper does, and that the session logged in with the
+    dedicated key (from sshd's own log line for this connection), then creates
+    `zab-files-selftest` and its deploy key, writes `update.toml` and `allowed_signers`
+    (SECURITY.md's line, its fingerprint checked), and installs the units, the tmpfiles.d and
+    the privileged `zab-files.service`.
+  - Caddy's new file is validated, installed with the old one kept, and checked (Caddy active,
+    `files.css` answering); on a failure the old file is put back. A rerun restarts nothing.
+  - It stops the timer, waits for a run under way to end, starts the helper once, and takes
+    the status, read at its URL, after that run alone: `ready`, or, run again, the last plan's
+    end. A run that failed only to read its request still counts, so the bootstrap needs no
+    admin server; any other failure stops the block before `authorized_keys`. The timer runs
+    again on every way out. It then says what the request URL answers: `ok` for a 404 (no
+    request) or a 200 (one served), and a warning for anything else, since `update.toml` can't
+    change once port 22 is closed.
+  - Last, it reduces `authorized_keys` to the dedicated key alone, keeping the file as it was
+    beside it, and prints the deploy key's public half for the scratch repository's deploy
+    keys, with write access. The README then has a fresh login with that key alone, from
+    another terminal, and the `cp -p` that puts the keys back if it fails.
+  - It runs again without changing what is done, and stops before anything changes when a
+    value or the session's key is wrong. A test files host takes an `sslip.io` name, so that
+    it gets a certificate as production does.
+  - Break-glass on the host, later, begins by disabling and stopping the timer, and ends by
+    enabling it (PR #1129).
+- **The files host's bootstrap installs the release on a host without the update helper**
+  (#1139, PRs #1143, #1144, #1145 and #1146; `workshop/files/README.md`, *The in-band update's
+  bootstrap (once)*): no update by hand comes before it. The block takes one more value,
+  `RELEASE`.
+  - On a host whose running release has no helper (zab 0.2.18 or later, installed or updated
+    by hand), the block fetches that tag from the public repository, anonymously, and verifies
+    it with git against `ALLOWED` before anything changes: an annotated tag signed by that key,
+    of that name and kind, with that version in its `pyproject.toml`, of a release that has a
+    first install (this one or later).
+  - It then takes the release's helper alone from the tag and runs its new
+    `workshop/adminserver/files-host/first.py` as root, which runs the install in a transient
+    unit of its own, `zab-files-first-install.service`, with every `[Service]` setting of the
+    release's `zab-files-update.service` but its command (#1148): the update unit's sandbox,
+    capabilities, umask and deadline, so that its staged checks reach no more of the host than
+    an in-band update's. It prints the install's lines from the journal as they come, and ends
+    with its exit. The install fetches and verifies the tag again with the helper's own checks
+    (it must be the tag the block verified) and installs it with an in-band update's code: the
+    staging, every staged check, the switch, the checks after it and the rollback by itself,
+    with the same status and record: the host's status names the release, its commit and its
+    `files_tree`. An admin server that reads that status (one with `files_host_url`, and
+    `console_url` for the verb) and runs that release then says `up to date` in `!version`, and
+    has nothing to change for `!upgrade-files` of it. A server without `files_host_url`, which
+    the bootstrap doesn't need, shows no files-host line and refuses the verb, as before.
+  - Where `python3-venv` is missing, the block installs it from the distribution's archive,
+    as the update by hand does, once the tag and the floor hold (#1149, #1155): no stop for it.
+  - While the selftest's new deploy key can't push to the scratch repository, the first paste
+    tries nothing and ends with that key: add it on GitHub, then paste again. The scratch
+    repository is a dedicated one, never a participant's: the host's key writes to all of it.
+  - A failure leaves what ran serving, unless the rollback itself fails: that end is
+    `broken`, and the host may not be serving. A paste again comes first: the helper's next
+    run puts right what it can. The README says what is then repaired by hand, in which exact
+    state, and what is left alone. A lost SSH session, or Ctrl-C, ends no install: its unit
+    goes on to its end, a paste meanwhile stops at its first step with nothing changed, and the
+    paste after finds it done. An install cut (its unit stopped, or killed) is put right by the
+    next paste. One paste runs at a time. logind's `KillUserProcesses` is no prerequisite.
+  - A host that has the helper is bootstrapped as before; a paste after the first now asks for
+    `files.css` before it goes on. A host that runs a release before 0.2.18, a candidate of
+    0.2.18 included, or one whose version file doesn't name its release, is updated by hand
+    first: the block asks the release's own `first.py` (`--floor`) before it changes
+    anything, and *Updating a running server* stays, as the route by hand.
+  - On a bootstrapped host that route is break-glass (#1149, PR #1159). Its gate (the
+    helper's timer stopped, a run under way ended, no switch or rollback left unfinished) is
+    one chain, which says `none` only when each step worked. After a change by hand, its step
+    8 moves the helper's status aside, once the admin server serves no request, before the
+    timer runs again, so that `!version` reads what runs and not what the helper last
+    installed; while a request is served the timer stays off. *Rollback* says what a rollback
+    to the release before a first install leaves (the helper's units with no helper), and how
+    that host is bootstrapped again, the helper's record of the requests it took kept.
+- **Live links** (#1109, PR #1110), in 0.2.23's notes as deployed later: this is the release a
+  files host gets them with (upgrade notes).
+
+**Workshop scripts and the admin bot**
+
+- **`!upgrade-files vX.Y.Z`** (#993, PRs #1125 and #1126; ADMIN §1.6): the files host updated
+  from Zulip, on the global admin bot, requested by a deployer or a global admin and approved
+  by one deployer, as a server plan. Its plan, hashed whole, checks that the release is the one
+  the server runs, with its deploy record's commit and `files_tree`, and that the host answers
+  with its helper and no update under way; a host that runs that code already gets no plan
+  (`☑`). The apply serves the request at the admin server's `/_zab/files-host/request.json`
+  (new: `files_host_url` in admin.toml, `https`, or `http` on an rc server; and the request's
+  directory, `/var/lib/zab-files-request`), follows the host's status every 30 s for 20 minutes
+  at most, with each phase in the progress message, checks `files.css` and the commit itself,
+  and withdraws the request. The host's own helper checks and installs the release.
+- **`!version` says what the files host runs** (#993, PR #1127), on a server with
+  `files_host_url`: `files host: zab vX.Y.Z+<commit> · up to date`, `· differs` (another
+  `files_tree` than the server's own release's), `· unknown`, with `· updating (<phase>)`
+  during a run, or `files host: no answer`. Each plan's end that a bot reads there, or after an
+  `!upgrade-files` plan, goes into the audit chain once, as a `files_upgrade` record (ADMIN
+  §2.8), each value checked.
+- **`!upgrade-server`'s plan says whether the release changes the files host's code** (#993,
+  PR #1117). `workshop/adminserver/files-host-paths` lists that code: `workshop/files`,
+  `src/zab/workspace/__init__.py` and `denylist.py`, and, with the helper, its directory, the
+  tag checks it imports and GitHub's host keys. The list is a privileged file. Its
+  `files_tree`, the SHA-256 of `git ls-tree` of those paths, goes into each install's line of
+  `deploys.jsonl`, and the plan's line `files host: its code changes since <running>` or
+  `unchanged`, compared with the running release's, names it. deploy.sh refuses a release
+  whose list names a path it lacks, before the release is built or installed.
+- **The tag checks are one module for both hosts** (#993, PR #1118): `!upgrade-server`'s
+  helpers' checks of a release's tag (annotated, of a commit, its own name the one asked for,
+  signed by a key of an `allowed_signers` file, of the release pattern, with a `pyproject.toml`
+  of that version) moved unchanged into `zab.admin.tagcheck`, standard library alone, which
+  the files host's helper runs too. It joins the privileged list.
+- **Fixes to the above** (#993, PR #1129): a broken status that the helper's next
+  run finds whole says `ready` only once `zab-files` passes its checks; an `!upgrade-files`
+  apply that reads its own plan's `ready` says the run was broken and recovered since;
+  admin.toml's loader never shows a refused `files_host_url` or `refserve_url`, which could
+  hold a credential; `files_upgrade` records name their `unread` keys (ADMIN §2.8), and a
+  missing phase reads as another missing key.
+- **`!set-server files_host_url=https://<host>|none`** (#1142, PR #1151; ADMIN §2.11): the
+  files host's address set in `admin.toml` from Zulip, not by SSH, on the global admin bot,
+  requested by a deployer or a global admin and approved by one deployer, as a server plan
+  hashed on its dry run with `admin.toml` among its inputs, so that a change of the file in
+  between makes it STALE. It sets that top-level key alone; any other is refused by its name,
+  never its value. The value is held to the loader's own rule at the request, again at the
+  apply, and by the root config helper, which adds, rewrites or removes the one line before the
+  first table, keeps `admin.toml.bak`, and records the change in `changes.jsonl`, which the
+  audit chain copies. The bots then restart, and `!version` shows the files-host line.
+- **`push_config.py --row-setting SLUG:KEY=VALUE`** (#1147, PR #1152; `workshop/admin/README.md`
+  §2.4): one selected row's own value of `steer`, `multi-party`, `raw-log`, `unmentioned` or
+  `claude-effort`, in place of its flag's, for that run alone. Each such row has a line of its
+  own among the run's first, which a plan's dry run shows, and a line after the efforts line
+  says the raw log's mode, `claude raw log: off (…)`, so that those lines say all five; a
+  release without a key reads it as the flag would be read. The admin bot passes it once it
+  keeps each row's settings, the next entry (#1153).
+- **A rollout keeps the settings it doesn't name** (#1147, PR #1153; ADMIN §3, actions 4 and 7;
+  ORGANIZERS §3.5; DECISIONS, 2026-12-01). `steer=`, `multi-party=`, `raw-log=`,
+  `unmentioned=` and `claude-effort=` were written back to their defaults by every rollout that
+  left them out. Now each row keeps the value its own record has: one named by a rollout of
+  the row, `all` included, stays until a rollout names it again, and one never named follows
+  the release's default. A row with no record takes the workshop's, which `!adopt-spare` also
+  gives a spare and makes its record. The bot passes a named value that not every row has as
+  `--row-setting`. The ledger keeps each row's record from every rollout's and
+  `!adopt-spare`'s `apply_start`, whose new `settings` field, in `apply_end` too, gives each
+  row's named values (ADMIN §2.8). A record from an earlier release is read as its code
+  applied it, every setting it left out back to its server release's default, which is what
+  the VMs have on the rows it reached (on others its values aren't confirmed). So the first
+  rollout under this release keeps each named value still in effect
+  after the row's last earlier rollout; one that a later earlier rollout of the row set back to
+  the default stays there until named again. A value that follows the default changes only
+  where the default did: on a row last rolled out before v0.2.23, `unmentioned` `all` becomes
+  `last` and Claude's effort `high` becomes `medium`.
+- **`!status` says the rows' settings on record** (#1147, PR #1160; ADMIN §3, action 6;
+  ORGANIZERS §3.6): a line under its table gives the five settings a rollout writes as the
+  bot has them for the rows read, `(named)` or the release's default, with the rows that
+  differ; lines under it name a row with no readable rollout on record, the values not
+  confirmed on a VM, and what a spare gets, or that `!adopt-spare` is refused for now. From
+  the record; a VM changed outside the bot can differ too, and reading each VM's config is
+  #1163.
+- **A rollout's plan says what its settings change** (#1147, PR #1157; ADMIN §3, action 4;
+  ORGANIZERS §3.5). Its first note: `**Settings** (kept since 0.2.24, #1147): no change on any
+  row from the record.`, or `from the record, <n> of <m> rows change, below.` with the other
+  counts (`… has no readable record`, `… not confirmed`, `… set back before 0.2.24`), and the
+  values every row then has. Under it, a line for each
+  kind there is: `**Changes:**`, each setting old → new on its rows, `(named now)` or `(the
+  release's default changed)`; `**No readable rollout on record**`; `**Not confirmed**`, values the
+  record can't confirm on the row's current VM (a rollout cut short, or a teardown since);
+  and `**Set back before 0.2.24:**`, a named value back at its default after an earlier
+  rollout, said once. `!adopt-spare`'s plan names the settings the spare gets.
+
+**Docs**
+
+- SPEC and ADMIN describe v0.2.24.
+- ADMIN: §1.6's *The files host's update*, with what the server holds, the plan, the apply,
+  what the host does and what it trusts, and the first install on a host without the helper;
+  §1.3's row for the request; §2.2's rows for `!upgrade-files` and `!version`; §4.3's one path
+  besides the console; §7's row for A28. §2.11, `!set-server`, and §7's row for A29 (#1142).
+- ORGANIZERS: `!version`'s files-host line (§1.3); `!upgrade-files` among the commands that may
+  answer `☑` (§2.3), with its 30-minute limit (§2.4), and in the commands' table.
+- BOOTSTRAP §7.2's template has `files_host_url`, which §13.4 leaves to `!set-server`, before
+  a downgrade below 0.2.24 too; SPEC §10.7 says how the files host's code is updated.
+- `workshop/files/README.md`: *Updating a running server* is the route by hand, for a host
+  before 0.2.18 and for break-glass; on a host bootstrapped already it begins by stopping the
+  helper's timer and asking whether a switch or a rollback was left unfinished, and turns the
+  timer on again at its end. It says when an update is due, stages the helper and installs the
+  unit from its new path. *The in-band update's bootstrap (once)* is new, for
+  a host with the helper or without it, with each paste's output, what each `stopped:` means,
+  the repair of a `broken` end, and the break-glass that follows it. §4 advises a dedicated
+  scratch repository, which the bootstrap needs.
+
+**Tests and CI**
+
+- **The admin end-to-end scenarios A6, A20 and A25 check the kept settings** (#1147, PR #1157;
+  ADMIN §7): each rollout plan's first note; in A6, a row's own `raw-log=meta` kept by a
+  rollout of `all` that doesn't name it, passed as `--row-setting`, and each VM's config after
+  it; A25's plan of a stopped VM saying no change; A20's `!adopt-spare` naming the workshop's.
+- **The admin end-to-end scenario A28** (#993, PR #1128; #1132, PR #1134; ADMIN §7), on a test
+  files host bootstrapped with the README's own block: an `!upgrade-files` that names another
+  release than the server's, refused at its plan; one whose signer the host doesn't know, which
+  the host refuses, the reason read from the host's own record; a run killed at its switch,
+  which the next run's recovery puts right; then a good release candidate, `done`, with
+  `!version`'s `· up to date` and the `files_upgrade` record. Before it changes anything, it
+  checks that the public test repository has the server's release at its deployed commit.
+- **Offline:** the helper under a prefix, with a `systemctl` stub, real git and throwaway
+  signing keys: its refusals, each step's failure with its rollback, and a switch or rollback
+  cut between its renames; the README's own bootstrap block, run with bash under a root that
+  stands for `/`, a rerun and its `stopped:` cases included; `upgrade_files.py` against a
+  stand-in for the files host, its request read back with the helper's own parser; and
+  `!version`'s line with the status's copy into the audit chain.
+- **Offline, for the first install** (#1139, PRs #1143, #1144, #1145 and #1146): `first.py`
+  under a prefix, a host of 0.2.19's layout taken to the release; each refusal of the tag, of
+  the floor and of the key, with nothing changed; a failure at each stage, a cut switch and a
+  rollback that fails, with the old release serving or the README's repair; and the README's
+  block on such a host, its two pastes, a paste beside another, a lost session and its
+  `stopped:` cases. The end-to-end harness's block takes `RELEASE`.
+
 ## 0.2.23
 
 What is new since 0.2.22: what a workshop's participants met on Nov 21, above all their usage

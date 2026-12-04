@@ -1,6 +1,6 @@
 # zab — Zulip Agent Bridge: specification
 
-Status: describes v0.2.23.
+Status: describes v0.2.24.
 
 This document is the source of truth for the bridge. Section numbers are stable: cite them in commits and pull requests ("SPEC §7.4"). `#NNN` is an issue or pull request of the private repository where zab is developed (CONTRIBUTING.md; D37). The words *must*, *should* and *may* are used in the RFC 2119 sense. *Phase 1* is the bridge as first built, for a workshop in October 2026, with the amendments since folded in; §18 lists what is deferred, and §16 the history.
 
@@ -2492,7 +2492,9 @@ read-only token and serves only full shas that are tips of those refs, so the de
 snapshots are the only content it exposes; anyone with a link can read that file. It removes
 its copy of a repository that was deleted or transferred within about an hour, telling that
 apart from a failure, an outage or a bad token (`workshop/files/README.md`, *Operations and
-bounds*; #714); a browser that has opened a file keeps it. Links are
+bounds*; #714); a browser that has opened a file keeps it. Its code is updated from Zulip,
+`!upgrade-files` on the admin server, which its own helper pulls and checks against its own
+`allowed_signers` (ADMIN §1.6, #993). Links are
 permanent once posted, so the URL scheme does not change. When there is no GitHub origin of
 that owner, when the push fails, or on any other failure, the provider returns None and
 rendering is exactly as without the file server.

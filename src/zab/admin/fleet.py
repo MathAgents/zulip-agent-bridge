@@ -13,14 +13,18 @@ what has been applied (docs/ADMIN.md §2.1, §2.6, §2.8; §3, action 7).
     so that a server restored from another's backup (§1.7) still copies its own;
   - the release the server runs, from the last deploy;
   - per workshop, what `!adopt-spare` must give a new VM (§3, action 7): whether the fleet is
-    held, its last rollout's release, the settings its VMs now have (that rollout's, and
-    the `STICKY` ones as last given), and whether its waker is on (its last `!waker`; #440),
+    held, its last rollout's release, the settings its VMs now have (each of the five of
+    `kept.KEYS` as its rollouts named it, #1147, and the `STICKY` ones as last given), and
+    whether its waker is on (its last `!waker`; #440),
     from successful `apply_end` records of the whole fleet
     (`all`): a canary, a single VM's change or a late joiner never changes what a spare gets
     (decided on #344). The runner (PR 10)
     writes those with `ApplyEnd`, the one definition of their fields. A workshop with no such
     record has nothing recorded, and `!adopt-spare` stays refused (`actions.build`), as it
     does for a record that doesn't read back exactly;
+  - per workshop, each row's record of the five settings a rollout writes, and what a rollout
+    from before #1147 put back to its default (`kept`; #1147): from the `apply_start` of every
+    `!rollout` and `!adopt-spare`, of any rows, and confirmed by its successful `apply_end`;
   - per workshop, each row's end of the workshop (`Ending`; §3, action 7; the
     decision on #367): its last successful `!uninstall` and `!final-sync`. The sync counts,
     and `!teardown` takes the row without `unsynced`, only if it came after the uninstall, so
@@ -71,15 +75,17 @@ import io
 import json
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from zab.admin import kept
 from zab.admin.actions import ActionError, Ending, Fleet, Protection, Row
 from zab.admin.config import SCOPE_KEY, AdminConfig, Workshop
 from zab.admin.grammar import SPARE_RE
+from zab.admin.kept import Lost, Setting
 
 #: A roster or spares.json larger than this is refused rather than read.
 MAX_FILE = 4 * 1024 * 1024
@@ -88,6 +94,8 @@ _VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+)?", re.ASCII)
 _COMMIT = re.compile(r"[0-9a-f]{7,64}", re.ASCII)
 DEPLOYS = "deploys.jsonl"  # an `upgrade` record's `source` when it copies a deploys.jsonl line
 CHANGES = "changes.jsonl"  # a `config` record's: a line of the config helper's (#418)
+FILES_STATUS = "status.json"  # a `files_upgrade` record's: the files host's status (#993)
+_TREE = re.compile(r"[0-9a-f]{64}", re.ASCII)  # a files_tree
 
 
 class FleetError(ValueError):
@@ -216,6 +224,9 @@ def read_fleet(
         base["ending"] = state.ending()
         base["protection"] = state.protection
         base["retired"] = dict(state.retired)
+        base["kept"] = {row: dict(values) for row, values in state.kept.items()}  # #1147
+        base["lost"] = {row: dict(values) for row, values in state.lost.items()}
+        base["ws_kept"] = kept.named(state.rollout or ())
     try:
         fleet = Fleet(**base)
     except ActionError as exc:
@@ -257,7 +268,8 @@ class ApplyEnd:
     …` or `not run`, and whether the row was retired (`retire_rows` reads it back). `halted`,
     written only when set (#1031): every step exited 0 but a push_config.py or trust_fix.py that
     halted its starts with every row done (`actions.STARTS_HALTED`), which the ledger takes as
-    an exit 0."""
+    an exit 0. Beside these, the runner writes a `!rollout`'s and an `!adopt-spare`'s `settings`
+    in both records (#1147, `kept.record`), which the ledger reads from the record itself."""
 
     workshop: str
     plan: str  # "P-<n>"
@@ -352,13 +364,16 @@ def _words(value: object) -> tuple[str, ...] | None:
 
 
 #: The settings `push_config.py` leaves as they are when a rollout omits them: the idle-stop
-#: timer (`idle_stop` None) and the shared Mathlib, which nothing uninstalls. The others
-#: (`steer=`, `multi-party=`, `raw-log=`, `unmentioned=`, `claude-effort=`) are written back to
-#: their defaults by every rollout.
+#: timer (`idle_stop` None) and the shared Mathlib, which nothing uninstalls. The others, the
+#: five of `kept.KEYS` (`steer=`, `multi-party=`, `raw-log=`, `unmentioned=`, `claude-effort=`),
+#: push_config.py writes on every VM it rolls out; since #1147 the bot gives each the value its
+#: row's record has, and the workshop's record keeps them as its rollouts of `all` give them.
 #: Since #704 a rollout without them applies their defaults where a VM lacks them (the shared
 #: Mathlib; idle stop where the waker is on, unless turned off on purpose), and `!adopt-spare`
 #: gives a new VM those defaults where nothing was recorded (`actions.IDLE_STOP_DEFAULT`).
 STICKY = ("idle-stop", "lean-shared")
+#: The verbs whose `apply_start` writes rows' records of the five settings (#1147).
+KEPT = frozenset({"rollout", "adopt-spare"})
 #: A plan of these that names a row forgets its sync, from its `apply_start` (module doc).
 TOUCH = frozenset({"launch", "adopt-spare", "start", "rollout", "final-sync", "retire"})
 #: These bring a row's bridge back: they forget its uninstall too.
@@ -371,8 +386,18 @@ class Recorded:
 
     held: bool | None = None  # its last `!provision zulip` had `hold`
     release: str | None = None  # its last `!rollout`'s version
-    rollout: tuple[str, ...] | None = None  # that rollout's settings that the next one resets
+    #: the five settings' named words (`kept.KEYS`) as its rollouts of `all` left them: each one
+    #: until such a rollout names it again (#1147), or, before #1147, its last one's alone
+    rollout: tuple[str, ...] | None = None
+    #: those of its last one alone, what an `!adopt-spare` from before #1147 replayed, a server
+    #: run back to such a release's included (Codex round 1 on #1153)
+    last_all: tuple[str, ...] = ()
     sticky: dict[str, str] = field(default_factory=dict)  # STICKY: the last word given for each
+    #: #1147: each row's record of the five (`kept.Setting` by key), from each rollout's and
+    #: `!adopt-spare`'s `apply_start`; and the named values that a rollout from before #1147 put
+    #: back to their default (`kept.Lost`), until a rollout names them or a new plan shows them
+    kept: dict[str, dict[str, Setting]] = field(default_factory=dict)
+    lost: dict[str, dict[str, Lost]] = field(default_factory=dict)
     down: dict[str, str] = field(default_factory=dict)  # row → its last uninstall, "P-n at …"
     #: row → (when, the uninstall it followed or ""): it counts when that isn't ""
     synced: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -400,12 +425,21 @@ class Recorded:
         """A copy with dicts of its own, for `read_fleet` in a thread while the event loop's
         `Ledger.observe` changes this one (the review of #344); the rest is immutable."""
         mine = {"sticky": dict(self.sticky), "down": dict(self.down), "synced": dict(self.synced),
-                "retired": dict(self.retired)}  # fmt: skip
+                "retired": dict(self.retired),
+                "kept": {row: dict(v) for row, v in self.kept.items()},
+                "lost": {row: dict(v) for row, v in self.lost.items()}}  # fmt: skip
         return replace(self, **mine)
 
 
 def _key(word: str) -> str:
     return word.partition("=")[0]
+
+
+def _ignored(word: str, release: str) -> bool:
+    """One of the five whose value that release didn't act on (`kept.effective`): its bridge
+    had its default instead."""
+    key, eq, value = word.partition("=")
+    return bool(eq) and key in kept.KEYS and key not in kept.effective({key: value}, release)
 
 
 def protects(verb: object, args: object) -> bool:
@@ -429,6 +463,7 @@ class Ledger:
     floor: int = 0  # the highest plan ID handed out (its `request` record)
     deployed: set[str] = field(default_factory=set)  # the SHA-256 of each line copied
     release: str = ""  # "vX.Y.Z+<commit>", from the last bootstrap or upgrade deploy
+    files_tree: str = ""  # that deploy's files_tree (#993), or "" when it records none
     workshops: dict[str, Recorded] = field(default_factory=dict)
     #: plan → (workshop, verb) of each apply that changes termination protection, from its
     #: `apply_start` to its `apply_end`: an `interrupted` record of it counts as its end
@@ -454,6 +489,9 @@ class Ledger:
             self.floor = max(self.floor, int(m[1]))
         if event == "upgrade" and record.get("source") == DEPLOYS:
             self._deploy(record)
+        if event == "files_upgrade" and record.get("source") == FILES_STATUS:
+            if isinstance(digest := record.get("line_sha256"), str):
+                self.deployed.add(digest)  # copied once, as each status (#993)
         if event == "config" and record.get("source") == CHANGES:
             if isinstance(digest := record.get("line_sha256"), str):
                 self.deployed.add(digest)  # copied once, as a deploys.jsonl line
@@ -461,8 +499,23 @@ class Ledger:
             self._ending(record)
         if event in ("apply_start", "apply_end", "interrupted"):
             self._protection(record)
+        verb = record.get("verb")  # a str before a set's lookup: a list is unhashable
+        if (
+            event == "apply_start"
+            and isinstance(verb, str)
+            and verb in KEPT
+            and isinstance(plan, str)
+        ):
+            self._kept(plan, record)
+        if event == "apply_start" and verb in ("teardown", "retire"):
+            # their VMs may be gone from here on, whatever the apply's exit: a teardown can
+            # remove a row's VM and fail after, or keep one and exit 0 (Codex round 4 on #1157)
+            ws, targets = record.get("workshop"), _words(record.get("targets"))
+            if isinstance(ws, str) and targets is not None:
+                self._gone(ws, targets)
         if event == "apply_end" and (end := ApplyEnd.read(record)) and end.done:
-            self._applied(end)
+            self._applied(end, record.get("settings"))
+            self._confirmed(end)
         if event == "month_end" and record.get("what") == "retired":
             self._recovered(record)
         if event == "apply_start" and record.get("verb") == "retire" and isinstance(plan, str):
@@ -505,6 +558,7 @@ class Ledger:
                 state.synced[row] = (when, state.down.get(row, ""))
             else:
                 state.retired[row] = when
+                self._gone(ws, (row,))
 
     def cut(self, plan: str) -> dict[str, RowEnd]:
         """A `!retire` whose end is not on record, from its own records: each row's chain with
@@ -571,6 +625,8 @@ class Ledger:
             if isinstance(version, str) and _VERSION.fullmatch(version):
                 ok = isinstance(commit, str) and _COMMIT.fullmatch(commit)
                 self.release = f"{version}+{commit[:12] if ok else 'unknown'}"
+                tree = deploy.get("files_tree")
+                self.files_tree = tree if isinstance(tree, str) and _TREE.fullmatch(tree) else ""
 
     def _ending(self, record: Mapping[str, Any]) -> None:
         """Each row's uninstall and sync, from any plan's start and end, not only the whole
@@ -617,8 +673,89 @@ class Ledger:
                 state.synced[row] = (when, state.down.get(row, ""))
             if end.retired:
                 state.retired[row] = when
+                if row in state.kept:  # its VM gone (#1147; Codex round 3 on #1157)
+                    state.kept[row] = kept.unconfirmed(state.kept[row])
 
-    def _applied(self, end: ApplyEnd) -> None:
+    def _kept(self, plan: str, record: Mapping[str, Any]) -> None:
+        """#1147 (`kept`): a rollout's or `!adopt-spare`'s rows' records of the five settings, from
+        its `apply_start`, whatever its end. Its `settings` give each row's named values and the
+        defaults of the rest. A record from before #1147 has none, and is read as its code applied
+        it: a rollout's named words given, every other setting back to its release's default
+        (`kept.defaults_of`), a named value so put back kept as `Lost` until a rollout names it
+        again, or the plan of a new one has shown it (`kept.notes`); an `!adopt-spare`'s, the
+        words of the last successful rollout of `all` alone, as its code replayed them
+        (`Recorded.last_all`). An `!adopt-spare`'s row is a new VM:
+        nothing of the old one's stays. A record whose words don't read back forgets its rows'
+        records."""
+        ws, targets = record.get("workshop"), _words(record.get("targets"))
+        if not isinstance(ws, str) or targets is None:
+            return
+        state = self.workshops.setdefault(ws, Recorded())
+        rows = [t for t in targets if not SPARE_RE.fullmatch(t)]
+        adopt = record.get("verb") == "adopt-spare"
+        legacy = "settings" not in record
+        shown: frozenset[str] = frozenset()  # the rows whose `Lost` its plan showed
+        try:
+            if not legacy:
+                defaults, given, shown = kept.read(record["settings"], rows)
+            else:
+                words = state.last_all if adopt else _words(record.get("args"))
+                named = None if words is None else kept.named(words)
+                release = state.release if adopt else (words or ("",))[0]  # the version rolled
+                defaults = kept.defaults_of(record.get("server"), release)
+                if named is None:
+                    raise ValueError("a setting that doesn't read back")
+                given = dict.fromkeys(rows, kept.effective(named, release))
+        except ValueError:
+            for row in rows:
+                state.kept.pop(row, None)
+                state.lost.pop(row, None)
+            return
+        for row in rows:
+            prev = None if adopt else state.kept.get(row)
+            # a new rollout's plan showed the row's `Lost` (`kept.notes`), as its record says:
+            # once is enough (a record without `lost` showed none: Codex round 1 on #1157)
+            lost = {} if adopt or (not legacy and row in shown) else dict(state.lost.get(row, {}))
+            mine = given.get(row, {})
+            for key, old in (prev or {}).items():
+                if key in mine:
+                    lost.pop(key, None)  # named again
+                elif legacy and old.named and old.value != defaults[key]:  # never the default
+                    lost[key] = Lost(old.value, old.plan, plan)
+            state.kept[row] = kept.written(prev, mine, defaults, plan)
+            if lost:
+                state.lost[row] = lost
+            else:
+                state.lost.pop(row, None)
+
+    def _gone(self, ws: str, rows: Sequence[str]) -> None:
+        """Rows whose VMs a `!teardown` or `!retire` may remove, from its `apply_start` (#1147;
+        Codex rounds 3 and 4 on #1157), a month-end run's too:
+        their settings are kept, as wanted, but no longer confirmed on a VM."""
+        state = self.workshops.get(ws)
+        for row in rows if state is not None else ():
+            if row in state.kept:
+                state.kept[row] = kept.unconfirmed(state.kept[row])
+
+    def _confirmed(self, end: ApplyEnd) -> None:
+        """A rollout's or `!adopt-spare`'s rows' records, once it ended done (#1147): sure."""
+        state = self.workshops.get(end.workshop)
+        if end.verb not in KEPT or state is None or end.targets is None:
+            return
+        for row in end.targets:
+            if row in state.kept:
+                state.kept[row] = kept.confirmed(state.kept[row])
+
+    def _applied(self, end: ApplyEnd, settings: object = None) -> None:
+        """The whole fleet's successful applies (module doc). `settings`: a rollout's record's
+        (#1147). With them, each of the five its words leave out takes the value every target
+        row was given, where they all agree (a retry of a failed `all multi-party=off` without
+        the words gives every row `off`: review of #1153), none where every one follows the
+        default (Codex round 14), and otherwise stays as the workshop had it; a record from
+        before #1147 put every one back to its default. A value its release didn't act on is
+        none of the workshop's (`kept.effective`, Codex round 14), but `last_all` keeps it, as
+        an `!adopt-spare` from before #1147 replayed it."""
+        keeps = isinstance(settings, dict)
         if "all" not in end.args:  # `all` is reserved: no slug can be it
             return  # a subset of the fleet: what a spare gets stays as the fleet has it
         state = self.workshops.setdefault(end.workshop, Recorded())
@@ -629,12 +766,45 @@ class Ledger:
             # version, the selection or `restart-codex`
             given = [w for w in end.args[1:] if "=" in w or w == "lean-shared"]
             state.release = end.args[0]
-            state.rollout = tuple(w for w in given if _key(w) not in STICKY)
+            state.last_all = tuple(w for w in given if _key(w) not in STICKY)
+            words = [w for w in state.last_all if not _ignored(w, state.release)]
+            named = {_key(w): w for w in words}
+            twice = len(named) != len(words)
+            # before `was`, so never a key twice: None, every row at the default
+            agreed = self._agreed(settings, end.targets or (), named) if keeps and not twice else {}
+            named |= {key: word for key, word in agreed.items() if word is not None}
+            # what it leaves out stays as the workshop had it, word for word: a setting given
+            # twice, here or before, stays so and doesn't read back (`actions._replay`,
+            # `kept.named`), never merged into one of its values (Codex round 5 on #1153)
+            gone = named.keys() | agreed.keys()
+            was = tuple(w for w in state.rollout or () if _key(w) not in gone) if keeps else ()
+            state.rollout = tuple(words) if twice else was + tuple(named.values())
             state.sticky.update((_key(w), w) for w in given if _key(w) in STICKY)
         elif end.verb == "idle-stop" and end.args:
             state.sticky["idle-stop"] = f"idle-stop={end.args[0]}"
         elif end.verb == "waker" and end.args:
             state.waker = end.args[0] == "on"
+
+    @staticmethod
+    def _agreed(
+        settings: object, targets: Sequence[str], named: Mapping[str, str]
+    ) -> dict[str, str | None]:
+        """The words of each of the five not in `named` that every row of `targets` was given in
+        a record's `settings`, all the same value, or None where every row's follows the
+        default (Codex round 14 on #1153); nothing where they differ, or where the record
+        doesn't read back."""
+        rows = [t for t in targets if not SPARE_RE.fullmatch(t)]
+        try:
+            given = kept.read(settings, rows)[1]
+        except ValueError:
+            return {}
+        out: dict[str, str | None] = {}
+        for key in (k for k in kept.KEYS if k not in named):
+            values = {given.get(row, {}).get(key) for row in rows}
+            if rows and len(values) == 1:
+                value = values.pop()
+                out[key] = None if value is None else f"{key}={value}"
+        return out
 
 
 def read_records(path: Path) -> Iterator[dict[str, Any]]:

@@ -45,7 +45,8 @@ log and scrubber (`AdminServer`).
   when it changed, and at most 19 times (`AdminBot.edit`), from everything so far, scrubbed
   whole and only its whole lines; and `apply_end` (`fleet.ApplyEnd`) on every way out: done,
   failed, timed out, an error, or cancelled. Both name the plan's `targets`, which the ledger
-  reads for each row's end of the workshop (stage 3, #367). The
+  reads for each row's end of the workshop (stage 3, #367), and a `!rollout`'s or
+  `!adopt-spare`'s `settings`, each row's five settings (#1147, `kept.record`). The
   result shows the last lines of the scrubbed output and attaches the whole when that cuts it;
   `runs/P-<n>/apply.txt` keeps it. Its post is tried `POSTS` times while each try surely
   failed; the outcome is in the audit log, and the result says so when `apply_end` could not be
@@ -106,7 +107,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from zab.admin import actions as actions_mod
-from zab.admin import monthend
+from zab.admin import kept, monthend
 from zab.admin.actions import (
     DRY_RUN,
     IDLE_STOP_DEFAULT,
@@ -153,6 +154,7 @@ TIMEOUTS = {
     "export": 1800.0,
     "teardown": 1800.0,
     "upgrade-server": 1800.0,  # #569: a review, or a build and its wheels; its helper stops at 1500
+    "upgrade-files": 1800.0,  # #993: the script waits 1200 s for the files host, then checks
     "trust-fix": 3600.0,  # #992: its dry runs; its apply's grows with its rows (Action.timeout)
 }
 TIMEOUT = 900.0  # every other verb, `!status` included
@@ -600,6 +602,13 @@ def vms_found(
     return "\n".join(lines) + "\n", why
 
 
+def _settings(action: Action) -> dict[str, Any]:
+    """What a `!rollout`'s and an `!adopt-spare`'s `apply_start` and `apply_end` add (#1147): each
+    target row's named values of the five settings, and push_config's defaults for the rest
+    (`kept.record`), which the ledger reads (`fleet.Ledger`). Nothing for another plan."""
+    return {} if action.settings is None else {"settings": dict(action.settings)}
+
+
 def _chains(action: Action) -> dict[str, Any]:
     """What a `!retire`'s `apply_start` adds: each row's chain of stages, in order, which its
     `retire_step` records then fill in (#837; `fleet.Ledger.chains`). Nothing for another
@@ -766,12 +775,14 @@ def left_row(
 def _put_back(fleet: Fleet | None, row: str, cells: Mapping[str, str]) -> str:
     """The commands that undo a stopped row's idle stop off, waker off and uninstall, in the
     order of ORGANIZERS §3.5 (the waker before idle stop), from what the ledger has recorded of
-    the workshop (review of #564): a `!rollout` replays the fleet's settings whole, as
-    `!adopt-spare` does (`Fleet.settings`, `!rollout`'s own words), at its last release; the
+    the workshop (review of #564): a `!rollout` at its last release with the fleet's
+    `lean-shared` (`Fleet.settings`), and none of the five that a rollout keeps per row
+    (`kept.KEYS`, #1147), which then keeps the row's own (Codex round 3 on #1153); the
     idle-stop minutes are the ledger's, or the rollout's default (#704), named all the same:
     the row's idle stop was turned off on purpose, which the default leaves off; the waker is
     put back for the row if the fleet's was on, else if it was opted in."""
     settings = fleet.settings if fleet is not None and fleet.settings else ()
+    settings = tuple(w for w in settings if w.partition("=")[0] not in kept.KEYS)
     known = next((w.split("=", 1)[1] for w in settings if w.startswith("idle-stop=")), None)
     minutes = known or str(IDLE_STOP_DEFAULT)
     release = fleet.release if fleet is not None and fleet.release else "<release>"
@@ -1075,6 +1086,7 @@ class Runner:
             out["tagged"] = dict(targets["tagged"])
         out["ends"] = {row: list(flags) for row, *flags in action.ends}
         out |= {key: digest(targets[key]) for key in ("dry_run",) if key in targets}
+        out |= {"noted": digest(list(action.noted))} if action.noted else {}  # #1147
         return out
 
     def _keep(self, plan: Plan, material: dict[str, Any]) -> None:
@@ -1135,6 +1147,8 @@ class Runner:
                     out.append(f"{name}: {Ending.said(was)} → {Ending.said(new)}")
         if then.get("dry_run") != now.get("dry_run"):
             out.append("the dry run")
+        if then.get("noted") != now.get("noted"):
+            out.append("the settings' record, so the plan's note on them (#1147)")
         return out
 
     async def _live(
@@ -1321,6 +1335,7 @@ class Runner:
                 server=server.release,
                 **ApplyEnd.start_fields(action.targets),  # the ledger forgets their syncs here
                 **_chains(action),  # a `!retire`'s rows' chains, for its steps' records (#837)
+                **_settings(action),  # each row's five settings (#1147)
             )
         except Exception as exc:  # nothing has run, and nothing will
             LOG.warning("%s: apply_start not recorded (%s)", plan.name, type(exc).__name__)
@@ -1354,7 +1369,7 @@ class Runner:
                 await server.audit(
                     "apply_start", **record, hash=plan.hash, verb=part.verb, args=list(part.args),
                     approvers=list(server.approvals.approved_by(plan.id)), server=server.release,
-                    **ApplyEnd.start_fields(part.targets),
+                    **ApplyEnd.start_fields(part.targets), **_settings(part),
                 )  # fmt: skip
             except Exception as exc:  # nothing more runs without its record
                 LOG.warning("%s: apply_start not recorded (%s)", plan.name, type(exc).__name__)
@@ -1719,6 +1734,7 @@ class Runner:
                 output_sha256=digest,
                 server=server.release,
                 **({"part": True} if job.part else {}),  # a part's: the plan goes on (#995)
+                **_settings(action),  # each row's five settings (#1147)
             )
             recorded = True
         except Exception as exc:  # the result says so (review of #354)

@@ -35,7 +35,7 @@ global bot; the waker runs here too.
 | `caddy` | `caddy` | `/var/lib/caddy` | no zab file | no: the rule and `IPAddressDeny` |
 
 Every unit but the upgrade's apply helper (below) has the hardening of
-`workshop/files/zab-files.service` (`ProtectSystem=strict`,
+`workshop/adminserver/files-host/zab-files.service` (`ProtectSystem=strict`,
 `ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, `UMask=0077`, an empty
 `CapabilityBoundingSet`), checked by `tests/workshop/test_adminserver_units.py`. Two keep one
 capability: `zab-admin-imds` (`CAP_NET_ADMIN`, to load the rule) and Caddy

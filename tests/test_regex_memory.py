@@ -45,11 +45,13 @@ import zab
 SRC = Path(zab.__file__).parent
 WORKSHOP = Path(__file__).resolve().parents[1] / "workshop"
 #: The code checked, by the prefix of its files' names here: the package, and the admin scripts,
-#: which run on the organizers' machines and the admin server (#836).
+#: which run on the organizers' machines and the admin server (#836); and the files host's update
+#: helper (#993), a directory of its own, whose files are imported from it, and read there alone.
 ROOTS = {
     "": SRC,
     "workshop/admin/": WORKSHOP / "admin",
     "workshop/adminserver/": WORKSHOP / "adminserver",
+    "workshop/adminserver/files-host/": WORKSHOP / "adminserver" / "files-host",
 }
 #: The `re` functions that take a pattern, as the scan reads them: `re.<name>(pattern, …)`.
 FUNCTIONS = frozenset(
@@ -75,9 +77,12 @@ BUILT_IN_FUNCTIONS = {
     ("admin/actions.py", "normalize_dry_run"): "an escaped path, an optional fixed suffix",
     ("admin/actions.py", "_build_roster_import"): "an escaped path and fixed text",
     ("admin/config.py", "_config"): "`RELEASE_PATTERNS`, no group repeated",
-    ("admin/confighelper.py", "_rewrite"): "a key of `SETTABLE`, blanks, `=`, `_STRING` (#1043)",
+    ("admin/confighelper.py", "_rewrite"): "a key of `SETTABLE` or `SERVER_SETTABLE`, quoted or "
+    "not, blanks, `=`, `_STRING` (#1043, #1142)",
     ("admin/scrub.py", "_class"): "one character class",
     ("admin/starter.py", "fleet_vm"): "an escaped region and a letter",
+    ("admin/tagcheck.py", "verify"): "`RELEASE_PATTERNS`, no group repeated (#993)",
+    ("workshop/adminserver/files-host/update.py", "install"): "`RELEASE_PATTERNS`, as above",
     ("backends/claude.py", "_rewrite_paths"): "an escaped path between two lookarounds",
     ("config.py", "fail"): "`.*?`, an escaped name, `\\s*=`",
     ("core/addressing.py", "mention"): "an escaped name and fixed text",
@@ -169,9 +174,13 @@ def module_patterns() -> dict[str, re.Pattern[Any]]:
 
 
 def _files(roots: dict[str, Path]) -> Iterator[tuple[str, ast.Module]]:
+    """Each file under a root, once: under the deepest root that holds it."""
     for prefix, root in roots.items():
+        inner = [r for r in roots.values() if r != root and r.is_relative_to(root)]
         for path in sorted(root.rglob("*.py")):
-            yield prefix + path.relative_to(root).as_posix(), ast.parse(path.read_text(), str(path))
+            if not any(path.is_relative_to(r) for r in inner):
+                name = prefix + path.relative_to(root).as_posix()
+                yield name, ast.parse(path.read_text(), str(path))
 
 
 def _is_re(node: ast.AST) -> bool:

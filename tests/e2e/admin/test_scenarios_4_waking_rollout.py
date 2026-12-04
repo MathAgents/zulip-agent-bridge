@@ -31,8 +31,8 @@ import time
 
 import pytest
 
-from e2e.admin.conftest import requires
-from e2e.admin.harness.chat import status_rows, table
+from e2e.admin.conftest import DONE, requires
+from e2e.admin.harness.chat import SETTINGS, first_note, settings_notes, status_rows, table
 from e2e.admin.harness.rig import E2E
 from e2e.admin.test_scenarios_2_bot import talk, vm_state, wait_state
 from e2e.admin.test_scenarios_3_late_joiner import room_for, values
@@ -62,6 +62,16 @@ async def test_a25_a_rollout_starts_a_stopped_vm_and_stops_it_again(
     assert any(tag.startswith("zab-scope=") for tag in scope), scope
     assert f"\nstopped VMs: each started for its row, at most {AT_ONCE} at a time," in plan.text
     assert "**Stopped VMs**" in plan.text, "the plan's note (#995)"
+    # #1147: a stopped VM's settings are its record's, kept as the running one's are: no change
+    # once A6 has rolled both out in this run. Without A6, the server's records of earlier runs
+    # may say anything (a teardown unconfirms, a relaunch keeps the row's record): the settings
+    # line alone (Codex round 1, review of #1153)
+    notes = settings_notes(plan.text)
+    head = "no change on any row from the record." if DONE.get("rolled_out") else ""
+    assert notes and notes[0].startswith(f"{SETTINGS}{head}"), notes
+    assert first_note(plan.text) == notes[0], "the settings line is the first note"
+    if DONE.get("rolled_out"):
+        assert not any(n.startswith(("**Changes:** ", "**Not confirmed** ")) for n in notes), notes
     shown = status_rows(plan.text)
     assert shown[A]["state"] == "stopped" and shown[A]["power"] == "start, then stop", shown
     assert shown[B]["power"] == "left running", shown

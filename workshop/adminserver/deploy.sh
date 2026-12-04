@@ -53,6 +53,7 @@ umask 077
 SERVER_DIR=workshop/adminserver # its files are what root runs and installs
 LIST=$SERVER_DIR/release-paths
 PRIV_LIST=$SERVER_DIR/privileged-paths # what Drew reads himself (D31, D32): --review shows it first
+FILES_LIST=$SERVER_DIR/files-host-paths # the files host's code: files_tree (#993)
 EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 VERSION_RE='^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(rc(0|[1-9][0-9]{0,5}))?$'
 FINAL_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'        # zab.admin.config.RELEASE_PATTERNS["final"]
@@ -272,6 +273,15 @@ no_hidden_code() {
 
 # What the server installs, by blob: `git ls-tree` of the release paths at COMMIT.
 tree_of() { g ls-tree -r --full-tree "$COMMIT" -- "${PATHS[@]}"; }
+# files_tree: the files host's code at COMMIT (#993), by blob, as tree_of is the server's: the
+# SHA-256 of `git ls-tree` of FILES_LIST's paths, as COMMIT holds it, each one there. Recorded in
+# deploys.jsonl; the files host's update helper (files-host/update.py) installs only the
+# files_tree a request names.
+files_tree() {
+  list_paths "$COMMIT" "$FILES_LIST"
+  [ ${#LISTED[@]} -gt 0 ] || die "$FILES_LIST lists no path"
+  g ls-tree -r --full-tree "$COMMIT" -- "${LISTED[@]}" | sha256
+}
 
 # Plumbing, text always (-a), no textconv or external diff: no .gitattributes can hide a change.
 DIFF=(diff-tree -r -p -a --no-color --no-ext-diff --no-textconv --no-renames --full-index
@@ -1313,12 +1323,13 @@ restart() {
 }
 
 # One line per change in /opt/zab-admin/deploys.jsonl (root 0644); the bot copies it into the
-# audit log's chain as an `upgrade` record (PR 9). Every value has passed a pattern.
+# audit log's chain as an `upgrade` record (PR 9). Every value has passed a pattern; files_tree
+# (#993) is the files host's code, which `!upgrade-files` will hold the files host to.
 record() {
   local who=${SUDO_USER:-root}
   [[ $who =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || who=unknown
-  printf '{"ts":"%s","event":"%s","version":"%s","commit":"%s","tree":"%s","deployer":"%s"%s}\n' \
-    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$V" "$COMMIT" "$MANIFEST" "$who" "$2" >>"$OPT/deploys.jsonl"
+  printf '{"ts":"%s","event":"%s","version":"%s","commit":"%s","tree":"%s","files_tree":"%s","deployer":"%s"%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$V" "$COMMIT" "$MANIFEST" "$FILES_TREE" "$who" "$2" >>"$OPT/deploys.jsonl"
   chmod 0644 "$OPT/deploys.jsonl"
 }
 
@@ -1326,7 +1337,7 @@ server_main() {
   local commit='' manifest='' base=- diff=- bootstrap=0 downgrade=0 wheel='' wheel_sha='' running=''
   local build_wheel=0 plan_wait='' interrupt='' cut=''
   local kind f
-  V='' PAYLOAD='' BUILDING='' WORK='' CONSOLE_HOST='' REL='' IN_BAND='' WHEEL_BUILD=''
+  V='' PAYLOAD='' BUILDING='' WORK='' CONSOLE_HOST='' REL='' IN_BAND='' WHEEL_BUILD='' FILES_TREE=''
   while [ $# -gt 0 ]; do
     case $1 in
       --bootstrap) bootstrap=1 && shift && continue ;;
@@ -1411,6 +1422,7 @@ server_main() {
   release_paths "$COMMIT"
   MANIFEST=$(tree_of | sha256)
   [ "$MANIFEST" = "$manifest" ] || die "$V: the release tree differs from the laptop's"
+  FILES_TREE=$(files_tree) # the files host's code (#993), for the record: before anything is installed
   g show "$COMMIT:workshop/adminserver/deploy.sh" | cmp -s - "$SELF" || die "this deploy.sh is not $V's"
   if [ -n "$wheel" ]; then
     [[ $wheel == "zulip_agent_bridge-${V#v}-py3-none-any.whl" && $wheel_sha =~ $SHA_RE ]] || die "bad wheel"

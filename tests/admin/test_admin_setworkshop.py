@@ -356,6 +356,24 @@ def test_a_change_of_no_workshop_or_a_hand_formed_line_is_refused(helper):
     refused(helper, 'ami is not a line `ami = "…"` of the entry: edit it by hand')
 
 
+@pytest.mark.parametrize("key", ["ami", "gifts_step"])
+def test_a_quoted_key_of_the_entry_is_edited_by_hand(helper, key):
+    """The review of #1151, N2: `"ami"` or `"gifts_step"`, quoted, is that key's line (#1151's
+    `_rewrite`), refused for a deployer to edit by hand, never a second line beside it."""
+    config = helper.site.config_path
+    text = config.read_text()
+    if key == "ami":
+        text = text.replace(f'ami = "{AMI}"', f'"ami" = "{AMI}"', 1)
+        values, was = {"ami": NEW_AMI}, {"ami": AMI}
+    else:
+        line = f"organizers = [{OLGA}, 104]\n"
+        text = text.replace(line, f'{line}"gifts_step" = "Old."\n', 1)
+        values, was = {"gifts_step": GIFTS}, {"gifts_step": "Old."}
+    config.write_text(text)
+    change(helper, values, was)
+    refused(helper, f'{key} is not a line `{key} = "…"` of the entry: edit it by hand')
+
+
 def test_the_new_file_must_equal_the_old_but_for_the_change(helper, monkeypatch):
     """Whatever `_rewrite` does, the result's TOML is the old one's but for these values."""
     real = confighelper._rewrite

@@ -15,6 +15,8 @@ release = "final"               # final tags only; the test server takes "rc" to
 # fetched anonymously (#959), or any by its SSH address, with the server's deploy key
 # release_repo = "https://github.com/MathAgents/zulip-agent-bridge.git"
 console_url = "https://admin.example.org"   # Q4; its host goes into the Caddyfile
+# !upgrade-files's files host (ADMIN §1.6, #993), once its bootstrap is done; unset, it is off
+# files_host_url = "https://files.example.org"
 
 [global]
 scope = "mathagents"            # the fleet's tag zab-scope=mathagents, on everything it makes (§5)

@@ -852,14 +852,14 @@ git -C ~/zab tag -v "$V" 2>&1 | grep Good                                # Good 
 ```
 
 1. **The region's AWS resources,** by the account owner: §6.1 in the new region, with `R` as set above, the group `zab-fleet`, the image copied from a region set up already, and the check at its end. Then §6.4's quotas, with `$R` for `$WR`.
-2. **`admin.toml`: the server's, plus the region,** on the laptop. Start from the server's file, not your copy: `!new-workshop` adds its entries on the server alone, and `!set-workshop` changes its lines there alone, so a copy installed without them would remove those workshops or undo those changes.
+2. **`admin.toml`: the server's, plus the region,** on the laptop. Start from the server's file, not your copy: `!new-workshop` adds its entries on the server alone, and `!set-workshop` and `!set-server` change their lines there alone, so a copy installed without them would remove those workshops or undo those changes.
 
    ```sh
    scp "$HOST:/etc/zab-admin/admin.toml" ~/zab-admin/etc/admin.toml.server
    diff -u ~/zab-admin/etc/admin.toml ~/zab-admin/etc/admin.toml.server && echo same
    ```
 
-   It prints `same`, or a diff of `+` lines, the `[[workshop]]` entries `!new-workshop` added since your copy was made, and of `-`/`+` pairs, each an `ami` or `gifts_step` line that `!set-workshop` changed (ADMIN §2.10): the server's is right. Then take the server's, and add the region to `[global] regions`, keeping the others, as `regions = ["<a region>", "<the new region>"]`:
+   It prints `same`, or a diff of `+` lines, the `[[workshop]]` entries `!new-workshop` added since your copy was made, and of `-`/`+` pairs, each an `ami` or `gifts_step` line that `!set-workshop` changed (ADMIN §2.10), or a `files_host_url` line that `!set-server` added, changed or removed (ADMIN §2.11): the server's is right. Then take the server's, and add the region to `[global] regions`, keeping the others, as `regions = ["<a region>", "<the new region>"]`:
 
    ```sh
    cp ~/zab-admin/etc/admin.toml.server ~/zab-admin/etc/admin.toml
@@ -1043,6 +1043,10 @@ release = "final"                            # signed final tags only: vX.Y.Z, n
 # address, anonymously; or a repository's SSH address, with the server's deploy key; optional
 release_repo = "https://github.com/<RELEASE_OWNER>/<RELEASE_REPO>.git"
 console_url = "https://<HOST>"               # the console (ADMIN §4); its host goes into the Caddyfile
+# the files host !upgrade-files updates (ADMIN §1.6), once its bootstrap is done
+# (workshop/files/README.md); optional: or delete, and set it later in #zab-admins with
+# !set-server files_host_url=https://<FILES_HOST> (ADMIN §2.11)
+files_host_url = "https://<FILES_HOST>"
 
 [global]                                     # the fleet's scope (ADMIN §5); `Workshop admin`
 scope = "<SCOPE>"                            # every fleet resource carries zab-scope=<SCOPE>
@@ -1510,7 +1514,7 @@ These hold before, during and after the bootstrap. They keep the deployment's ke
    - **§3,** without §3.2: the role and its instance profile exist, and §3.3 finds your key pair. **§4** changes the A record to the new Elastic IP. **§3.6** changes the `HostName` of your `~/.ssh/config` entry: a second entry would lose to the first.
    - **§5:** only §5.6, with your keys: the bots and channels exist. After a lost server, regenerate each admin bot's key that your bundle lacks, those `!new-workshop` made, as step 3 does.
    - **§6:** only §6.2, and §6.3's check, which finds no key pair once step 4 has run.
-   - **§7:** your copy of `admin.toml`, which the backups don't hold. It lacks any workshop `!new-workshop` added since you last fetched the server's (§15, step 6): add each from the plan that made it, which showed the entry (§7.3).
+   - **§7:** your copy of `admin.toml`, which the backups don't hold. It lacks any workshop `!new-workshop` added, and any line `!set-workshop` or `!set-server` changed, since you last fetched the server's (§15, step 6): add each from the plan that made it, which showed the entry (§7.3) or the line old and new (ADMIN §2.10, §2.11).
    - **§8** with the bundle's secrets (§14, "Open it"), step 3's new ones after a compromise. **§9** for the release.
    - **§10:** render as there, into `NEWP=~/zab-admin/policies.new`, and read it with §10's listing, on `"$NEWP"/zab-admin-*.json`. Then apply it with §6.5's step 3 (the apply block, its read-back and the removal of the copies), not §10's `create-policy` loop: the policies `zab-admin-N` exist, and `create-policy` refuses their names. Then `rm -rf ~/zab-admin/policies && mv "$NEWP" ~/zab-admin/policies`.
    - **§11 and §12,** then the restore of the latest backup (the adminserver README, "Backups and recovery"). Its last step gives the VMs the new server's fleet key over your break-glass key: `describe-key-pairs --include-public-key` prints it, as in step 4, into a file other than the old key's. Then `!waker on` again for the VMs that had it, since the backups don't hold the waker's opt-ins.
@@ -1566,14 +1570,14 @@ RUNNING=<release>               # vX.Y.Z, the release the server runs
    ```
 
    Or the repository's *Settings → Deploy keys → Add deploy key*, with *Allow write access* unchecked.
-3. **`admin.toml`: the server's, plus `release_repo`.** Start from the server's file, not your copy: `!new-workshop` adds its entries on the server alone, and `!set-workshop` changes its lines there alone, so a copy installed without them would remove those workshops or undo those changes. It prints `same`, or a diff of `+` lines, the `[[workshop]]` entries `!new-workshop` added since your copy was made, and of `-`/`+` pairs, each an `ami` or `gifts_step` line that `!set-workshop` changed (ADMIN §2.10): the server's is right. Any other `-` line, or another changed value, is a change made on one side only: find out which is right before you go on:
+3. **`admin.toml`: the server's, plus `release_repo`.** Start from the server's file, not your copy: `!new-workshop` adds its entries on the server alone, and `!set-workshop` and `!set-server` change their lines there alone, so a copy installed without them would remove those workshops or undo those changes. It prints `same`, or a diff of `+` lines, the `[[workshop]]` entries `!new-workshop` added since your copy was made, and of `-`/`+` pairs, each an `ami` or `gifts_step` line that `!set-workshop` changed (ADMIN §2.10), or a `files_host_url` line that `!set-server` added, changed or removed (ADMIN §2.11): the server's is right. Any other `-` line, or another changed value, is a change made on one side only: find out which is right before you go on:
 
    ```sh
    scp "$HOST:/etc/zab-admin/admin.toml" ~/zab-admin/etc/admin.toml.server
    diff -u ~/zab-admin/etc/admin.toml ~/zab-admin/etc/admin.toml.server && echo same
    ```
 
-   Take the server's, add the line `release_repo = "<RR's value>"` before its first `[` table, and check it with the release's loader. The diff shows that one `+` line, and the check ends `ok`:
+   Take the server's, add the line `release_repo = "<RR's value>"` before its first `[` table, and check it with the release's loader. (`files_host_url` needs no such edit: from 0.2.24 on, the first release whose loader takes it, `!set-server` sets it from Zulip, ADMIN §2.11.) The diff shows that one `+` line, and the check ends `ok`:
 
    ```sh
    cp ~/zab-admin/etc/admin.toml.server ~/zab-admin/etc/admin.toml
@@ -1750,7 +1754,7 @@ Then go on to step 3.
    ```
 
 **When `deploy.sh` is still the way.** The plan or the apply refuses each of these, all but the `/usr` case before anything changes. Each `deploy.sh` line here and below reaches the server over SSH: refresh the SSH rule first (the setup's first block).
-- **A release the in-band path can't install:** a release without it, whose `deploy.sh` has no `--in-band` (the apply's first run, `--build-wheel`, fails, and nothing is installed). The same for a downgrade to one, which also needs `release_repo` out of `admin.toml` first, since its loader refuses the key: step 3's blocks, with the line deleted, and each diff showing only `-release_repo = …`. So does a downgrade to a release whose loader takes the key in its SSH form alone, with `release_repo` in the HTTPS form: its deploy would stop at its self-check (`release_repo: expected …`), before the switch. Delete the line, or change it to the SSH form after steps 1 and 2, with the same blocks. Then deploy it from your machine, with its own `deploy.sh` (§9's worktree); add `--downgrade` before `"$V"` for an older one. It shows the review since the running release, asks `Type vX.Y.Z to deploy it to <host>, which runs vX.Y.Z:`, and ends with the units' restart:
+- **A release the in-band path can't install:** a release without it, whose `deploy.sh` has no `--in-band` (the apply's first run, `--build-wheel`, fails, and nothing is installed). The same for a downgrade to one, which also needs `release_repo` out of `admin.toml` first, since its loader refuses the key: step 3's blocks, with the line deleted, and each diff showing only `-release_repo = …`. A downgrade to a release before 0.2.24 needs `files_host_url` out first, for the same reason: `!set-server files_host_url=none` in `#zab-admins`, approved (ADMIN §2.11). So does a downgrade to a release whose loader takes the key in its SSH form alone, with `release_repo` in the HTTPS form: its deploy would stop at its self-check (`release_repo: expected …`), before the switch. Delete the line, or change it to the SSH form after steps 1 and 2, with the same blocks. Then deploy it from your machine, with its own `deploy.sh` (§9's worktree); add `--downgrade` before `"$V"` for an older one. It shows the review since the running release, asks `Type vX.Y.Z to deploy it to <host>, which runs vX.Y.Z:`, and ends with the units' restart:
 
   ```sh
   ~/zab-"$V"/workshop/adminserver/deploy.sh --host "$HOST" --etc ~/zab-admin/etc --out ~/zab-admin "$V"
@@ -1774,7 +1778,7 @@ Then go on to step 3.
   ssh "$HOST" systemctl status zab-admin-bot.service --no-pager | head -5   # failed, or activating again and again
   ```
 
-  Go back to the earlier release, with its own `deploy.sh`, from your machine. If the earlier release has no in-band upgrade, or takes only the SSH form while `release_repo` is in the HTTPS form, change `admin.toml` first (above). This is the only way back: `!upgrade-server` only goes forward, and refuses `downgrade`. The command shows the review back to the earlier release, asks `Type vX.Y.Z to deploy it to <host>, which runs vX.Y.Z:`, and ends with the units' restart:
+  Go back to the earlier release, with its own `deploy.sh`, from your machine. If the earlier release has no in-band upgrade, or takes only the SSH form while `release_repo` is in the HTTPS form, change `admin.toml` first (above). So too if it is older than 0.2.24 and `admin.toml` has `files_host_url`: with the bots down, `!set-server` can't remove it, so step 3's blocks do, with the line deleted, each diff showing only `-files_host_url = …`. This is the only way back: `!upgrade-server` only goes forward, and refuses `downgrade`. The command shows the review back to the earlier release, asks `Type vX.Y.Z to deploy it to <host>, which runs vX.Y.Z:`, and ends with the units' restart:
 
   ```sh
   V=<the earlier release>          # vX.Y.Z, the one the server ran before
@@ -1870,7 +1874,7 @@ Use `"$S/secrets"`: §16's file, or `deploy.sh`'s `--secrets "$S/secrets"` for a
 
 For your second machine (a laptop beside a desktop), or one that replaces a lost machine: what it needs once, after which it deploys and checks as the first does. It is the same deployer, with the same key: one key, one passphrase (§2.1). A second *deployer*, a person, makes a key of their own instead (§2.1), which the server's `allowed_signers`, `backup_recipients` and `authorized_keys` then also list (§17's commands install those files).
 
-**The server is the source of truth** for the `etc/` files: `!new-workshop` changes `admin.toml` there, and an upgrade installs none of yours. So this machine fetches them from the server (step 6), never from the first machine, and so does any machine before it edits or deploys.
+**The server is the source of truth** for the `etc/` files: `!new-workshop`, `!set-workshop` and `!set-server` change `admin.toml` there, and an upgrade installs none of yours. So this machine fetches them from the server (step 6), never from the first machine, and so does any machine before it edits or deploys.
 
 1. **Tools:** §1's step 1.
 2. **The dedicated key,** the first machine's own files, `~/.ssh/zab-deployer` and `~/.ssh/zab-deployer.pub`, copied over a channel of your own: `scp` between your two machines, or a USB stick you keep. Never a synced folder, a chat or an e-mail: the private file is encrypted with the passphrase, which slows a thief, no more. Then, on this machine:
@@ -1910,7 +1914,7 @@ For your second machine (a laptop beside a desktop), or one that replaces a lost
    rm -rf ~/zab-admin/etc.old && { [ ! -d ~/zab-admin/etc ] || mv ~/zab-admin/etc ~/zab-admin/etc.old; } && mv "$T" ~/zab-admin/etc
    ```
 
-   On a machine whose copy is stale, the `diff` shows what changed on the server, such as `+` entries from `!new-workshop`, or an `ami` or `gifts_step` line `!set-workshop` changed. A `-` line is something only your copy had: find out why before you drop it. Run this block on either machine before you edit `admin.toml` (§6.5) or deploy: `deploy.sh` shows the server's differences from your copy at every upgrade (`The server's admin.toml differs from …`), and installs nothing of them.
+   On a machine whose copy is stale, the `diff` shows what changed on the server, such as `+` entries from `!new-workshop`, an `ami` or `gifts_step` line `!set-workshop` changed, or a `files_host_url` line `!set-server` wrote. A `-` line is something only your copy had: find out why before you drop it. Run this block on either machine before you edit `admin.toml` (§6.5) or deploy: `deploy.sh` shows the server's differences from your copy at every upgrade (`The server's admin.toml differs from …`), and installs nothing of them.
 7. **Signing.** §2.3's three `git config` lines, now that `allowed_signers` is here, then a release's tag:
 
    ```sh

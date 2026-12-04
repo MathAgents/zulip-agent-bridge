@@ -131,6 +131,7 @@ def test_the_config_helper_starts_on_a_request_and_writes_only_its_paths():
     assert helper["InaccessiblePaths"] == ["-/var/lib/zab-admin"]  # the fleet key, ws/, …
     bot = settings(SERVER / "zab-admin-bot.service")
     requests = "-/var/lib/zab-admin-config/requests -/var/lib/zab-admin-upgrade/requests"
+    requests += " -/var/lib/zab-files-request"  # !upgrade-files' (#993)
     assert bot["ReadWritePaths"] == [f"/var/lib/zab-admin {requests}"]
     assert helper["PrivateNetwork"] == ["true"] and helper["IPAddressDeny"] == ["any"]
     assert helper["RestrictAddressFamilies"] == ["none"]  # no socket at all (#896)
@@ -352,12 +353,29 @@ def test_the_caddyfile_proxies_to_the_console():
     # Caddy, not the console, holds a slow client (the review of #496, R2-1): the whole body
     # read before the request is passed on (Caddy 2.6's `buffer_requests`; 2.6.2 refuses the
     # newer `request_buffers`), and 10 s for its headers and its body
-    proxy = re.search(r"^\treverse_proxy 127\.0\.0\.1:8090 \{\n\t\tbuffer_requests\n\t\}$",
+    proxy = re.search(r"^\t\treverse_proxy 127\.0\.0\.1:8090 \{\n\t\t\tbuffer_requests\n\t\t\}$",
                       caddyfile, re.M)  # fmt: skip
     assert proxy and "request_buffers" not in caddyfile
     timeouts = re.search(r"^\tservers \{\n\t\ttimeouts \{\n\t\t\tread_header 10s\n"
                          r"\t\t\tread_body 10s\n\t\t\}\n\t\}$", caddyfile, re.M)  # fmt: skip
     assert timeouts and "max_size 16KB" in caddyfile
+
+
+def test_the_caddyfile_serves_the_files_hosts_request_from_where_the_bot_writes_it():
+    """#993: !upgrade-files' request, before the console's proxy, from the directory tmpfiles.d
+    gives the bot and its unit lets it write, outside /var/lib/zab-admin, which Caddy can't
+    reach; no-store."""
+    caddyfile = (SERVER / "Caddyfile").read_text()
+    start = caddyfile.index("handle /_zab/files-host/request.json {")
+    assert start < caddyfile.index("reverse_proxy 127.0.0.1:8090")
+    block = caddyfile[start : caddyfile.index("}", start)]
+    assert "root * /var/lib/zab-files-request\n" in block and 'Cache-Control "no-store"' in block
+    tmpfiles = (SERVER / "tmpfiles.conf").read_text().split()
+    at = tmpfiles.index("/var/lib/zab-files-request")
+    assert tmpfiles[at - 1 : at + 4] == ["d", "/var/lib/zab-files-request", "0755", "zab-admin",
+                                         "zab-admin"]  # fmt: skip
+    drop_in = (SERVER / "caddy.service.d" / "zab-admin.conf").read_text()
+    assert "/var/lib/zab-files-request" not in drop_in  # Caddy reaches it
 
 
 def test_tmpfiles_owners_exist_and_reader_directories_are_setgid():

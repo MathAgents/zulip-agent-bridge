@@ -34,6 +34,10 @@ what `--lean-shared` does on a VM whose Mathlib isn't shared yet, and only probe
 minutes and gets this release's `idle_stop.py` (#655). A spare's own idle stop (#715,
 `spare_idle_stop.py`) is never a row's: the default replaces it where the waker is on, and
 removes it elsewhere, and a hand-over (`--adopt-spare`) without either idle-stop flag removes it.
+`--row-setting SLUG:KEY=VALUE` (#1147) gives one row its own value of one of five settings
+(`steer`, `multi-party`, `raw-log`, `unmentioned`, `claude-effort`) for this run alone, in place
+of what the flags give every other row: a later run without it gives that row the flags'. Each
+such row has a line of its own among those the run prints first.
 `--restart-codex` also stops the old bridge and restarts the Codex daemon before the new bridge
 starts, unless a Codex turn is running (reported, never a failure): the first rollout of the per-bot
 git identity needs it (issue #214).
@@ -73,7 +77,7 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -157,6 +161,16 @@ UNMENTIONED, UNMENTIONED_RULES = "last", ("all", "last")
 #: Claude CLI's levels (SPEC §9.1, `zab.backends.claude.EFFORT_LEVELS`; a test ties the two).
 CLAUDE_EFFORT, CODEX_EFFORT = "medium", "high"
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+#: `--row-setting SLUG:KEY=VALUE` (#1147): the settings a row may have of its own, and their
+#: values, as the admin bot's `!rollout` takes them (`zab.admin.kept.VALUES`, which a test holds
+#: equal, and its grammar)
+ROW_SETTINGS: dict[str, tuple[str, ...]] = {
+    "steer": ("on", "off"),
+    "multi-party": ("on", "off"),
+    "raw-log": ("off", "meta"),
+    "unmentioned": UNMENTIONED_RULES,
+    "claude-effort": CLAUDE_EFFORTS,
+}
 #: The agents' standing instructions (PM on issue #36, Mon 19:00): push_config, not the AMI, owns
 #: `~/.codex/AGENTS.md` (a managed block from this text, then the participant's own section) and
 #: `~/.claude/CLAUDE.md` (`@~/.codex/AGENTS.md`). The splice runs on the VM, as agent, in
@@ -589,6 +603,21 @@ def unmentioned_line(rule: str | None, multi_party: bool | None) -> str:
     )
 
 
+def raw_log_line(mode: str) -> str:
+    """The one line push_config prints about Claude's raw log (`--claude-raw-log`), so that a
+    row's own line, whose other settings are these lines', says every one of the five (Codex
+    round 4 on #1152)."""
+    if mode == "off":
+        return "claude raw log: off (no raw stream recorded)"
+    # what is written, and what it does where the release reads it: an old one ignores it
+    # (Codex round 5 on #1152)
+    what = "types and lengths" if mode == "meta" else "the lines too: the participant's work"
+    return (
+        f"claude raw log: {mode} (ZAB_CLAUDE_RAW_LOG={mode}: where the release reads it, each "
+        f"turn's raw stream, {what})"
+    )
+
+
 def default_efforts_line(claude_effort: str) -> str:
     """The one line push_config prints about the efforts new sessions start at (#1098), which a
     plan's dry run shows."""
@@ -621,6 +650,66 @@ def supports_worktree_post_create(config_source: str | None) -> bool:
 
 #: Every new topic worktree links its committed Lean projects to the shared Mathlib (#205).
 WORKTREE_POST_CREATE = ["/usr/local/bin/lean-project", "--repair-all"]
+
+
+def row_settings(given: list[str], slugs: set[str]) -> dict[str, dict[str, str]]:
+    """`--row-setting`'s words (#1147): each row → its own settings, key → value. ValueError for a
+    word not `SLUG:KEY=VALUE` of `ROW_SETTINGS`, a row not selected, or a row's key given twice."""
+    out: dict[str, dict[str, str]] = {}
+    for word in given:
+        slug, colon, rest = word.partition(":")
+        key, eq, value = rest.partition("=")
+        if not (colon and eq) or value not in ROW_SETTINGS.get(key, ()):
+            raise ValueError(
+                f"--row-setting takes SLUG:KEY=VALUE, KEY one of {', '.join(ROW_SETTINGS)} with "
+                f"a value it takes, not {word!r}"
+            )
+        slug = slug.lower()
+        if slug not in slugs:
+            raise ValueError(f"--row-setting names {slug!r}, which is not a selected row")
+        mine = out.setdefault(slug, {})
+        if key in mine:
+            raise ValueError(f"--row-setting gives {slug}'s {key} twice")
+        mine[key] = value
+    return out
+
+
+def row_options(opts: Options, own: Mapping[str, str], support: Mapping[str, bool]) -> Options:
+    """A row's `Options` with its own settings (`--row-setting`, #1147), each read as main reads
+    its flag, with `support`, whether the release has `multi-party`, `steer` and `unmentioned`
+    (read once): multi-party left out of a release without the key, as steering off is;
+    steering on and `unmentioned` refused there (ValueError), as their flags are when named."""
+    changes: dict[str, Any] = {}
+    if "multi-party" in own:
+        on = own["multi-party"] == "on"
+        changes["multi_party"] = on if support["multi-party"] else None
+    if "steer" in own:
+        on = own["steer"] == "on"
+        if on and not support["steer"]:
+            raise ValueError("steer=on: the release being installed has no [backends.claude] steer")
+        changes["claude_steer"] = on if support["steer"] else None
+    if "unmentioned" in own:
+        if not support["unmentioned"]:
+            raise ValueError("unmentioned: the release being installed has no bridge.unmentioned")
+        changes["unmentioned"] = own["unmentioned"]
+    if "raw-log" in own:
+        changes["claude_raw_log"] = own["raw-log"]
+    if "claude-effort" in own:
+        changes["claude_effort"] = own["claude-effort"]
+    return replace(opts, **changes)
+
+
+def row_settings_line(slug: str, own: Mapping[str, str], mine: Options) -> str:
+    """The line a row with settings of its own has among the run's first (#1147), from its
+    `Options` as `row_options` read them: a key the release lacks is said to be absent, as the
+    lines of the flags say it."""
+    absent = {"multi-party": mine.multi_party is None, "steer": mine.claude_steer is None}
+    words = ", ".join(
+        f"{key}: absent from this release" if absent.get(key) else f"{key}={own[key]}"
+        for key in ROW_SETTINGS
+        if key in own
+    )
+    return f"row {slug}: {words} (its own; every other setting as the lines above)"
 
 
 def multi_party_line(multi_party: bool | None) -> str:
@@ -2326,6 +2415,15 @@ def main(argv: list[str] | None = None) -> int:
         f"is {CODEX_EFFORT}. A participant's !effort changes a session's",
     )
     parser.add_argument(
+        "--row-setting",
+        action="append",
+        default=[],
+        metavar="SLUG:KEY=VALUE",
+        help="one selected row's own value of a setting, in place of its flag's (#1147; "
+        f"repeatable): KEY one of {', '.join(ROW_SETTINGS)}, VALUE as the admin bot's !rollout "
+        "takes it. Needs a release",
+    )
+    parser.add_argument(
         "--refserve-url",
         default=REFSERVE_URL,
         help="the central file server for turn snapshots (SPEC §10.7); '' leaves links off",
@@ -2445,6 +2543,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--has-waker names {twice} twice: give each row once")
     if args.has_waker and args.idle_stop_default is None:
         parser.error("--has-waker only says where --idle-stop-default applies")
+    if args.row_setting and (args.uninstall or not (args.tag or args.wheel)):
+        parser.error("--row-setting needs a release (--tag or --wheel): it is written there")
     steps_only = (
         args.idle_stop is not None or args.lean_shared or bool(args.lean_reclaim)
     ) and not (args.tag or args.wheel)
@@ -2463,6 +2563,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"roster: {exc}", file=sys.stderr)
         return 1
+    try:
+        own = row_settings(args.row_setting, {slug_of(r) for r in rows})
+    except ValueError as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
     if "all" in (w.lower() for w in args.has_waker):
         named = {slug_of(r): "" for r in rows}
     woken = list(named)
@@ -2485,7 +2590,13 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"the release's zab/pins.py: {exc}", file=sys.stderr)
         return 2
-    if not no_release and not supports_multi_party(source):
+    # what a release has, read once for every row (Codex round 2 on #1152)
+    support = {
+        "multi-party": supports_multi_party(source),
+        "steer": supports_claude_steer(source),
+        "unmentioned": supports_unmentioned(source),
+    }
+    if not no_release and not support["multi-party"]:
         if not args.multi_party:
             print(
                 "note: --no-multi-party changes nothing: the release being installed has no "
@@ -2493,9 +2604,15 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         multi_party = None
+
+    def inherited(key: str) -> bool:
+        """A selected row may take the flag's value of `key`: no `--row-setting` of its own, or
+        none given at all."""
+        return not own or any(key not in own.get(slug_of(r), {}) for r in rows)
+
     claude_steer: bool | None = args.claude_steer is not False  # on unless --no-claude-steer
-    if not no_release and not supports_claude_steer(source):
-        if args.claude_steer:  # asked for by name: never rolled out silently without it
+    if not no_release and not support["steer"]:
+        if args.claude_steer and inherited("steer"):  # named: never rolled out silently without
             print(
                 "--claude-steer: the release being installed has no [backends.claude] steer key",
                 file=sys.stderr,
@@ -2503,8 +2620,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         claude_steer = None
     unmentioned: str | None = args.unmentioned or UNMENTIONED
-    if not no_release and not supports_unmentioned(source):
-        if args.unmentioned:  # asked for by name: never rolled out silently without it
+    if not no_release and not support["unmentioned"]:
+        if args.unmentioned and inherited("unmentioned"):  # named, as --claude-steer
             print(
                 "--unmentioned: the release being installed has no bridge.unmentioned key",
                 file=sys.stderr,
@@ -2523,6 +2640,7 @@ def main(argv: list[str] | None = None) -> int:
         print(agent_clis_line(pins))
         print(default_models_line(models))
         print(default_efforts_line(args.claude_effort))
+        print(raw_log_line(args.claude_raw_log))
     opts = Options(
         tag=args.tag,
         wheel=args.wheel,
@@ -2551,6 +2669,13 @@ def main(argv: list[str] | None = None) -> int:
         idle_stop_default=args.idle_stop_default or 0,
         has_waker=named,
     )
+    try:
+        per_row = {slug: row_options(opts, mine, support) for slug, mine in own.items()}
+    except ValueError as exc:
+        print(f"--row-setting {exc}", file=sys.stderr)
+        return 2
+    for slug, mine in own.items():  # after the lines of the flags, as the release reads them
+        print(row_settings_line(slug, mine, per_row[slug]))
     dry = (
         DryRunner(
             {r["ip"]: slug_of(r) for r in rows if r.get("ip")},
@@ -2577,7 +2702,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def vm(row: dict[str, str]) -> VmResult:
         def work() -> VmResult:
-            return (steps_vm if steps_only else rollout_vm)(row, opts, runner)
+            mine = per_row.get(slug_of(row), opts)
+            return (steps_vm if steps_only else rollout_vm)(row, mine, runner)
 
         if window is None:
             return work()

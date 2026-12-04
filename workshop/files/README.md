@@ -151,14 +151,14 @@ copy only committed source files (no working-tree credentials or admin rosters).
 `Caddyfile` names `files.mathagents.org`: the `sed` installs it with your `<host>` in its place.
 
 ```bash
-git archive HEAD src/zab/__init__.py src/zab/workspace/__init__.py src/zab/workspace/denylist.py workshop/files | ssh "ubuntu@$FILES_IP" 'sudo tar -x -C /opt/zab-files'
+git archive HEAD src/zab/__init__.py src/zab/admin/__init__.py src/zab/admin/tagcheck.py src/zab/workspace/__init__.py src/zab/workspace/denylist.py workshop/adminserver/files-host workshop/adminserver/github-known-hosts workshop/files | ssh "ubuntu@$FILES_IP" 'sudo tar -x -C /opt/zab-files'
 ssh "ubuntu@$FILES_IP"
 FILES_HOST=<host>
 FILES_ORG=<org>
 sudo chmod 0755 /opt/zab-files/workshop/files/askpass.py
 sudo python3 -m venv /opt/zab-files/venv
 sudo /opt/zab-files/venv/bin/pip install --quiet --require-hashes --no-deps --only-binary :all: -r /opt/zab-files/workshop/files/requirements.txt
-sudo install -m 0644 /opt/zab-files/workshop/files/zab-files.service /etc/systemd/system/zab-files.service
+sudo install -m 0644 /opt/zab-files/workshop/adminserver/files-host/zab-files.service /etc/systemd/system/zab-files.service
 sed "s/^files\.mathagents\.org {/$FILES_HOST {/" /opt/zab-files/workshop/files/Caddyfile | sudo tee /etc/caddy/Caddyfile >/dev/null
 grep -n ' {$' /etc/caddy/Caddyfile        # 5:<host> {
 ```
@@ -224,8 +224,12 @@ show the 80 and 443 lines alone. Nothing needs port 22 until the next SSH step.
 ## 4. End-to-end check, then wire up the VMs
 
 On your laptop, choose a **private scratch repository in `<org>`** that you can push
-to (existing, and readable by the token). Your own participant repository, if you have one
-(`<org>/<your slug>`), is a fine one: this script creates no remote branch and changes
+to (existing, and readable by the token). Best a dedicated one, used for nothing else, such as
+`<org>/zab-files-scratch`: the in-band update's bootstrap (below) needs one anyway, since the
+host itself then holds a key that writes to it, and that one is never a participant's. For
+this check alone, which you push from your laptop with your own key, your own participant
+repository, if you have one
+(`<org>/<your slug>`), is a fine one too: this script creates no remote branch and changes
 no existing ref. It only adds one uniquely named synthetic turn ref, under
 `refs/zab/turns/selftest/`, which is no branch, so a clone doesn't fetch it. No `gh`
 installation or login is required. Push with your GitHub SSH key. `--org` names the organization
@@ -364,7 +368,9 @@ turn's files here. Check one real file link from a completed bot turn, after the
   known token formats and SHA strings scrubbed. HTTP errors still return 404;
   examine token approval/expiry with your admin access, never print the token.
 - Update the code, its libraries and the unit with *Updating a running server* (below), never
-  in place. A changed `Caddyfile` is installed on its own, after that update, with your `<host>`
+  in place; on a host bootstrapped for in-band updates, with `!upgrade-files`, and by hand only
+  for break-glass, which begins as that section's paragraph *On a host bootstrapped already*
+  says. A changed `Caddyfile` is installed on its own, after that update, with your `<host>`
   in place of the shipped `files.mathagents.org`, as §2 installed it. The update's step 8 has
   closed port 22: open it again for this (*SSH to the files host*), and close it after.
 
@@ -698,6 +704,44 @@ answer only after comparing its `ED25519` fingerprint with the one those logins 
 
 ## Updating a running server
 
+**The route by hand,** for a host that runs a release before 0.2.18, and for break-glass. A host
+updates from Zulip, with `!upgrade-files` (#993), once its bootstrap is done (*The in-band
+update's bootstrap (once)*, below). On a host that runs zab 0.2.18 or later, that bootstrap
+needs no update by hand before it, even when its release has no update helper (#1139). An older
+host is updated here first: its server doesn't say which organization it serves, which the
+helper's rollback checks, so the bootstrap refuses it.
+
+**On a host bootstrapped already** (`systemctl is-enabled zab-files-update.timer` says
+anything but `not-found`: `enabled`, or `disabled` once this paragraph's block has run, even
+cut), this route is break-glass alone. In A, once step 1 has logged in and before anything
+else, the helper is stopped (its run, every minute, would act on this route's staged server
+and directories as on a cut install's), and root says whether it left a switch or a rollback
+unfinished. One chain, which says `idle` and `none` only when each step before has worked:
+
+```bash
+sudo systemctl disable --now zab-files-update.timer &&
+  until s=$(systemctl show -p ActiveState --value zab-files-update.service); [ "$s" = inactive ] || [ "$s" = failed ]; do sleep 5; done && echo idle &&
+  sudo sh -c 'if test -e /var/lib/zab-files-update/switch-pending || test -e /var/lib/zab-files-update/rollback-pending; then echo pending; else echo none; fi'
+# idle
+# none
+```
+
+- `idle`, then `none`: for an update, go on with step 1; for a rollback alone, go straight on
+  with *Rollback*'s chain, and not with step 1, whose last block removes `/opt/zab-files.old`,
+  the release a rollback puts back. Step 8 turns the timer on again, in A, whichever way this
+  route ends: step 7, a failed step 4 or 5, step 6 stopped before its renames, *Rollback*, a
+  chain put right as *Rollback*'s last paragraph says, or a stop at step 1 (then that alone);
+  not after step 7 or *Rollback* to a release without the helper, which step 8 and *Rollback*
+  say. Until then the timer stays off, and each of step 8's own stops keeps it off.
+- Anything else: stop, and change nothing. `pending` is a switch or a rollback the helper hasn't
+  finished: step 1 would remove the `.old` it may need, and its recovery, once its timer runs
+  again, would roll this route's release back, or, a rollback out of its tries, leave the host
+  broken as it is. `sudo systemctl enable --now zab-files-update.timer`, and open an issue with
+  what `ls -d /opt/zab-files*` and `sudo ls /var/lib/zab-files-update` print. No `idle`
+  (systemctl's `Failed to …` instead): the timer may not be stopped; open an issue with that
+  line. `idle` and neither word (sudo's own line instead): nothing was asked; find out why sudo
+  fails.
+
 For the deployer, who runs every step. It deploys a reviewed commit of `workshop/files`, with the zab
 denylist it imports, to the files host, and never leaves it without a working service. It works
 the same on a host installed with §1–§3 as on one updated before. In outline:
@@ -709,6 +753,13 @@ the same on a host installed with §1–§3 as on one updated before. In outline
   running process serves from what it loaded. The previous release stays as
   `/opt/zab-files.old`, with its unit.
 - **The rollback,** at the end, puts the previous code and unit back in one block.
+
+**When:** for a release that changes the files host's code, the paths that
+`workshop/adminserver/files-host-paths` lists (#993). From the admin server's release that has
+that list on, `!upgrade-server`'s plan says it, `files host: its code changes since <running>`
+or `files host: unchanged since <running>`, against the admin server's running release, with
+the release's `files_tree`; and each install's line in the admin server's
+`/opt/zab-admin/deploys.jsonl` records its `files_tree`.
 
 It takes about 30 minutes, with port 22 open throughout. The service is down only for its
 restart, a second or two, while Caddy answers 502.
@@ -747,8 +798,10 @@ URL='<a snapshot link to a Markdown or source file>'
 
 - **`FILES_ORG`** is the GitHub organization the host serves (the top of this page), such as
   `MathAgents` for the MathAgents workshops' host.
-- **`SCRATCH`** is the selftest's private scratch repository (§4), without `$FILES_ORG/`. Your
-  own participant repository, `<your slug>`, is a fine one: the selftest only adds a ref
+- **`SCRATCH`** is the selftest's private scratch repository (§4), without `$FILES_ORG/`: the
+  host's dedicated one, if it has one (the bootstrap's, below). For this update by hand, whose
+  selftest you push yourself with your own key, your own participant repository, `<your slug>`,
+  is a fine one too: the selftest only adds a ref
   under `refs/zab/turns/selftest/`. It creates no branch and changes no existing ref.
 - **The snapshot link** is any answer of one of your own bots that links a Markdown or source
   file on your host, `https://<host>/…`. Copy the link from Zulip. It is a capability: keep it in
@@ -912,7 +965,9 @@ systemctl cat zab-files | grep -E '^# /|^ExecStart='
 # ExecStart=/opt/zab-files/venv/bin/python /opt/zab-files/workshop/files/server.py
 ls -d /opt/zab-files*; ls -A /opt/zab-files
 # /opt/zab-files, and /opt/zab-files.old after an earlier update
-# src  venv  workshop, and REVISION first after an earlier update
+# src  venv  workshop, REVISION first after an earlier update, and FILES_TREE first, then
+#   REVISION, on a host the update helper installed; and zab-files.service.installed last in
+#   a tree a rollback put back (the helper's, *Rollback*'s, or a first install's .old)
 systemctl is-active zab-files-staged
 # inactive
 ss -ltn | grep -c ':8081 '
@@ -962,8 +1017,10 @@ dpkg-query -W -f='${Status}\n' python3-venv
 
 `NEEDRESTART_MODE=l` makes needrestart list the services to restart, and restart none:
 `zab-files` keeps running on what it loaded until step 6, even if apt upgrades `python3.12`
-with it (`python3.12-venv` needs the same version). The lock timeout waits out
-unattended-upgrades.
+with it (`python3.12-venv` needs the same version). `apt-get update` stops at once while another
+apt holds the lists' lock (`Could not get lock …/lists/lock`): run it again once that apt has
+ended. The install waits up to 300 s for dpkg's, which unattended-upgrades holds while it
+installs.
 
 ### 3. Stage the code (B, then A)
 
@@ -971,8 +1028,9 @@ In **B**, only the committed files the service needs, as in §2, and the commit'
 fails if `/opt/zab-files.new` exists, and then nothing is extracted:
 
 ```bash
-git -C ~/zab-files-update archive HEAD src/zab/__init__.py src/zab/workspace/__init__.py \
-    src/zab/workspace/denylist.py workshop/files |
+git -C ~/zab-files-update archive HEAD src/zab/__init__.py src/zab/admin/__init__.py \
+    src/zab/admin/tagcheck.py src/zab/workspace/__init__.py src/zab/workspace/denylist.py \
+    workshop/adminserver/files-host workshop/adminserver/github-known-hosts workshop/files |
   ssh -o ForwardAgent=no -o ForwardX11=no ubuntu@"$FILES_HOST" \
     "sudo mkdir -m 0755 /opt/zab-files.new && sudo tar -x -C /opt/zab-files.new &&
      echo $(git -C ~/zab-files-update rev-parse HEAD) | sudo tee /opt/zab-files.new/REVISION"
@@ -1068,9 +1126,9 @@ sed -e 's#/opt/zab-files/#/opt/zab-files.new/#g' \
     -e 's#/server\.py$#/server.py --port 8081 --cache /var/cache/zab-files-staged --shares /var/lib/zab-files-staged/shares --check-delay 10#' \
     -e 's#^CacheDirectory=zab-files$#CacheDirectory=zab-files-staged#' \
     -e 's#^StateDirectory=zab-files$#StateDirectory=zab-files-staged#' \
-    /opt/zab-files.new/workshop/files/zab-files.service |
+    /opt/zab-files.new/workshop/adminserver/files-host/zab-files.service |
   sudo tee /run/systemd/system/zab-files-staged.service >/dev/null
-diff /opt/zab-files.new/workshop/files/zab-files.service /run/systemd/system/zab-files-staged.service
+diff /opt/zab-files.new/workshop/adminserver/files-host/zab-files.service /run/systemd/system/zab-files-staged.service
 # 9,10c9,10
 # < ExecStart=/opt/zab-files/venv/bin/python /opt/zab-files/workshop/files/server.py
 # < Environment=PYTHONPATH=/opt/zab-files/src
@@ -1291,8 +1349,9 @@ sudo systemctl daemon-reload
 sudo rm -rf /var/cache/zab-files-staged /var/lib/zab-files-staged
 ```
 
-**If step 4 or 5 failed,** stop here: `sudo rm -rf /opt/zab-files.new` in A, close port 22
-(step 8's two blocks, in B), and open an issue with what failed. The running service was
+**If step 4 or 5 failed,** stop here: `sudo rm -rf /opt/zab-files.new` in A, then step 8 from
+its start (in A on a host bootstrapped already, then its two blocks in B, which close port
+22), and open an issue with what failed. The running service was
 never touched.
 
 ### 6. The switch (A)
@@ -1308,7 +1367,7 @@ test ! -e /opt/zab-files.old && test ! -e /run/systemd/system/zab-files-staged.s
   sudo cp /etc/systemd/system/zab-files.service /opt/zab-files/zab-files.service.installed &&
   sudo mv -T /opt/zab-files /opt/zab-files.old &&
   sudo mv -T /opt/zab-files.new /opt/zab-files &&
-  sudo install -m 0644 /opt/zab-files/workshop/files/zab-files.service /etc/systemd/system/zab-files.service &&
+  sudo install -m 0644 /opt/zab-files/workshop/adminserver/files-host/zab-files.service /etc/systemd/system/zab-files.service &&
   sudo systemctl daemon-reload &&
   sudo systemctl restart zab-files &&
   sleep 5 && systemctl is-active zab-files ||
@@ -1318,7 +1377,8 @@ test ! -e /opt/zab-files.old && test ! -e /run/systemd/system/zab-files-staged.s
 
 Anything else: `ls -d /opt/zab-files*`. With both `/opt/zab-files` and `/opt/zab-files.new`
 there, the chain stopped before the renames, and the service runs as before: read the error
-above `stopped`, if any (a failed `test` prints none: something from step 1 or 5 is left).
+above `stopped`, if any (a failed `test` prints none: something from step 1 or 5 is left),
+then step 5's last block, `.new` removed, then step 8 from its start.
 Without `/opt/zab-files`, see the rollback's last paragraph. Otherwise, roll back (below).
 
 The venv works under its new path: Python finds it from the interpreter's path. Its own scripts,
@@ -1394,6 +1454,93 @@ If a check fails, roll back.
 
 ### 8. Close port 22 (B)
 
+**First, on a host bootstrapped already** (this section's paragraph *On a host bootstrapped
+already*), in A. After step 7, as after *Rollback*, root says first whether the release that
+runs now has the helper, by *Rollback*'s question (*After a first install*): at `no helper`,
+its `no helper` path, and none of the blocks below in A, since a release without the helper
+can't say what runs. **After a change by hand alone** (step 7, *Rollback*), the helper's status
+moved aside, once no request is served. The helper writes its status only when a run
+reports, so after a change by hand it would go on naming what the helper last installed:
+`!version` would show that, and `!upgrade-files` compare with it; after a rollback by hand,
+`!upgrade-files` of the release rolled back would find nothing to change. With none, the
+helper's next run, in its own unit, writes `ready` with what runs now: the release, and its
+commit and `files_tree` as the tree records them. A tree updated by hand has no `FILES_TREE`,
+so `!version` says `· unknown` until the next in-band update; a release put back keeps its
+own. But a run that finds a request served, a replayed one that a killed apply left, ends
+before it says `ready`, and the status would stay missing. So the status is moved only when
+the request's URL, from `update.toml`, answers `404`, none served; at any other answer,
+nothing is moved, and the timer stays off. After a route that changed nothing (a stop at step
+1, a failed step 4 or 5, a switch's cut undone), the status stays as it is: a `broken` one is
+what has the helper's next run check the service.
+
+```bash
+U=$(sudo sed -n 's/^request = "\(.*\)"$/\1/p' /etc/zab-files/update.toml) && [ -n "$U" ] &&
+  { A=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 20 "$U") || A=000; } &&
+  case $A in
+    404) sudo sh -c 'test ! -e /var/lib/zab-files-update/status/status.json || mv -f /var/lib/zab-files-update/status/status.json /var/lib/zab-files-update/status/status.json.before-hand' && echo "moved aside" ;;
+    200) echo "stopped: a request is served at $U" ;;
+    *) echo "stopped: $U answered $A, neither a request nor none (000: no answer)" ;;
+  esac
+# moved aside
+```
+
+- `moved aside`: go on.
+- `stopped: a request is served at …`: nothing was moved; **not** the timer's block below,
+  which stays off. The request says whose it is: `curl -s --noproxy '*' <that URL>` prints
+  it, with its `expires` and `nonce`. `expires` not past: an apply at work, which withdraws
+  it at its end, within 20 minutes. Past: one an apply that was killed left, which nothing
+  but the next apply withdraws. Withdraw it on the admin server as an apply withdraws its
+  own: by its nonce, under the request directory's lock, as `zab-admin`, whose the directory
+  is (ADMIN §1.3), so that a request an apply has put there since is kept:
+
+  ```bash
+  sudo -u zab-admin flock /var/lib/zab-files-request/.lock /usr/bin/python3 -I -c 'import json, os, sys; p = "/var/lib/zab-files-request/request.json"; os.path.exists(p) or sys.exit("none served: withdrawn already"); f = json.load(open(p)); f.get("nonce") == sys.argv[1] or sys.exit("another request, kept"); os.unlink(p); print("withdrawn")' <its nonce>
+  # withdrawn
+  ```
+
+  `none served: withdrawn already`: an apply has withdrawn it since. Then this block again, on
+  the files host, until it says `moved aside`.
+- `stopped: … answered …, neither a request nor none`: nothing was moved, and the timer stays
+  off: the helper couldn't tell either. Find out why the admin server doesn't answer (its
+  Caddy, the network), then this block again.
+- No line of the block's: nothing was moved (`update.toml` couldn't be read, has no `request`
+  line, or sudo failed: the line above says which, or there is no line at all). The timer
+  stays off: open an issue with that line, or with what `sudo grep -c '^request = '
+  /etc/zab-files/update.toml` says.
+
+**Then, whichever way this route ends** (step 7, a failed step 4 or 5, step 6 stopped before
+its renames, *Rollback*, a chain put right as *Rollback*'s last paragraph says, a stop at step
+1; but not after step 7 or a rollback to a release without the helper, which this step's first
+paragraph and *Rollback* say, nor while the block above says no `moved aside` after a change
+by hand), the
+staged server's two directories made again where step 5 removed them, which the helper's next
+update needs before it starts (a directory made after it started is read-only to it), and its
+timer on again. Until this block runs, the timer is off: each stop of step 8's before it keeps
+it off; a block cut before `active` leaves it unknown (below).
+
+```bash
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/zab-files-update.conf &&
+  sudo systemctl enable --now zab-files-update.timer &&
+  systemctl is-active zab-files-update.timer
+# active
+```
+
+No `active` (a lost connection, say): the timer may be on or off. Before any further change by
+hand, the chain of *On a host bootstrapped already* again; at the route's end, this block again.
+
+**After `moved aside` alone,** the status the helper's run writes, within three minutes:
+
+```bash
+for i in $(seq 36); do sudo test -e /var/lib/zab-files-update/status/status.json && break; sleep 5; done
+sudo cat /var/lib/zab-files-update/status/status.json
+# {"version": 1, "running": {"release": "v…", "commit": "…", "files_tree": "…"}, "plan": "", "phase": "ready", "updated": "…"}
+```
+
+Its `running` names the release that runs now: step 7's, or the one *Rollback* put back. No
+such line (`No such file or directory`), or another release: the helper hasn't said what runs.
+Open an issue with what `sudo journalctl -u zab-files-update -n 30 --no-pager` says, before
+you close port 22.
+
 In **B**, which still holds `P`, `FR` and `FSG` from step 0.7. Close revokes every rule for port 22
 alone, as 0.8 does:
 
@@ -1439,8 +1586,10 @@ Keep `/opt/zab-files.old` until the next update: the rollback needs it.
 When step 6 or 7 fails, or later, while `/opt/zab-files.old` exists. Port 22 is still open after
 a failed step 6 or 7. Later, start in a new B: 0.1's `FILES_HOST=` and `URL=` lines (B's check
 below uses them), step 0.5 on the network you share with an agent machine, then 0.6 to 0.9;
-then log in, in A, as in step 1. In **A**, one chain puts the
-previous code and its unit back, and restarts; it prints `stopped` if a command fails:
+then log in, in A, as step 1 begins, and on a host bootstrapped already, the chain of *On a
+host bootstrapped already* (above), which must say `idle` and `none`. Not the rest of step 1:
+its last block removes `/opt/zab-files.old`, which is what this puts back. In **A**, one chain
+puts the previous code and its unit back, and restarts; it prints `stopped` if a command fails:
 
 ```bash
 test -f /opt/zab-files.old/zab-files.service.installed && test ! -e /opt/zab-files.failed &&
@@ -1479,14 +1628,50 @@ ssh -o ForwardAgent=no -o ForwardX11=no ubuntu@"$FILES_HOST" \
   "sudo journalctl -u zab-files -u zab-files-staged --since '2 hours ago' --no-pager" > ~/zab-files-update.log
 ```
 
-Then close port 22: step 8's two blocks, in B. `/opt/zab-files.failed` holds the failed release,
-for a look; step 1 of the next attempt removes it.
+**After a first install** (the bootstrap's, *A host without the helper*, below), the release
+in `/opt/zab-files.old` has no update helper, and a rollback to it leaves the helper's units
+with nothing to run: the timer would fail every minute, and the bootstrap's block refuses a
+host with those units and no helper. So on a bootstrapped host, before step 8, once the
+rollback's chain has said `active`, root says in A whether the release put back has the
+helper:
+
+```bash
+sudo sh -c 'cd /opt/zab-files/workshop/adminserver/files-host 2>/dev/null && for f in update.py host.py staged.py switch.py zab-files.service zab-files-update.service zab-files-update.timer zab-files-update.conf; do test -f "$f" || { echo "no helper"; exit 0; }; done && echo "it has the helper" || echo "no helper"'
+```
+
+- `it has the helper`: step 8 from its start, as the paragraph after these says.
+- Neither (sudo's own line instead): nothing was asked. Change nothing, and find out why sudo
+  fails; the timer stays off meanwhile.
+- `no helper`: **not** step 8's blocks in A: the timer stays off. Then, to bootstrap the host
+  again, with its first install, in A: the helper's units removed, and its state moved aside
+  under its own lock, as after an update by hand (that paragraph, below, says what the state
+  holds), all but its lock and its record of the requests it took, `taken.jsonl`, which stay
+  where they are: with it, the helper never acts twice on one request, as on one that a
+  killed apply left served. A command cut midway is run again, and moves the rest:
+
+```bash
+sudo rm -f /etc/systemd/system/zab-files-update.service /etc/systemd/system/zab-files-update.timer &&
+  sudo systemctl daemon-reload &&
+  sudo flock -n /var/lib/zab-files-update/lock sh -c 'S=/var/lib/zab-files-update; ASIDE=$S.aside-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p -m 0700 "$ASIDE" && find "$S" -mindepth 1 -maxdepth 1 ! -name lock ! -name taken.jsonl -exec mv -t "$ASIDE" -- {} +' &&
+  echo "a host without the helper" || echo "stopped: the line above says which step failed; no line: a run of the helper holds its lock"
+# a host without the helper
+```
+
+  Then step 8's two blocks in B, and, when it is time, the bootstrap's block, whose first line
+  says `the running release has no update helper`.
+
+Then, once it said `it has the helper`, or on a host not bootstrapped, step 8 from its start
+(in A on a host bootstrapped already; then its two blocks in B, which close port 22).
+`/opt/zab-files.failed` holds the failed release, for a look; step 1 of the next attempt
+removes it.
 
 **If a chain stopped between its two renames,** `ls -d /opt/zab-files*` shows no
 `/opt/zab-files`:
 - **the switch's,** with `/opt/zab-files.old` and `/opt/zab-files.new`:
   `sudo mv -T /opt/zab-files.old /opt/zab-files` is the whole rollback, since the unit and the
-  service weren't changed yet;
+  service weren't changed yet. Then, in any case, `sudo systemctl restart zab-files && sleep 5
+  && systemctl is-active zab-files`, which must say `active` (a reboot meanwhile found no code
+  to start);
 - **the rollback's,** with `/opt/zab-files.failed` and `/opt/zab-files.old`: finish it from its
   second rename on.
 
@@ -1500,3 +1685,974 @@ test ! -e /opt/zab-files && test -d /opt/zab-files.failed &&
   echo "stopped: ls -d /opt/zab-files*"
 # active
 ```
+
+Either way, once `zab-files` is `active` and B's curls print what 0.4 printed (as after the
+rollback's chain). Then, after the switch's, which puts back what ran and so changes nothing:
+on a host bootstrapped already, step 8's timer block in A, with the status kept (a `broken`
+one is what has the helper's next run check the service); then step 8's two blocks in B. After
+the rollback's, as after that chain: on a host bootstrapped already, the question of *After a
+first install* first; then, once it said `it has the helper`, or on a host not bootstrapped,
+step 8 from its start.
+
+## The in-band update's bootstrap (once)
+
+From this step on, Zulip updates the files host (#993): `!upgrade-files` on the admin server
+writes a request, and the host's update helper (`workshop/adminserver/files-host/`) takes it,
+checks the signed release it names against the host's own `allowed_signers`, stages it, tests
+it, switches and rolls back by itself. Nothing reaches the host over SSH. The bootstrap installs
+that helper's pieces. It is the last time anyone logs in to the host, apart from break-glass.
+A host that runs zab 0.2.18 or later with no helper yet needs no update by hand first (#1139):
+the bootstrap installs the release there itself, by that release's own helper (*A host without
+the helper*, below).
+
+**Before it:**
+- the host runs zab 0.2.18 or later, with the update helper
+  (`workshop/adminserver/files-host/update.py`) or without it, as a host last updated by hand
+  to 0.2.19: that one gets `RELEASE` first, in the same block (#1139). A host that runs an
+  older release is updated by hand first (*Updating a running server*, above): the block
+  refuses it before it changes anything;
+- its port 22 is open to your address alone (*SSH to the files host*, above: the one command,
+  or its blocks), from a terminal B on your laptop. B keeps what it set there, to close the
+  port after: `P` and `FR`, and `FSG` with the blocks. It sets `FILES_HOST` itself, for its one
+  check after the block (below);
+- the scratch repository (`SCRATCH`) exists: **a dedicated one,** private, in the organization
+  the host serves, used for nothing else, such as `<org>/zab-files-scratch`. **Never a
+  participant's repository,** nor any other that holds work: the block gives the host a deploy
+  key with write access to it, and a deploy key's write access is to the whole repository, its
+  branches included, not to `refs/zab/` alone. The host's token must read it (§3);
+- you hold the dedicated key (BOOTSTRAP §2.1) and know its fingerprint:
+  `ssh-keygen -lf ~/.ssh/zab-deployer.pub` prints it, `SHA256:…`;
+- in A, **a fresh login as `ubuntu` with that key**, never inside tmux or screen, nor after
+  `sudo -i`: `ssh -o IdentitiesOnly=yes -o ForwardAgent=no -o ServerAliveInterval=30 -i
+  ~/.ssh/zab-deployer ubuntu@<host>`.
+  The block checks this session's key, from sshd's own log line for this very connection, before
+  it removes every other key from `authorized_keys`, so that the key that logged in logs in
+  again. The keepalive is for a host without the helper, where the block is quiet for minutes
+  at a time: a network that drops an idle connection would cut it there.
+- a test files host has a name as production does, `<its public address, dashed>.sslip.io` (as
+  `203-0-113-5.sslip.io`), so that Caddy gets its certificate and the helper's selftest reaches
+  it by `https`, as on production.
+
+**The admin server may be offline during the bootstrap,** and need not name this host yet (its
+`files_host_url`). A first install reads no request: the deployer names the release.
+**Requests are read from step 7 on.** That step starts the helper's unit, whose run reads
+`REQUEST_URL`, as every run of the timer does after it, and takes a request that the admin
+server serves then: with an `!upgrade-files` approved meanwhile, step 7 is that update, about
+7 minutes, and the status the block prints after it is that plan's, with the release it
+installed. The block then asks `REQUEST_URL` itself, to say whether it answers. With no request
+read (none served, or no answer), the helper's first run still says `ready`, or `done` after a
+first install. Run again later, the status keeps the last plan's end
+(`refused`, `rolled back: …`, `done`…), which the block takes as well, after a run that worked
+or failed only to read its request: never after one that failed otherwise, whose status may be
+the run before's. For that run, the block stops the timer, and waits up to a minute for a run of
+the timer's under way to end; it starts the timer again whatever happens.
+
+**The bootstrap: one block.** Set its first eight lines, then paste it whole in A. It runs in a
+subshell, so `stopped: …` ends the block, never your session. It checks every value, as strictly
+as the helper does, before it changes anything, and stops at the first step that fails, before
+anything after it changes. It can run again: a step that is done already says `ok` and changes
+nothing, Caddy included.
+- `FILES_HOST`: the host's name, `<host>`.
+- `SCRATCH`: that dedicated scratch repository, by its name alone. The host pushes there with
+  a key of its own, which the block makes.
+- `REQUEST_URL`: the admin server's address for the request, `https://<admin server>/_zab/files-host/request.json`
+  (ADMIN §1.6). A test files host alone, with `RELEASE_KIND=rc`, may take plain `http`.
+- `DEDICATED_FP`: your dedicated key's fingerprint, `SHA256:…`.
+- `RELEASE_KIND`: `final`. A test files host takes `rc`.
+- `RELEASE`: the release a host without the helper gets, `vX.Y.Z`: the one the admin server
+  runs (`!version`), which must be one with the first install, 0.2.24 or later. An admin
+  server that still runs an older one is upgraded first: the block checks the tag for its
+  `first.py` before it changes anything. A host that has the helper keeps what it runs; the
+  block checks the name's form there, and no more. A bootstrapped host caught in one of its
+  own updates installs nothing either: between the helper's two renames the block stops at
+  once; at any other point it writes the same values, and the running release's units (the
+  new release's, after its switch), and stops at step 7, a minute later, if that update still
+  runs. So paste only while none runs: `systemctl show -p ActiveState --value
+  zab-files-update.service` says `inactive` or `failed`; while it says `activating`, wait (an
+  update's checks run minutes after its switch, and a paste then could install the new
+  release's Caddyfile under a check that rolls the release back). And no `!upgrade-files` is
+  approved while the block is pasted on a host bootstrapped already: one approved between that
+  check and the paste's steps 5 and 6 would start such an update under it.
+- `PUBLIC_REPO`: the public zab repository's HTTPS address, which the host fetches releases from
+  anonymously (README's install line).
+- `ALLOWED`: the maintainer's line of SECURITY.md, as below. The host verifies every release
+  against it, and no release changes it.
+
+```bash
+FILES_HOST=<host>
+SCRATCH=<a private repository in that organization, by its name alone>
+REQUEST_URL=<the admin server's request URL>
+DEDICATED_FP=<your dedicated key's fingerprint, SHA256:…>
+RELEASE_KIND=final
+RELEASE=<the release a host without the update helper gets, vX.Y.Z>
+PUBLIC_REPO=<the public zab repository's HTTPS address, https://github.com/OWNER/REPO.git>
+ALLOWED='drew@math.mit.edu namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFn751Mjzz953Fef520ptf66Acjv5XMPiFX/rCngmeFx'
+( set -euo pipefail
+  LC_ALL=C  # bash's own patterns below take ASCII letters and digits alone, whatever the login's locale
+  R=${ZAB_BOOTSTRAP_ROOT-}  # empty: the offline test alone sets it (tests/workshop/files/test_bootstrap.py)
+  U=https://$FILES_HOST
+  H=$R/opt/zab-files/workshop/adminserver/files-host
+  T=$R/var/lib/zab-files-update/first-install  # a first install's mark, with its release's helper
+  stop() { echo "stopped: $*"; exit 1; }
+  # A question of root's is told by its answer, `yes` or `no`: the command's own exit, 0 or 1. A
+  # sudo that fails gives neither, nor does a command that couldn't tell (cmp's 2), and the
+  # block stops there: taken for either answer, a failure would send it a way the host isn't
+  # on (a first install on a host that keeps what it runs; a key or a backup made again)
+  asked() {
+    local said
+    said=$(sudo sh -c '"$@"; case $? in 0) echo yes ;; 1) echo no ;; *) echo failed ;; esac' sh "$@") &&
+      [[ $said == yes || $said == no ]] ||
+      stop "no answer to \`$*\` (it failed, or sudo did): nothing was done on a guess, and nothing after it changed; paste again"
+    [ "$said" = yes ]
+  }
+  # The selftest's public key, in PUB: the half its own user derives from the private file,
+  # which is the key its ssh offers GitHub, with this block's comment. Never id_ed25519.pub:
+  # beside a private key that was put back or replaced by hand, that file is another key's, or
+  # missing, and the key printed would not be the one to add
+  pubkey() {
+    local half one='^(ssh-ed25519 [A-Za-z0-9+/]{1,200}={0,2})( .*)?$'
+    half=$(sudo -u zab-files-selftest ssh-keygen -y -P '' -f "$R/etc/zab-files/selftest/id_ed25519" </dev/null) &&
+      [[ $half =~ $one ]] ||
+      stop "zab-files-selftest can't derive the selftest's public key from its private one ($R/etc/zab-files/selftest/id_ed25519), as ssh-keygen's line above says, or sudo failed: no key to add was printed"
+    PUB="${BASH_REMATCH[1]} zab-files-selftest@$FILES_HOST"
+  }
+  # One paste at a time: this block's own lock, from before it looks at anything until it ends.
+  # In ubuntu's own ~/.ssh, and 0600: no other account can open the file, which is all that
+  # holding an flock on it takes
+  exec 9>>"$R$HOME/.ssh/zab-files-bootstrap.lock"
+  chmod 0600 "$R$HOME/.ssh/zab-files-bootstrap.lock"
+  flock -n 9 || stop "another paste of this block is at work on this host, and this one changed nothing: wait for it to end, then paste again"
+  # 1. the values, as the helper checks them (update.py), and what runs
+  LABEL='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+  [[ ${#FILES_HOST} -le 253 && $FILES_HOST =~ ^$LABEL(\.$LABEL)*$ ]] || stop "FILES_HOST='$FILES_HOST'"
+  [[ $SCRATCH =~ ^[A-Za-z0-9_.-]{1,100}$ && $SCRATCH != . && $SCRATCH != .. ]] || stop "SCRATCH='$SCRATCH'"
+  [[ $RELEASE_KIND =~ ^(final|rc)$ ]] || stop "RELEASE_KIND='$RELEASE_KIND'"
+  [[ $RELEASE =~ ^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(rc(0|[1-9][0-9]{0,5}))?$ ]] || stop "RELEASE='$RELEASE'"
+  [[ $RELEASE != *rc* || $RELEASE_KIND == rc ]] || stop "RELEASE='$RELEASE': a release candidate, and RELEASE_KIND is final"
+  [[ $REQUEST_URL =~ ^https?://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?/[A-Za-z0-9._~/-]{0,200}$ ]] ||
+    stop "REQUEST_URL='$REQUEST_URL'"
+  [[ $REQUEST_URL == https://* || $RELEASE_KIND == rc ]] || stop "REQUEST_URL: https (http on an rc test host alone)"
+  [[ $PUBLIC_REPO =~ ^https://github\.com/[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}\.git$ ]] || stop "PUBLIC_REPO='$PUBLIC_REPO'"
+  [[ $DEDICATED_FP =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || stop "DEDICATED_FP='$DEDICATED_FP'"
+  # ALLOWED is one signer's line, whole, and its key the pinned one. What is fingerprinted is
+  # what is written, below: a value of several lines would name a second signer, whose tag a
+  # first install would take, and run as root
+  ONE='^[A-Za-z0-9_.+-]{1,100}@[A-Za-z0-9_.-]{1,100} namespaces="git" (ssh-ed25519 [A-Za-z0-9+/]{1,200}={0,2})$'
+  [[ $ALLOWED =~ $ONE ]] || stop "ALLOWED is not one signer's line, and no more: <principal> namespaces=\"git\" ssh-ed25519 <key>"
+  SIGNERS=${BASH_REMATCH[0]} KEY=${BASH_REMATCH[1]}
+  SIGNER=$(printf '%s\n' "$KEY" | ssh-keygen -lf - | cut -d' ' -f2) &&
+    [ "$SIGNER" = SHA256:gTGOWot/5rxMwPKceRsy7CGeDWQMLK/LvuDeq0xzQds ] || stop "ALLOWED is not SECURITY.md's line"
+  # A first install at work in its own unit (#1148), which a paste whose session was lost
+  # started: this paste changes nothing beside it. A oneshot is `activating` while it runs,
+  # and `inactive` but loaded while its start is queued; one that failed stays loaded,
+  # `failed`, until the next first install unloads it, and one that ended well goes
+  AT=$(systemctl show -p ActiveState --value zab-files-first-install.service) &&
+    LOADED=$(systemctl show -p LoadState --value zab-files-first-install.service) ||
+    stop "systemctl can't say whether a first install is at work: nothing was changed; paste again"
+  case $AT:$LOADED in failed:* | inactive:not-found) ;; *)
+    stop "a first install is at work on this host, in zab-files-first-install.service ($AT, $LOADED), and this paste changed nothing: follow it (sudo journalctl -u zab-files-first-install -f -o cat), then paste again once it has ended" ;;
+  esac
+  FIRST=  # why the release is installed first, on a host without the helper (#1139)
+  # Decided here, and read from FIRST everywhere after:
+  # - a first install's mark: one began here and didn't end, whatever /opt/zab-files holds now;
+  # - no mark, the helper's files all there: a host that has the helper, which keeps what it runs;
+  # - no mark, a file of the helper's missing: a host without the helper, unless the helper's
+  #   own units are installed, which step 5 alone does, on a host that had the helper. There
+  #   an update of the helper's is between its two renames (/opt/zab-files is in .old), under
+  #   way or cut, which this block's lock doesn't keep out, and the helper's next run puts it
+  #   back. A first install there would put RELEASE on a host that keeps what it runs: a stop.
+  #   And a host without the helper has a release in /opt/zab-files: with no directory there,
+  #   an update by hand is between its renames, and nothing runs for a first install to take on
+  HELPER=whole
+  for f in update.py host.py staged.py switch.py zab-files.service zab-files-update.service zab-files-update.timer zab-files-update.conf; do
+    asked test -f "$H/$f" || HELPER=
+  done
+  if asked test -e "$T"; then
+    FIRST="a first install before this one didn't end"
+    [ -n "$HELPER" ] || FIRST="the running release has no update helper"
+  elif [ -z "$HELPER" ]; then
+    ! asked test -e "$R/etc/systemd/system/zab-files-update.service" ||
+      stop "this host has the update helper's units already, and /opt/zab-files holds no helper now: an update of the helper's own is between its renames, under way or cut, and its next run puts the release back (the timer's, within a minute, or now: sudo systemctl start zab-files-update.service; then sudo journalctl -u zab-files-update -n 30). Nothing was changed, and no first install is made here: paste again once /opt/zab-files is back. If its release was put there by hand and has no helper, update it by hand first (Updating a running server, above)"
+    asked test -d "$R/opt/zab-files" ||
+      stop "/opt/zab-files is no directory, and no first install began here: an update by hand between its renames? Finish it, or put the release back (Rollback, above: its last paragraph), then paste again. Nothing was changed"
+    FIRST="the running release has no update helper"
+  fi
+  echo "ok: the values, and ${FIRST:-the running release has the helper}${FIRST:+: $RELEASE is installed first}"
+  # 2. this connection logged in with the dedicated key, which authorized_keys holds once
+  read -r CLIENT PORT _ <<<"${SSH_CONNECTION:-}"
+  LOGIN=$(sudo journalctl -t sshd -t sshd-session -o cat --no-pager --since -2d |
+    grep -F "Accepted publickey for $USER from $CLIENT port $PORT ssh2: " | tail -n 1 | awk '{print $NF}') || LOGIN=
+  [ "$LOGIN" = "$DEDICATED_FP" ] ||
+    stop "this session logged in with ${LOGIN:-a key sshd's log doesn't name}, not $DEDICATED_FP: a fresh login as ubuntu with the dedicated key, then paste again"
+  AK=$R$HOME/.ssh/authorized_keys
+  KEEP=$(while IFS= read -r line || [ -n "$line" ]; do
+    FP=$(printf '%s\n' "$line" | ssh-keygen -lf - 2>/dev/null | cut -d' ' -f2) || FP=
+    [ "$FP" != "$DEDICATED_FP" ] || printf '%s\n' "$line"
+  done <"$AK")
+  HOLDS=$(printf '%s' "$KEEP" | grep -c .) && [ "$HOLDS" = 1 ] ||
+    stop "$AK holds the dedicated key ${HOLDS:-0} times, not once, or its lines couldn't be counted"
+  echo "ok: this session's key is the dedicated key, $DEDICATED_FP"
+  # A host without the helper (#1139), in two parts. First, before anything changes: RELEASE's
+  # tag, fetched from PUBLIC_REPO anonymously and verified here against ALLOWED, as the helper
+  # fetches and verifies one (update.fetch, tagcheck.verify). Nothing of it is read before its
+  # signature holds, and the release's own helper does both again before it installs (below).
+  # Then that release's first.py, run as ubuntu, says whether what runs is a release it takes
+  if [ -n "$FIRST" ]; then
+    W=$(mktemp -d)
+    trap 'rm -rf "$W"' EXIT
+    mkdir "$W/home" "$W/temp" "$W/repo.git" "$W/copy"
+    printf '%s\n' "$SIGNERS" >"$W/allowed_signers"
+    # git with no configuration but its own, within the helper's 300 s (tagcheck.py). timeout
+    # runs it in a process group of its own, so that the time's end takes what git started too
+    # (git-remote-https); the terminal's Ctrl-C doesn't reach that group, so the block waits
+    # for it with `wait`, which an interrupt ends at once. And without the descriptor of this
+    # block's lock (9), which nothing of git's then holds
+    g() {
+      timeout -k 10 300 env -i PATH=/usr/bin:/bin HOME="$W/home" TMPDIR="$W/temp" LANG=C.UTF-8 LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        GIT_NO_REPLACE_OBJECTS=1 GIT_LITERAL_PATHSPECS=1 GIT_TERMINAL_PROMPT=0 /usr/bin/git -C "$W/repo.git" "$@" 9>&- &
+      wait $!
+    }
+    g init -q --bare --template=
+    # git archive's attributes, all off, as the helper's own repository has them (update.py's
+    # ATTRIBUTES): no .gitattributes of the release leaves a file out of what root runs from
+    # the copy below, or rewrites one
+    mkdir "$W/repo.git/info"
+    echo '* -export-subst -export-ignore -ident -text -eol -filter -working-tree-encoding' >"$W/repo.git/info/attributes"
+    # That release's helper alone, from the verified commit, into $1 (with `sudo` as $2: as
+    # root). Plain files and directories alone, as deploy.sh takes its payload: a link in the
+    # release is signed as a link's text, and Python would follow it to a file of this host's;
+    # a scan that fails has looked through nothing
+    take() {
+      g -c tar.umask=0022 archive --format=tar "$COMMIT" -- workshop/adminserver/files-host workshop/adminserver/github-known-hosts \
+        src/zab/__init__.py src/zab/admin/__init__.py src/zab/admin/tagcheck.py |
+        "${@:2}" tar -x --no-same-owner --no-same-permissions -C "$1" &&
+        ODD=$("${@:2}" find "$1" ! -type f ! -type d -print -quit) && [ -z "$ODD" ]
+    }
+    NOHELPER="$RELEASE's first install can't be taken: its archive or its extraction failed, as the lines above say, or its helper holds a link or something else that is no file or directory, or couldn't be looked through"
+    FROM=$PUBLIC_REPO VIA=https
+    [ -z "$R" ] || { FROM=$R/public.git VIA=file; }  # the offline test's repository, in GitHub's place
+    g -c fetch.fsckObjects=true -c transfer.fsckObjects=true -c protocol.allow=never -c "protocol.$VIA.allow=always" \
+      -c credential.helper= -c http.followRedirects=false -c http.sslVerify=true fetch --quiet --no-tags \
+      --no-write-fetch-head --no-recurse-submodules "$FROM" "+refs/tags/$RELEASE:refs/fetched/$RELEASE" ||
+      stop "the fetch of $RELEASE from $FROM failed, or took over 300 s"
+    OBJ=$(g rev-parse --verify --quiet "refs/fetched/$RELEASE") || stop "$RELEASE: no such tag in $FROM"
+    KIND=$(g cat-file -t "$OBJ") && [ "$KIND" = tag ] || stop "$RELEASE: a lightweight tag, which has no signature"
+    SAID=$(g -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$W/allowed_signers" -c gpg.ssh.program=/usr/bin/ssh-keygen \
+      -c gpg.program=false -c gpg.x509.program=false verify-tag "$OBJ" 2>&1) && [[ $SAID == *'Good "git" signature for '* ]] ||
+      stop "$RELEASE: not signed by ALLOWED's key"
+    HEADER=$(g cat-file tag "$OBJ" | awk '/^$/ { body = 1 } !body') || stop "$RELEASE: its tag can't be read"
+    field() { printf '%s\n' "$HEADER" | sed -n "s/^$1 //p"; }
+    NAMED=$(field tag) && [ "$NAMED" = "$RELEASE" ] ||
+      stop "refs/tags/$RELEASE holds a tag object named otherwise: a renamed ref is refused"
+    COMMIT=$(field object) && OF=$(field type) && [[ $OF == commit && $COMMIT =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] ||
+      stop "$RELEASE: not a tag of a commit"
+    VERSIONS=$(g cat-file blob "$COMMIT:pyproject.toml" | grep -cxF "version = \"${RELEASE#v}\"") && [ "$VERSIONS" -ge 1 ] ||
+      stop "$RELEASE: its pyproject.toml has another version"
+    # And a release that installs itself: one before the first install verifies as well, and
+    # would leave the selftest's account, the configuration and a mark here before it failed,
+    # at every paste. By the tree's own listing: a name for "there", nothing for "not", and a
+    # git that fails is neither
+    FIRST_PY=workshop/adminserver/files-host/first.py
+    HAS=$(g ls-tree --name-only "$COMMIT" -- "$FIRST_PY") || stop "$RELEASE: its files can't be listed"
+    [ "$HAS" = "$FIRST_PY" ] ||
+      stop "$RELEASE has no first install ($FIRST_PY): the admin server must first run a release that has one, 0.2.24 or later, and RELEASE name it. Nothing was changed"
+    echo "ok: $RELEASE is tag $OBJ of commit $COMMIT, signed by ALLOWED's key"
+    # What runs is a release a first install takes: 0.2.18 or later, which a candidate of
+    # 0.2.18 is not. Asked of that release's own first.py (its FLOOR, by the tag checks' own
+    # order of releases), as ubuntu, from this paste's temporary directory, before anything
+    # changes: a rollback to an older release couldn't be checked
+    take "$W/copy" || stop "$NOHELPER: nothing was changed"
+    # And a first install that runs in a unit of its own, the one step 1 asks after (#1148):
+    # a candidate of 0.2.24 from before it has a first.py that installs in this session
+    UNIT=$(/usr/bin/python3 -I -B -S "$W/copy/workshop/adminserver/files-host/first.py" --unit) &&
+      [ "$UNIT" = zab-files-first-install ] ||
+      stop "$RELEASE's first install doesn't run in a unit of its own, zab-files-first-install (first.py --unit; its line above, if it printed one): name a release whose does, 0.2.24 or later. Nothing was changed"
+    /usr/bin/python3 -I -B -S "$W/copy/workshop/adminserver/files-host/first.py" --floor "$R/opt/zab-files" ||
+      stop "no first install of $RELEASE is made here, as the line above says: nothing was changed"
+    # python3-venv, which the install's venv needs: where dpkg-query doesn't say it is
+    # installed, from the distribution's archive, as the update by hand's step 2 installs it.
+    # Only now that the tag and the floor hold: a refusal before changes nothing. needrestart
+    # restarts nothing (zab-files keeps what it loaded), and the lock timeout waits out
+    # unattended-upgrades. Then asked again: apt-get's exit alone is not taken for it. By the
+    # package's own state, whatever its selection (a held one is `hold ok installed`)
+    VENV=$(dpkg-query -W -f='${db:Status-Status}' python3-venv 2>/dev/null) && [ "$VENV" = installed ] || {
+      { sudo apt-get update -q && sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+          apt-get install -y -q -o DPkg::Lock::Timeout=300 python3-venv; } ||
+        stop "python3-venv isn't installed, and apt-get couldn't install it, as its lines above say: the first install hasn't started; paste again once apt works"
+      VENV=$(dpkg-query -W -f='${db:Status-Status}' python3-venv 2>/dev/null) && [ "$VENV" = installed ] ||
+        stop "python3-venv isn't installed, though apt-get ended well: the first install hasn't started; dpkg-query -W python3-venv says what is there"
+      echo "ok: python3-venv, installed from the distribution's archive"
+    }
+  fi
+  # 3. the selftest's user and group, and its deploy key, made here: its private half stays
+  getent passwd zab-files-selftest >/dev/null || {
+    [ $? = 2 ] || stop "getent can't say whether zab-files-selftest exists (its exit is 2 for no such user)"
+    sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin zab-files-selftest
+  }
+  # /etc/zab-files is root's 0700 (§3): 0711 lets that user reach its own key by name, and no
+  # one list it; the token stays root's 0600
+  sudo chmod 0711 "$R/etc/zab-files"
+  sudo install -d -m 0700 -o zab-files-selftest -g zab-files-selftest "$R/etc/zab-files/selftest"
+  asked test -f "$R/etc/zab-files/selftest/id_ed25519" ||
+    sudo -u zab-files-selftest ssh-keygen -q -t ed25519 -N '' -C "zab-files-selftest@$FILES_HOST" -f "$R/etc/zab-files/selftest/id_ed25519"
+  echo "ok: zab-files-selftest and its key"
+  # 4. update.toml and allowed_signers, root's
+  { printf 'host = "%s"\nrelease = "%s"\nrepo = "%s"\nrequest = "%s"\nscratch = "%s"\n' \
+      "$FILES_HOST" "$RELEASE_KIND" "$PUBLIC_REPO" "$REQUEST_URL" "$SCRATCH"
+    [[ $REQUEST_URL != http://* ]] || echo 'allow_http_request = true'  # a test host's alone
+  } | sudo tee "$R/etc/zab-files/update.toml" >/dev/null
+  printf '%s\n' "$SIGNERS" | sudo tee "$R/etc/zab-files/allowed_signers" >/dev/null
+  sudo chmod 0644 "$R/etc/zab-files/update.toml" "$R/etc/zab-files/allowed_signers"
+  echo "ok: update.toml and allowed_signers"
+  # Second: that release's helper alone, taken from the verified tag, installs the release as
+  # root, in a unit of its own with the update unit's limits (first.py: its own fetch and
+  # checks of the tag, the staging, the staged checks, the switch, the checks after it, the
+  # rollback by itself). $T is there from here until a first install ends 0, whatever cuts
+  # this block or the next, and whatever else first.py says: a paste after goes through
+  # first.py again, which puts a cut switch right and asks the key again. Each paste takes a
+  # copy of its own, and removes no other's: an install that a paste before began, and that
+  # still runs, keeps the files it runs from
+  if [ -n "$FIRST" ]; then
+    sudo install -d -m 0711 "$R/var/lib/zab-files-update"
+    sudo install -d -m 0755 "$T"
+    C=$(sudo mktemp -d "$T/release.XXXXXXXX")
+    take "$C" sudo || {
+      sudo rm -rf "$C"
+      stop "$NOHELPER: nothing of it was run as root"
+    }
+    # root's, and read by all whatever the umask here: zab-files-selftest's ssh reads GitHub's
+    # host keys in it; no mode of the archive's is taken as it is
+    sudo chmod -R u=rwX,go=rX "$C"
+    # first.py starts the install as zab-files-first-install.service, relays its lines and ends
+    # with its exit. A session lost from here on, or Ctrl-C, ends this block and that relay
+    # alone: the block's shell runs its EXIT trap, which removes $W, and nothing after this
+    # line runs. The unit, which systemd started outside this session, goes on to its end with
+    # $C, under $T, never $W. A paste while it runs stops at step 1, having changed nothing;
+    # the paste after that end goes through first.py again
+    RC=0
+    sudo /usr/bin/python3 -I -B -S "$C/workshop/adminserver/files-host/first.py" "$RELEASE" "$OBJ" || RC=$?
+    if [ "$RC" = 3 ]; then  # the key can't push yet: nothing was tried, and its own copy goes
+      sudo rm -rf "$C"
+      pubkey
+      echo "the selftest's deploy key, for $SCRATCH's deploy keys, with write access:"
+      echo "$PUB"
+      stop "that key can't push to $SCRATCH yet: add it on GitHub (the repository's Settings, Deploy keys, Allow write access), then paste again"
+    fi
+    # an exit other than 0 and 3 tells nothing of where the release is: first.py's own line does
+    [ "$RC" = 0 ] || stop "the first install of $RELEASE stopped with exit $RC: first.py's own line above, if it printed one, says why. No step after it was run. Paste again once what that line names is put right, or has ended"
+    sudo rm -rf "$T"
+    rm -rf "$W"
+    trap - EXIT
+    echo "ok: $RELEASE runs, installed by its own helper"
+  fi
+  # 5. the units, from the running release's privileged copies; the service's own, the same
+  sudo install -m 0644 "$H/zab-files-update.service" "$H/zab-files-update.timer" "$R/etc/systemd/system/"
+  sudo install -m 0644 "$H/zab-files-update.conf" "$R/etc/tmpfiles.d/zab-files-update.conf"
+  sudo systemd-tmpfiles --create "$R/etc/tmpfiles.d/zab-files-update.conf"
+  if ! asked cmp -s "$H/zab-files.service" "$R/etc/systemd/system/zab-files.service"; then
+    sudo install -m 0644 "$H/zab-files.service" "$R/etc/systemd/system/zab-files.service"
+    sudo systemctl daemon-reload && sudo systemctl restart zab-files && sleep 5
+    systemctl is-active --quiet zab-files || stop "zab-files didn't restart: journalctl -u zab-files"
+  fi
+  echo "ok: the units, and zab-files.service is the release's privileged copy"
+  # 6. Caddy's file with the status path: kept, validated, restarted, checked, put back on failure
+  CF=$R/etc/caddy/Caddyfile
+  NEW=$(mktemp)
+  trap 'rm -f "$NEW"; sudo rm -f "$CF.new"' EXIT
+  sed "s/^files\.mathagents\.org {/$FILES_HOST {/" "$R/opt/zab-files/workshop/files/Caddyfile" >"$NEW"
+  if asked cmp -s "$NEW" "$CF"; then
+    # the file on disk proves no service: files.css is asked for here too, as after a change
+    curl -fsS --max-time 20 --retry 5 --retry-all-errors --retry-delay 2 -o /dev/null "$U/_zab/static/files.css" ||
+      stop "Caddy runs the release's Caddyfile already, but $U/_zab/static/files.css doesn't answer: zab-files or Caddy is down (systemctl status zab-files caddy; sudo journalctl -u zab-files -n 30); nothing after step 5 changed"
+    echo "ok: Caddy runs the release's Caddyfile already, and serves files.css"
+  else
+    SAID=$(sudo caddy validate --adapter caddyfile --config "$NEW" 2>&1) ||
+      stop "the new Caddyfile doesn't validate: $(printf '%s' "$SAID" | tail -n 3)"
+    # the first run's copy is the original: a rerun keeps it
+    asked test -e "$CF.before-bootstrap" || sudo cp -p "$CF" "$CF.before-bootstrap" ||
+      stop "$CF can't be kept: nothing changed"
+    # by a rename in its directory: $CF is never missing nor half written
+    { sudo install -m 0644 "$NEW" "$CF.new" && sudo mv -f "$CF.new" "$CF"; } ||
+      stop "$CF can't be replaced; it is as it was, or else: sudo cp -p $CF.before-bootstrap $CF"
+    # restart, never reload: with `admin off`, a reload fails (§2)
+    if ! { sudo systemctl restart caddy && systemctl is-active --quiet caddy &&
+        curl -fsS --max-time 20 --retry 5 --retry-all-errors --retry-delay 2 -o /dev/null "$U/_zab/static/files.css"; }; then
+      { sudo install -m 0644 "$CF.before-bootstrap" "$CF.new" && sudo mv -f "$CF.new" "$CF"; } ||
+        stop "Caddy didn't serve files.css with the new Caddyfile, and the old one can't be put back: sudo cp -p $CF.before-bootstrap $CF"
+      sudo systemctl restart caddy ||
+        stop "Caddy didn't serve files.css with the new Caddyfile, nor restart with the old one, which is back: journalctl -u caddy"
+      stop "Caddy didn't serve files.css with the new Caddyfile: the old one is back (journalctl -u caddy)"
+    fi
+    echo "ok: Caddy runs the release's Caddyfile, and serves files.css"
+  fi
+  # 7. the timer, and one run now, which says `ready` (with no request read), or, run again,
+  # keeps the last plan's end (`refused`, `rolled back: …`, `done`…); checked at its URL. A
+  # status is taken after this step's own run alone: one that worked, or that failed only to
+  # read its request (no answer from the admin server: still ready), never a run before's: the
+  # timer stops, and a run of its under way ends, before that start. On every way out from
+  # here, a `stopped:` included, the timer runs again
+  sudo systemctl daemon-reload
+  trap 'sudo systemctl enable --now zab-files-update.timer >/dev/null 2>&1 || true; rm -f "$NEW"; sudo rm -f "$CF.new"' EXIT
+  trap 'exit 1' INT TERM HUP
+  sudo systemctl stop zab-files-update.timer
+  for i in {1..61}; do
+    [ "$i" -le 60 ] || stop "a run of zab-files-update.service is still under way after a minute: paste again once it ends (systemctl status zab-files-update)"
+    STATE=$(systemctl show -p ActiveState --value zab-files-update.service) || STATE=  # no answer: not ended
+    case $STATE in inactive|failed) break ;; esac
+    sleep 1
+  done
+  BEFORE=$(systemctl show -p InvocationID --value zab-files-update.service) ||
+    stop "systemctl can't name zab-files-update.service's last run: paste again"
+  UNREAD=
+  if ! JOB=$(sudo systemctl start zab-files-update.service 2>&1); then  # its own "Job for … failed"
+    RUN=$(systemctl show -p InvocationID --value zab-files-update.service) || RUN=
+    sudo journalctl --sync >/dev/null 2>&1 || true
+    { [[ $RUN =~ ^[0-9a-f]{32}$ && $RUN != "$BEFORE" ]] &&
+      sudo journalctl "_SYSTEMD_INVOCATION_ID=$RUN" -o cat --no-pager |
+      grep "^zab-files-update: the request's URL " >/dev/null; } || {
+      printf '%s\n' "$JOB" >&2  # said here alone: a run that only couldn't read its request is the next line's
+      stop "zab-files-update.service failed, and not for its request's URL: journalctl -u zab-files-update"
+    }
+    UNREAD=" (its run couldn't read its request: REQUEST_URL is checked next)"
+  fi
+  sudo systemctl enable --now zab-files-update.timer
+  STATUS=$(curl -fsS --max-time 20 --retry 3 --retry-delay 2 "$U/_zab/update/status.json") || STATUS=
+  ENDED='"phase": "(ready|done|refused|interrupted|rolled back: [^"]*)"'
+  [[ $STATUS =~ $ENDED ]] ||
+    stop "$U/_zab/update/status.json says no ready helper: journalctl -u zab-files-update"
+  echo "ok: the timer, and $U/_zab/update/status.json: $STATUS$UNREAD"
+  # what the helper reads its request from: 404 with none served; anything else is said, since
+  # update.toml can't change without SSH once port 22 is closed
+  ASKED=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$REQUEST_URL") || ASKED=000  # cut: no answer
+  case $ASKED in
+    404) echo "ok: $REQUEST_URL answers 404: no request served now" ;;
+    200) echo "ok: $REQUEST_URL serves a request" ;;
+    *) echo "warning: $REQUEST_URL answers ${ASKED:-000}, not 404 (000: no answer: its name, TLS or the network): check REQUEST_URL, and the admin server's console_url and Caddy, before you close port 22" ;;
+  esac
+  # 8. authorized_keys: the dedicated key alone, which logged this session in (step 2)
+  # by grep's own exit: 1 for no line, 2 for a file it can't read, which may print 0 all the same
+  HELD=$(grep -c . "$AK") || stop "$AK can't be read, or holds no line: it is as it was"
+  if [ "$HELD" != 1 ]; then
+    cp -p "$AK" "$AK.before-bootstrap"
+    printf '%s\n' "$KEEP" >"$AK.new" && chmod 0600 "$AK.new" && mv -f "$AK.new" "$AK"
+  fi
+  LAST=$(ssh-keygen -lf "$AK" | cut -d' ' -f2) && [ "$LAST" = "$DEDICATED_FP" ] || stop "$AK: not the dedicated key alone"
+  echo "ok: authorized_keys holds the dedicated key alone"
+  if [ -n "$FIRST" ]; then  # the first install pushed with it: nothing to add on GitHub
+    echo "ok: the selftest's deploy key pushes to $SCRATCH already"
+  else
+    pubkey
+    echo "the selftest's deploy key, for $SCRATCH's deploy keys, with write access, unless it is there already:"
+    echo "$PUB"
+  fi
+)
+```
+
+On a host that has the helper, it prints these lines. `Created symlink …` is systemctl's own,
+at the timer's first enable alone; a paste after the first says `already` of Caddy:
+
+```text
+ok: the values, and the running release has the helper
+ok: this session's key is the dedicated key, SHA256:…
+ok: zab-files-selftest and its key
+ok: update.toml and allowed_signers
+ok: the units, and zab-files.service is the release's privileged copy
+ok: Caddy runs the release's Caddyfile, and serves files.css
+Created symlink /etc/systemd/system/timers.target.wants/zab-files-update.timer → …
+ok: the timer, and https://<host>/_zab/update/status.json: {"version": 1, "running": {"release": "v…", …}, "plan": "", "phase": "ready", …}
+ok: https://<admin server>/_zab/files-host/request.json answers 404: no request served now
+ok: authorized_keys holds the dedicated key alone
+the selftest's deploy key, for <scratch>'s deploy keys, with write access, unless it is there already:
+ssh-ed25519 AAAA… zab-files-selftest@<host>
+```
+
+The paste stays in the login's shell history (`~ubuntu/.bash_history`), as any command typed
+there: nothing in it is secret. Its values are names and public keys, and `ALLOWED` is
+SECURITY.md's line.
+
+**A host without the helper** gets `RELEASE` first, in the same block, in two pastes:
+- **Before anything changes,** the block fetches that one tag from `PUBLIC_REPO`, anonymously,
+  as `ubuntu`, into a temporary directory, and verifies it with git: an annotated tag, signed
+  by `ALLOWED`'s key, whose own name is `RELEASE`, of `RELEASE_KIND`, with that version in its
+  `pyproject.toml`, and with a first install of its own (`first.py`), which the releases
+  before 0.2.24 lack. Then it takes that release's helper into the same directory and asks its
+  `first.py`, still as `ubuntu`, whether its install runs in a unit of its own (`--unit`),
+  which a candidate of 0.2.24 from before #1148 doesn't, and whether what runs is a release a
+  first install takes (`--floor`): the helper's own comparison, by which a candidate of 0.2.18
+  comes before 0.2.18.
+  A release that its `src/zab/__init__.py` doesn't name, or whose file `ubuntu` can't read, is
+  none it takes. With no `/opt/zab-files` at all, which only a first install cut between its
+  switch's renames leaves (with no mark, the block stops before), it is root's `first.py` that
+  answers, after it has put the release back. Anything else is a `stopped: …`, with nothing
+  changed.
+- **`python3-venv`,** which the install's venv needs: where it is missing, the block installs
+  it then, as root, from the distribution's archive, as the update by hand's step 2 does, and
+  says `ok: python3-venv, installed from the distribution's archive` after apt's own lines.
+  needrestart restarts nothing: `zab-files` keeps running on what it loaded, even if apt
+  upgrades `python3.12` with it. A host that has it, as one updated by hand has, prints
+  nothing for it.
+- **The selftest's deploy key, once.** After steps 3 and 4, the block takes that release's
+  helper alone from the verified tag into a directory of this paste's own under
+  `/var/lib/zab-files-update/first-install`, root's, and runs its `first.py` as root. While the
+  key step 3 made can't push to `SCRATCH`, that tries nothing, and the first paste ends with
+  the key: the public half that the selftest's own user derives from its private key, which is
+  the one its ssh offers, whatever an `id_ed25519.pub` beside it holds. Add it on GitHub, to
+  `SCRATCH`'s deploy keys (the repository's Settings, Deploy keys), **with write access**; then
+  paste the block again, whole.
+- **The second paste installs the release,** as an in-band update does, with the helper's own
+  code, and under the same limits: `first.py` runs it in a unit of its own,
+  `zab-files-first-install.service`, with every setting of the release's
+  `zab-files-update.service` but its command, and prints its lines from the journal as they
+  come. It fetches and verifies the tag again (it must be the tag the block verified), stages
+  it in `/opt/zab-files.new`, builds its venv from the hash-pinned `requirements.txt`, and runs
+  every staged check: the import and render check, the staged server on port 8081, the
+  selftest, the gone check and a share's round trip. Then it switches, with one restart (Caddy
+  answers 502 for a second or two), checks the switched server (the unit, `files.css`, the
+  journal, the selftest against `https://<host>`), and rolls back by itself if one of those
+  fails. It prints each phase. About 7 minutes on a small host with two mirrors: under a minute
+  to the switch, then 5½ minutes' wait for the new release's first gone check, whose line it
+  prints (step 7 of *Updating a running server* reads it), and its checks. Longer where PyPI
+  or GitHub answer slowly.
+  Then the block goes on with steps 5 to 8, as on a host that had the helper.
+- **What ran before** stays in `/opt/zab-files.old`, with its unit, until the next update. The
+  release before that one, if an earlier update left it there, is removed at the switch.
+- **A failure leaves what ran serving, unless the rollback itself fails.** A staged check
+  that fails changes nothing of the running service; a check that fails after the switch puts
+  the release before back, with its unit, and restarts it. If that release then doesn't
+  restart, or doesn't pass its checks, the end is `broken`, and the host may not be serving:
+  **`broken`**, below, says what the next paste puts right by itself, and what is left to
+  repair by hand.
+- **A lost connection ends no install, nor does Ctrl-C.** The install's unit is systemd's,
+  outside your session: a lost connection, or Ctrl-C, ends the block and the printing of the
+  install's lines, never the install, which goes on to its end by itself, switched and
+  checked, or rolled back. None of the block's steps after `first.py` runs. Log in again.
+  While the install still runs, a paste stops at its step 1 with `stopped: a first install is
+  at work on this host …`, and changes nothing; the command that line names follows the
+  install's lines. Once it has ended (an install takes about 7 minutes), paste again.
+  If it ended well, the paste's first line says `a first install before this one didn't
+  end`, and `first.py` says `runs already`, after it has asked the service and the key again;
+  the block goes on with steps 5 to 8. If it was refused, or rolled back, the paste's first line
+  says `the running release has no update helper`, and the install starts over. apt, where the
+  block installs `python3-venv`, runs in your session: a connection lost there, or Ctrl-C, may
+  leave dpkg interrupted, which `sudo dpkg --configure -a` repairs; then paste again.
+- **An install cut** (its unit stopped, or its `first.py` killed) is put right by the next
+  paste. Before anything else it undoes a switch that was cut before its checks passed, and
+  says so; then it starts over. Cut after them, in the last wait, the release stays, and the
+  block goes on. That paste, as every paste on a host without the helper, fetches and verifies
+  the tag from GitHub before it runs anything: while GitHub can't be reached from the host, it
+  stops at the fetch with nothing changed, and the host stays as the cut left it until a paste
+  gets through. **Don't cut it at `switching`,** and paste again at once if it was: nothing
+  puts a cut switch right before the next paste, since the host has no timer yet, and until
+  then `zab-files` may run the new release unchecked, or not at all.
+
+```text
+ok: the values, and the running release has no update helper: v… is installed first
+ok: this session's key is the dedicated key, SHA256:…
+ok: v… is tag <its ID> of commit <its ID>, signed by ALLOWED's key
+ok: zab-files-selftest and its key
+ok: update.toml and allowed_signers
+zab-files-update: first install: the selftest's key can't push to <org>/<scratch> yet: …
+the selftest's deploy key, for <scratch>'s deploy keys, with write access:
+ssh-ed25519 AAAA… zab-files-selftest@<host>
+stopped: that key can't push to <scratch> yet: add it on GitHub (…), then paste again
+```
+
+The second paste prints the first paste's lines up to `ok: update.toml and allowed_signers`
+again, five, but not `ok: python3-venv, …`, which only a paste that installed it prints; then:
+
+```text
+zab-files-update: first install: staging
+zab-files-update: first install: testing the staged release
+zab-files-update: first install: switching
+zab-files-update: first install: checked; the first checks pending
+zab-files-update: first install: switched and checked
+zab-files-update: first install: first check: gone check: <n> mirrors, <n> exist, 0 not found, 0 unknown; removed none
+zab-files-update: first install: first check: share check: <n> repositories with shares; revoked 0
+ok: v… runs, installed by its own helper
+ok: the units, and zab-files.service is the release's privileged copy
+ok: Caddy runs the release's Caddyfile, and serves files.css
+Created symlink /etc/systemd/system/timers.target.wants/zab-files-update.timer → …
+ok: the timer, and https://<host>/_zab/update/status.json: {"version": 1, "running": {"release": "v…", "commit": "…", "files_tree": "…"}, "plan": "", "phase": "done", …}
+ok: https://<admin server>/_zab/files-host/request.json answers 404: no request served now
+ok: authorized_keys holds the dedicated key alone
+ok: the selftest's deploy key pushes to <scratch> already
+```
+
+Its status says `"plan": "", "phase": "done"`, with the release, its commit and its
+`files_tree`. Its last line says that nothing is left to add on GitHub. `Created symlink …` is
+systemctl's own, at the timer's first enable alone.
+
+- **`stopped: python3-venv isn't installed, and apt-get couldn't install it …`**: apt's lines
+  above it say why. `apt-get update` stops at once while another apt holds the lists' lock; the
+  install waits up to 300 s for dpkg's. Or an archive out of reach, a full disk. The first
+  install hasn't started, and nothing else changed but what apt did: paste again once it works.
+  **`… though apt-get ended well`**: `dpkg-query -W python3-venv` says what is there; stop, and
+  open an issue with it.
+- **`stopped: the fetch of … failed, or took over 300 s`**, **`… a lightweight tag …`**,
+  **`… not signed by ALLOWED's key`**, **`… a renamed ref is refused`**, **`… another
+  version`**: the tag is not the signed release `RELEASE` names, or the fetch didn't end in
+  time. Nothing was changed: check `RELEASE` and `PUBLIC_REPO`, then paste again.
+- **`first install: v… runs, a release before v0.2.18 …`** or **`first install:
+  /opt/zab-files/src/zab/__init__.py names no release`**, then **`stopped: no first install of
+  v… is made here, as the line above says: nothing was changed`**: the release that runs is
+  none a first install takes: one before 0.2.18 (a candidate of 0.2.18, `0.2.18rc1`, is before
+  0.2.18), or one that file doesn't name, or whose file `ubuntu` can't read. That host is
+  updated by hand first (*Updating a running server*, above).
+- **`stopped: … has no first install (…)`**: `RELEASE` names a release before 0.2.24, the
+  first that installs itself, as an admin server not yet upgraded names by `!version`. Nothing
+  was changed. Upgrade the admin server first, then paste again with the release it runs.
+- **`stopped: …'s first install doesn't run in a unit of its own …`**: `RELEASE` names a
+  candidate of 0.2.24 from before #1148, whose `first.py` would install in this session,
+  outside the update unit's limits. Nothing was changed: name a later one.
+- **`stopped: …'s first install can't be taken: …`**: that release's helper couldn't be taken
+  from its tag (its archive or its extraction failed: the lines above say why, a full disk,
+  say), or it is not one to run (a link in it), or it couldn't be looked through. Nothing of it
+  was run as root, and what ran serves. Paste again once what the lines above name is put
+  right; if it says the same, stop, and open an issue.
+- **`stopped: ALLOWED is not one signer's line, and no more: …`**, **`… not SECURITY.md's
+  line`**: `ALLOWED` is not the line the block came with: one line, the maintainer's of
+  SECURITY.md. Nothing was changed. Take the block afresh, and paste again.
+- **`stopped: zab-files-selftest can't derive the selftest's public key …`**: the key's own
+  user can't load `/etc/zab-files/selftest/id_ed25519`, and ssh-keygen's line above the stop
+  says why (its owner, its mode, a passphrase, a file that is no key). No key to add was
+  printed, since none would be the one its ssh offers. The block made that key, as that user,
+  with no passphrase: one that doesn't load was changed since.
+- **`zab-files-update: first install: …`, then `stopped: the first install of v… stopped with
+  exit …`**: `first.py`'s line says why, and no step after it was run. Paste again once what
+  the line names is put right, or has ended. Where that line is `… the journal couldn't be
+  read to the install's end: …`, it is the launcher's: the install's last lines are in the
+  journal it names, and the last of them is the line to read here.
+  - **A line that ends `nothing was started`:** this paste started no unit, and changed
+    nothing of what serves, which is what the paste before left: the release before, or the
+    new one after an install whose connection was lost, or a switch that install's cut left
+    for the next run to put right. Put right what the line names (`systemd-tmpfiles`'s words,
+    the journal), then paste again.
+  - **The release before still serves after these lines alone:** a refusal before the staging
+    (`/etc/zab-files/zab-files.env names no organization`, §3; the floor), but for another
+    run's lock (below); a staged check that failed; `rolled back: <check>`; and, at the paste
+    of the first install, a refusal of the tag, or `the selftest's key couldn't be tried on
+    <org>/<scratch>: …`, whose words, git's own, say why: a key GitHub knows and gives no
+    write access (one added without *Allow write access*), a scratch repository that isn't
+    there, GitHub out of reach.
+  - **After any other line, the new release may be in place, or on its way,** and the line
+    says what `first.py` knows:
+    - `another run of the helper holds its lock`: a run at work, which may have switched.
+      Wait for it to end (about 7 minutes), then paste again. This paste ran steps 3 and 4
+      again before it;
+    - `first install: systemd-run: …`, `its unit ended otherwise …` (a kill, a stop, a command
+      it couldn't start: the journal command it names says which), `systemd-run ended …`
+      (before its unit), `its unit's record can't be read …`, or `interrupted: …` (Ctrl-C):
+      the install's unit may have run, and may be at work still. Paste again: its step 1 says
+      whether it is, and once it has ended, the paste puts a cut switch right;
+    - `v… runs here, but not as its helper installs it`: a tree of that version that isn't
+      recorded as this helper records a release it installs (no helper there, or a `REVISION`
+      or `FILES_TREE` that isn't the tag's), refused at every paste, with nothing changed;
+      *After an update by hand*, below, is for a maintainer who put it there;
+    - `v… is installed here, but zab-files doesn't pass its checks`: the release is in place,
+      and its service is down, as after a boot at which it failed to start; the line names the
+      two commands;
+    - `the selftest's key couldn't be tried on …` at a paste after the install: the release is
+      in place, and serves, and the key's check failed as above;
+    - a file's error, or `internal error`, after the switch; and `broken` (below).
+- **`stopped: this host has the update helper's units already, and /opt/zab-files holds no
+  helper now …`**: a host that was bootstrapped, caught while an update of the helper's own is
+  between its two renames, under way or cut. Nothing was changed, and no first install is made
+  there: the helper's next run puts the release back, within a minute by its timer. Paste again
+  after it.
+- **`stopped: /opt/zab-files is no directory …`**: the same, on a host that was never
+  bootstrapped: an update by hand between its renames. Finish it, or put the release back
+  (*Rollback*, above: its last paragraph), then paste again. Nothing was changed.
+- **`stopped: no answer to … (it failed, or sudo did)`**: the block asked root whether
+  something is there, or as the release has it, and got neither a yes nor a no. It did nothing
+  on a guess, and nothing after that step changed: paste again.
+- **`stopped: another paste of this block is at work on this host …`**: the block holds a lock
+  of its own from its first line to its last, so a second paste, from another login, never
+  runs beside it. Nothing was changed. Wait for the other one to end, then paste again.
+- **`stopped: a first install is at work on this host …`**: a paste whose connection was lost,
+  or that was ended with Ctrl-C, started that install, which goes on by itself in its unit
+  (*A lost connection ends no install*, above). Nothing was changed. Follow it with the
+  command the line names, and paste again once it has ended.
+- **`stopped: systemctl can't say whether a first install is at work`**: nothing was changed;
+  paste again.
+- **`stopped: this session logged in with …`**: log out, log in afresh as `ubuntu` with
+  `-o IdentitiesOnly=yes -i ~/.ssh/zab-deployer`, and paste again. Nothing was changed.
+- **`stopped: Caddy didn't serve files.css …`**: the old Caddyfile is back, and Caddy restarted
+  with it. Nothing after step 6 changed.
+- **`stopped: Caddy runs the release's Caddyfile already, but … doesn't answer`**: on a paste
+  after the first, the Caddyfile is the release's, and `zab-files` or Caddy is down. The line
+  names the commands that say which, and why. Nothing after step 5 changed: paste again once
+  `files.css` answers.
+- **`stopped: zab-files-update.service failed, and not for its request's URL`**: the helper's
+  run failed otherwise (a request refused, another run holding its lock, a helper that can't
+  start), or the block can't find this step's own run (its systemd invocation), so the status,
+  whatever it says, may be a run before's. The timer runs again. `sudo journalctl -u
+  zab-files-update -n 30` says why; paste again once it is put right. Nothing after step 7
+  changed.
+- **`stopped: a run of zab-files-update.service is still under way after a minute`**: a run
+  the timer started, an update, say, which takes about 7 minutes. The timer runs again; paste
+  again once `systemctl is-active zab-files-update.service` says `inactive` or `failed`.
+- **`warning: <REQUEST_URL> answers …`**: the helper can't read its requests there, so no
+  `!upgrade-files` would reach it. Find out why before you close port 22: a mistyped
+  `REQUEST_URL` (paste the block again with the right one: step 4 rewrites `update.toml`), or
+  an admin server whose Caddy isn't serving yet (no `console_url`, ADMIN §4.3).
+- **Any other `stopped: …`** names what failed. The steps before it are done; paste again once
+  it is fixed.
+
+**`broken`.** The helper couldn't put the release before back, or couldn't tell where a switch
+stopped. `first.py`'s line says which, a second one names this paragraph, and the status says
+`broken`. `zab-files` may not be serving.
+
+**Paste again first.** At its next run the helper puts right what it can, before anything
+else, and nothing of this is done by hand:
+- a switch stopped at one of its renames (`…: the next run puts it back`) is undone, and a
+  rollback that couldn't start (`the rollback couldn't start: …`) is made;
+- a rollback that didn't end is made again from where it stopped, whatever stopped it: a
+  rename, the saved unit, the restart, a check of the release put back (`the rollback failed:
+  …`, `the release put back didn't restart`). It gets three tries in all, the first in the run
+  that began it. The paste after the third changes nothing, and says `the rollback failed 3
+  times: left for break-glass SSH`.
+
+**A line about the service alone, at a paste again** (`the release before is back in place,
+but zab-files doesn't start`, `the unit: not active`, `files.css: no answer`, `the journal:
+…`), with neither `rollback-pending` nor `switch-pending` in `sudo ls
+/var/lib/zab-files-update`: the directories are whole, and nothing is moved or removed. `sudo
+journalctl -u zab-files -n 30 --no-pager` says why the service doesn't run (the token, the
+organization's file, the venv). Put that right, `sudo systemctl restart zab-files`, and paste
+again.
+
+**By hand, after `the rollback failed 3 times` alone,** and only in one of the two states
+below. In A:
+
+```bash
+ls -d /opt/zab-files*
+sudo cat /var/lib/zab-files-update/rollback-pending; echo
+# {"version": 1, "check": "…", "attempts": 3}
+```
+
+- **`/opt/zab-files` and `/opt/zab-files.failed`, and no other,** and
+  `sudo test -f /opt/zab-files/zab-files.service.installed && echo yes` says `yes`: the
+  rollback made its renames. The release before is back in `/opt/zab-files`, `.failed` holds
+  the release that failed, and what is missing is the service. Nothing is moved or deleted: go
+  on with *The release's own unit*, below.
+- **`/opt/zab-files` and `/opt/zab-files.old`, and no other;**
+  `sudo test -f /opt/zab-files.old/zab-files.service.installed && echo yes` says `yes`; and
+  `sudo cat /opt/zab-files/REVISION` prints the commit of this paste's line `ok: v… is tag … of
+  commit …`: the rollback never made its first rename. `/opt/zab-files` holds the release that
+  failed, and `.old` the one before. Put right what stopped the rename, which the tries' own
+  lines named (`the rollback failed: …`: a full or read-only disk); then *Rollback*'s first
+  chain (above), which makes both renames, installs the saved unit and restarts; then *The
+  checks*, below.
+- **Anything else: stop, and change nothing.** Another line that a paste again repeats (`… is
+  of version …, not 1`, a marker this release doesn't read; `… don't say which of its steps it
+  made`; `… is missing, and no cut switch or rollback explains it`; `… has no saved unit:
+  nothing to roll back to`), other directories than these, a marker that isn't as shown,
+  another `REVISION`: move and delete nothing, remove no marker, and open an issue with
+  `first.py`'s lines and what `ls -d /opt/zab-files*` and `sudo ls /var/lib/zab-files-update`
+  print. `/opt/zab-files` may hold a release that works, with an older one beside it in
+  `.old`: a rename on a guess would put the older one over it. One of these states is
+  `/opt/zab-files.failed` and `/opt/zab-files.old` with no `/opt/zab-files` (the rollback's
+  second rename failed at each of its tries), which `ls -d /opt/zab-files*` shows: nothing
+  serves there, since the live path is missing. It too is left as it is, for the issue.
+
+**The release's own unit,** then its service:
+
+```bash
+sudo cmp /opt/zab-files/zab-files.service.installed /etc/systemd/system/zab-files.service && echo "its own unit" &&
+  sudo systemctl daemon-reload && sudo systemctl restart zab-files && sleep 5 && systemctl is-active zab-files
+# its own unit
+# active
+```
+
+The restart comes only after `its own unit`: never under another release's unit.
+- **No `its own unit`** (`cmp` says where the files differ, or that one is missing, and
+  nothing is restarted):
+  `sudo install -m 0644 /opt/zab-files/zab-files.service.installed /etc/systemd/system/zab-files.service`,
+  then the chain again.
+- **Not `active`:** `sudo journalctl -u zab-files -n 30 --no-pager` says why (the token, the
+  organization's file, the venv). Put it right, then the chain again.
+
+**The checks,** as the helper makes them of a release it put back: `files.css` on the service's
+own port, and the log of the service's current start alone, since an earlier start's lines
+prove nothing of this one:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/_zab/static/files.css
+# 200
+sudo journalctl "_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value zab-files)" -o cat --no-pager |
+  grep -e 'serving the repositories' -e 'rendering off' -e Traceback
+# serving the repositories of <org>      (that line alone)
+```
+
+**Only when both are exactly as shown,** the helper's two markers, which are what stops every
+paste, in the order the helper's own rollback removes them, the second only once the first is
+gone: cut between the two, or with the first one's removal failed, the rollback's marker is
+left, and the next paste says `the rollback failed 3 times` of the first state above again.
+They are in a block of their own, so that a paste of the checks never reaches them:
+
+```bash
+sudo rm -f /var/lib/zab-files-update/switch-pending && sudo rm -f /var/lib/zab-files-update/rollback-pending
+sudo ls /var/lib/zab-files-update
+# no rollback-pending, and no switch-pending
+```
+
+Then paste the bootstrap's block again. With the directories whole and no marker, its first
+install checks the service itself, prints `the directories are whole, and zab-files passed its
+checks`, and starts over.
+
+**After an update by hand.** `first.py` installs a release, or refuses: it takes for installed
+only a tree recorded as it records a release it installs (its helper there, and the tag's
+`REVISION` and `FILES_TREE`), and no code decides that one was installed by hand. A
+maintainer does, who after a first install that failed chooses *Updating a running server*
+(above) for that release, break-glass. **Failed** means exactly this: the last paste ended
+with `first.py`'s own line, `zab-files-update: first install: …`, and the block's `stopped: the
+first install of … stopped …` under it, and that line of `first.py`'s is neither `another run
+of the helper holds its lock`, nor one that ends `nothing was started`, nor one of a unit that
+may have run (`systemd-run: …`, `its unit ended otherwise …`, `systemd-run ended …`, `its
+unit's record can't be read …`, `interrupted: …`). Those lines, or a paste that stopped with
+`another paste of this block is at work` or `a first install is at work`, are an install or a
+paste at work, or one that a paste puts right: wait for it to end, put right what the line
+names, and paste again. Where `first.py`'s last line is `… the journal couldn't be read to the
+install's end: …`, the line meant here is the install's last line in the journal that line
+names, not that one.
+
+**First, before anything else:** no install at work, by the helper's own lock, which a first
+install holds from its start to its end. On a host without the helper's units nothing else
+starts a run of the helper but a paste, so a lock that is free now stays free while no paste
+is made:
+
+```bash
+sudo flock -n /var/lib/zab-files-update/lock true && echo "no install at work" || echo "stopped: the helper's lock is held, or can't be taken"
+# no install at work
+```
+
+At `stopped:`, change nothing by hand: an install still at work ends by itself; paste again
+after it. (The block below prints `none` where no first install ever began, and this paragraph
+is not for that host.)
+
+**Then, in this order, with no paste of the block in between:** the update by hand,
+completed, and checked through its step 7; at once after it, whether a request could be
+replayed (the question below); then the helper's state moved aside,
+under the helper's own lock (the command below), all but the lock and its record of the
+requests it took, `taken.jsonl`, which stay where they are, so that it never acts twice on
+one; then the block, pasted. The command, cut midway, is run again, and moves the rest.
+
+Whether the helper ever took a request, root's answer:
+
+```bash
+sudo sh -c 'if test -s /var/lib/zab-files-update/taken.jsonl; then echo "requests taken"; else echo "none taken"; fi'
+```
+
+- `none taken`: no request can be replayed, whether the admin server answers or not. Go on
+  with the state's move.
+- `requests taken`: first step 8's first block (*Updating a running server*), until it says
+  `moved aside`, since a request that a killed apply left served would keep the helper from
+  saying `ready` at the block's step 7 (that block's entries say how one goes); then the
+  state's move.
+- Neither (sudo's own line): nothing was asked. Change nothing, and find out why sudo fails.
+
+The state's move:
+
+```bash
+sudo flock -n /var/lib/zab-files-update/lock sh -c 'S=/var/lib/zab-files-update; ASIDE=$S.aside-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p -m 0700 "$ASIDE" && find "$S" -mindepth 1 -maxdepth 1 ! -name lock ! -name taken.jsonl -exec mv -t "$ASIDE" -- {} +' &&
+  echo "moved aside" || echo "stopped: a run of the helper holds its lock, or there is no state to move"
+# moved aside
+```
+
+Its `stopped:` is one of two cases, with opposite next steps, which this asks root, and prints
+root's answer alone:
+
+```bash
+sudo sh -c 'if test -d /var/lib/zab-files-update; then echo there; else echo none; fi'
+```
+
+- `none`: there is no state to move. Paste the block.
+- `there`: a run of the helper holds its lock: wait for it to end, then the command again;
+  unless `mkdir`, `find` or `mv` printed a line of its own above, which says why it failed.
+- neither (sudo's own line): nothing was asked. Change nothing, and find out why sudo
+  fails.
+
+**Why before any paste.** The failed attempt may have left `switch-pending` there, and an
+update by hand leaves exactly the layout that the helper's recovery reads as a switch cut
+before its checks: `/opt/zab-files` and `.old`, no `.new`. A paste runs that recovery before it
+looks at anything else, and would roll the update by hand back. With the state aside there is
+no marker, and no recovery has anything to act on. Where the failed attempt left no marker, a
+paste before the move is refused, with nothing changed: `v… runs here, but not as its helper
+installs it`.
+
+That directory holds what the failed attempt left: the block's mark and copies, the lock, the
+status and the record, the fetched tags and a work directory, a marker of a cut switch or
+rollback, and `taken.jsonl` where the helper ever took a request. Nothing needs the rest: the
+command leaves the directory, root's and 0711, with its lock and `taken.jsonl` alone. Once
+the rest is aside, the host is one that has the helper, staged by hand, with no state but
+that record: the bootstrap's case before #1139. The helper's first run says
+`ready`, with the release that runs. `!version` says `· unknown` for such a host, since an
+update by hand records no `FILES_TREE`, until its first in-band update: the `!upgrade-files`
+of the next release (one of the release it runs already is refused, as not newer).
+
+**Before you log out of A, a fresh login with the dedicated key alone**, in B. B has no
+`FILES_HOST` yet (A's was the host's own shell): the block sets it, and says which of three
+things happened.
+
+```bash
+FILES_HOST=<host>
+SAID=$(ssh -o IdentitiesOnly=yes -o ForwardAgent=no -o ConnectTimeout=20 -i ~/.ssh/zab-deployer ubuntu@"$FILES_HOST" true 2>&1) &&
+  echo ok || case $SAID in
+    *"Permission denied (publickey"*) echo "refused: the host answered, and took no key of this login: $SAID" ;;
+    *) echo "not confirmed: $SAID" ;;
+  esac
+# ok
+```
+
+- **`ok`**: the dedicated key logs in. Log out of A when you are done there.
+- **`not confirmed: …`**: ssh ended without a refusal of the key, and the block can't tell
+  where it stopped: before it offered the key (a name that doesn't resolve, a connection that
+  times out or is refused, a host key it doesn't know), or after (`Connection reset by peer`,
+  `Connection closed by …`). **Nothing is put back.** Stay logged in in A, and read ssh's line.
+  Check `FILES_HOST`, and that port 22 is still open to this network's address (a hotspot's can
+  change: open again, *SSH to the files host*); then run the block again.
+- **`refused: …`**: run it once more if ssh asked for the key's passphrase, which may have been
+  mistyped. Refused again: stay logged in in A, which is the way in, put the keys back there
+  (below), then find out why.
+
+After `refused` twice, and never after `not confirmed`, in A:
+
+```bash
+[ ! -e ~/.ssh/authorized_keys.before-bootstrap ] || cp -p ~/.ssh/authorized_keys.before-bootstrap ~/.ssh/authorized_keys
+```
+
+`authorized_keys.before-bootstrap` keeps the file as it was (with its mode), for break-glass; sshd
+never reads it. The block makes it when it takes a key out; a file that held the dedicated key
+alone has none, and nothing to put back.
+
+**Break-glass, later** (port 22 opened again, as in *SSH to the files host*): stop the helper's
+timer first, and wait for a run under way to end, so that it doesn't act on the host while you
+do (it starts `zab-files` again within a minute when a broken status has nothing left to put
+right). The helper is a oneshot, `activating` while it runs: the loop waits until it is
+`inactive` or `failed`. The timer is disabled too, so that a reboot meanwhile doesn't start it
+again. Enable and start it again last, once the staged server's two directories are made
+again, should the work have removed them (the helper's next update needs them before it
+starts). After a change of what runs, first the status, as *Updating a running server*'s step 8
+moves it aside, and after the timer, its wait for the status the helper writes:
+
+```bash
+sudo systemctl disable --now zab-files-update.timer &&
+  until s=$(systemctl show -p ActiveState --value zab-files-update.service); [ "$s" = inactive ] || [ "$s" = failed ]; do sleep 5; done && echo idle
+# idle
+# … the break-glass work …
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/zab-files-update.conf &&
+  sudo systemctl enable --now zab-files-update.timer &&
+  systemctl is-active zab-files-update.timer
+# active
+```
+
+**Then, on GitHub, unless that key is there already,** add the block's last line as a deploy
+key of `$SCRATCH`, **with write access** (Settings, Deploy keys): the selftest and the share
+probe push there, and nowhere else. It is there already when the block ended `ok: the selftest's
+deploy key pushes to <scratch> already` (a host without the helper, whose first install pushed
+with it), or when an earlier paste had you add it: GitHub refuses a key twice.
+Then close port 22, in B, for good (*SSH to the files host*, Close). B still holds `P` and `FR`,
+and `FSG` with the blocks; a terminal opened since sets them again first, as that section's
+blocks do. From here on, `!upgrade-files` in `#zab-admins` updates the host, and
+`curl -fsS https://<host>/_zab/update/status.json` says what it runs: what the helper last
+installed, or, after a change by hand, what runs then (*Updating a running server*, step 8,
+makes it say so).

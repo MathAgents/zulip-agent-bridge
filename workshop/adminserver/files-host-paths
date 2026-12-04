@@ -1,0 +1,25 @@
+# The files host's code (#993; workshop/files/README.md, "Updating a running server", step 3):
+# what it runs, of what its update stages. `files_tree` names it: the SHA-256 of
+# `git ls-tree -r --full-tree <commit> -- <these paths>`, as deploy.sh's `tree_of` makes the
+# release tree. deploy.sh records it in deploys.jsonl at every install, `!upgrade-server`'s plan
+# says whether it changes, and the files host's update helper (files-host/update.py) installs
+# only a release whose files_tree is the one its request names. Plain relative paths, each in
+# the release; blank lines and # comments are skipped, as in release-paths.
+#
+# Privileged (DECISIONS D31): it is under workshop/adminserver, and it decides what the files
+# host's root installs. tests/workshop/files/test_files_host_paths.py holds it to what the files
+# host stages and imports.
+#
+# Not here: src/zab/__init__.py, which the update stages too but which holds only the version
+# string, so that a release that changes nothing of the files host's leaves files_tree as it was.
+# requirements.txt, the files host's hash-pinned wheels, is under workshop/files.
+workshop/files
+src/zab/workspace/__init__.py
+src/zab/workspace/denylist.py
+# The files host's update helper (#993), and the tag checks it imports, with their package's
+# __init__.py, which holds a docstring alone.
+workshop/adminserver/files-host
+src/zab/admin/__init__.py
+src/zab/admin/tagcheck.py
+# GitHub's host keys, which the selftest's and the share probe's pushes trust (Helper II).
+workshop/adminserver/github-known-hosts

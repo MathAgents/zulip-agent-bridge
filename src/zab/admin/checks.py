@@ -52,9 +52,11 @@ SCRIPTS = (
     "admin/roster_import.py",
     "admin/roster_sync.py",  # #627
     "admin/scan_hosts.py",
+    "admin/set_server.py",  # zab.admin.setserver's (#1142)
     "admin/set_workshop.py",  # zab.admin.setworkshop's (#1043)
     "admin/status.py",
     "admin/trust_fix.py",  # #992
+    "admin/upgrade_files.py",  # zab.admin.upgradefiles's (#993)
     "admin/upgrade_server.py",  # zab.admin.upgradeserver's (#569)
     "admin/zulip_provision.py",
     "aws/adopt_spare.py",

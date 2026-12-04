@@ -4,8 +4,9 @@ The bot runs as `zab-admin`, which can neither read the release repository's dep
 install a release. So `!upgrade-server`'s dry run and its apply each write a request, and a path
 unit starts the helper, as root, from the running release: `/usr/bin/python3 -I -B -S`, the
 standard library and `current`'s `src/` alone, as the config helper runs (ADMIN §1.6, #437).
-Keep its imports to `confighelper`, `config`, `checks` and the standard library
-(`tests/admin/test_admin_imports.py`, `UPGRADE_IMPORTS`).
+Keep its imports to `confighelper`, `config`, `checks`, `tagcheck` (the tag checks, which the
+files host makes too, #993) and the standard library (`tests/admin/test_admin_imports.py`,
+`UPGRADE_IMPORTS`).
 
 **The plan** (`zab-admin-upgrade-plan.service`, for `requests/plan.json`):
 1. the request: `{"version": 1, "plan": "P-n", "nonce": <32 hex>, "release": "vX.Y.Z",
@@ -37,7 +38,8 @@ Keep its imports to `confighelper`, `config`, `checks` and the standard library
    matched;
 6. the outcome, `results/P-n.plan.json` (0644), with the nonce: the plan's text (`plan_text`:
    both tags, by object, commit, signer and key, the SHA-256 and the release tree, the
-   privileged files, `render_policy.py`'s line, the review up to its unprivileged rest, the
+   privileged files, `render_policy.py`'s line, whether the files host's code changes (#993:
+   its `files_tree`, also in the outcome), the review up to its unprivileged rest, the
    CHANGELOG section, sanitized), and the facts the apply checks against.
 
 The plan helper runs in a sandbox (`zab-admin-upgrade-plan.service`): it writes only its own
@@ -87,9 +89,11 @@ import signal
 import subprocess
 import sys
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from zab.admin import tagcheck
 from zab.admin.config import (
     RELEASE_REPO_FORMS,
     RELEASE_REPO_HTTPS,
@@ -98,24 +102,17 @@ from zab.admin.config import (
     parse_admin_config,
 )
 from zab.admin.confighelper import Refused, take
+from zab.admin.tagcheck import COMMIT_RE as _COMMIT
+from zab.admin.tagcheck import FETCHED, VERSION_RE, Tag, said
 
 USER = "zab-admin"  # who writes the requests
 PLAN, APPLY = "plan", "apply"
-#: deploy.sh's VERSION_RE: a release name, rc or not; admin.toml's `release` narrows it.
-VERSION_RE = re.compile(
-    r"v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(?:rc(0|[1-9][0-9]{0,5}))?",
-    re.ASCII,
-)
 _PLAN = re.compile(r"P-[1-9][0-9]{0,8}", re.ASCII)
 _NONCE = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", re.ASCII)
 #: What a path in the ssh command may be: the command is a string git hands to a shell.
 _PLAIN_PATH = re.compile(r"(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)++", re.ASCII)
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
-#: ssh-keygen's word for a good signature: the principal, then the key's type and fingerprint.
-_GOOD = re.compile(r'Good "git" signature for (\S+) with (\S+) key (SHA256:[A-Za-z0-9+/]+)')
 _REVIEWED = re.compile(r"SHA-256 ([0-9a-f]{64}); release tree ([0-9a-f]{64}) \(([0-9]+) paths")
-SIGNATURE = "\n-----BEGIN SSH SIGNATURE-----\n"
 #: The review's last section, the unprivileged files' diff: left out of the plan, whose SHA-256
 #: covers it (the `.diff` holds it, and the deployer read it before signing).
 REST = "\n==== The rest ("
@@ -130,7 +127,6 @@ HTTPS_HINT = (
     "; over HTTPS, release_repo must be a public repository: a private one takes the SSH form "
     "and the deploy key (BOOTSTRAP §13.4)"
 )
-FETCHED = "refs/fetched"  # the remote's tags as last fetched; refs/tags/, the verified ones
 DEPLOYS = "deploys.jsonl"  # under /opt/zab-admin: deploy.sh's record of each install
 GIT_SECONDS, REVIEW_SECONDS = 300, 600
 CHANGELOG_LINES = 200
@@ -195,21 +191,6 @@ class Request:
 
 
 @dataclass(frozen=True, slots=True)
-class Tag:
-    name: str
-    object: str  # the tag object's ID
-    commit: str
-    signer: str  # the principal of allowed_signers its signature verified for
-    key: str  # that key's type and fingerprint, as ssh-keygen prints them
-
-    def line(self, what: str) -> str:
-        return (
-            f"{what} {self.name}: tag {self.object}, commit {self.commit}, signed by "
-            f"{self.signer} with {self.key}"
-        )
-
-
-@dataclass(frozen=True, slots=True)
 class Run:
     """One helper run: its paths, the running release, its own directory and git's HOME."""
 
@@ -262,13 +243,23 @@ def parse(data: bytes, action: str) -> Request:
     return Request(action, *values, found.get("commit", ""))
 
 
+@contextlib.contextmanager
+def _as_refused() -> Iterator[None]:
+    """`tagcheck`'s refusals, raised as the helpers' own (`run` reports those)."""
+    try:
+        yield
+    except tagcheck.TagRefused as exc:
+        raise Refused(str(exc)) from None
+
+
+def _repo(job: Run) -> tagcheck.Repo:
+    return tagcheck.Repo(job.paths.repo, job.env)
+
+
 def vkey(name: str) -> tuple[int, int, int, int, int]:
-    """deploy.sh's `vkey`: vX.Y.ZrcN comes before vX.Y.Z."""
-    match = VERSION_RE.fullmatch(name)
-    if match is None:
-        raise Refused(f"{name}: not a release name")
-    x, y, z, rc = match.groups()
-    return int(x), int(y), int(z), 0 if rc is not None else 1, int(rc or 0)
+    """deploy.sh's `vkey` (`tagcheck.vkey`): vX.Y.ZrcN comes before vX.Y.Z."""
+    with _as_refused():
+        return tagcheck.vkey(name)
 
 
 def running(paths: Paths) -> tuple[str, str]:
@@ -297,55 +288,16 @@ def config(paths: Paths) -> AdminConfig:
 
 
 def git(job: Run, *args: str, timeout: float = GIT_SECONDS) -> str:
-    """git in the helper's repository, with neither the system's nor root's configuration, no
-    replace refs and literal pathspecs (deploy.sh's `g`); its stdout, or Refused with its own
-    words for why (`said`), quoted."""
-    argv = [GIT, "-C", job.paths.repo, *args]
-    try:
-        done = subprocess.run(  # noqa: S603 - an argument list
-            argv, env=job.env, capture_output=True, text=True, errors="replace", timeout=timeout,
-            stdin=subprocess.DEVNULL, check=False,
-        )  # fmt: skip
-    except subprocess.TimeoutExpired:
-        raise Refused(f"git {_verb(args)} took over {timeout:.0f} s") from None
-    if done.returncode != 0:
-        raise Refused(f"git {_verb(args)} said {said(done.stderr) or f'exit {done.returncode}'}")
-    return done.stdout
+    """git in the helper's repository (`tagcheck.git`): its stdout, or Refused with git's own
+    words for why, quoted."""
+    with _as_refused():
+        return tagcheck.git(_repo(job), *args, timeout=timeout)
 
 
 def git_bytes(job: Run, *args: str) -> bytes:
-    """`git`, its stdout as bytes, never decoded (review of #894, B1): what is written, run,
-    hashed or compared as deploy.sh reads it (a blob to install, a tag object's header, a
-    `pyproject.toml`), with no newline or byte rewritten by a text mode."""
-    argv = [GIT, "-C", job.paths.repo, *args]
-    try:
-        done = subprocess.run(  # noqa: S603 - an argument list
-            argv, env=job.env, capture_output=True, timeout=GIT_SECONDS,
-            stdin=subprocess.DEVNULL, check=False,
-        )  # fmt: skip
-    except subprocess.TimeoutExpired:
-        raise Refused(f"git {_verb(args)} took over {GIT_SECONDS} s") from None
-    if done.returncode != 0:
-        why = said(done.stderr.decode("utf-8", "replace")) or f"exit {done.returncode}"
-        raise Refused(f"git {_verb(args)} said {why}")
-    return done.stdout
-
-
-def _verb(args: tuple[str, ...]) -> str:
-    return next((a for a in args if not a.startswith("-") and "=" not in a), "?")
-
-
-def said(stderr: str) -> str:
-    """What a git or ssh error says, as one quoted string (JSON's quoting: no text from the
-    remote makes a line of its own, or reads as anything but quoted; review of #889, N5). The
-    cause stands before git's first `fatal:` line, which it keeps: over SSH, git ends every
-    failure with the same advice, `Please make sure you have the correct access rights / and
-    the repository exists.`, after a blank line, whatever the cause (review of #889, B1). The
-    last two lines up to that `fatal:`, or of the whole when there is none."""
-    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
-    fatal = next((i for i, line in enumerate(lines) if line.startswith("fatal:")), None)
-    kept = lines[: fatal + 1] if fatal is not None else lines
-    return json.dumps(" ".join(kept[-2:])[:400], ensure_ascii=True) if kept else ""
+    """`git`, its stdout as bytes, never decoded (`tagcheck.git_bytes`; review of #894, B1)."""
+    with _as_refused():
+        return tagcheck.git_bytes(_repo(job), *args)
 
 
 def ensure_repo(job: Run) -> None:
@@ -427,63 +379,14 @@ def fetch(job: Run, url: str, names: tuple[str, ...]) -> None:
 def verify(
     job: Run, name: str, signers: str, cfg: AdminConfig | None = None, where: str = FETCHED
 ) -> Tag:
-    """deploy.sh's `verify_tag`, made again (module doc, step 4): with `cfg`, the release asked
-    for, which its `release` pattern must allow; without, a base, as deploy.sh checks one. Of
-    the tag `where` holds: release_repo's as just fetched, or for the apply, the server's own
-    copy (`refs/tags`), which the plan took."""
-    if not VERSION_RE.fullmatch(name):
-        raise Refused(f"{name}: not a release name (vX.Y.Z or vX.Y.ZrcN)")
-    if cfg is not None and not cfg.release_pattern.fullmatch(name):
-        raise Refused(f'{name}: a release candidate, and admin.toml has release = "{cfg.release}"')
-    if not os.path.isfile(signers) or not os.path.getsize(signers):
-        raise Refused(f"{signers}: no allowed signers")
-    try:
-        obj = git(job, "rev-parse", "--verify", "--quiet", f"{where}/{name}").strip()
-    except Refused:
-        held = "release_repo" if where == FETCHED else "the server's copy (no plan took it)"
-        raise Refused(f"{name}: no such tag in {held}") from None
-    if git(job, "cat-file", "-t", obj).strip() != "tag":
-        raise Refused(f"{name}: a lightweight tag, which has no signature")
-    text = git_bytes(job, "cat-file", "tag", obj)  # bytes, as deploy.sh reads it (#894, B1)
-    header = text.split(b"\n\n", 1)[0].split(b"\n")
-
-    def one(field_name: str) -> str:
-        start = field_name.encode("ascii") + b" "
-        found = [line[len(start) :] for line in header if line.startswith(start)]
-        return found[0].decode("ascii", "replace") if len(found) == 1 else ""
-
-    if one("tag") != name:
-        raise Refused(
-            f"refs/tags/{name} holds a tag object named otherwise: a renamed ref is refused"
-        )
-    if one("type") != "commit":
-        raise Refused(f"{name}: not a tag of a commit")
-    commit = one("object")
-    if not _COMMIT.fullmatch(commit):
-        raise Refused(f"{name}: no commit")
-    if SIGNATURE.encode("ascii") not in text:
-        raise Refused(f"{name}: not signed with an SSH key")
-    signed = [
-        "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={signers}",
-        "-c", "gpg.ssh.program=/usr/bin/ssh-keygen", "-c", "gpg.program=false",
-        "-c", "gpg.x509.program=false",
-    ]  # fmt: skip
-    done = subprocess.run(  # noqa: S603 - an argument list
-        [GIT, "-C", job.paths.repo, *signed, "verify-tag", obj], env=job.env,
-        capture_output=True, text=True, errors="replace", timeout=GIT_SECONDS,
-        stdin=subprocess.DEVNULL, check=False,
-    )  # fmt: skip
-    out = done.stdout + done.stderr
-    good = _GOOD.search(out)
-    if done.returncode != 0 or good is None:
-        raise Refused(f"{name}: not signed by a key in {signers}: {said(out)}")
-    try:
-        project = git_bytes(job, "cat-file", "blob", f"{commit}:pyproject.toml")
-    except Refused:
-        raise Refused(f"{name}: no pyproject.toml") from None
-    if f'\nversion = "{name[1:]}"\n'.encode("ascii") not in b"\n" + project + b"\n":
-        raise Refused(f"{name}: pyproject.toml has another version")
-    return Tag(name, obj, commit, good.group(1), f"{good.group(2)} key {good.group(3)}")
+    """deploy.sh's `verify_tag`, made again (module doc, step 4; `tagcheck.verify`): with `cfg`,
+    the release asked for, which its `release` pattern must allow; without, a base, as
+    deploy.sh checks one. Of the tag `where` holds: release_repo's as just fetched, or for the
+    apply, the server's own copy (`refs/tags`), which the plan took."""
+    held = "release_repo" if where == FETCHED else "the server's copy (no plan took it)"
+    release = cfg.release if cfg is not None else None  # None: a base, no pattern
+    with _as_refused():
+        return tagcheck.verify(_repo(job), name, signers, release=release, where=where, held=held)
 
 
 def deployed(paths: Paths, version: str) -> str:
@@ -669,7 +572,28 @@ def policy_line(job: Run, base: Tag, release: Tag) -> str:
     )
 
 
-def plan_text(base: Tag, release: Tag, seen: Review, lines: list[str], policy: str) -> str:
+def files_line(job: Run, base: Tag, release: Tag) -> tuple[str, str]:
+    """Whether the files host's code changes (#993), and the release's files_tree ("" when it
+    can't be told: then the release's own deploy.sh refuses it at the apply, before anything is
+    built, and the line says so before the approval; review of #1117, N2). Both trees by the
+    release's own list, so that a base from before the list, or with another, is compared path
+    for path. Against the server's running release: the files
+    host's own is not read here (it is updated apart, workshop/files/README.md)."""
+    try:
+        paths = tagcheck.files_host_paths(_repo(job), release)
+    except tagcheck.TagRefused as exc:
+        return f"files host: unknown (its deploy.sh will refuse this release): {exc}", ""
+    with _as_refused():
+        new = tagcheck.files_tree(_repo(job), release.commit, paths)
+        old = tagcheck.files_tree(_repo(job), base.commit, paths)
+    if new == old:
+        return f"files host: unchanged since {base.name} (files_tree {new})", new
+    return f"files host: its code changes since {base.name} (files_tree {new})", new
+
+
+def plan_text(
+    base: Tag, release: Tag, seen: Review, lines: list[str], policy: str, files: str = ""
+) -> str:
     """The plan's dry run: what to compare and read first (the bot shows 40 lines), then the
     review without its unprivileged rest, then the CHANGELOG section."""
     c12 = release.commit[:12]  # always newer than the base: check() refused an older one
@@ -683,6 +607,7 @@ def plan_text(base: Tag, release: Tag, seen: Review, lines: list[str], policy: s
         f"privileged files changed: {len(seen.privileged)}",
         *(f"  P {line}" for line in seen.privileged),
         policy,
+        *([files] if files else []),
         "",
     ]
     cut = seen.text.split(REST, 1)
@@ -729,11 +654,13 @@ def check(job: Run, request: Request) -> dict[str, Any]:
         )
     adopt(job, release)  # only once its review is the deployer's (review of #889, N3)
     lines = changelog(job, release.commit, release.name)
-    text = plan_text(base, release, seen, lines, policy_line(job, base, release))
+    files, tree = files_line(job, base, release)
+    text = plan_text(base, release, seen, lines, policy_line(job, base, release), files)
     return {
         "release": release.name, "commit": release.commit, "signer": release.signer,
         "running": base.name, "base_commit": base.commit,
-        "diff_sha256": seen.diff_sha256, "tree_sha256": seen.tree_sha256, "text": text,
+        "diff_sha256": seen.diff_sha256, "tree_sha256": seen.tree_sha256, "files_tree": tree,
+        "text": text,
     }  # fmt: skip
 
 

@@ -5,6 +5,18 @@
 files.mathagents.org {
 	encode zstd gzip
 	header Strict-Transport-Security "max-age=31536000"
-	reverse_proxy 127.0.0.1:8080
+	# The update helper's status (#993; workshop/adminserver/files-host/switch.py): the running
+	# release, its commit and files_tree, and the last plan's phase in fixed words, which the
+	# admin server reads. No secret, no snapshot link. Caddy reads it as itself: the helper's
+	# state directory is 0711, its status/ 0755, the file 0644.
+	handle /_zab/update/status.json {
+		root * /var/lib/zab-files-update/status
+		rewrite * /status.json
+		header Cache-Control "no-store"
+		file_server
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8080
+	}
 	# No access log. Caddy error logs can still contain request URIs.
 }

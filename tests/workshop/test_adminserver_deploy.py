@@ -58,6 +58,8 @@ STAND_IN = "import sys\nsys.exit(0 if sys.argv[1:] == ['--help'] else 3)\n"
 #: Stand-ins the rig commits outside the release paths (#432): none may reach the server.
 OUTSIDE = (
     "workshop/files/server.py",
+    "src/zab/workspace/__init__.py",  # with server.py, the files host's code (files-host-paths)
+    "src/zab/workspace/denylist.py",
     "workshop/waker/zab-waker.service",
     "workshop/ami/build.sh",
     "workshop/admin/join_server.py",
@@ -1023,6 +1025,49 @@ def test_an_upgrade_switches_current_and_keeps_the_old_release(server):
     )
     diff = server.tmp / "out" / "zab-admin-v0.3.0..v0.3.1.diff"
     assert record["diff_sha256"] == hashlib.sha256(diff.read_bytes()).hexdigest()
+    # #993: each install records the files host's code, which v0.3.1 leaves as it was
+    assert record["files_tree"] == files_tree_of(server, "v0.3.1")
+    assert (
+        record["files_tree"] == server.records()[0]["files_tree"] == files_tree_of(server, "v0.3.0")
+    )
+
+
+def files_tree_of(rig, version: str) -> str:
+    """deploy.sh's `files_tree` (#993), made here: the SHA-256 of `git ls-tree` of the paths of
+    the release's files-host-paths."""
+    commit = rig.git("rev-parse", f"{version}^{{commit}}")
+    paths = listed_at(rig, commit, "workshop/adminserver/files-host-paths")
+    ls_tree = ["git", "-C", rig.repo, "ls-tree", "-r", "--full-tree", commit, "--", *paths]
+    return hashlib.sha256(rig.run(*ls_tree, check=True).stdout.encode()).hexdigest()
+
+
+def listed_at(rig, commit: str, path: str) -> list[str]:
+    text = rig.git("show", f"{commit}:{path}")
+    return [line for line in text.splitlines() if line and not line.startswith("#")]
+
+
+@pytest.mark.parametrize(
+    ("lines", "why"),
+    [
+        (
+            "workshop/files\nworkshop/files/gone.py\n",
+            "files-host-paths: workshop/files/gone.py is not in the release",
+        ),
+        ("workshop/../files\n", "files-host-paths: not a plain relative path: workshop/../files"),
+        ("# nothing\n", "files-host-paths lists no path"),
+    ],
+)
+def test_a_release_whose_files_host_paths_dont_hold_is_refused(server, lines, why):
+    """#993: the record's files_tree is the files host's code, which its update helper will be
+    held to, so a list that names a path the release lacks, or none, is refused, before anything
+    is installed, as release-paths is."""
+    server.release(
+        "v0.3.1",
+        edit=lambda repo: (repo / "workshop/adminserver/files-host-paths").write_text(lines),
+    )
+    refused(server_half(server, "v0.3.1"), re.escape(why))
+    assert server.current().endswith("v0.3.0") and server.releases() == ["v0.3.0"]
+    assert len(server.records()) == 1
 
 
 def test_the_bundle_fetch_starts_no_maintenance(server):
@@ -3354,6 +3399,7 @@ def test_the_privileged_paths():
         "src/zab/admin/config.py",
         "src/zab/admin/checks.py",
         "src/zab/admin/upgradehelper.py",
+        "src/zab/admin/tagcheck.py",
         "pyproject.toml",
         "build-constraints.txt",
         "uv.lock",

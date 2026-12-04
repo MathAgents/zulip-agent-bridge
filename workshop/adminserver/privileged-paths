@@ -20,6 +20,9 @@ src/zab/admin/checks.py
 # zab-admin-upgrade.service), which take their requests through confighelper's `take`, load
 # admin.toml with config's loader, fetch with the deploy key and run deploy.sh as root.
 src/zab/admin/upgradehelper.py
+# #993: the tag checks, deploy.sh's verify_tag made in Python, which the upgrade helpers run as
+# root, and so does the files host's update helper.
+src/zab/admin/tagcheck.py
 # D32: what `deploy.sh --wheel` builds with, pyproject.toml (which deploy.sh holds to hatchling's
 # own build) and the backend's pins, build-constraints.txt; and uv.lock, the third-party code of
 # the server's venv, which the bot (with the fleet key), the starter (with the role) and the

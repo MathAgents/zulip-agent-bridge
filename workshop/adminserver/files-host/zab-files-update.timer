@@ -1,0 +1,13 @@
+# The files host's update helper, every minute (#993; design §1, "the pickup"): a run that finds
+# no request served ends at once; one still running is never started twice (a oneshot), and its
+# lock keeps a run by hand apart (update.locked). Privileged (D31), as its service.
+[Unit]
+Description=zab files host update helper, every minute (#993)
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

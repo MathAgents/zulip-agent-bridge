@@ -41,8 +41,8 @@ with no restart, through `!grow-disk`'s role statement and SSH. At most `PARALLE
   (`planning.BESIDE_GROWTH`; the review of #1003, N1), and the month-end's runs wait; a try
   that finds a plan applying or approved there waits for the next look, uncounted (Codex round
   1 on #1003). So does one while a server plan is approved or applying, which holds every
-  workshop (`Planning.busy`): `!upgrade-server`, or a rollout or trust fix of every workshop
-  (#995), whose parts start and stop VMs.
+  workshop (`Planning.busy`): `!upgrade-server`, `!upgrade-files`, or a rollout or trust fix
+  of every workshop (#995), whose parts start and stop VMs.
 - **Memory.** Each try is a `disk_grow` audit record (§2.8), with its failures in a row, which
   `observe` reads back at the bots' start; a read below `THRESHOLD` that clears failures or the
   cap is a record too (`cleared`), so a restart keeps it (Codex round 1 on #1003).

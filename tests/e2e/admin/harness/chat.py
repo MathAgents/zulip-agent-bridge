@@ -59,15 +59,17 @@ ANSWER = r"^(\*\*P-\d+\*\* · |☑|❌|⚠|🚫)"
 READ_S = 60.0
 #: How long a plan may take to come: its dry runs and status read (the runner's deadline).
 PLAN_S = 900.0
-#: §2.4 step 5's apply timeouts, by verb, and a margin for the result's post: 30 min for the
-#: final sync, the export and the teardown (whose retries of a VM refused as protected, #378).
-#: A deployer's `!upgrade-server` (#569) has its recheck first, the plan helper again (within
-#: `upgrade_server.py`'s 1350 s), then its 1800 s apply (review of #902, N5).
-APPLY_S = {"launch": 3700.0, "rollout": 1900.0, "final-sync": 1900.0, "export": 1900.0,
-           "teardown": 1900.0, "upgrade-server": 1350.0 + 1800.0 + 100.0}  # fmt: skip
 APPLY_DEFAULT_S = 1000.0
 #: Beyond an apply's own deadline, for its result's post.
 POST_MARGIN_S = 100.0
+#: §2.4 step 5's apply timeouts, by verb, and a margin for the result's post: 30 min for the
+#: final sync, the export and the teardown (whose retries of a VM refused as protected, #378).
+#: A deployer's `!upgrade-server` (#569) has its recheck first, the plan helper again (within
+#: `upgrade_server.py`'s 1350 s), then its 1800 s apply (review of #902, N5); `!upgrade-files`
+#: (#993), its runner's 1800 s (#1128's Codex).
+APPLY_S = {"launch": 3700.0, "rollout": 1900.0, "final-sync": 1900.0, "export": 1900.0,
+           "teardown": 1900.0, "upgrade-server": 1350.0 + 1800.0 + 100.0,
+           "upgrade-files": 1800.0 + POST_MARGIN_S}  # fmt: skip
 
 
 def apply_s(plan: Plan) -> float:
@@ -257,6 +259,28 @@ def status_of(text: str) -> dict[str, dict[str, str]]:
     if len(rows) == 1 and (found := LAST_ERROR.search(text)):
         next(iter(rows.values()))["last error"] = found.group(2)
     return rows
+
+
+#: The first of a rollout plan's lines on the five settings it writes (#1147, `kept.notes`), and
+#: the starts of the others, each a line of its own.
+SETTINGS = "**Settings** (kept since 0.2.24, #1147): "
+_SETTINGS_LINES = (SETTINGS, "**Changes:** ", "**No readable rollout on record** ",
+                   "**Not confirmed** ", "**Set back before 0.2.24:** ")  # fmt: skip
+
+
+def first_note(text: str) -> str:
+    """A plan's first note, the line under its targets (`zab.admin.planning.plan_message`);
+    "" for a plan without notes."""
+    lines = text.splitlines()
+    at = next((i for i, line in enumerate(lines) if line.startswith("**Targets** (")), None)
+    after = lines[at + 1] if at is not None and at + 1 < len(lines) else ""
+    return "" if after.startswith("**Commands**") else after
+
+
+def settings_notes(text: str) -> list[str]:
+    """A plan's lines on the five settings a rollout writes (#1147), in order: none when it has
+    none."""
+    return [line for line in text.splitlines() if line.startswith(_SETTINGS_LINES)]
 
 
 def status_rows(text: str) -> dict[str, dict[str, str]]:

@@ -342,11 +342,14 @@ async def test_the_bot_answers_status_with_the_table(tmp_path):
         await server.close()
 
 
+@pytest.mark.parametrize("realm", [10000, 1700])
 async def test_the_footer_survives_an_answer_at_the_limit_with_every_line_under_it(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, realm
 ):
     """#767: the answer is fitted with room for the lines under it, the cost line, the waker's
-    and the retired rows', and for the audit footer; Zulip's limit would cut the footer off."""
+    and the retired rows', and for the audit footer; Zulip's limit would cut the footer off. At
+    1,700 characters those leave the rows' settings (#1147, no rollout on record for any row)
+    no room, not even for their note: left out, the footer first (Codex round 4 on #1160)."""
     # status.py's own answer, cut by the room: 60 VMs, as wide as a real workshop's, each with
     # three doctor failures and another last error
     rows = workshop_rows(60)
@@ -373,7 +376,7 @@ async def test_the_footer_survives_an_answer_at_the_limit_with_every_line_under_
     retired = server.ledger.workshops.setdefault("harvard-2026", Recorded()).retired
     retired.update(dict.fromkeys(gone, when))
     harvard = next(b for b in server.bots if b.user_id == HARVARD)
-    limit = harvard.client.limits["max_message_length"] = 10000  # the organization's
+    limit = harvard.client.limits["max_message_length"] = realm  # the organization's
     try:
         await harvard.on_message(incoming(OLGA, "!status all", mid=5000))
         while server.planner.tasks:
@@ -389,3 +392,4 @@ async def test_the_footer_survives_an_answer_at_the_limit_with_every_line_under_
     assert "lines under it left out. The whole status: [status.txt](" in text
     assert f"\n\n{cost}\n\n{down}\n\n{under}\n`audit #" in text
     assert re.fullmatch(r"`audit #\d+ · chain [0-9a-f]{12}`", text.split("\n")[-1])
+    assert ("**No readable rollout on record** for vm-" in text) is (realm == 10000)

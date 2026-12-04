@@ -39,7 +39,9 @@ def test_select_labels_ranges_and_the_go_criteria():
     assert rigs.select("go,A26") == [1, 2, 3, 4, 5, 6, 7, 10, 12, 13, 14, 15, 26]  # A26's run
     assert rigs.select("A27") == [27] and 27 in rigs.select("all") and 27 not in rigs.select("go")
     assert rigs.select("A26-A27") == [26, 27]  # #1043's A27 beside #998's A26
-    for bad in ("", "A28", "10", "A1-A99"):
+    assert rigs.select("A29") == [29] and 29 in rigs.select("all") and 29 not in rigs.GO
+    assert rigs.select("A27-A29") == [27, 28, 29]  # #1142's A29
+    for bad in ("", "A30", "10", "A1-A99"):
         with pytest.raises(ValueError):
             rigs.select(bad)
 

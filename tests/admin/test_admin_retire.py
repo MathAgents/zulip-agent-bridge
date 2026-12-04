@@ -314,6 +314,8 @@ NAME_A_RETIRED_ROW = {
     "new-workshop": "the server's: a new workshop has no row",
     "set-workshop": "the server's: a workshop's entry names no row (#1043)",
     "upgrade-server": "the server's: an upgrade of the server names no row (#569)",
+    "upgrade-files": "the server's: the files host's update names no row (#993)",
+    "set-server": "the server's: a key of admin.toml's own names no row (#1142)",
     # #570: a kept VM's end, and the schedule of the rows in service
     "keep-until": "the roster only: a date is refused by its own check, `none` clears it",
     "month-end schedule": "names no row: it takes the rows in service (`actions._targets`)",
@@ -1104,26 +1106,26 @@ async def test_a_result_too_long_to_show_is_attached_whole(site, server, monkeyp
 
 
 def test_the_put_back_commands_are_the_fleets_own():
-    """Review round 2 of #564: the `!rollout` replays the fleet's settings whole, as
-    `!adopt-spare` does (N2); the minutes are the ledger's, or the rollout's default, 60 (N3;
-    #704), named all the same, since the default leaves an idle stop turned off on purpose off;
-    the waker is put back for the row, plainly if the fleet's was on, else if it was opted in
-    (N4)."""
+    """Review round 2 of #564: the `!rollout` replays the fleet's `lean-shared`, but none of the
+    five a rollout keeps per row, which then keep the row's own (#1147; Codex round 3 on #1153;
+    N2 was the fleet's settings whole); the minutes are the ledger's, or the rollout's default,
+    60 (N3; #704), named all the same, since the default leaves an idle stop turned off on
+    purpose off; the waker is put back for the row, plainly if the fleet's was on, else if it
+    was opted in (N4)."""
     from zab.admin.runner import _put_back
 
     cells = dict.fromkeys(("start", "idle-stop", "waker", "uninstall"), "ok")
     words = ("steer=off", "multi-party=off", "lean-shared", "idle-stop=45")
     held = replace(FLEET, release="v0.2.2", waker=True, settings=words)
     assert _put_back(held, "bob", cells) == (
-        "`!waker on bob`, then `!rollout v0.2.2 bob steer=off multi-party=off lean-shared "
-        "idle-stop=45`"
+        "`!waker on bob`, then `!rollout v0.2.2 bob lean-shared idle-stop=45`"
     )
     assert _put_back(held, "bob", cells | {"uninstall": "not run"}) == (
         "`!waker on bob`, then `!idle-stop 45 bob`"
     )
     alone = replace(held, waker=False, settings=("steer=off",))
     assert _put_back(alone, "bob", cells) == (
-        "`!waker on bob` (if it was opted in), then `!rollout v0.2.2 bob steer=off idle-stop=60`"
+        "`!waker on bob` (if it was opted in), then `!rollout v0.2.2 bob idle-stop=60`"
     )
     off = replace(held, settings=("idle-stop=0",))
     assert _put_back(off, "bob", cells) == "`!waker on bob`, then `!rollout v0.2.2 bob`"

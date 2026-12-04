@@ -60,8 +60,27 @@ from typing import TYPE_CHECKING, Any, Protocol
 import httpx
 
 import zab
-from zab.admin import fleetwide, inflight, monthend, newworkshop, setworkshop, upgradeserver
-from zab.admin.actions import Action, ActionError, Fleet, Layout, Live, build, protect_applying
+from zab.admin import (
+    fleetwide,
+    inflight,
+    kept,
+    monthend,
+    newworkshop,
+    setserver,
+    setworkshop,
+    upgradefiles,
+    upgradeserver,
+)
+from zab.admin.actions import (
+    Action,
+    ActionError,
+    Fleet,
+    Layout,
+    Live,
+    adoption_check,
+    build,
+    protect_applying,
+)
 from zab.admin.approvals import SERVER, Received, Requirement, Sender, requirement, takes
 from zab.admin.collector import cost_line, note_status
 from zab.admin.config import Workshop
@@ -103,6 +122,10 @@ PREPARING = 2
 #: plan that no longer builds): long enough for `runner.vms_found`'s with a few rows (review of
 #: #564), and for a rebuild's refusal of one row (#567).
 NOTE_CHARS = 600
+#: `!status`'s room for its lines on the five settings (#1147, `kept.recorded`): beyond it they
+#: are cut, and attached whole (Codex round 1 on #1160); and the note that says so, its link
+#: included, at most.
+SETTINGS_ROOM, SETTINGS_NOTE_ROOM = 2000, 160
 #: `!status` reads every VM it names over SSH: one at a time per workshop (another is answered
 #: at once), and at most this many on the server at once (the others wait their turn).
 READING = 3
@@ -126,8 +149,9 @@ def growth_busy(slug: str, plan: str) -> str:
     )
 
 
-#: Kept free below Zulip's message limit, and for the attachment's line.
-MARGIN, NOTE_ROOM = 200, 300
+#: Kept free below Zulip's message limit, and for the attachment's line; and the link in a
+#: cut table's note, `The whole status: [status.txt](…).`, at most.
+MARGIN, NOTE_ROOM, STATUS_LINK_ROOM = 200, 300, 100
 #: The audit footer under a `!status` answer, at most: its line break, `audit #seq · chain` and
 #: 12 hex digits in a code span, with room for a seq of 20 digits (#767).
 FOOTER_ROOM = 64
@@ -632,14 +656,19 @@ class StatusReply:
     full: str | None
 
 
-def status_reply(text: str, scrub: Scrub, *, limit: int) -> StatusReply:
-    """`!status`'s answer from the read (`text`, scrubbed with its JSON's escapes undone by the
-    runner): the plans' table (`status_view`), fenced, then the detail lines, readable on a
-    phone: one VM's own (`_one`), or a line for each of several VMs with something to look at
-    (`_brief`) and status.py's summary line. Never the JSON itself; a read with no answer in it
-    is shown as it is, fenced. The table is cut at `STATUS_LINES` lines, the details at
-    `DETAIL_LINES`, the whole within `limit`; whatever is cut is named, and attached. A detail
-    line is shown whole or not at all: cut, a code span would leave its VM text unfenced."""
+@dataclass(frozen=True, slots=True)
+class StatusParts:
+    """A status read made ready once (`status_parts`), so that `!status` sizes and renders its
+    answer without parsing and scrubbing it again (Codex round 7 on #1160)."""
+
+    text: str
+    table: list[str]
+    details: list[str]
+    summary: str
+
+
+def status_parts(text: str, scrub: Scrub) -> StatusParts:
+    """`status_reply`'s parts of the read `text`: the table, the detail lines and the summary."""
     found = _status_json(text)
     table = _view(text, found, scrub)
     vms = [vm for vm in found[0]["vms"] if isinstance(vm, dict)] if found else []
@@ -649,6 +678,24 @@ def status_reply(text: str, scrub: Scrub, *, limit: int) -> StatusReply:
         else [line for vm in vms[:STATUS_ROWS] if (line := _brief(vm, scrub))]
     )
     summary = _summary(found[0]) if found and len(vms) > 1 else ""
+    return StatusParts(text, table, details, summary)
+
+
+def status_reply(text: str | StatusParts, scrub: Scrub | None = None, *, limit: int) -> StatusReply:
+    """`!status`'s answer from the read (`text`, scrubbed with its JSON's escapes undone by the
+    runner): the plans' table (`status_view`), fenced, then the detail lines, readable on a
+    phone: one VM's own (`_one`), or a line for each of several VMs with something to look at
+    (`_brief`) and status.py's summary line. Never the JSON itself; a read with no answer in it
+    is shown as it is, fenced. The table is cut at `STATUS_LINES` lines, the details at
+    `DETAIL_LINES`, the whole within `limit`; whatever is cut is named, and attached. A detail
+    line is shown whole or not at all: cut, a code span would leave its VM text unfenced.
+    `text` may be a `StatusParts` already (`scrub` then unused)."""
+    if isinstance(text, str):
+        if scrub is None:
+            raise TypeError("a read's text needs its scrubber")
+        text = status_parts(text, scrub)
+    read = text
+    text, table, details, summary = read.text, read.table, read.details, read.summary
 
     def render(rows: list[str], lines: list[str], note: str) -> str:
         # a blank line ends the list: a line right after it would continue its last item
@@ -679,6 +726,42 @@ def status_reply(text: str, scrub: Scrub, *, limit: int) -> StatusReply:
                       *(["The status read, as status.py printed it:", *raw]
                         if raw != table else [])])  # fmt: skip
     return StatusReply(render(shown, said, note), full)
+
+
+def adoption(fleet: Fleet, wheels: str) -> tuple[str, dict[str, str]]:
+    """Until when, or why, `!adopt-spare` refuses to give a spare the workshop's settings now,
+    as its plan would (`actions._build_adopt_spare`): its records, then its checks of the
+    whole workshop (`actions.adoption_check`); "" where it gives them, with the values it
+    writes for the five (`kept.recorded`'s `refused` and `defaults`: review of #1160, Codex
+    rounds 3 to 7)."""
+    if None in (fleet.held, fleet.release, fleet.settings) or not isinstance(fleet.release, str):
+        # what `read_fleet` keeps: a record it can't read, or a release this server doesn't
+        # take, is none (Codex round 4 on #1160)
+        return (
+            "until the bot has readable records of a `!provision zulip` and a `!rollout` of "
+            "`all` that ended done, at a release this server takes"
+        ), {}
+    why, defaults = adoption_check(fleet, wheels)
+    return (f"since {why.removesuffix(': !adopt-spare refused')}" if why else ""), defaults
+
+
+def fit_settings(
+    settings: list[str], most: int, free: int, table: int = NOTE_ROOM
+) -> tuple[list[str], bool]:
+    """`!status`'s lines on the five settings that fit (#1147), and whether the note that
+    attaches them whole goes under them: `most`, the realm's message limit; `free`, what the
+    other lines under the table and the footer leave (#767); `table`, the least the table
+    takes: its whole answer, or its answer cut to its note alone, whichever is less (by
+    default the room of a cut's note, `NOTE_ROOM`). First the note, where the settings don't
+    fit whole, beside that least, so that a cut always says where they are, unless not even
+    that fits; then the lines, beside the table's least and its slack (`MARGIN`), at most a
+    fifth of the limit and `SETTINGS_ROOM` (Codex rounds 1 to 6 on #1160)."""
+    room = min(SETTINGS_ROOM, most // 5, free - MARGIN - table) - len(settings)
+    if sum(len(line) + 1 for line in settings) <= room:  # each line's second break above
+        return settings, False
+    if free - table < SETTINGS_NOTE_ROOM:
+        return [], False  # not even the note: the footer first
+    return _fit(settings, room - SETTINGS_NOTE_ROOM), True
 
 
 def left_out(fleet: Fleet) -> str:
@@ -1316,6 +1399,12 @@ class Planning:
                 self.spawn(self.request(bot, m, command, None))
             else:  # a global admin who is not a deployer
                 await bot.say(m, "❌ only a deployer requests `!upgrade-server`")
+        elif command.verb in ("upgrade-files", "set-server"):  # #993, #1142: a deployer or a
+            config = self.server.config  # global admin requests it
+            if m.sender_id in config.deployers or m.sender_id in config.admins:
+                self.spawn(self.request(bot, m, command, None))
+            else:  # never: the [global] bot hears no one else
+                await bot.say(m, f"❌ only a deployer or a global admin requests `!{command.verb}`")
         elif command.selection is not None and command.selection.every_workshop:  # #995
             if m.sender_id in self.server.config.admins:  # the grammar's: the [global] bot's
                 self.spawn(self.request(bot, m, command, None))
@@ -1566,6 +1655,15 @@ class Planning:
             return upgradeserver.build(
                 command, server.config, plan=plan.name, bot=plan.bot, layout=server.paths.layout
             )
+        if command.verb == "upgrade-files":  # #993
+            return upgradefiles.build(
+                command, server.config, plan=plan.name, bot=plan.bot, layout=server.paths.layout
+            )
+        if command.verb == "set-server":  # #1142
+            return setserver.build(
+                command, server.config, plan=plan.name, bot=plan.bot, layout=server.paths.layout,
+                config_path=server.config_path,
+            )  # fmt: skip
         if command.verb == "set-workshop":  # #1043
             return setworkshop.build(
                 command, server.config, plan=plan.name, bot=plan.bot, layout=server.paths.layout,
@@ -1592,6 +1690,21 @@ class Planning:
         path = Path(self.server.paths.layout.runs) / plan.name / "roster-upload.csv"
         await asyncio.to_thread(_save, path, data)
         return str(path)
+
+    async def _status_answer(
+        self, bot: AdminBot, read: StatusParts, under: list[str], most: int
+    ) -> str:
+        """`!status`'s answer above its footer: the table fitted with room for the lines `under`
+        it and the footer, within `most`: a message over Zulip's limit is cut at its end, which
+        would take the footer (#767); what the table leaves out is attached."""
+        limit = most - sum(len(line) + 2 for line in under) - FOOTER_ROOM
+        reply = status_reply(read, limit=limit)
+        shown = "\n\n".join([reply.text, *under])
+        if reply.full is not None:
+            link = await self._attach(bot, "status.txt", reply.full)
+            whole = f"The whole status: {link}." if link else "Its attachment failed."
+            shown = shown.replace(ATTACH, whole)
+        return shown
 
     async def _attach(self, bot: AdminBot, name: str, text: str) -> str | None:
         """`text`, scrubbed, as an attachment: its Markdown link, or None."""
@@ -2036,20 +2149,23 @@ class Planning:
         return True
 
     def _applied(self, plan: Plan) -> None:
-        """The apply's task has ended. A `!new-workshop` or `!set-workshop` that is DONE has had
-        its entry written by the config helper: the bots restart, which loads it (§2.9, #1043),
-        and every workshop stays busy until then. Otherwise the workshop is free again."""
+        """The apply's task has ended. A `!new-workshop`, `!set-workshop` or `!set-server` that is
+        DONE has had admin.toml written by the config helper: the bots restart, which loads it
+        (§2.9, #1043, #1142), and every workshop stays busy until then. Otherwise the workshop is
+        free again."""
         store = self.server.store
         try:  # a done-callback: the store may be closing with the bot
             done = store is not None and store.need(plan.id).state == DONE
         except Exception:
             done = False
-        if done and plan.command.startswith(("!new-workshop ", "!set-workshop ")):
+        if done and plan.command.startswith(("!new-workshop ", "!set-workshop ", "!set-server ")):
             if self.restart is not None:
                 LOG.info("%s wrote admin.toml: the bots restart to load it", plan.name)
                 self.restart()
                 return
             LOG.warning("%s wrote admin.toml: restart the bots to load it", plan.name)
+        if plan.command.startswith("!upgrade-files "):  # the host's status, into the chain
+            self.spawn(self.server.copy_files_host())
         if plan.command.startswith("!upgrade-server ") and release_moved(self.server.paths.layout):
             # whatever the outcome (#569): this process runs another release than `current`,
             # whose scripts its argument lists name, so it restarts into it; until then every
@@ -2068,8 +2184,9 @@ class Planning:
     ) -> None:
         """`!status SEL`: `status.py --json` through the runner (§3, action 6); no plan. The
         answer is the plans' table and a few readable lines (`status_reply`, #439), scrubbed,
-        and the whole of it attached when cut (§2.7 item 5), then the workshop's cost line from
-        the collector's snapshot (§11.2), the waker's line and the retired rows'; the answer is
+        and the whole of it attached when cut (§2.7 item 5), then the rows' settings on record
+        (#1147, `kept.recorded`), the workshop's cost line from the collector's snapshot
+        (§11.2), the waker's line and the retired rows'; the answer is
         fitted with room for those and the audit footer (#767). The read is kept for the
         collector too (`collector.note_status`, §4.1)."""
         assert fleet is not None  # a workshop's command
@@ -2117,17 +2234,32 @@ class Planning:
         except Exception as exc:
             LOG.warning("!status: no waker line (%s)", type(exc).__name__)
             down = None
-        under = [line for line in (cost, down, left_out(fleet) if every else "") if line]
-        # The answer is fitted with room for the lines under it and the footer: a message over
-        # Zulip's limit is cut at its end, which would take the footer (#767)
-        limit = bot.client.limits.get("max_message_length", 10000)
-        limit -= sum(len(line) + 2 for line in under) + FOOTER_ROOM
-        reply = status_reply(text or "(no output)", self.server.scrubber, limit=limit)
-        shown = "\n\n".join([reply.text, *under])
-        if reply.full is not None:
-            link = await self._attach(bot, "status.txt", reply.full)
-            whole = f"The whole status: {link}." if link else "Its attachment failed."
-            shown = shown.replace(ATTACH, whole)
+        # #1147: the five settings a rollout writes, as the fleet's record has them
+        refused: str | None
+        try:  # a check that fails leaves the rest of the answer (Codex round 6)
+            refused, values = adoption(fleet, paths.layout.wheels)
+        except Exception as exc:
+            LOG.warning("!status: adoption not checked (%s)", type(exc).__name__)
+            refused, values = None, {}
+        settings = kept.recorded(action.targets, fleet.kept, fleet.ws_kept, refused, values)
+        others = [line for line in (cost, down, left_out(fleet) if every else "") if line]
+        most = bot.client.limits.get("max_message_length", 10000)
+        free = most - sum(len(line) + 2 for line in others) - FOOTER_ROOM
+        # read once (Codex round 7): the least the table takes, cut to its note alone
+        # (`limit=0`), the link in place of `ATTACH`, or its whole answer where that is less
+        # (Codex round 6 on #1160)
+        read = status_parts(text or "(no output)", self.server.scrubber)
+        least = len(status_reply(read, limit=0).text) - len(ATTACH) + STATUS_LINK_ROOM
+        alone = status_reply(read, limit=free)
+        least = least if alone.full is not None else min(least, len(alone.text))
+        shown_settings, cut = fit_settings(settings, most, free, least)
+        if cut:  # whole in an attachment, as a cut table is
+            link = await self._attach(bot, "settings.txt", "\n".join(settings))
+            whole = f"the whole of them: {link}" if link else "their attachment failed"
+            shown_settings.append(f"*The settings, cut to fit; {whole}.*")
+        shown = await self._status_answer(bot, read, [*shown_settings, *others], most)
+        if shown_settings and len(shown) + FOOTER_ROOM > most:  # an estimate missed
+            shown = await self._status_answer(bot, read, others, most)  # the footer first
         head = await self.server.audit(
             "read",
             workshop=bot.where,

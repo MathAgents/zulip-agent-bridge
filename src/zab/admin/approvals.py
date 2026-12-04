@@ -82,10 +82,10 @@ def requirement(
             raise PlanError(f"!{verb} of every workshop is the server's, for the [global] bot")
         rows = str(sum(len(part.targets) for part in action.parts))
         return Requirement(SERVER, 1, (verb, rows) if verb in PHRASE_ABOVE_HALF else ())
-    if verb in ("upgrade-server", "new-workshop", "set-workshop"):
+    if verb in ("upgrade-server", "upgrade-files", "set-server", "new-workshop", "set-workshop"):
         if action.workshop or fleet is not None:
             raise PlanError(f"!{verb} is a server verb, for the [global] bot")
-        if verb == "upgrade-server":
+        if verb in ("upgrade-server", "upgrade-files", "set-server"):  # one deployer (#993, #1142)
             return Requirement(DEPLOY)
         if verb == "set-workshop":  # #1043: a global admin's; no allowlist changes, no phrase
             return Requirement(SERVER, 1)

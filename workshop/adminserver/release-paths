@@ -55,10 +55,12 @@ workshop/admin/push_waker.py
 workshop/admin/roster_import.py
 workshop/admin/roster_sync.py
 workshop/admin/scan_hosts.py
+workshop/admin/set_server.py
 workshop/admin/set_workshop.py
 workshop/admin/stage_server.py
 workshop/admin/status.py
 workshop/admin/trust_fix.py
+workshop/admin/upgrade_files.py
 workshop/admin/upgrade_server.py
 workshop/admin/zulip_provision.py
 workshop/aws/adopt_spare.py

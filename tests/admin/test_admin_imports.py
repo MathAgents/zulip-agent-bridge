@@ -171,9 +171,12 @@ def test_importing_the_admin_package_loads_nothing_else():
 HELPER_IMPORTS = frozenset(
     {"zab", "zab.admin", "zab.admin.checks", "zab.admin.config", "zab.admin.confighelper"}
 )
+#: What root imports in the files host's update helper (#993): the tag checks, which import the
+#: standard library alone, and their packages (zab/__init__.py holds the version string alone).
+TAGCHECK_IMPORTS = frozenset({"zab", "zab.admin", "zab.admin.tagcheck"})
 #: What root imports in the upgrade helpers' units (#569): the config helper's set, whose `take`
-#: they use, and their own module.
-UPGRADE_IMPORTS = HELPER_IMPORTS | {"zab.admin.upgradehelper"}
+#: they use, the tag checks, shared with the files host (#993), and their own module.
+UPGRADE_IMPORTS = HELPER_IMPORTS | TAGCHECK_IMPORTS | {"zab.admin.upgradehelper"}
 UNITS = SRC.parent / "workshop" / "adminserver"
 HELPER_UNIT = UNITS / "zab-admin-config.service"
 #: Each root helper's unit → its module, its imports and its program's name (`--help`).
@@ -205,6 +208,13 @@ def report():
 atexit.register(report)
 exec(compile(code, "ExecStart", "exec"), {"__name__": "__main__"})
 """
+
+
+def test_the_tag_checks_import_the_standard_library_alone():
+    """#993: the files host runs `zab.admin.tagcheck` with the system python3 -I -B -S and its
+    release's src/ alone, which holds no other zab module of the admin server's."""
+    found = closure(SRC, "zab.admin", start=["zab.admin.tagcheck"])
+    assert found == (TAGCHECK_IMPORTS, set(), [])
 
 
 @pytest.mark.parametrize("unit", sorted(HELPERS))

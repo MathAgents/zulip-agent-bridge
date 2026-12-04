@@ -69,6 +69,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import logging
@@ -79,6 +80,7 @@ from collections.abc import Callable, Hashable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -87,6 +89,7 @@ from zab.admin import (
     autogrow,
     backup,
     checks,
+    fileshost,
     fleet,
     planning,
     provider,
@@ -625,6 +628,7 @@ class AdminServer:
         #: `realm_user`'s state, the whole user list (the re-review of #344, at §11's scale)
         self.system_bots_read = False
         self.system_bots_lock = asyncio.Lock()
+        self.files_copying = asyncio.Lock()  # one copy of the files host's status at a time
         self._secrets_seen: tuple[Any, ...] = ()
         self.backups = backup.Backups(self)
         self.wakes = wakes.Monitor(self)
@@ -826,6 +830,24 @@ class AdminServer:
                     continue
                 fields = {key: _line_value(line)}
                 await self.audit(event, source=source, line=n, line_sha256=digest, **fields)
+
+    async def copy_files_host(self, status: fileshost.Status | None = None) -> None:
+        """The files host's status, read here unless given, as a `files_upgrade` record when
+        it is a plan's end the chain lacks (`fileshost.copied`, #993), as `copy_deploys`
+        copies deploys.jsonl's lines. Nothing without `files_host_url`."""
+        url = self.config.files_host_url
+        if not url:
+            return
+        if status is None:
+            status = await fileshost.read(url)
+        if status is None or not fileshost.copied(status):
+            return
+        digest, host = status.digest, urlsplit(url).hostname or ""
+        async with self.files_copying:  # the check and the append as one (#1127's Codex)
+            if digest in self.ledger.deployed:
+                return
+            await self.audit("files_upgrade", source=fleet.FILES_STATUS, host=host,
+                             status=dataclasses.asdict(status), line_sha256=digest)  # fmt: skip
 
     @property
     def release(self) -> str:

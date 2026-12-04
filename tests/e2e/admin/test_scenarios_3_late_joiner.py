@@ -72,7 +72,7 @@ import pytest
 from e2e.admin.conftest import DONE, requires
 from e2e.admin.harness import ending, start_here
 from e2e.admin.harness.admin_toml import MENTION_AFTER_S
-from e2e.admin.harness.chat import Talk
+from e2e.admin.harness.chat import SETTINGS, Talk, first_note, settings_notes
 from e2e.admin.harness.gate import tags_of
 from e2e.admin.harness.rig import E2E
 from e2e.admin.harness.settle import until
@@ -461,6 +461,10 @@ async def test_a20_a_late_joiner_gets_a_spare_with_the_waker(
         assert values(push, "--mention-after-s") == [str(MENTION_AFTER_S)], push  # #711
         assert any(word.endswith(f"/{wheel}") for word in values(push, "--wheel")), push
     assert values(steps[4], "--adopt-spare") == [D], steps[4]
+    # #1147: the workshop's five settings, which become the row's own: the plan says so first
+    notes = settings_notes(plan.text)
+    assert notes and notes[0].startswith(f"{SETTINGS}the workshop's, the row's own"), notes
+    assert first_note(plan.text) == notes[0], "the settings line is the first note"
     since = last_seq(server)
     started = time.monotonic()
     _, text = await t.approve(plan)

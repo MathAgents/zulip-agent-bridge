@@ -79,6 +79,16 @@ RELEASE_REPO = re.compile(
 )
 #: The anonymous form's start: the helper fetches such a `release_repo` over HTTPS, keyless.
 RELEASE_REPO_HTTPS = "https://github.com/"
+#: `files_host_url` (#993): the files host's address, which `!upgrade-files` reads its status
+#: from; `http` on an rc server alone (the rig's test files host has no DNS name).
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+#: #1126's review, 3: no empty or hyphen-edged label, a port from 1 to 65535.
+# 253 at most; possessive: a label never gives back a dot (tests/test_regex_memory.py)
+_FILES_HOST = rf"(?=[a-z0-9.-]{{1,253}}(?::|$)){_LABEL}(?:\.{_LABEL})*+"
+FILES_HOST_URL = re.compile(rf"https?://{_FILES_HOST}(?::{_PORT})?", re.ASCII)
+FILES_HOST_URL_FORMS = "https://HOST or https://HOST:PORT, lower case (http on an rc server alone)"
+CONSOLE_URL_FORMS = "https://HOST[:PORT][/PATH], lower case"
 RELEASE_REPO_FORMS = "git@github.com:OWNER/REPO.git or https://github.com/OWNER/REPO.git"
 #: `gifts_step` (#709): one line, no control characters, neither starting with whitespace or `-`
 #: nor ending with whitespace, at most `GIFTS_STEP_BYTES` in UTF-8; zulip_provision.py's rule.
@@ -182,6 +192,8 @@ class AdminConfig:
     #: The repository `!upgrade-server` fetches releases from (§1.6, #569), or "": the in-band
     #: upgrade is then refused, and a deployer deploys with deploy.sh.
     release_repo: str = ""
+    #: The files host `!upgrade-files` updates (#993), or "": the verb is then refused.
+    files_host_url: str = ""
 
     def workshop(self, name: str) -> Workshop | None:
         return next((ws for ws in self.workshops if ws.name == name), None)
@@ -224,6 +236,8 @@ class _Table:
         refusal, whatever the value's type, never quotes it, since the refusal reaches the
         bot's journal, the plan's outcome and Zulip (#950's lesson)."""
         self.used.add(key)
+        if key not in self.data and default is _MISSING:  # required: said so (#1129's review)
+            raise AdminConfigError(f"{self.prefix}{key} is required")
         value = self.data.get(key, default)
         if not isinstance(value, str) or (value != default and not pattern.fullmatch(value)):
             raise AdminConfigError(
@@ -310,8 +324,10 @@ def _config(top: _Table, roots: Roots) -> AdminConfig:
         plan_ttl_minutes=top.integer("plan_ttl_minutes", 1, 60, 10),
         release=release,
         release_pattern=re.compile(RELEASE_PATTERNS[release], re.ASCII),
-        console_url=top.text("console_url", _HTTPS, ""),
+        # unquoted (#1126's review, 2): a refused URL could hold a user or a token
+        console_url=top.unquoted("console_url", _HTTPS, CONSOLE_URL_FORMS, ""),
         release_repo=top.unquoted("release_repo", RELEASE_REPO, RELEASE_REPO_FORMS, ""),
+        files_host_url=_files_host_url(top, release),
         global_bot=global_bot,
         workshops=tuple(
             _workshop(top.table(f"workshop[{i}]", entry), roots, scope)
@@ -339,7 +355,7 @@ def _workshop(table: _Table, roots: Roots, scope: tuple[tuple[str, str], ...]) -
         name=name,
         tags=(("workshop", name), *scope),
         github_org=table.text("github_org", _ORG),
-        refserve_url=table.text("refserve_url", _HTTPS),
+        refserve_url=table.unquoted("refserve_url", _HTTPS, CONSOLE_URL_FORMS, _MISSING),
         roster=_path(table, "roster", home),
         out_dir=_path(table, "out_dir", home),
         organizers=frozenset(table.items("organizers", _positive_id, empty=True, default=[])),
@@ -404,6 +420,17 @@ def _bot(table: _Table, roots: Roots) -> Bot:
         email=table.text("email", _EMAIL, None),
         channels=frozenset(table.items("channels", _positive_id)),
     )
+
+
+def _files_host_url(top: _Table, release: str) -> str:
+    """`files_host_url`, with no path or trailing `/`; `http` on an rc server alone (#993)."""
+    url = top.unquoted("files_host_url", FILES_HOST_URL, FILES_HOST_URL_FORMS, "")
+    if url.startswith("http://") and release != "rc":
+        raise AdminConfigError(  # never the value, which could hold a user (#1126's review)
+            f"{top.prefix}files_host_url: expected https on a final server (http: rc alone; the "
+            "value is not shown: it could hold a credential)"
+        )
+    return url
 
 
 def _extra_tags(table: _Table) -> tuple[tuple[str, str], ...]:

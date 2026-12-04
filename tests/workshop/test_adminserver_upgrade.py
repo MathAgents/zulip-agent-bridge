@@ -35,6 +35,7 @@ from workshop.test_adminserver_deploy import (
     _tools_missing,
     _user_manager,
     call,
+    files_tree_of,
     reviewed_sha256,
     run_in_unit,
     served,
@@ -173,6 +174,9 @@ def test_a_signed_release_is_planned_with_the_reviews_sha256(server):
     assert "privileged files changed: 2" in text  # sysusers.conf, pyproject.toml's version
     assert "  P M workshop/adminserver/sysusers.conf" in lines
     assert "render_policy.py: unchanged since v0.3.0" in lines
+    # #993: the files host's code is v0.3.0's, by deploy.sh's own files_tree
+    assert found["files_tree"] == files_tree_of(rig, "v0.3.1") == files_tree_of(rig, "v0.3.0")
+    assert f"files host: unchanged since v0.3.0 (files_tree {found['files_tree']})" in lines
     assert "+# changed" in text
     assert "==== The rest (" not in text
     assert text.endswith("==== CHANGELOG.md, 0.3.1 ====\n## 0.3.1 — 2026-11-07\n\nNew.\n\n")
@@ -359,6 +363,51 @@ def test_a_changed_render_policy_is_said(server):
         (repo / policy).read_text() + "# changed\n"))  # fmt: skip
     found = server.plan()
     assert "render_policy.py: CHANGED since v0.3.0: render the role's policy" in found["text"]
+
+
+def files_line(server) -> tuple[str, str]:
+    """The plan's files host line of v0.3.1 since v0.3.0, by its own function on the fetched
+    tags: a whole plan's review takes a second (review of #1117, N1)."""
+    job = uh.start(server.paths, "files")
+    uh.ensure_repo(job)
+    uh.fetch(job, str(server.rig.repo), ("v0.3.1", "v0.3.0"))
+    signers = f"{server.paths.etc}/allowed_signers"
+    base, release = (uh.verify(job, name, signers) for name in ("v0.3.0", "v0.3.1"))
+    return uh.files_line(job, base, release)
+
+
+def test_a_change_to_the_files_hosts_code_is_said(server):
+    """#993: the line says when the release changes the files host's code, which its own update
+    installs (workshop/files/README.md), with the release's files_tree, deploy.sh's record's. The
+    good plan's test covers the line's way into the plan's text and outcome."""
+    denylist = "src/zab/workspace/denylist.py"
+    server.rig.release("v0.3.1", edit=lambda repo: (repo / denylist).write_text("# changed\n"))
+    tree = files_tree_of(server.rig, "v0.3.1")
+    assert tree != files_tree_of(server.rig, "v0.3.0")
+    said = f"files host: its code changes since v0.3.0 (files_tree {tree})"
+    assert files_line(server) == (said, tree)
+
+
+@pytest.mark.parametrize(
+    ("edit", "line"),
+    [
+        (lambda path: path.unlink(), "v0.3.1 has no workshop/adminserver/files-host-paths"),
+        (lambda path: path.write_text("workshop/files/gone.py\n"),
+         "its files-host-paths names workshop/files/gone.py, which v0.3.1 lacks"),
+        (lambda path: path.write_text("../x\n"),
+         'its files-host-paths holds "../x", not a plain path'),
+        (lambda path: path.write_text("# none\n"), "its files-host-paths lists no path"),
+    ],
+)  # fmt: skip
+def test_files_host_paths_that_dont_hold_leave_the_files_host_unknown(server, edit, line):
+    """#993: a release whose files-host-paths deploy.sh would refuse is not refused by the plan,
+    whose line only informs: the release's own deploy.sh refuses it at the apply, before anything
+    is built, and the line says so before the approval (review of #1117, N2)."""
+    server.rig.release(
+        "v0.3.1", edit=lambda repo: edit(repo / "workshop/adminserver/files-host-paths")
+    )
+    said = f"files host: unknown (its deploy.sh will refuse this release): {line}"
+    assert files_line(server) == (said, "")
 
 
 def test_a_release_candidate_has_the_unreleased_section(server):
@@ -1138,3 +1187,15 @@ def test_the_plan_helper_sees_the_deploy_key_and_none_of_what_it_hides(tmp_path)
         "var/lib/zab-admin-upgrade": "rw", "var/lib/zab-admin-upgrade/requests": "rw",
         "var/lib/zab-admin-upgrade/results": "rw",
     }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("where", "held"),
+    [(uh.FETCHED, "release_repo"), ("refs/tags", "the server's copy (no plan took it)")],
+)
+def test_a_missing_tag_is_named_where_the_helper_looked(server, where, held):
+    """Review of #1118, N1: the wrapper's words for a tag that isn't there."""
+    job = uh.start(server.paths, "missing")
+    uh.ensure_repo(job)
+    with pytest.raises(uh.Refused, match=re.escape(f"v0.9.0: no such tag in {held}")):
+        uh.verify(job, "v0.9.0", f"{server.paths.etc}/allowed_signers", where=where)

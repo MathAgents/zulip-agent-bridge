@@ -601,7 +601,19 @@ and its limits; `--uninstall` removes it.
 - `--claude-raw-log meta` records each later Claude turn's raw stream, line types, block kinds and
   lengths, no content, in `/home/agent/.local/state/zab/raw/<turn>.jsonl`, for a lost answer
   ("(no final message)"); `content` records the lines themselves, the participant's work, so
-  only with their consent. It restarts that bridge; a rerun without the flag turns it off.
+  only with their consent. It restarts that bridge; a rerun without the flag turns it off. One
+  line says the mode: `claude raw log: off (…)`, or `meta` or `content`.
+- `--row-setting SLUG:KEY=VALUE` (#1147; repeatable) gives one selected row its own value of one
+  of the five settings above, in place of its flag's: KEY is `steer`, `multi-party`, `raw-log`,
+  `unmentioned` or `claude-effort`, VALUE as the admin bot's `!rollout` takes it (`on`/`off`,
+  `off`/`meta`, `all`/`last`, an effort level). Each such row has a line of its own after the
+  lines above, `row <slug>: <key>=<value>, … (its own; every other setting as the lines
+  above)`: for its other settings, the flags' lines hold for it too.
+  A release without a key reads it as the flag: multi-party and steering off are left out, and
+  the line says `<key>: absent from this release`; steering on or `unmentioned` is refused. The
+  flags and these words are all a run writes: a rerun without them writes the defaults. The
+  admin bot keeps each row's settings across rollouts (#1147; ADMIN §3, action 4): it passes a
+  named value that every row has as the flag, and each row's other named values as this.
 - `--restart-codex` stops the old bridge first, then restarts the Codex daemon unless a Codex turn
   is running (the row's note says so; rerun it later), then starts the new bridge. Codex threads
   loaded before an upgrade keep their old environment until the daemon restarts, and the bridge

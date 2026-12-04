@@ -11,12 +11,15 @@ import pytest
 from e2e.admin.harness.chat import (
     ACK_EVERY,
     ACK_S,
+    SETTINGS,
     Refused,
     Talk,
     Unchanged,
+    first_note,
     heads,
     parse_plan,
     result_of,
+    settings_notes,
     shows,
     status_rows,
     unchanged_of,
@@ -95,6 +98,24 @@ def test_a_plan_without_a_phrase_and_one_cut_to_fit():
     assert len(status_rows(message.text)) < 60  # the message's table, cut
     rows = status_rows(whole_plan.text)  # completed by the attachment's
     assert len(rows) == 60 and rows["zab-test-57"]["running turns"] == "?"
+
+
+def test_a_rollout_plans_lines_on_its_settings_are_read_in_order():
+    """#1147: `settings_notes` reads the lines `kept.notes` writes, as the plan message has them
+    under its targets, and none from a plan without them."""
+    from zab.admin import kept
+
+    rows = {"zab-test-a": {"raw-log": "meta"}, "zab-test-b": {}}
+    got = kept.Resolved(rows, {}, (("zab-test-a", "raw-log", "meta"),))
+    lines = kept.notes({}, got, {}, {}, kept.DEFAULTS)
+    message = rendered("!stop all", Requirement("change"))
+    assert settings_notes(message.text) == []
+    text = message.text.replace("\n**Commands**", "\n" + "\n".join(lines) + "\n**Commands**", 1)
+    assert settings_notes(text) == lines and lines[0].startswith(SETTINGS)
+    assert first_note(text) == lines[0] and first_note(message.text) == ""  # Codex round 13
+    other = text.replace(lines[0], "**Stopped VMs** zab-test-b\n" + lines[0], 1)
+    assert first_note(other).startswith("**Stopped VMs**") and settings_notes(other) == lines
+    assert lines[1].startswith("**No readable rollout on record** for zab-test-a, zab-test-b")
 
 
 def test_a_plan_whose_approval_names_another_plan_is_none():

@@ -20,6 +20,20 @@ from zab.admin.fleet import ApplyEnd, Ledger
 
 from .test_admin_actions import FLEET, OUT, ROLL, START, WHL, command
 
+#: The plan's notes on the five settings a rollout writes (#1147, `kept.notes`), which come
+#: first and are tested in test_admin_kept.py: left out of these.
+KEPT = (
+    "**Settings** ",
+    "**No readable rollout on record** ",
+    "**Changes:** ",
+    "**Not confirmed** ",
+)
+
+
+def others(action) -> tuple[str, ...]:
+    return tuple(note for note in action.notes if not note.startswith(KEPT))
+
+
 #: Instance IDs, as EC2 writes them: alice's VM, bob's, carol's, dave's, and a broken one
 A, B, C, D, X = (f"i-0{c * 16}" for c in "abcde")
 #: The waker's config (`push_waker.py --config-dir`): alice and dave opted in; bob has one bot
@@ -142,7 +156,7 @@ def test_a_rollout_without_the_words_applies_both_defaults(layout):
     every = "--only alice --only bob --only carol --only dave"
     woken = f"--has-waker alice={A} --has-waker dave={D}"
     assert action.steps[0].argv == push(layout, f"{DEFAULTS} {woken} {every}")
-    assert action.notes == (
+    assert others(action) == (
         "**Shared Mathlib (default):** set up as `lean-shared` does on each VM whose Mathlib "
         "isn't shared yet; a VM that has it is only probed, one with no Lean workspace noted.",
         IDLE_NOTE,
@@ -171,7 +185,7 @@ def test_explicit_words_keep_their_meaning(layout, words, middle, notes):
     waker(layout)
     action = make(f"!rollout v0.2.2 bob dave {words}", layout)
     assert action.steps[0].argv == push(layout, f"{middle} --only bob --only dave")
-    assert len(action.notes) == notes + 1  # and the stopped VMs' (#995)
+    assert len(others(action)) == notes + 1  # and the stopped VMs' (#995)
 
 
 def test_without_any_waker_the_note_names_the_rows(layout):
@@ -239,7 +253,7 @@ def test_a_late_joiner_gets_the_defaults_after_the_waker(layout):
     assert action.steps[4].argv == push(layout, f"{tail} --adopt-spare carol --only carol",
                                         start=False)  # fmt: skip
     assert action.steps[6].argv == push(layout, f"{tail} --only carol", start=False)
-    assert len(action.notes) == 2 and "Not on" not in " ".join(action.notes)
+    assert len(others(action)) == 2 and "Not on" not in " ".join(action.notes)
 
 
 def test_a_late_joiner_without_the_fleets_waker_gets_no_idle_stop(layout):
@@ -260,7 +274,7 @@ def test_a_late_joiner_gets_the_fleets_own_words_where_they_were_given(layout):
     assert action.steps[6].argv == push(
         layout, "--idle-stop 0 --lean-shared --only carol", start=False
     )
-    assert action.notes == ()
+    assert others(action) == ()
 
 
 def test_the_ledger_of_a_rollout_without_the_words_gives_the_defaults(layout):

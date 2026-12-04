@@ -41,11 +41,14 @@ from e2e.admin.harness.chat import (
     LINK,
     PLAN_HEAD,
     PLAN_S,
+    SETTINGS,
     STATUS_ANSWER,
     Refused,
     Talk,
     Unchanged,
+    first_note,
     parse_plan,
+    settings_notes,
     status_of,
     status_rows,
     table,
@@ -759,7 +762,9 @@ def steer(command: str) -> str:
 async def test_a6_rollout(scenario, tester, rigged, server, nonce):
     t = talk(tester, rigged, E2E.name, f"e2e-A6-{nonce}")
     version = rigged.release
-    plan = await t.request(f"!rollout {version} all")
+    # both raw logs off, as recorded named values, whatever a run cut short before its
+    # cleanup left on the server's records (Codex rounds 8 and 9 on #1157)
+    plan = await t.request(f"!rollout {version} all raw-log=off")
     assert plan.phrase == "rollout 2", f"the phrase: {plan.phrase!r}"
     assert {steer(c) for c in plan.commands} == {""}, "a steer flag without steer="
     # the workshop's mention_after_s (#711), not the default: on the step, and in its dry run
@@ -768,6 +773,9 @@ async def test_a6_rollout(scenario, tester, rigged, server, nonce):
     assert f"\nmention after: {MENTION_AFTER_S} s (" in plan.text, "the dry run's line (#711)"
     for line in ("unmentioned: last (", "default efforts: codex high, claude medium ("):
         assert f"\n{line}" in plan.text, f"the dry run's line {line!r} (#1098)"
+    notes = settings_notes(plan.text)  # the plan's lines on the five settings (#1147)
+    assert notes and notes[0].startswith(SETTINGS), f"no settings line: {notes}"
+    assert first_note(plan.text) == notes[0], "the settings line is the first note"
     started = time.monotonic()
     _, text = await t.approve(plan)
     scenario.timing("rollout of 2 VMs", time.monotonic() - started)
@@ -777,14 +785,39 @@ async def test_a6_rollout(scenario, tester, rigged, server, nonce):
         said = re.escape(f"ok ({pending} pending)")
         assert re.search(rf"{slug}\b[^\n]*{said}", text), f"{slug}'s line"
     status = await whole(tester, await t.ask("!status all", STATUS_ANSWER, within=PLAN_S))
+    # #1147: the rows' settings on record, under the table, both rows rolled out just now
+    assert "**Settings** on record (#1147): `steer=" in status, "no settings line in !status"
+    # A's and B's rows only: another row of the rig's roster, left by a run cut short, may have
+    # none (the re-review of #1160)
+    lost = [line.removeprefix(NO_RECORD).partition(":")[0] for line in status.splitlines()
+            if line.startswith(NO_RECORD)]  # fmt: skip
+    unread = {slug.strip() for line in lost for slug in line.split(",")}
+    assert not unread & {A, B}, f"a row rolled out just now without a record: {lost}"
     vms = status_of(status)  # the table (#439), the attachment's whole one when it is cut
     shown = {slug: (vms.get(slug) or {}).get("zab") for slug in (A, B)}
     assert shown == {A: version[1:], B: version[1:]}, f"!status shows {shown}"
     DONE["rolled_out"] = True  # the bridges run this release, with its config
     for word, line in (("off", "claude steer: OFF"), ("on", "claude steer: ON")):
-        plan, text = await t.run(f"!rollout {version} {A} steer={word}", phrase=False)
+        # the second also gives A a raw log of its own, which the rollout of `all` below keeps
+        extra = " raw-log=meta" * (word == "on")
+        plan, text = await t.run(f"!rollout {version} {A} steer={word}{extra}", phrase=False)
         assert {steer(c) for c in plan.commands if "push_config" in c} == {word}, plan.commands
         assert line in text, f"steer={word}: no `{line}` in the result"
+    changes = next((n for n in settings_notes(plan.text) if n.startswith("**Changes:** ")), "")
+    assert f"`raw-log` off → meta on {A} (named now)" in changes, settings_notes(plan.text)
+    # #1147: a rollout of `all` that names none of the five keeps each row's: A's own raw log
+    # as its own, B's `off` as its own; the plan says that nothing changes
+    plan = await t.request(f"!rollout {version} all")
+    notes = settings_notes(plan.text)
+    assert notes and notes[0].startswith(f"{SETTINGS}no change on any row from the record."), notes
+    assert first_note(plan.text) == notes[0], "the settings line is the first note"
+    assert f"`raw-log=meta` on {A}" in notes[0], notes
+    (push,) = [c.split() for c in plan.commands if "push_config" in c]
+    own = [push[i + 1] for i, word in enumerate(push[:-1]) if word == "--row-setting"]
+    assert f"{A}:raw-log=meta" in own and f"{B}:raw-log=off" in own, own  # they differ
+    _, text = await t.approve(plan)
+    assert text.startswith(f"✅ **{plan.id}**"), text.split("\n")[0]
+    raw = {}
     for slug in (A, B):  # what each VM's bridge reads (#711)
         done = on_vm(server, ip_of(server, slug), "sudo", "cat", VM_CONFIG)
         assert done.ok, f"{VM_CONFIG} on {slug}: exit {done.returncode}: {done.stderr[-300:]}"
@@ -795,6 +828,9 @@ async def test_a6_rollout(scenario, tester, rigged, server, nonce):
         efforts = (config["backends"][k]["defaults"].get("effort") for k in ("codex", "claude"))
         defaults = (config["bridge"].get("unmentioned"), *efforts)
         assert defaults == ("last", "high", "medium"), f"{slug}'s rule and efforts: {defaults}"
+        raw[slug] = config["bridge"].get("service_env", {}).get("ZAB_CLAUDE_RAW_LOG")
+    assert raw == {A: "meta", B: None}, f"the raw logs after the rollout of all (#1147): {raw}"
+    await t.run(f"!rollout {version} {A} raw-log=off", phrase=False)  # A's back as it was
 
 
 def mention_after(argv: list[str]) -> str:
@@ -802,6 +838,9 @@ def mention_after(argv: list[str]) -> str:
     at = [i for i, word in enumerate(argv[:-1]) if word == "--mention-after-s"]
     return argv[at[0] + 1] if len(at) == 1 else f"{len(at)} --mention-after-s"
 
+
+#: The start of `!status`'s line on the rows whose settings it has no record of (#1147).
+NO_RECORD = "**No readable rollout on record** for "
 
 #: The bridge's config on a fleet VM, which push_config.py writes (its README §2, step 3).
 VM_CONFIG = "/home/agent/.config/zab/config.toml"

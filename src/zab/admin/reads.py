@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from zab.admin import fleet, monthend, setworkshop
+from zab.admin import fileshost, fleet, monthend, setworkshop
 from zab.admin.actions import Fleet
 from zab.admin.approvals import Approvals
 from zab.admin.audit import Head
@@ -114,7 +114,12 @@ async def version(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _
         for ws in shown
     ]
     head = f"zab {server.release} · release `{cfg.release}` · {len(cfg.admins)} global admins"
-    return "\n".join([head, *rows])
+    if not cfg.files_host_url:
+        return "\n".join([head, *rows])
+    status = await fileshost.read(cfg.files_host_url)  # #993: the host's status, and its copy
+    if status is not None:  # None asks copy_files_host to read again (#1127's Codex, round 2)
+        await server.copy_files_host(status)
+    return "\n".join([head, fileshost.line(status, server.ledger.files_tree), *rows])
 
 
 async def plans(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _: Any) -> str:

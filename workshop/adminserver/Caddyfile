@@ -22,8 +22,18 @@
 	request_body {
 		max_size 16KB
 	}
-	reverse_proxy 127.0.0.1:8090 {
-		buffer_requests
+	# !upgrade-files' request for the files host (#993, design §1), while an apply serves it:
+	# no secret, read by the files host's update helper every minute; a 404 otherwise.
+	handle /_zab/files-host/request.json {
+		root * /var/lib/zab-files-request
+		rewrite * /request.json
+		header Cache-Control "no-store"
+		file_server
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8090 {
+			buffer_requests
+		}
 	}
 	# No access log. Caddy error logs can still contain request URIs.
 }

@@ -40,7 +40,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 
-from zab.admin.config import _GIFTS_STEP, GIFTS_STEP_BYTES
+from zab.admin.config import _GIFTS_STEP, FILES_HOST_URL, FILES_HOST_URL_FORMS, GIFTS_STEP_BYTES
 
 SLUG_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?", re.ASCII)
 WS_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,45}[a-z0-9])?", re.ASCII)  # §2.2, §2.9
@@ -106,6 +106,13 @@ ONE_LINE = (
     "no other line may follow"
 )
 _AMI_RE = re.compile(r"ami-[0-9a-f]{8,17}", re.ASCII)  # zab.admin.config's
+#: admin.toml's top-level keys, the loader's (a test keeps them equal): `!set-server` names one
+#: it refuses (#1142). Any other word is "that key", since it could be part of a credential, as
+#: a base64 token's padding makes it look like `key=` (Codex on #1151).
+ADMIN_TOML_KEYS = frozenset({
+    "provider", "admins", "deployers", "destructive_approvals", "plan_ttl_minutes", "release",
+    "console_url", "release_repo", "files_host_url", "global", "workshop",
+})  # fmt: skip
 _UPLOAD_PATH = re.compile(
     r"/user_uploads/[0-9]{1,10}(?:/[A-Za-z0-9_-]{1,64}){1,3}/[A-Za-z0-9_][A-Za-z0-9_.-]{0,200}"
     r"\.(?:csv|CSV)",
@@ -184,7 +191,8 @@ SPECS: dict[str, VerbSpec] = {
         keywords=("lean-shared", "restart-codex"),
         # steer=on|off: --claude-steer / --no-claude-steer; steering is on by default (#318)
         # unmentioned= and claude-effort= (#1098): push_config's --unmentioned, default last,
-        # and --claude-effort, default medium; like steer=, each rollout writes them again
+        # and --claude-effort, default medium; each of the five a rollout leaves out keeps its
+        # row's value (#1147, `kept`)
         settings=("steer", "idle-stop", "multi-party", "raw-log", "unmentioned", "claude-effort"),
     ),
     "idle-stop": VerbSpec("change", "!idle-stop N SEL", ("minutes",), selection=True),
@@ -255,6 +263,20 @@ SPECS: dict[str, VerbSpec] = {
         "!upgrade-server VERSION sha256=<your review's SHA-256>",
         ("version",),
         settings=("sha256",),
+        server=True,
+        only_global=True,
+    ),
+    # #993: the files host's update to the release the server runs, which its own helper
+    # checks against its allowed_signers; a deployer approves it
+    "upgrade-files": VerbSpec(
+        "deploy", "!upgrade-files VERSION", ("version",), server=True, only_global=True
+    ),
+    # #1142: a key of admin.toml's own, before its first table: `files_host_url` alone, which
+    # `!upgrade-files` needs, `none` removing it; a deployer approves it, as `!upgrade-files`
+    "set-server": VerbSpec(
+        "deploy",
+        "!set-server files_host_url=https://HOST|none",
+        settings=("files_host_url",),
         server=True,
         only_global=True,
     ),
@@ -426,6 +448,7 @@ class Command:
     workshop: str | None = None  # !set-workshop, !show-workshop: a workshop's name (#1043)
     ami: str | None = None  # !set-workshop ami=: `ami-…`, or "newest"
     gifts_step: str | None = None  # !set-workshop gifts_step=: its text, "" to remove it
+    files_host_url: str | None = None  # !set-server: the files host's address, "" to remove it
 
     def __post_init__(self) -> None:
         """A `Command` built directly is held to what `parse` guarantees: a verb of SPECS, and
@@ -506,6 +529,8 @@ def _render(kind: str, value: object) -> list[str]:
         return [f'"{value}"']
     if kind == "gifts_step":  # quoted, and last of the settings: `parse` reads it back (#1043)
         return [f'"{value}"' if value else "none"]
+    if kind == "files_host_url":  # `none` removes it (#1142)
+        return [str(value) or "none"]
     return list(value) if isinstance(value, tuple) else [str(value)]
 
 
@@ -613,6 +638,11 @@ _SETTINGS = {
     # before the words (`_command`), so a word here can only be `none`
     "ami": (lambda v: v if v == "newest" or _AMI_RE.fullmatch(v) else None, "ami-<hex>, or newest"),
     "gifts_step": (lambda v: "" if v == "none" else None, GIFTS_RULE),
+    # !set-server's (#1142): the loader's shape; its `https` on a final server, at the plan
+    "files_host_url": (
+        lambda v: "" if v == "none" else v if FILES_HOST_URL.fullmatch(v) else None,
+        f"{FILES_HOST_URL_FORMS}, or none, which removes it",
+    ),
 }
 
 
@@ -807,6 +837,19 @@ def _command(body: str, content: str, ctx: Context, dm: bool) -> Command:
         )
     if ctx.roster is not None and spec.only_global:
         raise _Reject(f"`!{verb}` is the server's: send it to the server's bot, in its channel")
+    for word in args if verb == "set-server" else ():  # #1142: left to right, never a value
+        key, equals, value = word.partition("=")
+        if equals and key in spec.settings and _SETTINGS[key][0](value) is None:
+            break  # its own refusal first (`_arguments`), which shows no value
+        if not equals:  # a stray word, never quoted: it could be a credential (Codex on #1151)
+            raise _Reject(f"`!set-server` takes `key=value` words alone: {spec.usage}")
+        if key not in spec.settings:
+            name = f"`{key}`" if key in ADMIN_TOML_KEYS else "that key"
+            raise _Reject(
+                f"{name} is not a key `!set-server` sets: it sets files_host_url alone. "
+                "admin.toml's other keys change what the server trusts or who approves, and "
+                "stay a deployer's edit (ADMIN §2.11)"
+            )
     fields = _arguments(spec, args, ctx, ctx.roster or Roster(), verb)
     if quoted:
         if "channel" in fields:

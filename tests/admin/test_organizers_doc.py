@@ -199,12 +199,14 @@ def test_the_rules_the_runbook_states_are_the_bots() -> None:
         "people, or 1 global admin |" in TEXT
     )
     assert (TIMEOUT, TIMEOUTS) == (900, {"launch": 3600, "trust-fix": 3600} | dict.fromkeys(
-        ("rollout", "final-sync", "export", "teardown", "upgrade-server"), 1800))  # fmt: skip
+        ("rollout", "final-sync", "export", "teardown", "upgrade-server", "upgrade-files"),
+        1800))  # fmt: skip
     assert (
         "The limits are 60 minutes for `!launch`; for `!trust-fix`, 60 minutes, or 2.5 minutes "
         "a row above 24 (§4.4); for `!rollout`, 30 minutes, or a minute a row above 30 (§3.5); "
         "30 minutes for `!final-sync`, "
-        "`!export`, `!teardown` and a deployer's `!upgrade-server`; for `!retire`, 60 minutes, "
+        "`!export`, `!teardown`, `!upgrade-server` and `!upgrade-files`; for "
+        "`!retire`, 60 minutes, "
         "or 20 minutes a row above three, "
         "and 55 minutes more a row with `export` (§5.3); 15 minutes for anything else." in TEXT
     )

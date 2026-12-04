@@ -36,7 +36,9 @@ import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
+from zab.admin import kept
 from zab.admin.config import SCOPE_KEY, Workshop
 from zab.admin.grammar import (
     CLAUDE_EFFORTS,
@@ -48,6 +50,7 @@ from zab.admin.grammar import (
     Selection,
     keep_until_end,
 )
+from zab.admin.kept import Lost, Setting
 
 Argv = tuple[str, ...]
 #: How a verb's plan is hashed beyond its lists and inputs (§2.4's target-material table).
@@ -87,6 +90,7 @@ class Layout:
     config_request: str = "/var/lib/zab-admin-config/requests"  # to the config helper (§2.9)
     config_result: str = "/var/lib/zab-admin-config/result.json"  # the helper's outcome
     upgrade: str = "/var/lib/zab-admin-upgrade"  # the upgrade helpers' requests/, results/ (#569)
+    files_request: str = "/var/lib/zab-files-request"  # the files host's request.json (#993)
 
 
 LAYOUT = Layout()
@@ -226,7 +230,11 @@ class Fleet:
     in too, before its idle stop (#440).
     For `!teardown`: `ending`, each row's `Ending`, and `protection`, the last apply that changed
     termination protection (`fleet.Ledger`); `read_at`, when the bot read the fleet.
-    `retired`: each row a `!retire` ended → `P-n at <time>` (#559), which `all` leaves out."""
+    `retired`: each row a `!retire` ended → `P-n at <time>` (#559), which `all` leaves out.
+    For `!rollout` (#1147, `kept`): `kept`, each row's record of the five settings a rollout
+    writes; `lost`, the named values a rollout from before #1147 put back to the default; and
+    `ws_kept`, the workshop's named values, which a row without a record takes (None: its record
+    doesn't read back, and a rollout is refused)."""
 
     workshop: Workshop
     rows: tuple[Row, ...]
@@ -241,6 +249,9 @@ class Fleet:
     read_at: float | None = None
     waker: bool = False
     retired: Mapping[str, str] = field(default_factory=dict)
+    kept: Mapping[str, Mapping[str, Setting]] = field(default_factory=dict)
+    lost: Mapping[str, Mapping[str, Lost]] = field(default_factory=dict)
+    ws_kept: Mapping[str, str] | None = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         rows_ok = all(
@@ -282,6 +293,7 @@ class Fleet:
             and all(isinstance(k, str) and isinstance(v, str) for k, v in self.retired.items())
         ):
             raise ActionError("each retired row is a slug and when")
+        _check_kept(self)
 
     def present(self, slug: str) -> bool:
         """The row is in service: no `!retire` ended it (#559)."""
@@ -299,6 +311,28 @@ class Fleet:
     @property
     def slugs(self) -> tuple[str, ...]:
         return tuple(row.slug for row in self.rows)
+
+
+def _check_kept(fleet: Fleet) -> None:
+    """The fleet's records of the five settings (#1147), as `fleet.Ledger` writes them: each
+    row's has every key, each a `kept.Setting` of a value the grammar takes."""
+    rows = fleet.kept
+    if not (isinstance(rows, Mapping) and isinstance(fleet.lost, Mapping)):
+        raise ActionError("the settings' records are mappings")
+    for record in rows.values():
+        if not (isinstance(record, Mapping) and set(record) == set(kept.KEYS)):
+            raise ActionError("a row's settings record has every setting")
+        for key, setting in record.items():
+            if type(setting) is not Setting or not kept.valid(key, setting.value):
+                raise ActionError("a row's setting is a value the grammar takes")
+    for lost in fleet.lost.values():
+        if not (isinstance(lost, Mapping) and all(type(v) is Lost for v in lost.values())):
+            raise ActionError("a row's settings put back are Lost")
+    ws = fleet.ws_kept
+    if ws is not None and not (
+        isinstance(ws, Mapping) and all(kept.valid(k, v) for k, v in ws.items())
+    ):
+        raise ActionError("the workshop's settings are values the grammar takes")
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,6 +379,15 @@ class Action:
     #: A plan of every workshop (#995, `zab.admin.fleetwide`): each workshop's own action, which
     #: its apply runs in turn; its `steps` are theirs, one after the other.
     parts: tuple[Action, ...] = ()
+    #: `!rollout`'s and `!adopt-spare`'s (#1147): its `apply_start`'s and `apply_end`'s
+    #: `settings` (`kept.record`), each target row's named values of the five settings and the
+    #: values the rest get; never hashed, since its steps' lists carry them.
+    settings: Mapping[str, Any] | None = None
+    #: Its notes on the five settings (#1147, `kept.notes`), which its hash covers, unlike the
+    #: other notes: a record changed between plan and apply in a way that changes them, or the
+    #: commands, makes the plan STALE, so that it never applies what its note didn't say; one
+    #: that changes neither leaves it as it is (Codex rounds 1 and 15 on #1157).
+    noted: tuple[str, ...] = ()
 
     @property
     def dry_runs(self) -> tuple[Argv, ...]:
@@ -413,6 +456,8 @@ class _Job:
         self.notes: list[str] = []
         self.ends: list[tuple[str, bool, bool, bool]] = []
         self.timeout: float | None = None
+        self.settings: dict[str, Any] | None = None  # `Action.settings` (#1147)
+        self.noted: list[str] = []  # `Action.noted` (#1147)
         out = _value(ws.out_dir)
         self.roster = ("--roster", _value(ws.roster))
         self.out = ("--out-dir", out)
@@ -434,12 +479,7 @@ class _Job:
         return _cat(_value(self.layout.python), "-E", "-s", "-B", "-u", path, *parts)
 
     def wheel(self, version: object) -> Argv:
-        if not isinstance(version, str) or not _version(version, self.fleet.release_pattern):
-            raise ActionError("expected a release tag this server takes")
-        path = f"{self.layout.wheels}/zulip_agent_bridge-{version[1:]}-py3-none-any.whl"
-        if not os.path.isfile(path):
-            raise ActionError(f"no wheel for {version} on this server: deploy.sh --wheel first")
-        return ("--wheel", _value(path))
+        return ("--wheel", _value(wheel_of(self.layout.wheels, version, self.fleet)))
 
     def flags(self) -> Argv:
         """The command's keywords, then its settings, through their fixed flags."""
@@ -706,10 +746,56 @@ def _build_rollout(j: _Job) -> tuple[Step, ...]:
     woken = waker_rows(f"{j.layout.waker}/config.toml", j.fleet.workshop.name) if idle else None
     defaults = _defaults(j, lean=lean, idle=idle, woken=woken or {})
     power = _starts_stopped(j, START_AT_ONCE)
-    push = _push(j, j.wheel(c.version), j.flags(), defaults, power, _only(j.slugs))
+    flags = (j.flags(), _kept(j))
+    push = _push(j, j.wheel(c.version), *flags, defaults, power, _only(j.slugs))
     j.notes += [*_default_notes(j, lean=lean, idle=idle, woken=woken), STARTS_STOPPED]
     j.timeout = float(max(ROLLOUT_FLOOR_S, len(j.slugs) * ROLLOUT_ROW_S))
     return (_dry(push, "--parallel", "1"), Step(_status(j, j.slugs)))
+
+
+def _kept(j: _Job) -> Argv:
+    """The five settings the command leaves out (#1147, `kept.resolve`): the named values that
+    every row has as push_config's own flags, then each row's other named values
+    (`--row-setting`); a value that follows the default goes as no flag. Each row's named values
+    go into the apply's records (`Action.settings`). A workshop's record that doesn't read back
+    refuses a rollout whose row without a record of its own would take it."""
+    given = kept.named(j.command.tokens())
+    if given is None:
+        raise ActionError("a setting the grammar doesn't take: refused")
+    ws = j.fleet.ws_kept
+    if ws is None:
+        left = [f"{key}=" for key in kept.KEYS if key not in given]
+        if left and any(row not in j.fleet.kept for row in j.slugs):
+            raise ActionError(
+                "the workshop's recorded rollout settings don't read back: name "
+                f"{', '.join(left)} in the rollout"
+            )
+        ws = {}
+    got = kept.resolve(given, j.slugs, j.fleet.kept, ws)
+    # the rows whose `Lost` the note shows: a key the command names isn't (Codex round 2)
+    shown = [row for row in j.slugs if set(j.fleet.lost.get(row, ())) - set(given)]
+    j.settings = _record(got.rows, j.command.version, j.wheel(j.command.version)[1], shown)
+    # first among the plan's notes (#1147)
+    j.noted = kept.notes(given, got, j.fleet.kept, j.fleet.lost, j.settings["defaults"])
+    j.notes += j.noted
+    base = tuple(f"{key}={value}" for key, value in got.base.items() if key not in given)
+    own = (("--row-setting", _value(f"{row}:{key}={value}")) for row, key, value in got.own)
+    return _cat(_replay(base), *own)
+
+
+def _record(
+    rows: Mapping[str, Mapping[str, str]],
+    release: object,
+    wheel: str,
+    shown: Sequence[str] = (),
+    *,
+    steps_first: bool = False,
+) -> dict[str, Any]:
+    """`kept.record`, its refusal an `ActionError`: a value the release can't take (#1147)."""
+    try:
+        return kept.record(rows, release, wheel, shown, steps_first=steps_first)
+    except ValueError as exc:
+        raise ActionError(str(exc)) from None
 
 
 #: What a `!rollout` that leaves out `lean-shared` or `idle-stop=` gives each VM instead (#704):
@@ -848,11 +934,24 @@ def _build_adopt_spare(j: _Job) -> tuple[Step, ...]:
     (`--adopt-spare`, #458); the last one, without the flag, checks the doctor in full. The
     settings the fleet's record leaves out, `lean-shared` and `idle-stop=`, are the rollout's
     defaults (#704): the shared Mathlib, and idle stop at `IDLE_STOP_DEFAULT` after the waker,
-    where the fleet's is on. `mention_after_s` is admin.toml's, as for a rollout (`_push`)."""
+    where the fleet's is on. `mention_after_s` is admin.toml's, as for a rollout (`_push`). The
+    five settings a rollout writes are the workshop's, kept as its rollouts of `all` keep them
+    (#1147, `kept`), and become the row's own record (`Action.settings`): its VM is a new one."""
     fleet = j.fleet
     if fleet.held is None or fleet.release is None or fleet.settings is None:
         raise ActionError("no !provision zulip or !rollout recorded here yet: run them first")
     slug, spare = _value(j.command.slug), ("--spare", _value(j.command.spare))
+    if why := adoption_check(fleet, j.layout.wheels, slug)[0]:  # as `!status` says (#1147)
+        raise ActionError(why)
+    # the workshop's words, which `_replay` checked (Fleet), at the fleet's release
+    j.settings = _record(
+        {slug: kept.named(fleet.settings) or {}},
+        fleet.release,
+        j.wheel(fleet.release)[1],
+        steps_first=True,  # its steps before push_config: the spare retagged (Codex round 7)
+    )
+    j.noted = [kept.spare_note(j.settings["rows"][slug], j.settings["defaults"])]
+    j.notes += j.noted
     adopt = j.run("aws/adopt_spare.py", j.roster, "--slug", slug, spare, j.region, j.spares_file)
     one, wheel, same = _only((slug,)), j.wheel(fleet.release), _replay(fleet.settings)
     keys = {word.partition("=")[0] for word in fleet.settings}
@@ -1016,6 +1115,36 @@ def _build_month_end(j: _Job) -> tuple[Step, ...]:
 
 #: Why `!waker on` is refused without the workshop's alerts channel (§3, action 5).
 NO_ALERTS = "this workshop has no alerts_channel in admin.toml"
+
+
+def wheel_of(wheels: str, version: object, fleet: Fleet) -> str:
+    """The wheel of `version` in `wheels` (`Layout.wheels`); ActionError for a tag this server
+    doesn't take (`Fleet.release_pattern`) or one without a wheel here."""
+    if not isinstance(version, str) or not _version(version, fleet.release_pattern):
+        raise ActionError("expected a release tag this server takes")
+    path = f"{wheels}/zulip_agent_bridge-{version[1:]}-py3-none-any.whl"
+    if not os.path.isfile(path):
+        raise ActionError(f"no wheel for {version} on this server: deploy.sh --wheel first")
+    return path
+
+
+def adoption_check(fleet: Fleet, wheels: str, row: str = "a spare") -> tuple[str, dict[str, str]]:
+    """Why `!adopt-spare` refuses every spare of a fleet whose records it has (`Fleet.held`,
+    `release` and `settings`), in its words: no wheel of the fleet's release here, or a
+    damaged one, a setting of the workshop's that release doesn't act on (`kept.record`, for
+    `row`), or the fleet's waker on without an alerts channel; "" where none holds, with the
+    values it writes for the five (`kept.record`'s defaults). `_build_adopt_spare` raises
+    the refusal, and `!status` says it, or the values (#1147: Codex rounds 5 and 7 on
+    #1160)."""
+    try:
+        wheel = wheel_of(wheels, fleet.release, fleet)
+        named = kept.named(fleet.settings or ()) or {}
+        record = kept.record({row: named}, fleet.release, wheel, steps_first=True)
+    except (ActionError, ValueError) as exc:
+        return str(exc), {}
+    if fleet.waker and fleet.workshop.alerts_channel is None:
+        return f"the fleet's waker is on, and {NO_ALERTS}: !adopt-spare refused", {}
+    return "", record["defaults"]
 
 
 def _waker_head(j: _Job) -> Argv:
@@ -1359,6 +1488,12 @@ VERBS: dict[str, Verb] = {
     # #569, §1.6: `zab.admin.upgradeserver` builds it; hashed on its dry run whole, the plan
     # helper's text (both tags, the reviewed SHA-256, the privileged diff), which names no time
     "upgrade-server": Verb(_server_verb, DRY_RUN, normalize=normalize_exact),
+    # #993: `zab.admin.upgradefiles` builds it; hashed on its dry run whole (both releases,
+    # commits and trees, the host's last phase); exit 3 (`NOTHING`): the host runs that tree
+    "upgrade-files": Verb(_server_verb, DRY_RUN, normalize=normalize_exact, nothing=True),
+    # #1142: `zab.admin.setserver` builds it, from admin.toml; hashed on its dry run whole, the
+    # line old and new, with admin.toml among its inputs
+    "set-server": Verb(_server_verb, DRY_RUN, normalize=normalize_exact),
 }
 #: The verbs that may name an excluded row (#627): the read, and the roster's own verbs.
 KEEP_EXCLUDED = frozenset({"status", "roster remove", "roster restore", "roster rename"})
@@ -1501,6 +1636,8 @@ def build(
         notes=tuple(job.notes),
         ends=tuple(job.ends),
         timeout=job.timeout,
+        settings=job.settings,
+        noted=tuple(job.noted),
     )
 
 
@@ -1548,7 +1685,8 @@ def target_material(action: Action, live: Live) -> dict[str, object]:
 def plan_hash(action: Action, *, release: str, digests: Mapping[str, str], live: Live) -> str:
     """SHA-256 of the canonical JSON of a plan (§2.4, step 3): the server's release, the verb
     and its arguments, every step, the inputs' digests, the target material, and, for a
-    teardown, each row's end of the workshop (`Action.ends`)."""
+    teardown, each row's end of the workshop (`Action.ends`); for a rollout, its notes on the
+    five settings (`Action.noted`, #1147)."""
     if any(path not in digests for path in action.inputs):
         raise ActionError("an input file was not hashed")
     material = {
@@ -1560,6 +1698,8 @@ def plan_hash(action: Action, *, release: str, digests: Mapping[str, str], live:
         "targets": target_material(action, live),
         "ends": [list(end) for end in action.ends],
     }
+    if action.noted:  # #1147: only then, so that no other plan's hash changes
+        material["noted"] = list(action.noted)
     text = json.dumps(material, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 

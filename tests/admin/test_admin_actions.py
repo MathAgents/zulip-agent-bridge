@@ -10,6 +10,7 @@ import calendar
 import dataclasses
 import hashlib
 import re
+from pathlib import Path
 
 import pytest
 
@@ -506,7 +507,8 @@ def test_the_table_covers_every_mapped_verb():
     # carry their rows (#559); !roster sync and restore need another fleet (#627), and
     # !month-end schedule rows with an end (#570): each has its own tests
     left = {"new-workshop", "upgrade-server", "retire", "roster sync", "roster restore"}
-    left |= {"month-end schedule", "set-workshop"}
+    left |= {"month-end schedule", "set-workshop", "upgrade-files"}  # upgradefiles (#993)
+    left.add("set-server")  # zab.admin.setserver (#1142)
     assert covered == set(VERBS) - left
 
 
@@ -517,7 +519,8 @@ def test_every_verb_is_mapped_or_answered_by_the_bot():
 
 
 def test_every_keyword_and_setting_has_a_fixed_flag():
-    for verb in set(VERBS) - {"new-workshop", "set-workshop", "upgrade-server"}:  # their own
+    theirs = {"new-workshop", "set-workshop", "upgrade-server", "upgrade-files", "set-server"}
+    for verb in set(VERBS) - theirs:
         spec = SPECS[verb]
         assert set(spec.keywords) == set(KEYWORD_FLAGS.get(verb, {})), verb
         assert set(spec.settings) <= set(SETTING_FLAGS), verb
@@ -1132,11 +1135,12 @@ def test_adopt_spare_replays_the_fleets_settings(layout):
     assert on.steps[3].argv[-11:] == tuple(
         tail.replace("--only", "--adopt-spare carol --only").split()
     )
-    # #1098's two: a fleet rolled out with them gives the new VM the same
+    # #1098's two: a fleet rolled out with them gives the new VM the same, at a release that has
+    # `bridge.unmentioned` (#1147: one before v0.2.19 is refused, Codex round 7 on #1153)
     words = ("unmentioned=all", "claude-effort=high")
-    both = make(
-        "!adopt-spare carol zab-spare-1", layout, dataclasses.replace(FLEET, settings=words)
-    )
+    (Path(layout.wheels) / "zulip_agent_bridge-0.2.23-py3-none-any.whl").write_bytes(b"wheel")
+    later = dataclasses.replace(FLEET, settings=words, release="v0.2.23")
+    both = make("!adopt-spare carol zab-spare-1", layout, later)
     assert all(
         " --unmentioned all --claude-effort high " in " ".join(both.steps[i].argv) for i in (3, 5)
     )
