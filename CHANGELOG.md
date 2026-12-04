@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.2.25
+
+What is new since 0.2.24: `!upgrade-server`'s plan says `render_policy.py: unchanged` only when
+git finds no change to the file between the two releases, and its `render_policy.py:` and
+`files host:` lines come before the list of privileged files, within the helper's first 40
+lines, where a long list pushed them out before (#1173, PR #1175). Zulip's size limit can still
+cut the plan's dry run shorter: where either line isn't in the message, read it in the whole
+plan, which is attached. A deployer approves on that line, with no command of their
+own (BOOTSTRAP §13.4). The bridge, the files host's code and everything else the server
+installs are 0.2.24's. Each change cites its issue and then its pull request.
+
+**Upgrade notes.**
+
+- **The upgrade from 0.2.24 is in-band** (ADMIN §1.6, BOOTSTRAP §13.4, *Each release*), as
+  0.2.24's was: review the published tag with 0.2.24's own `deploy.sh --review <commit> --since
+  v0.2.24`, then send `!upgrade-server v0.2.25 sha256=<the review's SHA-256>` to the global
+  admin bot. (The maintainer publishes the release with 0.2.24's `upgrade.py --publish`, #991,
+  which needs the private repository it exports from.) Three privileged files change:
+  `src/zab/admin/upgradehelper.py` (below), and the version in `pyproject.toml` and in
+  `uv.lock`, zab's own entry. The deploy changes no IAM policy (`render_policy.py` is
+  unchanged), no unit, no `admin.toml` key and no release path. 0.2.24's plan helper makes this
+  upgrade's plan, so its lines keep 0.2.24's order; the new order and comparison show from the
+  upgrade after this one.
+- **The files host needs no update:** its code (`workshop/adminserver/files-host-paths`) is
+  0.2.24's, and `!version` reads it as up to date once the server runs this release.
+- **The participants' VMs:** the bridge and the agent CLIs' pins are 0.2.24's, which are
+  0.2.23's, so a rollout of 0.2.25 changes the bridge's version alone, from 0.2.23 or 0.2.24,
+  and needs no `restart-codex`. It keeps each row's settings, as 0.2.24's does (#1147). As at
+  any rollout, a VM whose waker is on and whose idle-stop timer is off gets idle stop at 60
+  minutes, unless it was turned off on purpose, by `!idle-stop 0` or a rollout's `idle-stop=0`,
+  and a VM whose Mathlib isn't shared yet gets the shared one (#704).
+
+**Changes since 0.2.24**
+
+**The admin server**
+
+- **`!upgrade-server`'s `render_policy.py:` line, from git's own comparison** (#1173, PR #1175;
+  ADMIN §1.6, the plan's step 6). The plan helper compared the file's blob IDs at the two
+  commits, and read a lookup that failed as a missing file: when both failed, the line said
+  `unchanged` whatever the file did, and a change of mode alone read as `unchanged` too. It is
+  now `git diff-tree` of the two commits at that path, which counts content, mode and presence,
+  and a git that fails refuses the plan. The line and the files host's come right after the
+  SHA-256's, before `privileged files changed: <n>`. Before, they came after that list, so
+  more than 33 privileged files changed pushed the policy line past the 40 lines the bot shows
+  inline, and more than 32 the files host's.
+
+**Docs**
+
+- SPEC and ADMIN describe v0.2.25.
+- BOOTSTRAP §13.4, *Each release*: step 3 tells whether `render_policy.py` changed with no
+  command of its own, from step 1's review, whose `P` lines list it when it changed; the IAM
+  step that follows a change keeps its commands. Step 4 approves as the plan's
+  `render_policy.py:` line allows (#1173, PR #1175).
+
+**Tests and CI**
+
+- The admin end-to-end scenarios A16 and A29 wait for the bots after a restart: A16's cleanup
+  waits for its own restart, and A29 for any before its first command (#1169, PR #1170).
+- The offline test of a mid-run `!effort` that reopens a topic waits for the struck notice,
+  which the bridge posts after the reply (#1172, PR #1174).
+
 ## 0.2.24
 
 What is new since 0.2.23: the files host is updated from Zulip (#993). `!upgrade-files vX.Y.Z`,

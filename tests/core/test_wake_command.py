@@ -176,9 +176,12 @@ async def test_effort_sent_while_the_backend_reconnects_waits_for_it(restarts, k
 
     status(True)
     await until_true(lambda: "effort: ` high `" in rig.posts("topic"))
+    # struck out after the reply, once the held commands have run (`SessionActor.handle`),
+    # and no `recovered` waits for this round's actor (#1172)
+    await until_true(lambda: WAITED in rig.posts("topic"))
     assert calls == ["open_session", "open_session", "update_settings"]
     assert not [p for p in rig.posts("topic") if "⚠️" in p or "KeyError" in p]
-    assert row(rig)["state"] == "idle" and WAITED in rig.posts("topic")
+    assert row(rig)["state"] == "idle"
 
 
 @pytest.mark.parametrize("kind", KINDS)

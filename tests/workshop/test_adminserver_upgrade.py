@@ -171,12 +171,13 @@ def test_a_signed_release_is_planned_with_the_reviews_sha256(server):
         f"{found['tree_sha256']} ({len(rig_paths(rig))} paths)"
     )
     assert lines[4].startswith("  the sha256= you gave: the same")
-    assert "privileged files changed: 2" in text  # sysusers.conf, pyproject.toml's version
-    assert "  P M workshop/adminserver/sysusers.conf" in lines
-    assert "render_policy.py: unchanged since v0.3.0" in lines
+    # #1173: the policy and files host lines before the privileged list, always among the 40
+    assert lines[5] == "render_policy.py: unchanged since v0.3.0"
     # #993: the files host's code is v0.3.0's, by deploy.sh's own files_tree
     assert found["files_tree"] == files_tree_of(rig, "v0.3.1") == files_tree_of(rig, "v0.3.0")
-    assert f"files host: unchanged since v0.3.0 (files_tree {found['files_tree']})" in lines
+    assert lines[6] == f"files host: unchanged since v0.3.0 (files_tree {found['files_tree']})"
+    assert lines[7] == "privileged files changed: 2"  # sysusers.conf, pyproject.toml's version
+    assert "  P M workshop/adminserver/sysusers.conf" in lines
     assert "+# changed" in text
     assert "==== The rest (" not in text
     assert text.endswith("==== CHANGELOG.md, 0.3.1 ====\n## 0.3.1 — 2026-11-07\n\nNew.\n\n")
@@ -365,15 +366,46 @@ def test_a_changed_render_policy_is_said(server):
     assert "render_policy.py: CHANGED since v0.3.0: render the role's policy" in found["text"]
 
 
-def files_line(server) -> tuple[str, str]:
-    """The plan's files host line of v0.3.1 since v0.3.0, by its own function on the fetched
-    tags: a whole plan's review takes a second (review of #1117, N1)."""
+def fetched(server) -> tuple[uh.Run, uh.Tag, uh.Tag]:
+    """v0.3.0 and v0.3.1 fetched and verified, for a line's own function: a whole plan's review
+    takes a second (review of #1117, N1)."""
     job = uh.start(server.paths, "files")
     uh.ensure_repo(job)
     uh.fetch(job, str(server.rig.repo), ("v0.3.1", "v0.3.0"))
     signers = f"{server.paths.etc}/allowed_signers"
     base, release = (uh.verify(job, name, signers) for name in ("v0.3.0", "v0.3.1"))
-    return uh.files_line(job, base, release)
+    return job, base, release
+
+
+def test_the_policy_line_reads_unchanged_only_when_git_says_so(server):
+    """#1173: the deployer approves on `render_policy.py: unchanged since …` alone, so it is git's
+    own comparison of the two commits, as `git diff --quiet` makes it. A mode that changed is a
+    change, where the blobs' IDs compared equal; and a git that fails refuses the plan, where
+    both blobs read as missing compared equal too. Changed content is
+    `test_a_changed_render_policy_is_said`'s case, and a file deleted or added the next test's."""
+    policy = "workshop/adminserver/render_policy.py"
+    server.rig.release("v0.3.1", edit=lambda repo: (repo / policy).chmod(0o755))
+    job, base, release = fetched(server)
+    assert uh.policy_line(job, base, release).startswith("render_policy.py: CHANGED since v0.3.0:")
+    gone = (dataclasses.replace(tag, commit=c * 40) for tag, c in ((base, "e"), (release, "f")))
+    with pytest.raises(uh.Refused, match=rf"^whether {policy} changed since v0\.3\.0 is unknown: "):
+        uh.policy_line(job, *gone)
+
+
+def test_a_render_policy_deleted_or_added_is_a_change(server):
+    """#1173's review: the file on one side alone is a change. v0.3.1 deletes it, and the same
+    two commits the other way round add it: `CHANGED` both ways."""
+    policy = "workshop/adminserver/render_policy.py"
+    server.rig.release("v0.3.1", edit=lambda repo: (repo / policy).unlink())
+    job, base, release = fetched(server)
+    assert uh.policy_line(job, base, release).startswith("render_policy.py: CHANGED since v0.3.0:")
+    assert uh.policy_line(job, release, base).startswith("render_policy.py: CHANGED since v0.3.1:")
+
+
+def files_line(server) -> tuple[str, str]:
+    """The plan's files host line of v0.3.1 since v0.3.0, by its own function on the fetched
+    tags."""
+    return uh.files_line(*fetched(server))
 
 
 def test_a_change_to_the_files_hosts_code_is_said(server):

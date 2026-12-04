@@ -1716,13 +1716,9 @@ Then go on to step 3.
    ```sh
    git -C ~/zab tag -v "$V" >/dev/null 2>&1 && git -C ~/zab push git@github.com:<OWNER>/<REPO>.git "refs/tags/$V" "refs/tags/$RUNNING"
    ```
-3. **The role's policy, before you send the command.** Has `render_policy.py` changed since the running release? The plan's `render_policy.py:` line will say the same, but by then the plan's 10 minutes (ADMIN §2.4) are running, and an IAM change can take longer:
-
-   ```sh
-   git -C ~/zab diff --quiet "$RUNNING" "$C" -- workshop/adminserver/render_policy.py && echo unchanged || echo CHANGED
-   ```
-
-   `unchanged`: go on to step 4. `CHANGED`: the role's policy may change with the release, and the server never renders it, so do the rest of this step first. If a plan expires meanwhile, send `!upgrade-server` again once it is done.
+3. **The role's policy, before you send the command.** Has `render_policy.py` changed since the running release? Step 1's review has said so already, with no command of its own: its last lines list each privileged file that changed, one `    P <status> <path>` line each, and `render_policy.py` is privileged. A rerun of `upgrade.py` after its signature compares the SHA-256 again but shows no review: read the file table at the top of the review it saved instead, `~/zab-admin/upgrades/$V/zab-admin-$RUNNING..<the first 12 characters of $C>.review`, whose lines there read `P <status> <+n> <-n> text <path>`: look for one that starts with `P` and ends with `workshop/adminserver/render_policy.py`. The plan's `render_policy.py:` line says the same at step 4, but by then the plan's 10 minutes (ADMIN §2.4) are running, and an IAM change can take longer.
+   - **No `P` line names `workshop/adminserver/render_policy.py`:** no IAM step. Go on to step 4, where the plan's line reads `render_policy.py: unchanged since <RUNNING>`.
+   - **A `P` line names it** (`P M workshop/adminserver/render_policy.py`, or another status): the role's policy may change with the release, and the server never renders it, so do the rest of this step first. If a plan expires meanwhile, send `!upgrade-server` again once it is done.
 
    The server's `admin.toml` comes over SSH, so a deployer fetches it, with their key, after the SSH rule's refresh (the setup's first block). If the account owner is someone else, the deployer gives them the file. The account owner then renders it twice, with the running release's renderer, which made the policy in force, and with the new release's, and compares the two:
 
@@ -1744,7 +1740,12 @@ Then go on to step 3.
 
      Then run `rm ~/zab-admin/etc/admin.toml.server`, and go on to step 4.
 4. **In `#zab-admins`:** `!upgrade-server vX.Y.Z sha256=<the review's SHA-256>`.
-   - Read the plan: both tags, by object, commit, signer and key; the SHA-256, the same as yours; the privileged diff. Approve it. No `!plans` round first (ADMIN §2.4 step 6, #989): the plan's notes name the plans in flight on every bot when it was made, and while any plan applies or is approved, a month-end run included, the approval is answered `busy: P-<n> is applying on <its bot>. …` and not recorded; send it again once that plan's result is posted, before this plan expires. A plan **Pending now** stays pending, but is stale once the bots run the new release: its organizers request it again.
+   - Read the plan: both tags, by object, commit, signer and key; the SHA-256, the same as yours; its `render_policy.py:` line; the privileged diff. Then approve it, as its `render_policy.py:` line allows:
+     - **`render_policy.py: unchanged since <RUNNING>`:** approve.
+     - **`render_policy.py: CHANGED since <RUNNING>: …`:** approve only once step 3's IAM step is done. If it isn't, don't approve: do it, then send the command again.
+     - **Anything else:** don't approve, and find out why first.
+
+     No `!plans` round first (ADMIN §2.4 step 6, #989): the plan's notes name the plans in flight on every bot when it was made, and while any plan applies or is approved, a month-end run included, the approval is answered `busy: P-<n> is applying on <its bot>. …` and not recorded; send it again once that plan's result is posted, before this plan expires. A plan **Pending now** stays pending, but is stale once the bots run the new release: its organizers request it again.
    - The result says `the apply helper: vX.Y.Z is installed and current, with its fleet wheel (SHA-256 <hex>), and its units restarted, but the bots', which restart themselves into it`.
    - The bots then restart into it, and `!version` answers `zab vX.Y.Z+<commit> · …`.
 5. **To compare the server's fleet wheel with your own build** (optional, over SSH): type the version when asked. It ends `zulip_agent_bridge-X.Y.Z-py3-none-any.whl is already there: SHA-256 <hex>.`, the result's SHA-256, or stops with `… is there with other content`:

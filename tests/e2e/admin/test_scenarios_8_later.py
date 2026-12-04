@@ -150,13 +150,19 @@ async def test_a16_new_workshop(scenario, tester, tester2, rigged, admin_rig, se
         assert "is a workshop of this server already" in await whole(tester, again.value.message)
     finally:
         if approved:
-            await _forget(tester, server, name, rig_toml)
+            await _forget(admins, server, name, rig_toml)
 
 
-async def _forget(tester: Any, server: Any, name: str, toml: str) -> None:
+async def _forget(admins: Talk, server: Any, name: str, toml: str) -> None:
     """A16's workshop taken apart (module doc), each part tried whatever the others do, and
     whatever the apply got to: the bot found by its name among `zab-tester`'s, the channels by
-    the IDs the script kept (`new-workshop.json`)."""
+    the IDs the script kept (`new-workshop.json`). Then the bots are restarted and the global
+    admin bot answers `admins` (`restart`), so that the scenario after A16 never posts to it
+    while it is still registering its queue (#1169: A29 did, and was never read). Each bot
+    registers its own, so that says nothing of the workshops' bots. A failed restart (with
+    systemctl's error, and no wait) or the bot's silence is one more of the problems, never an
+    exception of its own (`pytest.fail`'s) that would leave the others unreported."""
+    tester = admins.user
     problems, calls = [], []
     try:
         owned = (await tester.client.request("GET", "bots"))["bots"]
@@ -179,7 +185,7 @@ async def _forget(tester: Any, server: Any, name: str, toml: str) -> None:
     try:
         server.install_etc("admin.toml", toml)
         server.script(FORGET, name, sudo=True)
-        server.bot("restart")
-    except Exception as exc:
+        await restart(server, admins)
+    except (Exception, pytest.fail.Exception) as exc:  # `ready`'s timeout is `pytest.fail`
         problems.append(f"the server: {exc}")
     assert not problems, "; ".join(problems)

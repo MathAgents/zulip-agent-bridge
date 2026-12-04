@@ -5,7 +5,10 @@ It needs no other scenario and no files host: it sets `PLACEHOLDER`, an address 
 (RFC 6761), which never answers, so `!version` reads `files host: no answer`, as on a server
 before its files host's bootstrap (A28 sets a test files host's, by file). It reads the server's
 admin.toml first, and installs it again without a `files_host_url` if it has one (an A28 cut
-short) and restarts the bots; its `finally` puts the server's admin.toml back and restarts them.
+short) and restarts the bots; either way it waits until the global admin bot, the only one it
+talks to, answers before its first command, since the scenario before it may have just
+restarted the bots: A16's cleanup did, and a command posted before a bot registers its queue is
+never read (#1169). Its `finally` puts the server's admin.toml back and restarts them.
 
 1. **Refused, with nothing to approve:** another key (`console_url=`), named alone; an address
    with a user and a password, never shown; `files_host_url=none` on a file that has none.
@@ -27,7 +30,7 @@ import re
 import pytest
 
 from e2e.admin.harness.chat import Refused, Talk, whole
-from e2e.admin.test_scenarios_2_bot import records, restart, talk
+from e2e.admin.test_scenarios_2_bot import ready, records, restart, talk
 
 ETC = "/etc/zab-admin/admin.toml"
 #: A files host that never answers: `.invalid` never resolves (RFC 6761).
@@ -67,6 +70,8 @@ async def test_a29_set_server(scenario, tester, rigged, server, nonce):
         if start != rig_toml:
             server.install_etc("admin.toml", start)
             await restart(server, admins)
+        else:  # perhaps still restarting after the scenario before (module doc, #1169)
+            await ready(admins)
         # 1. refused, with nothing to approve
         await refused_at_once(admins, f"!set-server console_url={PLACEHOLDER}",
                               "`console_url` is not a key `!set-server` sets")  # fmt: skip

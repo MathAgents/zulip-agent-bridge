@@ -37,10 +37,11 @@ files host makes too, #993) and the standard library (`tests/admin/test_admin_im
    it as `--since` (its commit is `deploys.jsonl`'s), the release's only once its SHA-256
    matched;
 6. the outcome, `results/P-n.plan.json` (0644), with the nonce: the plan's text (`plan_text`:
-   both tags, by object, commit, signer and key, the SHA-256 and the release tree, the
-   privileged files, `render_policy.py`'s line, whether the files host's code changes (#993:
-   its `files_tree`, also in the outcome), the review up to its unprivileged rest, the
-   CHANGELOG section, sanitized), and the facts the apply checks against.
+   both tags, by object, commit, signer and key, the SHA-256 and the release tree,
+   `render_policy.py`'s line (`unchanged` only when git said so, #1173), whether the files
+   host's code changes (#993: its `files_tree`, also in the outcome), the privileged files, the
+   review up to its unprivileged rest, the CHANGELOG section, sanitized), and the facts the
+   apply checks against.
 
 The plan helper runs in a sandbox (`zab-admin-upgrade-plan.service`): it writes only its own
 state and holds one capability, to take the request from `zab-admin`'s directory. Of
@@ -555,15 +556,18 @@ def changelog(job: Run, commit: str, name: str) -> list[str]:
 
 def policy_line(job: Run, base: Tag, release: Tag) -> str:
     """Whether `render_policy.py` changed: the server never renders the role's policy for the
-    account owner (§2.9), so a change is the deployer's to render on their own machine."""
-
-    def blob(commit: str) -> str:
-        try:
-            return git(job, "rev-parse", "--verify", "--quiet", f"{commit}:{POLICY}").strip()
-        except Refused:
-            return ""
-
-    if blob(base.commit) == blob(release.commit):
+    account owner (§2.9), so a change is the deployer's to render on their own machine. git's
+    own comparison of the two commits at that path, as `git diff --quiet` makes it: its content,
+    its mode, or whether it is there at all. The line reads `unchanged` only when git said so: a
+    git that fails refuses the plan, never reads as `unchanged` (#1173)."""
+    try:
+        changed = git(
+            job, "diff-tree", "-r", "--no-renames", "--name-only", base.commit, release.commit,
+            "--", POLICY,
+        )  # fmt: skip
+    except Refused as exc:
+        raise Refused(f"whether {POLICY} changed since {base.name} is unknown: {exc}") from None
+    if not changed.strip():
         return f"render_policy.py: unchanged since {base.name}"
     return (
         f"render_policy.py: CHANGED since {base.name}: render the role's policy from this release "
@@ -595,7 +599,9 @@ def plan_text(
     base: Tag, release: Tag, seen: Review, lines: list[str], policy: str, files: str = ""
 ) -> str:
     """The plan's dry run: what to compare and read first (the bot shows 40 lines), then the
-    review without its unprivileged rest, then the CHANGELOG section."""
+    review without its unprivileged rest, then the CHANGELOG section. The `render_policy.py`
+    and files host lines come before the privileged files' list, whatever its length, so that
+    they are always among the 40 (#1173)."""
     c12 = release.commit[:12]  # always newer than the base: check() refused an older one
     out = [
         f"!upgrade-server {release.name}, from {base.name}: newer than {base.name}",
@@ -604,10 +610,10 @@ def plan_text(
         f"the reviewed diff, {base.name}..{c12}, SHA-256 {seen.diff_sha256}; release tree "
         f"{seen.tree_sha256} ({seen.paths} paths)",
         f"  the sha256= you gave: the same (your deploy.sh --review {c12} --since {base.name})",
-        f"privileged files changed: {len(seen.privileged)}",
-        *(f"  P {line}" for line in seen.privileged),
         policy,
         *([files] if files else []),
+        f"privileged files changed: {len(seen.privileged)}",
+        *(f"  P {line}" for line in seen.privileged),
         "",
     ]
     cut = seen.text.split(REST, 1)
