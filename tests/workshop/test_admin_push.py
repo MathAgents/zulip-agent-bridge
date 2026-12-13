@@ -30,8 +30,8 @@ bob,Bob,Jones,bob@example.org,sandbox,2,ws-bob,203.0.113.7,102,
 ALICE = "203.0.113.5"
 BOB = "203.0.113.7"
 KH = "/tmp/kh test"  # noqa: S108 - a known_hosts path with a space, for the quoting check
-#: The default models this release names in its `zab/pins.py` (Drew, Nov 18, #1074)
-THIS_RELEASES_MODELS = {"codex": "gpt-6.2-astra", "claude": "claude-fable-5-2"}
+#: The default models this release names in its `zab/pins.py` (Drew, Nov 18, #1074; #1517)
+THIS_RELEASES_MODELS = {"codex": "gpt-6.3-astra", "claude": "claude-fable-5-2"}
 #: The `sage` wrapper's step (#482), and its answer on a VM that has the wrapper already
 SAGE_STEP = "sage_wrapper.py install "
 SAGE_UNCHANGED = "sage: unchanged: /home/agent/.local/bin/sage is the wrapper\n"
@@ -155,7 +155,7 @@ def test_render_config_toml_round_trips_and_matches_the_profile(tmp_path):
     assert data["backends"]["codex"]["defaults"] == {
         "approval": "never",
         "sandbox": "danger-full-access",
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.3-astra",
         "effort": "high",
     }
     assert data["backends"]["codex"]["connect"] == "daemon"
@@ -177,7 +177,7 @@ def test_render_config_toml_round_trips_and_matches_the_profile(tmp_path):
     assert cfg.bridge.service_path_prepend == [str(home / "venv/bin"), str(home / ".elan/bin")]
     assert cfg.bridge.service_env == {"VIRTUAL_ENV": str(home / "venv")}
     assert {b.name for b in cfg.bots} == {"codex", "claude"}
-    assert cfg.backends["codex"].defaults["model"] == "gpt-6.2-astra"
+    assert cfg.backends["codex"].defaults["model"] == "gpt-6.3-astra"
     assert cfg.backends["claude"].defaults["model"] == "claude-fable-5-2"
 
 
@@ -2237,7 +2237,7 @@ def test_the_config_names_the_models_the_release_names(tmp_path, out_dir, models
         (
             PINS_SOURCE,
             THIS_RELEASES_MODELS,
-            "default models: codex gpt-6.2-astra, claude claude-fable-5-2 (the release's)",
+            "default models: codex gpt-6.3-astra, claude claude-fable-5-2 (the release's)",
         ),
         (None, {}, "default models: the agents' own (this release names none)"),
         (PINS_ONLY, {}, "default models: the agents' own (this release names none)"),

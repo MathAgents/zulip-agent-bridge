@@ -415,7 +415,7 @@ independently:
    `danger-full-access` at effort `high`, Claude `bypassPermissions` at effort `medium` (#1098;
    `--claude-effort`, §2.4), `bridge.unmentioned = "last"` (#1098; `--unmentioned`, §2.4), with
    the default
-   models the release names in its `zab/pins.py`, 0.2.22's `gpt-6.2-astra` and
+   models the release names in its `zab/pins.py`, 0.2.26's `gpt-6.3-astra` and
    `claude-fable-5-2` (#1074: new sessions take them, on the agent's own default where it can't
    use its model; existing ones keep theirs; a release naming none gets none), and `[render]
    refserve_url`, `--refserve-url`'s value, the central file server for turn snapshots (SPEC

@@ -7,9 +7,9 @@
 # (SPEC §9.1), and the VMs carry no IAM role (workshop/aws/README.md, "The VMs"; IMDSv2 only).
 #
 # Knobs (environment variables):
-#   CODEX_VERSION     Codex CLI release to install            (default 0.169.1, src/zab/pins.py, SPEC §8.3)
+#   CODEX_VERSION     Codex CLI release to install            (default 0.177.3, src/zab/pins.py, SPEC §8.3)
 #   CODEX_PKG_SHA256  sha256 of that release's package; required with any other CODEX_VERSION
-#                     (default 0.169.1's, pinned below; build_ami.py passes --codex-sha256)
+#                     (default 0.177.3's, pinned below; build_ami.py passes --codex-sha256)
 #   CLAUDE_VERSION    Claude Code version for the installer   (default 2.1.311, src/zab/pins.py)
 #   ZAB_TAG           zab git tag to install with uv; required without ZAB_WHEEL (DECISIONS D16)
 #   ZAB_WHEEL         path to a zab wheel copied to the builder; used instead of the git URL by
@@ -45,7 +45,7 @@
 # Never commit the Magma files: build_ami.py copies them from the build's machine, for the build only.
 set -euo pipefail
 
-CODEX_VERSION="${CODEX_VERSION:-0.169.1}"   # src/zab/pins.py's, which a test checks (SPEC §8.3)
+CODEX_VERSION="${CODEX_VERSION:-0.177.3}"   # src/zab/pins.py's, which a test checks (SPEC §8.3)
 CLAUDE_VERSION="${CLAUDE_VERSION:-2.1.311}"
 ZAB_TAG="${ZAB_TAG:-}"
 ZAB_WHEEL="${ZAB_WHEEL:-}"
@@ -95,14 +95,14 @@ declare -A PARI_DATA_SHA256=(
   [nflistdata]="2c19a3e02afd3bba2af3071a7faa80924a75b00bb9713286c886b7fb460944bc"
 )
 PARI_URL="https://pari.math.u-bordeaux.fr/pub/pari"
-# The Codex release package of rust-v0.169.1, its sha256 in src/zab/pins.py (0.157.1 before it,
-# checked on 2026-10-03). In 0.157.1 its
+# The Codex release package of rust-v0.177.3, its sha256 in src/zab/pins.py (0.169.1 before it;
+# 0.157.1, checked on 2026-10-03). In 0.157.1 its
 # bin/codex is byte-identical to the plain codex-x86_64-unknown-linux-musl binary v1 installed;
 # the package adds bin/codex-code-mode-host, which 0.157.1 runs every tool call through
 # (feature code_mode_host, stable and on by default) and without which no shell command runs
 # (AMI v1, PM on #36), plus codex-path/rg and codex-resources/bwrap. Another release's package
 # comes with its own hash, CODEX_PKG_SHA256 (build_ami.py --codex-sha256).
-CODEX_PKG_SHA256="${CODEX_PKG_SHA256:-738df5b3182e2b858a48143f0c2fff288d8dd200330dadfe4c5c9f3eac7e2244}"
+CODEX_PKG_SHA256="${CODEX_PKG_SHA256:-385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850}"
 
 log() { printf '\n==> %s\n' "$*"; }
 magma_layout() {  # tarball → "nested" (one top-level directory holding magma.exe) or "flat"

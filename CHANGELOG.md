@@ -1,5 +1,108 @@
 # Changelog
 
+## 0.2.26
+
+What is new since 0.2.25: Codex 0.177.3 on the participants' VMs, and `gpt-6.3-astra` as the
+workshops' default Codex model, at effort `high` (#1517, PR #1519). The release is 0.2.25 with
+the agents' pins moved (`src/zab/pins.py`): the bridge, the admin server's code and the files
+host's are 0.2.25's. A Codex at 0.169.1, the pin of 0.2.22 to 0.2.25, doesn't offer
+`gpt-6.3-astra`: there `!model gpt-6.3-astra` is refused as an unknown model, so the rollout is
+what brings it. Each change cites its issue and then its pull request.
+
+**Upgrade notes.**
+
+- **The upgrade from 0.2.25 is in-band** (ADMIN §1.6, BOOTSTRAP §13.4, *Each release*), as
+  0.2.25's was: review the published tag with 0.2.25's own `deploy.sh --review <commit> --since
+  v0.2.25`, then send `!upgrade-server v0.2.26 sha256=<the review's SHA-256>` to the global
+  admin bot. (The maintainer publishes the release with 0.2.25's `upgrade.py --publish`, #991.)
+  Two privileged files change, the version in `pyproject.toml` and in `uv.lock`, zab's own
+  entry. The deploy changes no IAM policy (`render_policy.py` is unchanged), no unit, no
+  `admin.toml` key and no release path. The pins aren't a release path: a rollout reads them
+  from the wheel of the release it installs. 0.2.25's plan helper writes this upgrade's plan, so
+  its `render_policy.py:` and `files host:` lines come right after the SHA-256's.
+- **The files host needs no update:** its code (`workshop/adminserver/files-host-paths`) is
+  0.2.24's, and `!version` reads it as up to date once the server runs this release.
+- **A rollout brings each VM's Codex to 0.177.3** (SPEC §8.3), from 0.169.1; Claude Code stays
+  2.1.311. The rollout's `zab service install` then restarts the VM's Codex daemon onto it, with
+  or without `restart-codex`, and a Codex turn running then ends: roll out at a quiet time, once
+  the plan's status table shows no running turn. Each such row notes `agent CLIs: codex 0.169.1
+  → 0.177.3, claude current`. A failed download or check fails that row and leaves its Codex as
+  it was. 0.169.1 stays on the VM beside 0.177.3. On a VM from 0.2.23, 0.2.24 or 0.2.25, the
+  version, Codex and the default Codex model are all that change: the bridge's code, the agents'
+  instructions and the settings are 0.2.23's. From 0.2.22 the rollout also brings 0.2.23's
+  changes (the bridge, the agents' instructions, and the defaults `unmentioned = "last"` and
+  Claude's effort `medium`), which the plan lists as changes for those rows. As at any rollout,
+  each row keeps its settings (#1147), and a VM whose waker is on and whose idle-stop timer is
+  off gets idle stop at 60 minutes, unless it was turned off on purpose (#704).
+- **New topics start on `gpt-6.3-astra`; existing ones keep their model** (SPEC §5.3, §7.2 step
+  2). After the rollout, a new Codex session takes `gpt-6.3-astra` at effort `high`, the VM
+  config's, which `push_config.py` writes, and not the model's own default in Codex's catalog
+  (`low` in 0.177.3's bundled one). A session that already exists keeps the model and effort it
+  had: `!model gpt-6.3-astra` in its topic switches it, and `!model gpt-6.2-astra` switches it
+  back, each keeping an effort both models take, such as `high`. A VM whose Codex is still
+  0.169.1, after a failed step, starts new Codex sessions on Codex's own default model when its
+  model list loads (it has 2 seconds); where it doesn't, the session keeps `gpt-6.3-astra`, which
+  that Codex can't run: `!model gpt-6.2-astra` in its topic puts it on a model 0.169.1 has
+  (SPEC §7.9). `!model ""`, Codex's own default, takes effect only once the model list loads.
+- **A new effort, `persistent`, untested with zab.** Codex 0.177.3's bundled catalog lists for
+  `gpt-6.3-astra` the efforts `low` to `ultra`, and `persistent` ("Keep working on long-running
+  tasks"). `!effort` takes any effort that Codex's catalog lists for the session's model, so a
+  participant can choose `!effort persistent` on `gpt-6.3-astra`. On the test VM a short turn on
+  it ended by itself (#1517); how a long one behaves with zab's handling of long turns hasn't been
+  tested. `!stop` ends a turn, as on any effort, and `!effort high` goes back to the effort new
+  sessions start at. A later `!model` to a model without that effort resets it to the new model's
+  default, and says so.
+- **Who reviews an approval request, for a session that asks for approvals** (#1520; SPEC §7.6).
+  This concerns a Codex session whose approval policy is `on-request` or `untrusted`, from a
+  deployment's config, a project's defaults or `!new --approval`. The workshops' VMs
+  (`push_config.py`), `zab init` and a session with no setting of its own take `never` (SPEC
+  §5.3): on a workshop's VM, only a participant who opens such a session with `!new --approval`
+  meets it, and approves in their own topic. Codex 0.177.3's schema documents the approvals
+  reviewer, `approvalsReviewer`, with "Eligible OpenAI sessions default to `auto_review`", where
+  0.169.1's said "Defaults to `user`"; `auto_review` is a subagent that approves or denies the
+  request. zab's Codex backend sends `approvalPolicy` on `thread/start`, `thread/fork` and
+  `turn/start`, and doesn't yet send the reviewer or read the one Codex reports. By Codex's source
+  at `rust-v0.177.3`, a reviewer left unset is still `user`, and becomes `auto_review` only where
+  managed requirements require it, as at 0.169.1; the source doesn't rule out another path. On
+  the test VM at 0.177.3, a session opened with `!new --approval untrusted` posted its approval
+  request in Zulip and waited, and after `!deny` the command didn't run; the reviewer Codex
+  reported wasn't read, since zab doesn't show it (#1520). #1520 is to make zab send
+  `approvalsReviewer: "user"` with every approval policy but `never`, and refuse a session whose
+  reported reviewer is another. Until then, a deployment whose sessions use approvals may stay on
+  0.2.25.
+- **A rollout of 0.2.25 goes back:** it brings Codex to 0.169.1 again and names `gpt-6.2-astra`
+  for new sessions. A session started on `gpt-6.3-astra` keeps it, which 0.169.1 doesn't offer:
+  `!model gpt-6.2-astra` in its topic.
+- **On your own machines,** `zab doctor` warns where Codex isn't 0.177.3, a warning and not a
+  failure. **A new image** gets 0.177.3, `build_ami.py`'s default now (no image is built for
+  this release: a VM from an older image gets it at its next rollout).
+
+**Changes since 0.2.25**
+
+**The agents' CLIs and models**
+
+- **Codex 0.177.3, and `gpt-6.3-astra` as the default Codex model** (#1517, PR #1519; SPEC §5.3,
+  §8.3). `src/zab/pins.py` pins the release package `codex-package-x86_64-unknown-linux-musl.tar.gz`
+  of `rust-v0.177.3`, its SHA-256 `385ad23b…b850` computed from the download and equal to
+  GitHub's digest, and `CODEX_MODEL = "gpt-6.3-astra"`; Claude Code 2.1.311 and
+  `claude-fable-5-2` stay. `workshop/ami/build.sh`'s defaults and DECISIONS' pins table follow.
+  Between 0.169.1 and 0.177.3, by a comparison of Codex's source at both tags (#1517), no
+  method, notification or field that zab's Codex backend sends, handles or reads was removed or
+  retyped, and no request it sends gained a required field.
+
+**Docs**
+
+- SPEC and ADMIN describe v0.2.26. SPEC §5.3 and `workshop/admin/README.md` §2 name
+  `gpt-6.3-astra` as the release's default Codex model.
+
+**Tests and CI**
+
+- **The contract tests take Codex 0.177.3's schema** (#1517, PR #1519; SPEC §8.3, §15.2):
+  `docs/protocol/codex-0.177.3/`, Codex's own committed schema at `rust-v0.177.3`
+  (`codex-rs/app-server-protocol/schema/json`), which at `rust-v0.169.1` is byte for byte the
+  schema generated on the test VM for 0.169.1. The recorded fixtures and the scripted
+  app-server's wire validate against it.
+
 ## 0.2.25
 
 What is new since 0.2.24: `!upgrade-server`'s plan says `render_policy.py: unchanged` only when
