@@ -149,13 +149,15 @@ def test_only_a_one_step_verb_that_says_so_has_nothing_to_change(layout):
     nothing = [v for v, verb in VERBS.items() if verb.nothing]
     # sync's: its own file; keep-until's (#570): a date every row named has already
     # upgrade-files's (#993): the files host runs that files_tree already
-    assert nothing == ["roster import", "roster sync", "provision repos", "keep-until",
-                       "upgrade-files"]  # fmt: skip
+    # retag's (#1522): every tag of the row's VM is right already
+    assert nothing == ["roster import", "roster sync", "roster retag", "provision repos",
+                       "keep-until", "upgrade-files"]  # fmt: skip
     for message in (
         "!roster import [r.csv](/user_uploads/2/a/r.csv)",
         "!provision repos invites-only all",
         "!provision repos invites-only alice",
         "!keep-until 2026-11-30 alice",
+        "!roster retag alice",
     ):
         action = make(message, layout)
         assert len(action.steps) == 1 and says_nothing(action), message

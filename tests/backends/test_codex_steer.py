@@ -30,7 +30,11 @@ async def test_a_steer_is_reported_when_codex_takes_it_in(tmp_path):
         try:
             await asyncio.wait_for(backend.ready.wait(), 5)
             sid = (
-                await backend.create_session(t.SessionSpec(cwd=str(tmp_path), name="n"))
+                await backend.create_session(
+                    t.SessionSpec(
+                        cwd=str(tmp_path), name="n", settings=t.SessionSettings(approval="never")
+                    )
+                )
             ).native_id
             tid = await backend.start_turn(sid, t.UserInput(text="go", client_id="c1"))
             await backend.steer(sid, tid, t.UserInput(text="also this", client_id="c2"))

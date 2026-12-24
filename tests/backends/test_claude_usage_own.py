@@ -9,7 +9,8 @@ import sys
 
 import pytest
 
-from backends.claude_backend_helpers import FAKE, FIXTURES, drain
+from backends.claude_backend_helpers import FAKE, drain
+from claude_recordings import MODEL, recording
 from zab.backends import claude as cb
 from zab.backends import claude_stream as cs
 from zab.backends import claude_usage as cu
@@ -20,14 +21,13 @@ pytestmark = [
     pytest.mark.skipif(sys.platform == "win32", reason="fake binary needs a POSIX shebang"),
 ]
 
-HAIKU = "claude-haiku-4-5-20251001"
 #: Recorded turns of one process with one real result and no sub-agent, `--resume`d or not
 OWN_FIXTURES = ("simple", "tool_use", "resume", "background_resume", "steer_resume")
 NONE = [0] * len(cu.MODEL_COUNTS)
 
 
 def stdout(name: str) -> list[dict]:
-    lines = (FIXTURES / f"{name}.jsonl").read_text().splitlines()
+    lines = recording(name).read_text().splitlines()
     return [r["data"] for r in map(json.loads, lines) if r.get("kind") == "stdout"]
 
 
@@ -55,10 +55,10 @@ def shifted(objects: list[dict], by: list[int]) -> list[dict]:
     out = []
     for o in objects:
         if o["type"] == "result":
-            mu = dict(o["modelUsage"][HAIKU])
+            mu = dict(o["modelUsage"][MODEL])
             for key, d in zip(cu.MODEL_COUNTS, by, strict=True):
                 mu[key] = mu.get(key, 0) + d
-            o = {**o, "modelUsage": {HAIKU: mu}}
+            o = {**o, "modelUsage": {MODEL: mu}}
         out.append(o)
     return out
 
@@ -66,7 +66,7 @@ def shifted(objects: list[dict], by: list[int]) -> list[dict]:
 def rebased(objects: list[dict], prior: list[int]) -> list[dict]:
     """The recorded turn as a `--resume` of a session whose earlier turns counted `prior`:
     each result's `modelUsage` less what the recording's CLI restored, plus `prior`."""
-    last = cu.model_counts(results(objects)[-1])[HAIKU]
+    last = cu.model_counts(results(objects)[-1])[MODEL]
     restored = [a - b for a, b in zip(last, own_of(objects), strict=True)]
     return shifted(objects, [p - r for p, r in zip(prior, restored, strict=True)])
 
@@ -83,14 +83,14 @@ def parse(objects: list[dict], *, multi: bool = True) -> cs.StreamParser:
 @pytest.mark.parametrize("name", OWN_FIXTURES)
 def test_a_recorded_turn_counts_its_own_tokens_per_model(name):
     """The parser's counts per model are the turn's own, as its calls and `usage` give them,
-    whatever the CLI restored: `resume` restored the earlier turn's 11,523 cache writes, and
+    whatever the CLI restored: `resume` restored the earlier turn's 28,096 cache writes, and
     `background_resume` and `steer_resume` a preamble result with no API call (held)."""
     objects = stdout(name)
     parser = parse(objects, multi=name.startswith("steer"))
-    assert parser.info.model_counts == {HAIKU: own_of(objects)}
+    assert parser.info.model_counts == {MODEL: own_of(objects)}
     restored = [
         a - b
-        for a, b in zip(cu.model_counts(results(objects)[-1])[HAIKU], own_of(objects), strict=True)
+        for a, b in zip(cu.model_counts(results(objects)[-1])[MODEL], own_of(objects), strict=True)
     ]
     assert any(restored) == (name not in ("simple", "tool_use"))  # those were new sessions
 
@@ -106,10 +106,10 @@ def test_totals_after_resumed_turns_are_the_sum_of_their_own():
         objects = stdout(name) if i == 0 else rebased(stdout(name), total)
         parser = parse(objects, multi=name.startswith("steer"))
         own = own_of(objects)
-        assert parser.info.model_counts == {HAIKU: own}
+        assert parser.info.model_counts == {MODEL: own}
         info = parser.info
-        store.record_turn("s", info.result, HAIKU, float(i), models=info.model_counts)
-        raw.record_turn("s", info.result, HAIKU, float(i))
+        store.record_turn("s", info.result, MODEL, float(i), models=info.model_counts)
+        raw.record_turn("s", info.result, MODEL, float(i))
         total = [a + b for a, b in zip(total, own, strict=True)]
     (tokens,) = store.usage("s", "acct").models
     counts = [tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens]
@@ -123,15 +123,15 @@ def test_a_resumed_steered_turn_with_two_results_counts_both_loops_once():
     `--resume`d, both results' `modelUsage` start from what was restored; the turn's own are
     the last one's less that, both loops' calls."""
     objects = stdout("steer_after_result")
-    own = cu.model_counts(results(objects)[-1])[HAIKU]  # a new session: nothing restored
+    own = cu.model_counts(results(objects)[-1])[MODEL]  # a new session: nothing restored
     for objs in (objects, shifted(objects, [5, 50, 30_000, 20_000, 7])):
         parser = parse(objs)
-        assert parser.info.model_counts == {HAIKU: own}
+        assert parser.info.model_counts == {MODEL: own}
         calls = own_of(objects)  # the inputs of both loops' calls
         assert (own[0], own[2], own[3]) == (calls[0], calls[2], calls[3])
         usage = parser.info.usage
         assert (usage.cache_write_tokens, usage.cache_read_tokens) == (own[3], own[2])
-        assert usage.output_tokens == own[1] == 45 + 26
+        assert usage.output_tokens == own[1] == 4 + 4
 
 
 def test_a_held_preamble_alone_or_no_api_call_counts_nothing_restored():
@@ -140,11 +140,11 @@ def test_a_held_preamble_alone_or_no_api_call_counts_nothing_restored():
     objects = stdout("background_resume")
     preamble = next(i for i, o in enumerate(objects) if o["type"] == "result")
     parser = parse(objects[: preamble + 1])
-    assert parser.info.model_counts == {HAIKU: NONE}
+    assert parser.info.model_counts == {MODEL: NONE}
     assert parser.info.usage.input_tokens == 0 and parser.info.usage.output_tokens == 0
     failed = {**objects[preamble], "is_error": True, "subtype": "error_during_execution"}
     parser = parse([*objects[:preamble], failed])
-    assert parser.info.model_counts == {HAIKU: NONE}
+    assert parser.info.model_counts == {MODEL: NONE}
 
 
 def call(mid: str, model: str, counts: tuple[int, int, int, int], *, sub: bool = False) -> dict:
@@ -181,12 +181,12 @@ def test_a_model_switch_and_a_sub_agent_of_another_model_count_per_model():
     opus = "claude-opus-5-5"
     objects = [
         call("m1", opus, (10, 3, 1000, 200)),
-        call("s1", HAIKU, (5, 2, 0, 900), sub=True),
+        call("s1", MODEL, (5, 2, 0, 900), sub=True),
         call("m1", opus, (10, 3, 1000, 200)),  # a call's records repeat
         result(
             {
                 "claude-sonnet-5-5": [7, 70, 7000, 700, 17],  # the earlier model's: restored
-                HAIKU: [5, 40, 0, 900, 0],  # the sub-agent's
+                MODEL: [5, 40, 0, 900, 0],  # the sub-agent's
                 opus: [10, 30, 1000, 200, 4],  # new in this session
             },
             output=30,
@@ -196,7 +196,7 @@ def test_a_model_switch_and_a_sub_agent_of_another_model_count_per_model():
     parser = parse(objects, multi=False)
     assert parser.info.model_counts == {
         "claude-sonnet-5-5": NONE,
-        HAIKU: [5, 40, 0, 900, 0],
+        MODEL: [5, 40, 0, 900, 0],
         opus: [10, 30, 1000, 200, 4],
     }
     assert parser.info.usage.output_tokens == 30 + 40
@@ -207,9 +207,9 @@ def test_a_model_switch_and_a_sub_agent_of_another_model_count_per_model():
     parser = parse(objects, multi=False)
     assert parser.info.model_counts[opus] == [10, 30, 1000, 200, 4]
     # … and so had the sub-agent's: its output restored is all but what its calls streamed
-    objects[-1]["modelUsage"][HAIKU] = dict(zip(cu.MODEL_COUNTS, [6, 50, 100, 900, 3], strict=True))
+    objects[-1]["modelUsage"][MODEL] = dict(zip(cu.MODEL_COUNTS, [6, 50, 100, 900, 3], strict=True))
     parser = parse(objects, multi=False)
-    assert parser.info.model_counts[HAIKU] == [5, 2, 0, 900, 0]
+    assert parser.info.model_counts[MODEL] == [5, 2, 0, 900, 0]
 
 
 def test_a_main_loop_that_changes_models_is_never_overcounted():
@@ -265,12 +265,12 @@ async def test_usage_totals_after_a_resumed_turn_end_to_end(home, monkeypatch):
     await backend._events.get()  # BackendStatus
     sid = (await backend.create_session(SessionSpec(cwd=str(home["work"]), name="t"))).native_id
     for fixture in ("simple", "resume"):
-        monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / f"{fixture}.jsonl"))
+        monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording(fixture)))
         await backend.start_turn(sid, UserInput(text="Reply with pong.", client_id=fixture))
         await drain(backend, extra=1)  # through UsageUpdated: the turn's bookkeeping is done
     (tokens,) = (await backend.usage(sid)).models
     first, second = own_of(stdout("simple")), own_of(stdout("resume"))
-    assert tokens.cache_write_tokens == first[3] + second[3] == 11_511 + 104
+    assert tokens.cache_write_tokens == first[3] + second[3] == 28_091 + 45
     assert tokens.output_tokens == first[1] + second[1]
     assert tokens.reasoning_tokens == first[4] + second[4]
     await backend.close()

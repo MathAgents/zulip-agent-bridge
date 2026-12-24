@@ -14,7 +14,6 @@ def backend():
     b = CodexBackend("c", BackendConfig(kind="codex", codex_home="/isolated"))
     b.rpc = AsyncMock()
     b.rpc.up = True
-    b.epoch = "epoch"
     # Environment-policy RPCs are exercised separately in test_codex_identity.
     b._identity_config = AsyncMock(side_effect=identity_config)
     return b
@@ -52,22 +51,65 @@ async def test_create_and_steer_use_verified_fields():
         await b.steer("s", "t", t.UserInput(text="late", client_id="three"))
 
 
-async def test_only_owned_approvals_are_answered_by_default():
+DECLINED = {"result": {"decision": "decline"}}
+UNSUPPORTED = {"error": {"code": -32601, "message": "not supported by zab"}}
+
+
+@pytest.mark.parametrize(
+    "method,answer",
+    [
+        ("item/commandExecution/requestApproval", DECLINED),
+        ("item/fileChange/requestApproval", DECLINED),
+        ("item/tool/requestUserInput", UNSUPPORTED),
+    ],
+)
+async def test_a_request_of_an_own_turn_is_declined_and_no_other(method, answer, caplog):
+    """SPEC §7.6, §8.5 (#1520): with a journal line, which has neither the command nor the
+    request's words, and a Notice that says who is speaking. Nothing failed for the user, so it
+    is information (🔧, issue #677). A terminal's turn asks in its terminal."""
     b = backend()
-    message = {
-        "id": 7,
-        "method": "item/commandExecution/requestApproval",
-        "params": {"threadId": "s", "turnId": "t", "command": "true"},
-    }
-    await b._approval(message)
-    assert b.queue.empty()
+    params = {"threadId": "s", "turnId": "t", "command": "touch decoy", "reason": "decoy"}
+    message = {"id": 7, "method": method, "params": params}
+    await b._asked(message)
+    assert b.queue.empty() and not caplog.records
     b.rpc.send.assert_not_called()
     b.own_turns.add(("s", "t"))
-    await b._approval(message)
-    event = b.queue.get_nowait()
-    assert event.request_id == "c:epoch:7"
-    await b.respond(event.request_id, t.ApprovalDecision.DECLINE)
-    b.rpc.send.assert_awaited_once_with({"id": 7, "result": {"decision": "decline"}})
+    await b._asked(message)
+    b.rpc.send.assert_awaited_once_with({"id": 7, **answer})
+    notice = b.queue.get_nowait()
+    assert isinstance(notice, t.Notice) and notice.level == "info" and b.queue.empty()
+    assert notice.message == (
+        f"Codex asked for something the bridge can't do from Zulip (` {method} `), so the bridge "
+        "declined it. Codex was told and can carry on."
+    )
+    (line,) = caplog.records
+    assert (line.levelname, line.getMessage(), line.session) == (
+        "WARNING",
+        f"Codex asked ({method}) in a turn of the bridge's: declined",
+        "s",
+    )
+    assert "decoy" not in caplog.text
+
+
+async def test_a_turn_whose_early_request_cannot_be_declined_has_started(caplog):
+    """Codex round 3 on #1727: a request that came before the answer to `turn/start` is declined
+    after it. A connection lost there must not fail the start, or the prompt would be sent again."""
+    b = backend()
+    b.settings["s"] = t.SessionSettings(approval="never")
+
+    async def call(method, params, **_):
+        early = {"id": 7, "method": "item/fileChange/requestApproval"}
+        await b._asked(early | {"params": {"threadId": "s", "turnId": "t"}})
+        return {"turn": {"id": "t"}}
+
+    b.rpc.call.side_effect = call
+    b.rpc.send.side_effect = t.BackendUnavailable("Codex disconnected")
+    assert await b.start_turn("s", t.UserInput(text="hello", client_id="one")) == "t"
+    b.rpc.send.assert_awaited_once()
+    assert ("s", "t") in b.own_turns and not b.pending_requests and b.queue.empty()
+    assert [x.getMessage() for x in caplog.records] == [
+        "Declining a request failed: BackendUnavailable"
+    ]
 
 
 @pytest.mark.parametrize("context", ["", "Bridge owner boundary"])
@@ -131,7 +173,15 @@ async def test_attach_context_reaches_first_accepted_input_only(steer):
         {"data": []},
     ]
     # the resume, at the open of a loaded thread or the next use of an unloaded one (#632)
-    await b._resume("s", t.SessionSpec(cwd="/repo", name="topic", context_prompt="Bridge context"))
+    await b._resume(
+        "s",
+        t.SessionSpec(
+            cwd="/repo",
+            name="topic",
+            context_prompt="Bridge context",
+            settings=t.SessionSettings(approval="never"),
+        ),
+    )
     turn_input = t.UserInput(text="continue", client_id="one")
 
     async def submit():
@@ -153,39 +203,12 @@ async def test_attach_context_reaches_first_accepted_input_only(steer):
     assert b.rpc.call.call_args.args[1]["input"][0]["text"] == "continue"
 
 
-async def test_unsupported_external_request_is_left_for_owning_client():
-    b = backend()
-    await b._approval(
-        {
-            "id": 7,
-            "method": "item/tool/requestUserInput",
-            "params": {"threadId": "s", "turnId": "external"},
-        }
-    )
-    b.rpc.send.assert_not_awaited()
-
-
-async def test_an_unsupported_request_of_an_own_turn_is_declined_with_a_plain_notice():
-    """§8.5: refused with "not supported by zab", and a Notice that says who is speaking. Nothing
-    failed for the user, so it is information (🔧, issue #677)."""
-    b = backend()
-    b.own_turns.add(("s", "t"))
-    method = "item/tool/requestUserInput"
-    await b._approval({"id": 7, "method": method, "params": {"threadId": "s", "turnId": "t"}})
-    assert b.rpc.send.call_args.args[0]["error"]["message"] == "not supported by zab"
-    notice = b.queue.get_nowait()
-    assert isinstance(notice, t.Notice) and notice.level == "info"
-    assert notice.message == (
-        "Codex asked for something the bridge can't do from Zulip "
-        "(` item/tool/requestUserInput `), so the bridge declined it. Codex was told and can "
-        "carry on."
-    )
-
-
 async def test_updated_settings_survive_closed_thread_reopen():
     b = backend()
-    b.specs["s"] = t.SessionSpec(cwd="/repo", name="topic", settings=t.SessionSettings(model="old"))
-    await b.update_settings("s", t.SessionSettings(model="new"))
+    b.specs["s"] = t.SessionSpec(
+        cwd="/repo", name="topic", settings=t.SessionSettings(approval="never", model="old")
+    )
+    await b.update_settings("s", t.SessionSettings(approval="never", model="new"))
     b.mapper.closed.add("s")
     b.rpc.call.side_effect = [
         {"data": []},  # not loaded by another client meanwhile (#632)
@@ -233,7 +256,7 @@ async def test_doctor_warns_on_versions_and_duplicate_processes(monkeypatch, sig
 )
 async def test_next_turn_applies_updated_sandbox(mode, kind):
     b = backend()
-    await b.update_settings("s", t.SessionSettings(sandbox=mode))
+    await b.update_settings("s", t.SessionSettings(approval="never", sandbox=mode))
     b.rpc.call.return_value = {"turn": {"id": "t"}}
     await b.start_turn("s", t.UserInput(text="hello", client_id="one"))
     policy = b.rpc.call.call_args.args[1]["sandboxPolicy"]
@@ -261,13 +284,13 @@ async def test_resume_restores_only_persisted_owned_turns():
 
 
 @pytest.mark.parametrize("succeeds", [True, False])
-async def test_pending_start_only_releases_approvals_for_confirmed_turn(succeeds):
+async def test_requests_during_a_start_are_declined_for_the_confirmed_turn_only(succeeds):
     b = backend()
-    b.settings["s"] = t.SessionSettings()
+    b.settings["s"] = t.SessionSettings(approval="never")
 
-    async def call(*args):
+    async def call(*args, **_):
         for tid in ("external", "owned"):
-            await b._approval(
+            await b._asked(
                 {
                     "id": tid,
                     "method": "item/commandExecution/requestApproval",
@@ -283,13 +306,14 @@ async def test_pending_start_only_releases_approvals_for_confirmed_turn(succeeds
     b.rpc.call.side_effect = call
     if succeeds:
         await b.start_turn("s", t.UserInput(text="hi", client_id="one"))
-        assert b.queue.get_nowait().turn_id == "owned"
+        assert isinstance(b.queue.get_nowait(), t.Notice)
+        b.rpc.send.assert_awaited_once_with({"id": "owned", **DECLINED})
     else:
         with pytest.raises(RpcError):
             await b.start_turn("s", t.UserInput(text="hi", client_id="one"))
+        b.rpc.send.assert_not_awaited()
     assert b.queue.empty()
     assert not b.pending_requests
-    b.rpc.send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("notification", [None, "turn/started", "turn/completed"])
@@ -387,6 +411,30 @@ async def test_resume_keeps_the_lists_last_turn_over_an_older_completion():
     info = await b.open_session("s", t.SessionSpec(cwd="/repo", name="topic"))
     assert info.active_turn_id == "t3"
     assert (info.last_turn.turn_id, info.last_turn.final_text) == ("t2", "B")
+
+
+async def test_the_thread_list_is_read_in_pages_to_its_limit():
+    """#1777: `!attach` looks through more threads than one page holds."""
+    b = backend()
+    asked = []
+
+    async def call(method, params):
+        assert method == "thread/list" and params["cwd"] is None
+        start = int(params.get("cursor", 0))
+        asked.append((start, params["limit"]))
+        end = min(start + params["limit"], 250)
+        data = [{"id": f"s{n}", "cwd": "/repo"} for n in range(start, end)]
+        return {"data": data, "nextCursor": str(end) if end < 250 else None}
+
+    b.rpc.call.side_effect = call
+    for limit, pages in (
+        (20, [(0, 20)]),
+        (120, [(0, 100), (100, 20)]),
+        (1000, [(0, 100), (100, 100), (200, 100)]),
+    ):
+        asked.clear()
+        listed = [info.native_id for info in await b.list_sessions(None, limit)]
+        assert listed == [f"s{n}" for n in range(min(limit, 250))] and asked == pages
 
 
 async def test_lookup_reads_metadata_without_resuming_and_refuses_unknown_ids():

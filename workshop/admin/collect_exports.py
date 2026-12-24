@@ -63,11 +63,15 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from admin_common import (
     DEFAULT_KNOWN_HOSTS,
+    Addresses,
+    Placeholders,
     RunResult,
+    add_lookup,
     first_line,
     format_table,
     host_of,
     load_roster,
+    lookup,
     run_parallel,
     select_rows,
     slug_of,
@@ -371,6 +375,7 @@ def collect(
     dry_run: bool,
     expanded: int = MAX_EXPANDED,
     checker: str | None = None,
+    addresses: Addresses | Placeholders | None = None,
 ) -> ExportResult:
     """One row: export on the VM, fetch, check, keep (module doc)."""
     slug = slug_of(dict(row))
@@ -379,7 +384,7 @@ def collect(
     if (row.get("repo_status") or "").strip() != "ok":
         return ExportResult(slug=slug, note="skipped: not provisioned, nothing to export")
     try:
-        host = host_of(row)
+        host = host_of(row, addresses)  # #917: where EC2 says a VM named by its instance is
     except ValueError as exc:
         return ExportResult(slug=slug, problems=[str(exc)])
     final = out_dir / archive_name(slug)
@@ -482,12 +487,15 @@ def main(argv: list[str] | None = None, *, ssh: Run | None = None) -> int:
         default=CHECKER_SOCKET,
         help="the re-pack's socket (zab-archive-check.socket on the admin server)",
     )
+    add_lookup(parser)  # #917
     args = parser.parse_args(argv)
     if min(args.max_mb, args.max_expanded_mb, args.parallel) < 1 or args.reserve_mb < 0:
         parser.error("--max-mb, --max-expanded-mb and --parallel take at least 1")
     lock = contextlib.ExitStack()
     try:
         rows = select_rows(load_roster(args.roster), args.only)
+        # where each VM named by its instance answers (#917); a dry run connects to nothing
+        args.addresses = Placeholders() if args.dry_run else lookup(args, rows)
         out_dir = pathlib.Path(args.out_dir)
         if not args.dry_run:
             out_dir = export_dir(out_dir)
@@ -516,6 +524,7 @@ def _run(
             dry_run=args.dry_run,
             expanded=args.max_expanded_mb << 20,
             checker=args.checker_socket,
+            addresses=getattr(args, "addresses", None),
         ),
         parallel=1 if args.dry_run else args.parallel,
         on_error=lambda row, exc: ExportResult(

@@ -569,8 +569,9 @@ def test_the_seeded_project_builds_its_own_file_by_default(tmp_path):
     for name in ("lean-toolchain", "lake-manifest.json"):
         (ws / name).write_text(name)
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)  # noqa: S603, S607
-    # stop before the commit: only the files matter here
+    # stop before the commit, the files kept: only they matter here
     script = SEED.replace("/home/agent/lean/workspace", str(ws)).split("git add")[0]
+    script += "trap - EXIT\n"
     subprocess.run(["bash", "-c", script, "bash", str(repo), SEED_DIR], check=True)  # noqa: S603, S607
     seeded = tomllib.loads((repo / SEED_DIR / "lakefile.toml").read_text())
     original = tomllib.loads(WORKSPACE_LAKEFILE)
@@ -581,7 +582,7 @@ def test_the_seeded_project_builds_its_own_file_by_default(tmp_path):
         assert seeded[key] == original[key]
     (ws / "lakefile.toml").unlink()  # no workspace lakefile: the seed fails, it doesn't guess
     again = subprocess.run(["bash", "-c", script, "bash", str(repo), "other"], check=False)  # noqa: S603, S607
-    assert again.returncode != 0
+    assert again.returncode != 0 and not (repo / "other").exists()  # nor leaves a part (#1542)
 
 
 def test_the_tools_check_matches_the_bridges_reply_to_the_oct9_list():
@@ -649,7 +650,7 @@ async def test_scenarios_6_and_15_match_the_sentinels_own_replies(tmp_path):
     s = sentinel.Sentinel(
         config, bot, Client(), sentinel.Shared(clock=lambda: clock[0]), run=run,
         collect=lambda paths: stat, now=lambda: clock[0], sleep=sleep,
-        units=lambda: ["codex-app-server.service"], hold=str(tmp_path / "hold"),
+        units=lambda: (["codex-app-server.service"], False), hold=str(tmp_path / "hold"),
     )  # fmt: skip
     touch(clock[0] - 40)
     running = await s.vm_report()
@@ -699,11 +700,20 @@ def test_scenario_15_reads_a_leftover_hold_as_the_sentinel_does(tmp_path):
     assert left() == 0  # none
     now = time.time()
     for text, mtime in ((f"{now + 600:.0f}\n", now), ("?", now), (f"{now - 5:.0f}", now),
-                        ("?", now - 4000), ("", now)):  # fmt: skip
-        hold.write_text(text)
+                        ("?", now - 4000), ("", now), ("nan", now), ("inf", now), ("1e308", now),
+                        (f"\n{now + 600:.0f}\n1\n", now), ("\udcff", now)):  # fmt: skip
+        hold.write_bytes(text.encode(errors="surrogateescape"))  # the last isn't text (#1387)
         os.utime(hold, (mtime, mtime))
-        assert (left() > 0) == sentinel.held(time.time(), str(hold)), (text, mtime - now)
-    hold.write_text(str(int(now) + 600))  # whole seconds, as `date +%s` counts them
+        until = sentinel.hold_until(str(hold))
+        assert left() == pytest.approx(max(0.0, until - time.time()), abs=5), (text, mtime - now)
+    target = tmp_path / "target"  # a link: its target's mtime, as `stat()` takes it (Codex, #1653)
+    target.write_text(str(int(now) + 600))  # whole seconds, as `date +%s` counts them
+    hold.unlink()
+    hold.symlink_to(target)
+    os.utime(hold, (now - 172800, now - 172800), follow_symlinks=False)
+    assert 500 < left() <= 600 and sentinel.held(time.time(), str(hold))
+    hold.unlink()
+    hold.write_text(str(int(now) + 600))
     assert 500 < left() <= 600
     if os.geteuid():  # root reads it anyway
         hold.chmod(0)

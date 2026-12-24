@@ -4,10 +4,13 @@ when the VM wasn't seen up after the message was sent. A fake Zulip, a fake EC2 
 answers have the same shape) and the waker's own store."""
 
 import asyncio
+import gc
 import json
 import logging
 import time
+import weakref
 
+import httpx
 import pytest
 
 from zab.config import BotConfig
@@ -15,7 +18,7 @@ from zab.core.store import Store
 from zab.testing.fake_zulip import FakeZulip
 from zab.waker import queues, service
 from zab.waker.service import Target, Waker
-from zab.zulip.client import ZulipClient
+from zab.zulip.client import ZulipClient, ZulipError
 
 from .test_service import EC2, INSTANCE
 
@@ -34,7 +37,13 @@ def fake():
     fake = FakeZulip()
     fake.poll_timeout = 0.05  # a long poll, so that idle listeners don't spin
     fake.members += [
-        {"user_id": OWNER, "full_name": "Owner", "email": "o@example.test", "is_bot": False}
+        {
+            "user_id": OWNER,
+            "full_name": "Owner",
+            "email": "o@example.test",
+            "is_bot": False,
+            "is_active": True,
+        }
     ]
     return fake
 
@@ -468,11 +477,13 @@ def fetches(fake):
     return [p for m, path, p in fake.requests if (m, path) == ("GET", "messages")]
 
 
-async def test_the_catch_up_walks_back_a_page_at_a_time(fake):
+async def test_the_catch_up_walks_back_a_page_at_a_time(fake, caplog):
     """#717: from the newest message back, `PAGE` at a time, to the mark, or to the first
     message older than the floor (`CATCH_UP_AGE`, or the time without a usable mark: none, or
     one past the newest), the newest `CATCH_UP` at most, delivered oldest first; no request when
-    the registration's newest message is the mark, nor with no mark and no time."""
+    the registration's newest message is the mark, nor with no mark and no time. The log says what
+    it leaves out, with a count and no text (#918)."""
+    caplog.set_level(logging.WARNING, "zab.waker")  # whatever level an earlier test left
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
     target = Target(BotConfig(name="bot"), INSTANCE, client)
     now = time.time()
@@ -502,6 +513,9 @@ async def test_the_catch_up_walks_back_a_page_at_a_time(fake):
     assert asked() == [("newest", None, size, "0")] + [
         (str(a), "false", size, "0") for a in anchors
     ]
+    left = "Waker catch-up of bot: its newest 100 messages alone"
+    assert [r.getMessage() for r in caplog.records] == [left]
+    caplog.clear()
     got.clear()  # no mark: from the time, back to it
     await queues.catch_up(target, deliver, (None, now - 100 + 115 / 10), set(), newest)
     assert got == ids[115:]
@@ -518,9 +532,13 @@ async def test_the_catch_up_walks_back_a_page_at_a_time(fake):
     assert got == [] and len(fetches(fake)) == 1
     for mid in ids:
         fake.messages[mid]["timestamp"] = now - queues.CATCH_UP_AGE - 1
+    assert all("ignored" in r.getMessage() for r in caplog.records)  # the marks past the newest
+    caplog.clear()
     fake.requests.clear()  # all older than the floor: the first page says so
     await queues.catch_up(target, deliver, (0, None), set(), newest)
     assert got == [] and len(fetches(fake)) == 1
+    left = "Waker catch-up of bot: at least 10 message(s) left out, sent over 5 minutes ago"
+    assert [r.getMessage() for r in caplog.records] == [left]
     fake.requests.clear()
     await queues.catch_up(target, deliver, (None, None), set(), newest)
     assert got == [] and not fake.requests
@@ -552,7 +570,9 @@ async def test_a_refused_narrow_is_filtered_here(fake, caplog):
     again without it, and the VM's bots' messages are left out here, by their address; the
     next pages, and the next catch-ups of that bot, ask without it."""
     fake.refuse_negated = True
-    fake.members.append({"user_id": 30, "email": "twin@example.test", "is_bot": True})
+    fake.members.append(
+        {"user_id": 30, "email": "twin@example.test", "is_bot": True, "is_active": True}
+    )
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
     target = Target(BotConfig(name="bot"), INSTANCE, client)
     mark = fake.post_as(OWNER, "before", "t")["id"]
@@ -566,6 +586,12 @@ async def test_a_refused_narrow_is_filtered_here(fake, caplog):
     first = len(fetches(fake))
     await queues.catch_up(target, deliver, (mark, None), set(), person["id"], senders)
     assert len(fetches(fake)) == first + 1 and "narrow" not in fetches(fake)[-1]
+    for n in range(3 * queues.PAGE):  # the walk stops at the first that is too old, a bot's too
+        old = fake.post_as(30, f"old {n}", "t")
+        fake.messages[old["id"]]["timestamp"] = time.time() - queues.CATCH_UP_AGE - 5
+    caplog.clear()
+    await queues.catch_up(target, deliver, (mark, None), set(), old["id"], senders)
+    assert len(fetches(fake)) == first + 2 and "left out" not in caplog.text
     await client.close()
 
 
@@ -612,7 +638,9 @@ async def test_the_catch_up_leaves_out_the_vms_own_bots(fake):
     """#717: the messages of the VM's bots (the bridge's status messages, with every edit) wake
     nothing and are not fetched; a person's are. `BotQueues` names them by their sign-in
     addresses, the bot's own included, and no other VM's."""
-    fake.members.append({"user_id": 30, "email": "twin@example.test", "is_bot": True})
+    fake.members.append(
+        {"user_id": 30, "email": "twin@example.test", "is_bot": True, "is_active": True}
+    )
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
     target = Target(BotConfig(name="bot"), INSTANCE, client)
     mark = fake.post_as(OWNER, "before", "t")["id"]
@@ -772,3 +800,278 @@ async def test_a_failed_catch_up_leaves_the_queue_running(fake, caplog):
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     await client.close()
+
+
+@pytest.mark.parametrize("kept", [True, False])
+async def test_the_first_polls_after_an_outage_take_turns(fake, monkeypatch, caplog, kept):
+    """#918: Zulip fails every bot of two workshops, and keeps their queues. Each bot tries again
+    after 1 s, then twice as long each time, up to `RETRY_MAX`. Once Zulip is back, at most
+    `AT_ONCE` bots at a time poll their queues and deliver what those held, and no such poll waits
+    for an event. A queue that Zulip dropped is registered again, and caught up, in the same turn.
+    The log has the outage's start and its end, once a workshop."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    monkeypatch.setattr(queues, "AT_ONCE", 2)
+    fake.poll_timeout = 0.05
+    waits, sleep, inside, peak, done = {}, asyncio.sleep, set(), 0, []
+    mark = fake.post_as(STRANGER, "hello", "t")["id"]
+
+    async def soon(seconds):
+        if seconds >= 1:
+            waits.setdefault(asyncio.current_task(), []).append(seconds)
+        await sleep(min(seconds, 0.01))
+
+    monkeypatch.setattr(queues.asyncio, "sleep", soon)
+
+    def enter(name, found):
+        nonlocal peak
+        if found:
+            inside.add(name)
+            peak = max(peak, len(inside))
+        return found
+
+    recent = queues.recent
+
+    async def fetched(target, *given):
+        return enter(target.bot.name, await recent(target, *given))
+
+    monkeypatch.setattr(queues, "recent", fetched)
+
+    async def deliver(target, message, flags):
+        assert target.bot.name in inside
+        await sleep(0.02)
+        inside.discard(target.bot.name)
+        done.append(target.bot.name)
+
+    def bot(n):
+        client = ZulipClient("https://zulip.example", f"b{n}", "decoy", transport=fake.transport)
+        events = client.events
+
+        async def turn(queue_id, last, **given):
+            found = await events(queue_id, last, **given)
+            return enter(f"b{n}", found) if given else found
+
+        client.events = turn
+        return Target(BotConfig(name=f"b{n}"), f"i-{n:016x}", client)
+
+    workshops = [[bot(n) for n in range(k, k + 3)] for k in (0, 3)]
+    tasks = [
+        asyncio.create_task(queues.BotQueues(ts, lambda _: (mark, None)).run(deliver))
+        for ts in workshops
+    ]
+    await until(lambda: sum(path == "events" for _, path, _ in fake.requests) >= 6)
+    fake.offline = True
+    await until(lambda: len(waits) == 6 and all(len(w) >= 7 for w in waits.values()))
+    if not kept:
+        fake.lose_queues()
+    fake.post_as(OWNER, "!status")
+    fake.offline = False
+    await until(lambda: len(done) == 6)
+    assert sorted(done) == [f"b{n}" for n in range(6)] and peak == 2
+    assert all(w[:7] == [1, 2, 4, 8, 16, 30, 30] for w in waits.values())
+    said = [r.getMessage() for r in caplog.records]
+    assert sum("(ConnectError): tried again until it passes, said once" in m for m in said) == 2
+    assert sum("Zulip answers again" in m for m in said) == 2
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    for targets in workshops:
+        for target in targets:
+            await target.client.close()
+
+
+def test_an_outage_is_said_once_and_each_bots_refusal(caplog):
+    """#918: a bot's key that Zulip refuses, for good, hides neither an outage nor another bot's
+    refusal; and bots that fail now one way and now another add no lines."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    outage, refusal = queues.Outage(), ZulipError("UNAUTHORIZED", 401)
+    a, b, c = (Target(BotConfig(name=n), INSTANCE, None) for n in ("a", "b", "c"))
+    for target in (a, a, b):
+        outage.failed(target, refusal)
+    for exc in (ZulipError("INVALID_RESPONSE", 502), httpx.ConnectError("away")) * 3:
+        outage.failed(b, exc)
+        outage.failed(c, exc)
+    outage.failed(a, refusal)
+    for name in "bcbc":
+        outage.passed(name)
+    outage.failed(c, httpx.ConnectError("away"))
+    outage.failed(c, refusal)
+    away, tried = "Waker listener retry (ConnectError)", "tried again until it passes, said once"
+    refused = "refused, tried again until it passes"
+    again = "Waker: Zulip answers again each of the workshop's bots that had failed"
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Waker Zulip error (UNAUTHORIZED) for a: {refused}",
+        f"Waker Zulip error (UNAUTHORIZED) for b: {refused}",
+        f"Waker Zulip error (INVALID_RESPONSE): {tried}",
+        f"{away}: {tried}",
+        again,
+        f"{away}: {tried}",
+        f"Waker Zulip error (UNAUTHORIZED) for c: {refused}",
+        again,
+    ]
+
+
+async def test_the_end_of_an_outage_is_said_of_the_bots_that_failed(monkeypatch, caplog):
+    """#1639: both bots' polls hang, and one times out first. When Zulip answers it, the other
+    still hangs, so the line speaks of the bots that had failed, not of all; when the other has
+    timed out and is answered too, both lines come again."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    monkeypatch.setattr(queues, "RETRY_MAX", 0.0)
+
+    class Client:
+        def __init__(self):
+            self.polls, self.times_out = 0, asyncio.Event()
+
+        async def request(self, *args, **params):
+            return {"queue_id": "q", "last_event_id": -1}
+
+        async def events(self, queue, last, dont_block=False):
+            self.polls += 1
+            if self.polls == 1:
+                await self.times_out.wait()
+                raise httpx.ReadTimeout("hung")
+            if self.polls == 3:  # the second was answered
+                await asyncio.sleep(3600)
+            return []
+
+    first, other = Client(), Client()
+    targets = [Target(BotConfig(name=n), INSTANCE, c) for n, c in (("a", first), ("b", other))]
+    task = asyncio.create_task(queues.BotQueues(targets).run(recorder()[1]))
+    await until(lambda: first.polls == other.polls == 1)
+    away = "Waker listener retry (ReadTimeout): tried again until it passes, said once"
+    again = "Waker: Zulip answers again each of the workshop's bots that had failed"
+    for client, others_polls, lines in ((first, 1, [away, again]), (other, 3, [away, again] * 2)):
+        client.times_out.set()
+        await until(lambda c=client: c.polls == 3)
+        assert other.polls == others_polls
+        assert [m for m in caplog.messages if "retry" in m or "Zulip answers" in m] == lines
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_bot_lets_go_of_an_answer_before_its_next_poll(monkeypatch):
+    """#918: when Zulip is back, each of 1,000 bots gets all that its queue held. Kept until the
+    bot's next answer, those took 180 MB more at the peak (`scale_rig.py`, 500 VMs)."""
+
+    class Answer(list):
+        pass
+
+    class Client:
+        def __init__(self):
+            self.answers, self.held = [], []
+
+        async def request(self, *args, **params):
+            return {"queue_id": "q", "last_event_id": -1}
+
+        async def events(self, queue, last, dont_block=False):
+            gc.collect()
+            self.held.append(sum(ref() is not None for ref in self.answers))
+            if len(self.held) == 1:
+                raise httpx.ConnectError("away")
+            if len(self.held) > 4:
+                await asyncio.sleep(3600)
+            message = {"id": last + 1, "flags": []}
+            answer = Answer([{"id": last + 1, "type": "message", "message": message}])
+            self.answers.append(weakref.ref(answer))
+            return answer
+
+    monkeypatch.setattr(queues, "RETRY_MAX", 0.0)
+    got, deliver = recorder()
+    client = Client()
+    target = Target(BotConfig(name="bot"), INSTANCE, client)
+    task = asyncio.create_task(queues.listen(target, deliver))
+    await until(lambda: len(client.held) == 5)
+    task.cancel()
+    assert got == [0, 1, 2] and client.held == [0] * 5
+
+
+async def test_polls_that_hang_leave_the_turns_to_others(monkeypatch):
+    """#918: after a failure, a poll that Zulip never answers holds its turn for `PROBE` seconds,
+    not for the turn's 30. Of 1,000 bots, one request in five hanging for 20 minutes, 24% had a
+    message over 5 minutes late with the 30, and none with the 10 (simulated)."""
+    for name, value in {"AT_ONCE": 1, "PROBE": 0.05, "RETRY_MAX": 0.0}.items():
+        monkeypatch.setattr(queues, name, value)
+
+    class Client:
+        def __init__(self, hangs):
+            self.hangs, self.polls = hangs, 0
+
+        async def request(self, *args, **params):
+            return {"queue_id": "q", "last_event_id": -1}
+
+        async def events(self, queue, last, dont_block=False):
+            self.polls += 1
+            if self.polls == 1:
+                raise httpx.ConnectError("away")
+            if self.hangs or last >= 0:
+                await asyncio.sleep(3600)
+            return [{"id": 0, "type": "message", "message": {"id": 7, "flags": []}}]
+
+    got, deliver = recorder()
+    tasks = [
+        asyncio.create_task(
+            queues.listen(Target(BotConfig(name=f"b{n}"), INSTANCE, Client(n < 3)), deliver)
+        )
+        for n in range(4)
+    ]
+    await until(lambda: got == [7])
+    for task in tasks:
+        task.cancel()
+
+
+async def test_a_catch_ups_tries_count_only_while_zulip_answers_the_polls(monkeypatch, caplog):
+    """#918: three fetches fail, then three more while the polls fail too, which aren't counted; the
+    next to fail, the polls answered again, is the fourth, and the catch-up is given up."""
+    caplog.set_level(logging.WARNING, "zab.waker")
+    monkeypatch.setattr(queues, "RETRY_MAX", 0.001)
+    monkeypatch.setattr(queues, "CATCH_UP_RETRY", 0.001)
+    fetched, settled, away = [], [], ZulipError("INVALID_RESPONSE", 502)
+
+    class Client:
+        async def request(self, method, endpoint, **params):
+            if endpoint == "register":
+                return {"queue_id": "q", "last_event_id": -1, "max_message_id": 7}
+            fetched.append(endpoint)
+            raise away
+
+        async def events(self, queue, last, dont_block=False):
+            await asyncio.sleep(0.002)
+            if 3 <= len(fetched) < 6:
+                raise away
+            return []
+
+    target = Target(BotConfig(name="bot"), INSTANCE, Client())
+    task = asyncio.create_task(
+        queues.listen(target, recorder()[1], lambda _: (0, None), settled.append)
+    )
+    await until(lambda: settled)
+    task.cancel()
+    assert len(fetched) == 7 and caplog.text.count("given up after 4 tries") == 1
+
+
+async def test_a_catch_up_is_tried_again_while_the_polls_fail(monkeypatch):
+    """#918: Zulip may answer for messages while it fails for events. A catch-up whose first fetch
+    failed is made again when it is due, in the turn of the bot's next try of its queue."""
+    monkeypatch.setattr(queues, "RETRY_MAX", 0.01)
+    monkeypatch.setattr(queues, "CATCH_UP_RETRY", 0.02)
+    asked, away = [], ZulipError("INVALID_RESPONSE", 502)
+
+    class Client:
+        async def request(self, method, endpoint, **params):
+            asked.append(endpoint)
+            if endpoint == "register":
+                return {"queue_id": "q", "last_event_id": -1, "max_message_id": 7}
+            if asked.count("messages") == 1:
+                raise away
+            return {"messages": [{"id": 7, "timestamp": time.time(), "flags": []}]}
+
+        async def events(self, queue, last, dont_block=False):
+            asked.append("events")
+            raise away
+
+    got, deliver = recorder()
+    target = Target(BotConfig(name="bot"), INSTANCE, Client())
+    since = lambda target: (0, None)  # noqa: E731
+    task = asyncio.create_task(queues.listen(target, deliver, since))
+    await until(lambda: asked.count("events") >= 8)
+    task.cancel()
+    assert got == [7] and asked.count("register") == 1 and asked.count("messages") == 2

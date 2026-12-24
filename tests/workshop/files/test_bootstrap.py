@@ -62,6 +62,8 @@ OTHER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9o
 FIRST_PY = """#!/bin/bash
 R=$ZAB_BOOTSTRAP_ROOT
 echo "first.py $*" >> "$R/calls"
+# needrestart's drop-in, in place while the install runs (#1186)
+[ ! -f "$R/etc/needrestart/conf.d/zab.conf" ] || touch "$R/drop-in-during-install"
 /usr/bin/python3 "$@" --help >/dev/null || { echo "the copy doesn't import" >&2; exit 9; }
 said="zab-files-update: first install:"
 case " $FAIL " in *" helper-lock "*)  # the helper's lock first, as first.py takes update.locked
@@ -72,6 +74,9 @@ esac
 case " $FAIL " in
   *" nopush "*) echo "$said the selftest's key can't push to Example/zab-scratch yet" >&2; exit 3 ;;
   *" refused "*) echo "$said the selftest failed (exit 1)" >&2; exit 1 ;;
+  *" returned "*)  # systemd-run --wait returned, and the unit still runs (#1186's Codex r4)
+    echo activating > "$R/first-install-unit"
+    echo "$said the install's unit runs on: follow it" >&2; exit 1 ;;
   *" otherwise "*) echo "$said $5 runs here, but not as its helper installs it" >&2; exit 1 ;;
   *" down "*) echo "$said $5 is installed here, but zab-files doesn't pass its checks" >&2
     exit 1 ;;
@@ -80,14 +85,19 @@ case " $FAIL " in
     # the session goes: the block's shell takes its hangup, and the launcher ends with it. The
     # unit holds none of the block's descriptors (its lock's, 9, nor its output), and goes on:
     # once that shell is gone, it says whether its copy and the mark are there, and stays at
-    # work until the test says `ended`
+    # work until the test says `ended`, or 2 minutes, past a paste meanwhile under any load
+    # (#1400's review). Its word is written beside, then renamed: the test reads it as soon as
+    # it is there, which a `>` makes before it writes (#1396)
     block=$PPID
     echo activating > "$R/first-install-unit"
     ( exec 9>&- >/dev/null 2>&1 </dev/null
       for _ in $(/usr/bin/seq 100); do kill -0 "$block" || break; /usr/bin/sleep 0.05; done
-      [ -f "$4" ] && [ -d "$R/var/lib/zab-files-update/first-install" ] &&
-        echo "with its copy and the mark" > "$R/went-on"
-      for _ in $(/usr/bin/seq 600); do [ ! -e "$R/ended" ] || break; /usr/bin/sleep 0.05; done
+      went="with its copy and the mark"
+      [ -f "$4" ] && [ -d "$R/var/lib/zab-files-update/first-install" ] ||
+        went="its copy ($4) there: $([ -f "$4" ] && echo yes || echo no); the mark there: \
+$([ -d "$R/var/lib/zab-files-update/first-install" ] && echo yes || echo no)"
+      echo "$went" > "$R/went-on.new" && /usr/bin/mv -f "$R/went-on.new" "$R/went-on"
+      for _ in $(/usr/bin/seq 2400); do [ ! -e "$R/ended" ] || break; /usr/bin/sleep 0.05; done
       echo inactive > "$R/first-install-unit"
       touch "$R/install-ended" ) &
     kill -HUP "$block"
@@ -196,9 +206,16 @@ echo "caddy $*" >> "$ZAB_BOOTSTRAP_ROOT/calls"
 said="Error: adapting config: unrecognized directive: x"
 case " $FAIL " in *" validate "*) echo "$said" >&2; exit 1 ;; esac
 """,
-    # step 8's rename, which moves nothing when the test says so
+    # step 8's rename, which moves nothing when the test says so; step 6's renames of the
+    # Caddyfile, which fail (`mv-caddy`), or the second alone, the old one's put back
+    # (`mv-caddy-back`); or the session goes right after the first (`cut-mv`)
     "mv": '#!/bin/sh\ncase " $FAIL $* " in *" mv "*authorized_keys.new*) exit 0 ;; esac\n'
     'case " $FAIL $* " in *" mv-caddy "*Caddyfile.new*) exit 1 ;; esac\n'
+    'case " $FAIL $* " in *" cut-mv "*Caddyfile.new*)\n'
+    '  /usr/bin/mv "$@"; kill -HUP "$PPID"; exit 0 ;; esac\n'
+    'case " $FAIL $* " in *" mv-caddy-back "*Caddyfile.new*)\n'
+    '  [ ! -e "$ZAB_BOOTSTRAP_ROOT/caddy-moved" ] || exit 1\n'
+    '  touch "$ZAB_BOOTSTRAP_ROOT/caddy-moved" ;; esac\n'
     'exec /usr/bin/mv "$@"\n',
     # files.css and the status, as Caddy would serve them once it runs
     "curl": """#!/bin/sh
@@ -219,8 +236,18 @@ esac
     # the status left as it is, the last plan's end (#1132); with no request read, the same,
     # but it fails, saying why (update.main). Each run a new invocation, its ID the unit's
     # InvocationID from then on, which a start that systemd refuses (`unstarted`) leaves. The
-    # timer on or off (timer-on); `show` failing once (show-fails); a run of the timer's under
-    # way for the next `timer-run` polls, which a start joins: its invocation, and its result
+    # timer on or off (timer-on), an enable that fails (`enable-fails`); `show` failing once
+    # (show-fails); a run of the timer's under way for the next `timer-run` polls, which a start
+    # joins: its invocation, and its result. `cf-new`: the timer's stop finds a Caddyfile.new
+    # there, as a cut rename of step 6's leaves one, for the clean-up after step 7 to remove.
+    # `ctrl-c`: the terminal's Ctrl-C reaches the block's shell (this one's parent, which runs
+    # it from its command substitution) during step 7's wait. `cut-caddy`: the session goes as
+    # step 6 asks for Caddy's restart, which never happens: the block's shell takes its hangup.
+    # The timer's unit file state: enabled once an enable worked (timer-enabled), disabled with
+    # its unit there, none without; a question that fails (`enabled-fails`). A start job queued
+    # for the next `job-pending` polls, the unit inactive meanwhile; the timer's own start
+    # pending while `timer-job` is there, which its stop cancels. A unit's state and its job
+    # are one answer, as systemd's (Codex on #1297): the block asks for neither alone
     "systemctl": """#!/bin/sh
 unit="$ZAB_BOOTSTRAP_ROOT/first-install-unit" load="$ZAB_BOOTSTRAP_ROOT/first-install-load"
 case $* in "show -p "*" --value zab-files-first-install.service")  # step 1's, kept apart
@@ -233,20 +260,46 @@ case $* in "show -p "*" --value zab-files-first-install.service")  # step 1's, k
       echo not-found ;;
   esac
   exit 0 ;;
+"show -p ActiveState -p Job zab-files-update.timer")  # the early stop's, kept apart too
+  [ -e "$ZAB_BOOTSTRAP_ROOT/timer-on" ] && echo ActiveState=active || echo ActiveState=inactive
+  [ ! -e "$ZAB_BOOTSTRAP_ROOT/timer-job" ] && echo Job= || echo Job=4343
+  exit 0 ;;
+"show -p UnitFileState --value zab-files-update.timer")  # the early stop's, kept apart too
+  case " $FAIL " in *" enabled-fails "*) exit 1 ;; esac
+  if [ -e "$ZAB_BOOTSTRAP_ROOT/timer-enabled" ]; then echo enabled
+  elif [ -e "$ZAB_BOOTSTRAP_ROOT/etc/systemd/system/zab-files-update.timer" ]; then echo disabled
+  else echo; fi
+  exit 0 ;;
 esac
 echo "systemctl $*" >> "$ZAB_BOOTSTRAP_ROOT/calls"
 case " $FAIL " in *" restart-caddy "*) [ "$*" != "restart caddy" ] || exit 1 ;; esac
+case " $FAIL " in *" cut-caddy "*)
+  [ "$*" != "restart caddy" ] || { kill -HUP "$PPID"; exit 1; } ;; esac
 run="$ZAB_BOOTSTRAP_ROOT/invocation" busy="$ZAB_BOOTSTRAP_ROOT/timer-run"
 case $* in
   "show -p InvocationID --value zab-files-update.service")
     ! rm "$ZAB_BOOTSTRAP_ROOT/show-fails" 2>/dev/null || exit 1
     cat "$run" 2>/dev/null || echo; exit 0 ;;
-  "show -p ActiveState --value zab-files-update.service")
-    case " $FAIL " in *" state-fails "*) echo inactive; exit 1 ;; esac
+  "show -p ActiveState -p Job zab-files-update.service")
+    case " $FAIL " in *" state-fails "*) printf 'ActiveState=inactive\\nJob=\\n'; exit 1 ;; esac
+    case " $FAIL " in *" ctrl-c "*) kill -INT "$PPID" ;; esac
     n=$(cat "$busy" 2>/dev/null || echo 0)
-    [ "$n" -gt 0 ] && echo $((n - 1)) > "$busy" && echo activating || echo inactive; exit 0 ;;
-  "stop zab-files-update.timer") rm -f "$ZAB_BOOTSTRAP_ROOT/timer-on"; exit 0 ;;
-  "enable --now zab-files-update.timer") touch "$ZAB_BOOTSTRAP_ROOT/timer-on"; exit 0 ;;
+    [ "$n" -gt 0 ] && echo $((n - 1)) > "$busy" && echo ActiveState=activating ||
+      echo ActiveState=inactive
+    n=$(cat "$ZAB_BOOTSTRAP_ROOT/job-pending" 2>/dev/null || echo 0)
+    if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$ZAB_BOOTSTRAP_ROOT/job-pending"; echo Job=4242
+    else echo Job=; fi
+    exit 0 ;;
+  "stop zab-files-update.timer") rm -f "$ZAB_BOOTSTRAP_ROOT/timer-on"
+    rm -f "$ZAB_BOOTSTRAP_ROOT/timer-job"  # a start pending, cancelled
+    case " $FAIL " in *" run-at-stop "*) echo 61 > "$busy" ;; esac
+    case " $FAIL " in *" cf-new "*) touch "$ZAB_BOOTSTRAP_ROOT/etc/caddy/Caddyfile.new" ;; esac
+    exit 0 ;;
+  "enable --now zab-files-update.timer")
+    case " $FAIL " in *" enable-fails "*)
+      echo "Failed to enable unit: Access denied" >&2; exit 1 ;; esac
+    touch "$ZAB_BOOTSTRAP_ROOT/timer-on" "$ZAB_BOOTSTRAP_ROOT/timer-enabled"; exit 0 ;;
+  "start zab-files-update.timer") touch "$ZAB_BOOTSTRAP_ROOT/timer-on"; exit 0 ;;
   "start zab-files-update.service") ;;
   *) exit 0 ;;
 esac
@@ -322,8 +375,10 @@ class Host:
         journal: str = "",
         umask: int = -1,
         locale: str = "",
+        preload: dict[str, str] | None = None,
         **values: str,
     ) -> subprocess.CompletedProcess:
+        """The block, pasted; `preload`: more of its environment (the `slowfork` fixture's)."""
         given = {"FILES_HOST": "files.example.org", "SCRATCH": "zab-scratch",
                  "REQUEST_URL": "https://admin.example.org/_zab/files-host/request.json",
                  "DEDICATED_FP": self.fp, "RELEASE": "v0.3.1",
@@ -341,6 +396,7 @@ class Host:
                "FAIL": fail, "FAKE_JOURNAL": journal, "TMPDIR": str(self.root / "tmp")}  # fmt: skip
         if locale:  # the login's, as ssh forwards it (SendEnv LANG LC_*)
             env["LANG"] = env["LC_ALL"] = locale
+        env.update(preload or {})
         # an interrupt or a hangup ends bash as at a terminal, whatever this test run inherited
         argv = ["/usr/bin/env", "--default-signal=INT,HUP", "/bin/bash", "-c", script]
         return subprocess.run(argv, env=env, capture_output=True, text=True,  # noqa: S603
@@ -401,6 +457,9 @@ def test_the_bootstrap_installs_the_helper_and_keeps_the_dedicated_key_alone(hos
         assert (host.root / "etc/systemd/system" / unit).read_bytes() == (
             HELPER / unit
         ).read_bytes()
+    drop_in = host.root / "etc/needrestart/conf.d/zab.conf"  # needrestart's (#1186)
+    assert drop_in.read_bytes() == (HELPER / "needrestart.conf").read_bytes()
+    assert drop_in.stat().st_mode & 0o777 == 0o644
     calls = (host.root / "calls").read_text().splitlines()
     assert "systemctl enable --now zab-files-update.timer" in calls
     assert "systemctl restart zab-files" not in calls  # the unit was the privileged copy already
@@ -410,6 +469,22 @@ def test_the_bootstrap_installs_the_helper_and_keeps_the_dedicated_key_alone(hos
     assert "--user-group" in (host.root / "useradd").read_text()
     # zab-files-selftest reaches its key by name; /etc/zab-files still lists to no one
     assert (host.root / "etc/zab-files").stat().st_mode & 0o777 == 0o711
+
+
+def test_a_running_release_without_needrestarts_drop_in_says_so(host):
+    """#1186: a host whose running release has the helper but no needrestart.conf (0.2.24, say)
+    is bootstrapped all the same, the drop-in left for a release with it (README, *Library
+    updates*)."""
+    (host.root / "opt/zab-files/workshop/adminserver/files-host/needrestart.conf").unlink()
+    done = host.run()
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "note: the running release has no needrestart.conf" in done.stdout
+    assert not (host.root / "etc/needrestart/conf.d/zab.conf").exists()
+    # one a rollback left (Codex round 2): removed, so that needrestart restarts the release
+    drop_in = host.root / "etc/needrestart/conf.d/zab.conf"
+    drop_in.parent.mkdir(parents=True, exist_ok=True)
+    drop_in.write_text("left by a newer release\n")
+    assert host.run().returncode == 0 and not drop_in.exists()
 
 
 def test_the_bootstrap_runs_again_and_changes_nothing(host):
@@ -439,8 +514,14 @@ def test_a_paste_again_with_the_files_host_not_answering_stops_there(host):
     again = host.run(fail="css")
     said = "but https://files.example.org/_zab/static/files.css doesn't answer"
     assert again.returncode == 1 and said in again.stdout, again.stdout + again.stderr
-    after = (host.root / "calls").read_text().removeprefix(before)
-    assert "systemctl" not in after  # step 7 never started: no timer, no run of the helper
+    after = (host.root / "calls").read_text().removeprefix(before).splitlines()
+    # step 7 never started: no run of the helper. The timer, stopped before step 3 on this host
+    # bootstrapped already (#1164), runs again (the clean-up's enable)
+    state = "systemctl show -p ActiveState -p Job zab-files-update.service"
+    assert [c for c in after if c.startswith("systemctl")] == [
+        "systemctl stop zab-files-update.timer", state,
+        "systemctl start zab-files-update.timer"]  # fmt: skip
+    assert (host.root / "timer-on").exists()
     assert host.keys.read_text() == f"{host.other}\n{host.dedicated}\n"
 
 
@@ -658,10 +739,546 @@ def test_a_paste_during_a_timer_run_waits_for_it_to_end(host, polls, ok):
     assert host.keys.read_text() == host.dedicated + "\n"
     calls = [c for c in (host.root / "calls").read_text().splitlines()[before:]
              if c.startswith("systemctl") and "zab-files-update" in c]  # fmt: skip
-    state = "systemctl show -p ActiveState --value zab-files-update.service"
-    assert calls[:6] == ["systemctl stop zab-files-update.timer", state, state, state,
+    state = "systemctl show -p ActiveState -p Job zab-files-update.service"
+    # on this host bootstrapped already, the wait comes before step 3 (#1164); step 7 stops the
+    # timer again, finds no run under way, and only then names the last run and starts its own
+    assert calls[:8] == ["systemctl stop zab-files-update.timer", state, state, state,
+                         "systemctl stop zab-files-update.timer", state,
                          "systemctl show -p InvocationID --value zab-files-update.service",
                          "systemctl start zab-files-update.service"]  # fmt: skip
+
+
+def test_step_7_enables_the_timer_right_after_its_own_run_and_stops_where_it_cant(host):
+    """#1138, N1: step 7 enables the timer itself, right after its own run and before the
+    status is read. Left to the EXIT trap alone, the timer would start only after step 8, and
+    a failure to enable it would be silenced (`|| true`): the block would end `ok`, with no
+    timer. An enable that fails stops the block there, in systemctl's own words, before
+    authorized_keys, and the README says what then (N4)."""
+    assert host.run().returncode == 0
+    calls = host.calls().splitlines()
+    start = calls.index("systemctl start zab-files-update.service")
+    status = next(i for i, c in enumerate(calls) if c.endswith("/_zab/update/status.json"))
+    assert calls[start + 1] == "systemctl enable --now zab-files-update.timer" and start < status
+    keys = f"{host.other}\n{host.dedicated}\n"
+    host.keys.write_text(keys)
+    again = host.run(fail="enable-fails")
+    assert again.returncode == 1 and "ok: the timer" not in again.stdout, again.stdout
+    assert "Failed to enable unit" in again.stderr and host.keys.read_text() == keys
+    assert not (host.root / "timer-on").exists()  # the trap's try failed too, and said nothing
+    assert ("Where step 7 ends with systemctl's own line, `Failed to enable …`, and no `ok: the "
+            "timer, …` after it, the timer may be stopped as well") in WORDS  # fmt: skip
+
+
+@pytest.mark.parametrize("stop", ["helper", "under way", "broken"])
+def test_a_stop_in_step_7_cleans_up_as_step_6_did_and_starts_the_timer_again(host, stop):
+    """#1138, N2: step 7's EXIT trap takes the place of step 6's, so it removes what step 6's
+    removed, the temporary Caddyfile (`$NEW`, under TMPDIR) and a `Caddyfile.new` left beside
+    the file, as well as starting the timer again: after each of step 7's stops (its run that
+    failed otherwise than at its request's URL, a run of the timer's still under way after a
+    minute, a status that isn't an end), with authorized_keys as it was."""
+    if stop != "under way":  # a run under way at step 7 is a first paste's, one that starts
+        assert host.run().returncode == 0  # there: one before is waited for before step 3
+
+    if stop == "broken":
+        status = host.root / "var/lib/zab-files-update/status/status.json"
+        status.write_text('{"version": 1, "plan": "P-3", "phase": "broken"}\n')
+    keys = host.keys.read_text() if stop == "under way" else f"{host.other}\n{host.dedicated}\n"
+    host.keys.write_text(keys)
+    again = host.run(
+        fail="cf-new" + {"helper": " helper", "under way": " run-at-stop"}.get(stop, "")
+    )
+    said = {"helper": "failed, and not for its request's URL", "under way": "still under way "
+            "after a minute", "broken": "says no ready helper"}[stop]  # fmt: skip
+    assert again.returncode == 1 and said in again.stdout.splitlines()[-1], again.stdout
+    assert list((host.root / "tmp").iterdir()) == []
+    assert not host.caddyfile.with_name("Caddyfile.new").exists()
+    assert (host.root / "timer-on").exists() and host.keys.read_text() == keys
+
+
+def test_a_first_pastes_ctrl_c_in_step_7_enables_and_starts_the_timer(host):
+    """Codex's review of #1243: a Ctrl-C at step 7's wait, on a first paste, before the step's
+    own `enable --now`, runs the clean-up, which enables and starts the timer all the same: the
+    README says so, and keeps "stopped" for a cut no clean-up runs after. Nothing after it
+    runs: authorized_keys as it was."""
+    keys = host.keys.read_text()
+    done = host.run(fail="ctrl-c")
+    assert done.returncode == 1 and "ok: the timer" not in done.stdout, done.stdout + done.stderr
+    calls = host.calls().splitlines()
+    assert "systemctl start zab-files-update.service" not in calls
+    assert calls[-1] == "systemctl enable --now zab-files-update.timer"  # the clean-up's alone
+    assert (host.root / "timer-on").exists() and host.keys.read_text() == keys
+
+
+@pytest.mark.parametrize(
+    ("enabled", "active", "said", "started"),
+    [
+        ("enabled", "active", "the timer runs\n", False),
+        ("enabled", "inactive", "active\n", True),  # cut between step 7's stop and its start
+        ("enabled", "failed", "active\n", True),
+        ("disabled", "inactive", "the timer isn't enabled: paste the block again\n", False),
+        ("not-found", "inactive", "the timer isn't enabled: paste the block again\n", False),
+        # systemd that can't answer, either question (Codex round 2): said, nothing started
+        ("Failed to connect to bus: No such file or directory", "inactive", "stopped: systemd "
+         "says Failed to connect to bus: No such file or directory:inactive (is-enabled:"
+         "is-active): nothing was started\n", False),
+        ("enabled", "Failed to connect to bus: No such file or directory", "stopped: systemd says "
+         "enabled:Failed to connect to bus: No such file or directory (is-enabled:is-active): "
+         "nothing was started\n", False),
+    ],
+)  # fmt: skip
+def test_the_readme_says_how_a_timer_left_stopped_is_started_again(
+    tmp_path, enabled, active, said, started
+):
+    """#1138, N4, scoped by Codex's review of #1243: from step 7's stop to its `enable --now`,
+    every way out the clean-up runs on starts the timer (a first paste's Ctrl-C included); a
+    cut there that no clean-up runs after (a `kill -9`, a power loss), or a sudo that fails
+    inside it, leaves it stopped, still enabled after a paste before: a reboot starts it, and so
+    does a paste again. The README's block asks systemd both questions and starts the timer
+    where it is enabled and stopped alone, says "paste again" only of a timer disabled or not
+    there, and any other answer as systemd gave it (Codex's round 2); run here with systemctl
+    and sudo stood in for."""
+    part = README[README.index("**The timer, after a cut** (#1138).") :]
+    run, phase, retry, check = re.findall(r"^```bash\n(.*?)^```$", part, re.S | re.M)[:4]
+    # each try of a rollback left `broken` started by hand, on a first paste whose timer starts
+    # none, with its own lines and its phase (Codex round 6 of #1243), in the helper's words,
+    # and the helper's markers before and after it, with its count of tries (#1295; the switch's
+    # too, #1305's Codex): as switch.py names them and writes them
+    state = "/var/lib/zab-files-update"
+    markers = f"sudo grep -H . {state}/switch-pending {state}/rollback-pending"
+    # the run's lines read by its unit and the moment it started, to the microsecond, so that
+    # no run before it shows (Codex round 1 on #1436): with the timer off, systemd forgets the
+    # InvocationID of a run that ended well (#1376, from #1363's live check)
+    assert retry.splitlines() == [
+        markers,
+        "SINCE=$(date -u '+%Y-%m-%d %H:%M:%S.%6N UTC'); sudo systemctl start "
+        "zab-files-update.service",
+        "sudo journalctl -u zab-files-update --since \"$SINCE\" -o cat --no-pager | grep "
+        "'^zab-files-update: '",
+        phase.splitlines()[0],
+        markers,
+        f'# {state}/switch-pending:{{"version": 1, "step": "renames"}}',
+        f'# {state}/rollback-pending:{{"version": 1, "check": "<check>", "attempts": 1}}',
+        "# zab-files-update: <plan>: a rollback cut before it was done was finished",
+        "# \"phase\": \"rolled back: <check>\"",
+        f"# grep: {state}/switch-pending: No such file or directory",
+        f"# grep: {state}/rollback-pending: No such file or directory"]  # fmt: skip
+    updatepy, switchpy = ((HELPER / name).read_text() for name in ("update.py", "switch.py"))
+    for line in ('return f"{paths.state}/rollback-pending"', "MARKER_VERSION = 1",
+                 'return f"{paths.state}/switch-pending"',
+                 '_mark(_switching(paths), {"step": "renames"})',
+                 '_mark(_marker(paths), {"check": found.get("check", "unknown"), "attempts": '
+                 "attempts + 1})"):  # fmt: skip
+        assert line in switchpy, line
+    assert """print(f"zab-files-update: {plan or 'no plan'}: {said}\"""" in updatepy
+    for line in (
+        'return f"rolled back: {check}", "a rollback cut before it was done was finished"',
+        'raise Broken("the release put back didn\'t restart")',
+        'raise Broken(f"the rollback failed: {exc}")',
+        "ATTEMPTS = 3",
+        'raise Broken(f"the rollback failed {attempts} times: left for break-glass SSH")',
+        'return "rolled back: cut", "a switch cut before its renames changed nothing"',
+    ):
+        assert line in switchpy, line  # fmt: skip
+    # a line about the service alone counts no try: to its own paragraph, not this loop (the
+    # review of #1243, N1); and the failures that need nothing put right: a paste (N2). The
+    # other lines that count none, which tests/workshop/test_adminserver_files_switch.py runs
+    # the helper into (#1295, P2a)
+    for line in (
+        '"the release before is back in place, but zab-files doesn\'t start"',
+        '"the unit: not active"',
+        '"files.css: no answer"',
+    ):
+        assert line in switchpy, line
+    for line in (
+        '"another run of the helper holds its lock: nothing was done"',
+        "f\"the request's URL can't be read: {said}\"",
+    ):
+        assert line in updatepy, line
+    for line in (
+                 "- about the service alone (`zab-files-update: the release before is back in "
+                 "place, but zab-files doesn't start`, `the unit: not active`, `files.css: no "
+                 "answer`, `the journal: …`): no rollback is pending. **`broken`**'s *A line about "
+                 "the service alone* (below) puts the service right; then paste again.",
+                 "- any other, such as `… is of version …, not 1`, `… don't say which of its steps "
+                 "it made`, `… is missing, and no cut switch or rollback explains it` or `… has no "
+                 "saved unit: nothing to roll back to`: **`broken`**'s *Anything else: stop, and "
+                 "change nothing* (below).",
+                 "**Anything else: stop, and change nothing.**",
+                 "Where they say `zab-files-update: the request's URL …` alone (the admin server "
+                 "offline, which step 7 takes as it is), or `zab-files-update: another run of the "
+                 "helper holds its lock` (which the paste waits for), nothing is to be put right: "
+                 "paste again. Otherwise put right what they name, then paste again.",
+                 "**A line about the service alone, at a paste again** (`the release before is "
+                 "back in place, but zab-files doesn't start`, `the unit: not active`, `files.css: "
+                 "no answer`, `the journal: …`)",
+                 # a cut switch put back keeps its marker until the service answers (#1363's
+                 # Codex, round 2): that paragraph takes it too
+                 "with no `rollback-pending` in `sudo ls /var/lib/zab-files-update`, and a "
+                 "`switch-pending` there only beside `/opt/zab-files` and `/opt/zab-files.new` "
+                 "with no `/opt/zab-files.old` (`ls -d /opt/zab-files*`): a switch cut before its "
+                 "renames, or put back (#1376), its release in place, whose service hasn't "
+                 "answered yet, and whose marker the next run removes once it does (#1363's "
+                 "Codex).",
+                 "**`broken`.** The helper couldn't put the release before back, or put it back "
+                 "and found its service not answering (#1376), or couldn't tell where a switch "
+                 "stopped."):  # fmt: skip
+        assert line in WORDS, line
+    assert (
+        "            answering(system)  # a start that exits at once is `broken` (Codex round 1, "
+        "#1363)\n            _unmark(_switching(paths))  # once it answers"
+    ) in switchpy
+    # the branch of a switch cut between its renames, put back: the same order, the marker kept
+    # until the service answers (#1376; #1363's re-review)
+    assert (
+        "            _started(system)\n            answering(system)  # as below, the marker kept "
+        "until it answers (#1376)\n            _unmark(_switching(paths))\n            return "
+        '"rolled back: cut", "a switch cut between its renames was undone"'
+    ) in switchpy
+    # the next try only while the count rises (#1295, Codex's P2a on #1243); a disk's error
+    # counts nothing only where the count couldn't be written, on /var, and spends a try where
+    # /opt or /etc failed after it (P2b)
+    for line in ("The helper tries its rollback three times in all, one try a run, and on a first "
+                 "paste no timer starts those runs. Start each yourself, in A, and read its lines, "
+                 "its phase, and the helper's markers before the run and after it: "
+                 "`switch-pending`, and `rollback-pending`, whose `\"attempts\"` is the count of "
+                 "tries. Start the next while that count rises, and once more after a run that "
+                 "counted none (#1295): stop once a run leaves the markers as it found them and "
+                 "says what the run before it said. A line that counts no try comes back the same "
+                 "at every run, which never reaches `the rollback failed 3 times`.",
+                 "**`\"phase\": \"broken\"`, its count one more after the run than before it** "
+                 "(no `rollback-pending` before it counts as 0), after systemd's own `Job for "
+                 "zab-files-update.service failed …` and a line such as `zab-files-update: the "
+                 "rollback failed: …` or `… the release put back didn't restart`: that try failed, "
+                 "and counted. This block again, for the next; unless that line names the disk's "
+                 "own error (`No space left on device`, `Read-only file system`). Then the helper "
+                 "could write the count, and a write after it failed: the rollback's rename in "
+                 "`/opt`, its unit in `/etc/systemd/system`, or the removal of its markers in "
+                 "`/var/lib/zab-files-update` (#1305's Codex), as the line names it where it can. "
+                 "Each try spends one of the three until that disk is put right.",
+                 # /var's disk, or /opt's at a switch's rename put back (#1305's Codex, P2a)
+                 "- with the disk's own error (`No space left on device`, `Read-only file "
+                 "system`): a disk refused that run before any count. That is `/var`'s, where the "
+                 "count itself couldn't be written, or another, as `/opt`'s refuses a switch's "
+                 "rename put back (`OSError: … '/opt/zab-files.old' -> '/opt/zab-files'`, #1305's "
+                 "Codex); the line names the file where it can. **`broken`**'s *Paste again "
+                 "first*, its bullet on a try's count (below), whose checks cover `/var`, `/opt` "
+                 "and `/etc`, and run the block no more until the disk is put right.",
+                 # one run more after one that counted none: a sync that failed after a step,
+                 # a marker gone, a first count of 0 (#1305's Codex, rounds 1 to 3)
+                 "**`\"phase\": \"broken\"`, and no count rose:** that run counted no try. This "
+                 "block once more, unless that run left the markers as it found them and said what "
+                 "the run before it said: a run that counts nothing either puts right what the one "
+                 "before left, or says the same again (#1305's Codex).",
+                 "a marker removed, after which the next run checks the service and says `ready` "
+                 "(`… the directories are whole, and zab-files passed its checks`); or a rollback "
+                 "may have written its first count, 0, and then failed to write the next. Once a "
+                 "run says the same again, run the block no more, and go by its line:",
+                 # a cut switch put back whose sync failed: the run after it started no service
+                 # (#1305's Codex), before #1336, whose test_adminserver_files_switch.py test
+                 # starts it; keyed on the phase: a oneshot's journal may be gone (round 5); a
+                 # boot's missing release alone the unit's own restart puts right (#1363's
+                 # review, N1)
+                 # and its other recoveries, before #1376, start it without asking it to answer
+                 "At `\"phase\": \"rolled back: cut\"`, whatever lines the journal showed, a "
+                 "helper from before #1376, such as 0.2.25's, may have left `zab-files` down. Some "
+                 "of its runs that put a cut switch's or rollback's release back start or restart "
+                 "`zab-files` without asking it to answer, so one that exits at once (78) stays "
+                 "down (#1376); and before #1336, its run after one that put a cut switch back and "
+                 "failed to sync it (#1305's Codex) starts nothing, so a `zab-files` down and not "
+                 "retrying then (one that exited 78, or was stopped) stays down. One that only "
+                 "found no release at a boot comes back by itself: its unit retries every 5 "
+                 "seconds (#1363's review). A later helper that puts a release back itself starts "
+                 "it, or restarts it, and has it answer, or says `broken`; at this phase, no "
+                 "later run checks a service that an earlier helper left down (#1441). So first, "
+                 "whichever release runs, `sudo "
+                 "systemctl start zab-files && sleep 5 && systemctl is-active zab-files`, which "
+                 "must say `active`; it leaves a running one as it is.",
+                 # its marker goes once zab-files answers (#1363's review, N4)
+                 "a cut switch put back, whose marker the next run removes once `zab-files` "
+                 "answers (where it doesn't, that run says the service's own line, and the run "
+                 "after it the same, which this list's first entry below takes)",
+                 # the route by hand's `pending` meets that marker too (#1363's review, N4), and
+                 # sends it on by the run's line, as *no count rose* does: a disk that refused
+                 # the marker's removal keeps it too (#1363's re-review, B1; Codex 7477801915)
+                 "unless `pending` is a `switch-pending` alone beside `/opt/zab-files` and "
+                 "`/opt/zab-files.new`, with no `/opt/zab-files.old`: a switch cut before its "
+                 "renames, or put back, that the helper's runs haven't finished (#1363). With the "
+                 "timer on again, its next run removes the marker once `zab-files` answers (a "
+                 "helper from before #1336, such as 0.2.25's, removes it without asking: step 1's "
+                 "`systemctl is-active zab-files caddy` then says whether it runs). Where the "
+                 "marker stays, that run's line says why (`sudo journalctl -u zab-files-update "
+                 "-n 30 --no-pager`):",
+                 # which step 1 asks first (Codex on #1363's head, 7478302994; #1376's comment)
+                 "systemctl is-active zab-files caddy # active # active",
+                 "- a line about the service alone: **`broken`**'s *A line about the service "
+                 "alone* (below);",
+                 "- the disk's own error (`Read-only file system`, `No space left on device`), at "
+                 "the marker's removal or before it, at the helper's lock say: **`broken`**'s "
+                 "*Paste again first* and its bullet on a try's count (below);",
+                 "- anything else: the issue, as above. Then this chain again.",
+                 # the bullet that pointer names (#1265)
+                 "a try counts only once the helper has written its count, before it moves "
+                 "anything:",
+                 "**`zab-files-update: the rollback failed 3 times: left for break-glass SSH`:** "
+                 "no try is left. **`broken`**'s *By hand, after `the rollback failed 3 times` "
+                 "alone* "
+                 "(below), not its \"Paste again first\"; then paste again."):  # fmt: skip
+        assert line in WORDS, line
+    # "its unit retries every 5 seconds", and not after 78 (#1363's review, N1)
+    unit = (HELPER / "zab-files.service").read_text().splitlines()
+    assert {"Restart=on-failure", "RestartSec=5", "RestartPreventExitStatus=78"} <= set(unit)
+    # a run that failed: its status says whether it couldn't put the release right, and then
+    # `broken`'s procedure, not a paste (Codex round 5 of #1243), the phase settle writes
+    assert phase == ("sudo grep -o '\"phase\": \"[^\"]*\"' /var/lib/zab-files-update/status/"
+                     "status.json\n# \"phase\": \"broken\", or another phase\n")  # fmt: skip
+    assert '"phase": "broken",' in (HELPER / "update.py").read_text()
+    # with systemd's own lines of a start that failed (the review of #1243, N3), as the fake's
+    assert run.splitlines() == [
+        "sudo systemctl start zab-files-update.service; systemctl show -p ActiveState --value "
+        "zab-files-update.service", "# inactive",
+        "# or, where that run failed, systemd's own two lines first, then failed:",
+        "# Job for zab-files-update.service failed because the control process exited with "
+        "error code.", '# See "systemctl status zab-files-update.service" and "journalctl -xeu '
+        'zab-files-update.service" for details.', "# failed"]  # fmt: skip
+    job = "Job for zab-files-update.service failed because the control process exited with error"
+    assert f"{job} code." in FAKES["systemctl"]  # the fake's own words of it, as systemd's
+    assert check.endswith("esac\n# the timer runs    (or: active, where it has just started it)\n")
+    fake = (f'systemctl() {{ case $1 in is-enabled) echo "{enabled}" ;; is-active) '
+            f'cat state 2>/dev/null || echo "{active}" ;; start) echo active > state ;; esac; }}\n'
+            'sudo() { echo "sudo $*" >> calls; "$@"; }\n')  # fmt: skip
+    done = subprocess.run(["/bin/bash", "-c", fake + check], capture_output=True, text=True,  # noqa: S603
+                          check=False, cwd=tmp_path, env={"PATH": "/usr/bin:/bin"})  # fmt: skip
+    assert done.stdout == said, (done.stdout, done.stderr)
+    calls = (tmp_path / "calls").read_text() if (tmp_path / "calls").exists() else ""
+    assert calls == ("sudo systemctl start zab-files-update.timer\n" if started else "")
+    for words in ("The block stops the helper's timer before its own run of the helper (before "
+                  "step 3 on a host bootstrapped already, at step 7 otherwise), and enables and "
+                  "starts it right after that run, at step 7 (`enable --now`). In between, every "
+                  "way out of the block puts it back, a `stopped:`, a lost "
+                  "connection and "
+                  "Ctrl-C included", "Only a cut in between that no clean-up runs after (a "
+                  "`kill -9` of the block's shell, the host's power lost), or a sudo that fails "
+                  "inside the clean-up, leaves the timer stopped", "A stopped timer starts no "
+                  "run of the helper, so an `!upgrade-files` approved meanwhile isn't read until "
+                  "it runs again; a run already started, step 7's own, goes on to its end while "
+                  "the host stays up.",
+                  # a power loss in step 7's own run, an update cut between its renames, is
+                  # put right by step 1's command, not by a paste (Codex round 3 of #1243)
+                  "One cut it doesn't: a power loss in the middle of step 7's own run, where that "
+                  "run was an update (a request approved meanwhile). Its switch or its rollback "
+                  "may be left half done, which the helper's next run puts right before anything "
+                  "else, and on a first paste no timer starts that run after the boot.",
+                  # ... a paste stops short of step 7, at step 1 or at step 6 (Codex round 4)
+                  "A paste before it stops short of step 7: at step 1 (`stopped: this host has "
+                  "the update helper's units already, and /opt/zab-files holds no helper now …`), "
+                  "between the switch's renames, or at step 6 (`stopped: Caddy runs the release's "
+                  "Caddyfile already, but … doesn't answer`), where the new release didn't start. "
+                  "So after a power loss during step 7, start that run first, in A, with the "
+                  "command step 1's line names, then paste again:",
+                  "At `\"phase\": \"broken\"` (a rollback that couldn't put the release before "
+                  "back, or `the rollback failed …`), a paste can't finish either: it stops at "
+                  "step 6 while the release doesn't serve.",
+                  "The timer is still enabled then where a paste before enabled it, and a reboot "
+                  "starts it; on a first paste it was never enabled. A paste of the block again "
+                  "puts both right, at its step 7.", "At `stopped:`, systemd's own words say why "
+                  "it couldn't answer"):  # fmt: skip
+        assert words in WORDS, words
+    step1 = (
+        "stop \"this host has the update helper's units already, and /opt/zab-files holds no "
+        "helper now: an update of the helper's own is between its renames, under way or cut, "
+        "and its next run puts the release back (the timer's, within a minute, or now: sudo "
+        "systemctl start zab-files-update.service;"
+    )  # the line the paragraph quotes
+    assert step1 in BLOCK
+    # "which the helper's next run puts right before anything else": update.main recovers
+    # first, and a run that recovered something ends there
+    main = (HELPER / "update.py").read_text().split("\ndef main(", 1)[1]
+    assert main.index("said = recover(paths, System(paths))") < main.index("read_request(")
+    # what the clean-up does is what the paragraph says: the timer enabled and started, set
+    # before each stop (before step 3, and `quiet` at step 7); the start right after step 7's
+    # own run (N1, above)
+    enable = "sudo systemctl enable --now zab-files-update.timer >/dev/null 2>&1 || true"
+    early = enable.replace("enable --now", "start")  # it ran: started again, enabled or not
+    lines = (
+        r"^\s+(?:trap '[^\n]*zab-files-update\.timer[^\n]*' EXIT|quiet|idle|"
+        r"\[ -z \"\$ENABLED\" \] \|\| idle|sudo systemctl stop zab-files-update\.timer|"
+        r"if \[ -n \"\$STOPPED\" \]; then)$"
+    )
+    said = [m.group(0).strip() for m in re.finditer(lines, BLOCK, re.M)]
+    assert said == [
+        "sudo systemctl stop zab-files-update.timer", "idle",  # quiet(), as defined
+        f"trap '{early}' EXIT", "sudo systemctl stop zab-files-update.timer",
+        '[ -z "$ENABLED" ] || idle',  # a host whose units step 5 installed: its run waited for
+        'if [ -n "$STOPPED" ]; then',  # chosen where it is set, never in the trap (#1374)
+        f"trap '{early}; rm -f \"$NEW\"; sudo rm -f \"$CF.new\"' EXIT",
+        f"trap '{enable}; rm -f \"$NEW\"; sudo rm -f \"$CF.new\"' EXIT", "quiet"]  # fmt: skip
+    assert BLOCK.index("  quiet\n  BEFORE=") < BLOCK.index("\n  sudo systemctl enable --now")
+
+
+def test_a_paste_on_a_host_bootstrapped_already_lets_no_update_run_under_steps_5_and_6(host):
+    """#1164, item 1: the timer polls once a minute, so a request approved just before a paste
+    on a host bootstrapped already could start an update under steps 5 and 6, which read the
+    running release (its units, its Caddyfile), with nothing to check by hand that could keep
+    it out. The block stops the timer, and waits for a run under way, before step 3 there: an
+    update still at work after a minute stops the paste with nothing from step 3 on changed (no
+    unit, no tmpfiles, no Caddy), and the timer runs again; one that ends within the minute
+    lets the paste go on, step 5 after the wait. Before step 3, since Codex's review of #1252:
+    step 4 rewrites allowed_signers and update.toml, which such an update reads as it
+    verifies the tag; and a start the timer queued (a job, the unit still inactive) is waited
+    for as a run is."""
+    assert host.run().returncode == 0
+    keys = f"{host.other}\n{host.dedicated}\n"
+    host.keys.write_text(keys)
+    written = {name: (host.root / "etc/zab-files" / name).stat().st_mtime_ns
+               for name in ("update.toml", "allowed_signers")}  # fmt: skip
+    (host.root / "timer-run").write_text("61\n")  # an update the timer started, at work
+    before = host.calls()
+    done = host.run()
+    after = host.calls().removeprefix(before).splitlines()
+    assert done.returncode == 1 and done.stdout.splitlines()[-2:] == [
+        f"ok: this session's key is the dedicated key, {host.fp}",
+        "stopped: a run of zab-files-update.service is still under way after a minute: paste "
+        "again once it ends (systemctl status zab-files-update)"], done.stdout  # fmt: skip
+    assert written == {name: (host.root / "etc/zab-files" / name).stat().st_mtime_ns
+                       for name in written}  # step 4 never ran  # fmt: skip
+    assert not any(c.startswith(("tmpfiles", "caddy", "systemctl daemon-reload", "systemctl "
+                                 "restart")) for c in after), after  # fmt: skip
+    assert after[0] == "systemctl stop zab-files-update.timer" and after[-1] == (
+        "systemctl start zab-files-update.timer")  # fmt: skip
+    assert (host.root / "timer-on").exists() and host.keys.read_text() == keys
+    (host.root / "job-pending").write_text("61\n")  # a start queued, the unit inactive
+    before = host.calls()
+    queued = host.run()
+    assert queued.returncode == 1 and "still under way after a minute" in queued.stdout
+    assert not any(c.startswith("tmpfiles") for c in host.calls().removeprefix(before).splitlines())
+    (host.root / "job-pending").write_text("0\n")
+    (host.root / "timer-run").write_text("2\n")  # one that ends within the minute
+    before = host.calls()
+    done = host.run()
+    assert done.returncode == 0, done.stdout + done.stderr
+    after = host.calls().removeprefix(before).splitlines()
+    state = "systemctl show -p ActiveState -p Job zab-files-update.service"
+    tmpfiles = next(i for i, c in enumerate(after) if c.startswith("tmpfiles"))
+    assert after[:4] == ["systemctl stop zab-files-update.timer", state, state, state]
+    assert 4 <= tmpfiles and host.keys.read_text() == host.dedicated + "\n"
+
+
+def test_a_first_paste_stops_the_timer_at_step_7_alone_and_a_later_one_starts_it_at_any_stop(host):
+    """#1164: a host never bootstrapped has no timer to stop before step 3, and a stop of its
+    first paste before step 7 enables none: requests are read from step 7 on. So the block asks
+    whether the timer is enabled, not whether its unit is there, which a paste cut before step
+    7 leaves never enabled. A paste on a host bootstrapped already that stops at step 6 (a
+    Caddyfile that doesn't validate) starts the timer it stopped before step 3 again, through
+    step 6's clean-up; and where systemctl can't say whether the timer is enabled, the paste
+    stops there, with nothing from step 3 on changed."""
+    keys = host.keys.read_text()
+    for _ in range(2):  # its units installed by the first (step 5), its timer never enabled
+        assert host.run(fail="validate").returncode == 1
+        assert "zab-files-update.timer" not in host.calls()
+        assert not (host.root / "timer-on").exists() and host.keys.read_text() == keys
+    assert (host.root / "etc/systemd/system/zab-files-update.timer").exists()
+    done = host.run()
+    assert done.returncode == 0, done.stdout + done.stderr
+    calls = host.calls().splitlines()
+    first = calls.index("systemctl stop zab-files-update.timer")
+    assert calls.index("systemctl restart caddy") < first  # the first paste's, at step 7
+    host.caddyfile.write_text("files.example.org {\n\treverse_proxy 127.0.0.1:8080\n}\n")
+    before = host.calls()
+    again = host.run(fail="validate")
+    assert again.returncode == 1 and "doesn't validate" in again.stdout, again.stdout
+    after = host.calls().removeprefix(before).splitlines()
+    assert after[0] == "systemctl stop zab-files-update.timer"
+    assert after[-1] == "systemctl start zab-files-update.timer"
+    assert (host.root / "timer-on").exists()
+    # a timer enabled but stopped (`systemctl stop` by hand) stays stopped at a stop before step
+    # 7: nothing stopped, nothing started (Codex's review of #1252, round 4)
+    (host.root / "timer-on").unlink()
+    before = host.calls()
+    again = host.run(fail="validate")
+    assert again.returncode == 1 and "doesn't validate" in again.stdout, again.stdout
+    after = host.calls().removeprefix(before)
+    assert "zab-files-update.timer" not in after and not (host.root / "timer-on").exists()
+    before = host.calls()
+    asked = host.run(fail="enabled-fails")
+    assert asked.returncode == 1 and asked.stdout.splitlines()[-1] == (
+        "stopped: systemctl can't say whether the helper's timer is enabled, or runs: nothing "
+        "from step 3 on was changed; paste again"), asked.stdout  # fmt: skip
+    assert host.calls() == before  # no unit, no tmpfiles, no Caddy, and the timer as it was
+
+
+def test_a_timer_that_runs_though_disabled_is_stopped_and_started_again_not_enabled(host):
+    """Codex's review of #1252, round 2: a timer can run though disabled, as the hand route's
+    `disable --now` cut between its disable and its stop leaves it. Its next start could
+    begin an update under steps 4 to 6, so the paste stops it before step 3 too, and puts it
+    back as it was on a way out before step 7: started, not enabled."""
+    assert host.run().returncode == 0
+    (host.root / "timer-enabled").unlink()  # disabled, still running (timer-on)
+    assert (host.root / "timer-on").exists()
+    (host.root / "timer-run").write_text("61\n")  # an update at work: the paste stops
+    before = host.calls()
+    done = host.run()
+    after = host.calls().removeprefix(before).splitlines()
+    assert done.returncode == 1 and "still under way after a minute" in done.stdout, done.stdout
+    assert after[0] == "systemctl stop zab-files-update.timer"
+    assert after[-1] == "systemctl start zab-files-update.timer"
+    assert (host.root / "timer-on").exists() and not (host.root / "timer-enabled").exists()
+    # the entry for that stop says what the timer is then (Codex's review of #1252, round 5)
+    assert ("Before step 3, with nothing from step 3 on changed, the timer is as it was when the "
+            "paste began: running again if it ran, stopped if it was stopped. At step 7, the "
+            "clean-up enables and starts it.") in WORDS  # fmt: skip
+    said = ("From step 7 on it enables and starts it. Before step 7 it starts again a timer that "
+            "was running when the paste began, enabled or not as it was (one that ran though "
+            "disabled, as a hand route's `disable --now` cut midway leaves it, stays disabled), "
+            "and leaves stopped one that was stopped, until a paste reaches step 7.")  # fmt: skip
+    assert said in WORDS  # the README says so (Codex's rounds 3 and 4)
+
+
+def test_a_timer_whose_start_is_pending_is_stopped_before_step_3_and_started_again(host):
+    """Codex's review of #1252, round 5: a timer whose start is queued (a job behind its
+    dependencies, as at a boot) is inactive, though about to run, and its elapsed OnBootSec
+    could start an update under steps 4 to 6. The paste asks for the timer's job too, stops it
+    before step 3 (which cancels the start), and starts it again on a way out before step 7."""
+    assert host.run().returncode == 0
+    (host.root / "timer-on").unlink()  # inactive, its start pending
+    (host.root / "timer-job").touch()
+    host.caddyfile.write_text("files.example.org {\n\treverse_proxy 127.0.0.1:8080\n}\n")
+    before = host.calls()
+    done = host.run(fail="validate")  # a stop at step 6
+    after = host.calls().removeprefix(before).splitlines()
+    assert done.returncode == 1 and "doesn't validate" in done.stdout, done.stdout
+    assert after[0] == "systemctl stop zab-files-update.timer"  # before step 3's and 5's
+    assert after[-1] == "systemctl start zab-files-update.timer"
+    assert (host.root / "timer-on").exists() and not (host.root / "timer-job").exists()
+
+
+def test_a_units_state_and_its_job_are_one_answer_of_systemds():
+    """Codex on #1297, folded into #1295: the wait and the stop before step 3 read a unit's
+    ActiveState and its Job in one `systemctl show`, which is one snapshot of PID 1's. Read
+    apart, a queued start of the timer that began between the two reads would show in neither:
+    the paste would leave the timer running. The wait for a run of the helper's, a oneshot whose
+    start job stays through `activating`, was safe with two reads; one keeps the two alike
+    (#1348). The fake answers only the one question (FAKES' systemctl), so every test of the
+    wait and the stop runs through it; here, that the block asks no other."""
+    asked = re.findall(r"systemctl show -p ActiveState -p Job (\S+)\)", BLOCK)
+    assert asked == ["zab-files-update.service", "zab-files-update.timer"]
+    assert not re.search(r"show -p (ActiveState|Job) --value zab-files-update\.", BLOCK)
+
+
+def test_a_run_a_cut_first_paste_left_at_work_is_waited_for_with_its_timer_never_enabled(host):
+    """Codex's review of #1252, P1: a first paste killed (`kill -9`, no clean-up) during step 7's
+    own run, an update, leaves that run at work in its unit and the timer never enabled. The
+    next paste waits for the run before step 3 all the same, whatever the timer, and stops if
+    it still runs after a minute: no timer stopped or started, nothing from step 3 on written,
+    no unit, no Caddy."""
+    assert host.run(fail="validate").returncode == 1  # the units in place, the timer never on
+    (host.root / "timer-run").write_text("61\n")  # step 7's run of the paste killed, at work
+    before = host.calls()
+    done = host.run()
+    after = host.calls().removeprefix(before).splitlines()
+    assert done.returncode == 1 and "still under way after a minute" in done.stdout, done.stdout
+    assert "ok: zab-files-selftest and its key" not in done.stdout
+    state = "systemctl show -p ActiveState -p Job zab-files-update.service"
+    assert after == [state] * 60 and not (host.root / "timer-on").exists()  # 60 polls, 1 s apart
 
 
 def test_a_last_authorized_keys_line_with_no_newline_is_read(host):
@@ -748,6 +1365,132 @@ def test_a_caddyfile_that_cant_be_renamed_into_place_leaves_no_new_file(host):
     assert "can't be replaced" in done.stdout, done.stdout + done.stderr
     assert host.caddyfile.read_text() == old
     assert not host.caddyfile.with_name("Caddyfile.new").exists()
+
+
+#: The mark beside the Caddyfile from before the release's is put in place until Caddy has
+#: served files.css after a restart with it (#1167).
+PENDING = "Caddyfile.restart-pending"
+#: The release's Caddyfile as step 6 writes it for the test host (its `sed`), which the host's
+#: own file before the bootstrap is not: what is in place after a cut is told by its whole
+#: text, never by its first line, which both share (Codex's review of #1248).
+RELEASED = re.sub(r"^files\.mathagents\.org \{", "files.example.org {",
+                  (ROOT / "workshop/files/Caddyfile").read_text(), count=1, flags=re.M)  # fmt: skip
+
+
+@pytest.mark.parametrize("cut", ["cut-mv", "cut-caddy"])
+def test_a_paste_cut_between_the_new_caddyfile_and_caddys_restart_restarts_it_next_time(host, cut):
+    """#1167: a session lost (or Ctrl-C) after step 6 put the release's Caddyfile in place and
+    before Caddy's restart (right after the rename, or as the restart is asked for) left that
+    file under a Caddy that still ran the one before, and the next paste, finding the file the
+    release's, said `already`, restarted nothing, and stopped at step 7. The mark, put down
+    before the file, makes the next paste restart Caddy and check it as the cut one would have;
+    the mark goes once it has, and the paste after says `already`. Nothing after step 6 ran at
+    the cut."""
+    keys = host.keys.read_text()
+    assert host.caddyfile.read_text() != RELEASED  # the host's own, before
+    done = host.run(fail=cut)
+    state = str((host.calls(), done.stdout, done.stderr))  # each assertion's message (#1374)
+    assert done.returncode == 129 and "ok: Caddy" not in done.stdout, state
+    assert host.caddyfile.read_text() == RELEASED, state  # the release's, in place: the next
+    # paste's cmp finds it so, and the mark alone sends that paste to Caddy's restart
+    assert host.caddyfile.with_name(PENDING).exists(), state
+    assert not host.caddyfile.with_name("Caddyfile.new").exists(), state
+    assert not list((host.root / "tmp").iterdir()), state  # the clean-up ran: `$NEW` (#1440)
+    calls = host.calls()
+    assert "zab-files-update.timer" not in calls and "start zab-files-update" not in calls, state
+    assert host.keys.read_text() == keys
+    before = host.calls()
+    again = host.run()
+    assert again.returncode == 0, again.stdout + again.stderr
+    after = host.calls().removeprefix(before).splitlines()
+    assert "ok: Caddy runs the release's Caddyfile, and serves files.css" in again.stdout
+    assert after.index("systemctl restart caddy") < after.index(
+        "systemctl start zab-files-update.service")  # fmt: skip
+    assert not host.caddyfile.with_name(PENDING).exists()
+    before = host.calls()
+    third = host.run()
+    assert "ok: Caddy runs the release's Caddyfile already, and serves files.css" in third.stdout
+    assert "systemctl restart caddy" not in host.calls().removeprefix(before)
+    # the README says what the mark is, and that a paste after a cut restarts Caddy
+    assert ("a paste cut after that file is in place and before then (a lost connection, "
+            "Ctrl-C) leaves `/etc/caddy/Caddyfile.restart-pending` beside it, and the next paste "
+            "restarts Caddy and checks it") in WORDS  # fmt: skip
+
+
+def test_a_paste_cut_at_caddys_restart_starts_no_timer_with_the_race_forced(host, slowfork):
+    """#1388, from #1378's review: #1374's race forced on every run (`slowfork`), where the cut
+    above meets it about once in 400 runs under load. The hangup lands just after the block's
+    shell forks `sudo systemctl restart caddy`, before it waits for it, so the EXIT trap runs
+    at once and its first simple command takes that command's status, 1. Step 6's trap before
+    #1378, `[ -z "$STOPPED" ] || sudo systemctl start zab-files-update.timer …`, then read
+    `STOPPED` as set and started the timer on a first paste, which never stopped it: 5 runs of
+    5. The trap chosen where it is set starts none, and its clean-up still runs: `$NEW`, the
+    Caddyfile step 6 renders in TMPDIR, is gone (`Caddyfile.new` is renamed into place before
+    the restart, so its absence alone says nothing of the trap; Codex round 1 on #1440)."""
+    done = host.run(fail="cut-caddy", preload=slowfork)
+    state = str((host.calls(), done.stdout, done.stderr, list((host.root / "tmp").iterdir())))
+    assert done.returncode == 129 and "ok: Caddy" not in done.stdout, state
+    assert "systemctl restart caddy" in host.calls(), state  # the command the hangup cut
+    assert "zab-files-update.timer" not in host.calls(), state
+    assert not list((host.root / "tmp").iterdir()), state  # the trap's `rm -f "$NEW"`
+    assert not host.caddyfile.with_name("Caddyfile.new").exists(), state
+
+
+def test_the_readme_says_how_a_paste_hung_by_bash_after_a_ctrl_c_is_ended():
+    """#1388, from #1378's review, N5: bash 5.2 can hang after a Ctrl-C that lands just as it
+    starts waiting for a command, which only SIGKILL ends where an exit trap is set, as the
+    block's are; that shell keeps the block's lock, and the next paste stops at it."""
+    for said in ("Where no other paste is at work, a paste ended with Ctrl-C may have left its "
+                 "shell running, rarely:",
+                 "That shell keeps the lock, uses a whole CPU, and only SIGKILL ends it. `ps -o "
+                 "pid,pcpu,etime,args -u ubuntu` lists it,",
+                 "`kill -9 <that PID>`, then paste again."):  # fmt: skip
+        assert said in WORDS, said
+    assert 'flock -n 9 || stop "another paste of this block is at work' in BLOCK
+
+
+def test_no_trap_of_the_block_takes_a_decision():
+    """#1374: with bash 5.2, an EXIT trap that runs as a hangup ends the shell can take a test
+    in it, `[ -z "$STOPPED" ] || …`, for the status of the command the hangup cut, and so start
+    the timer on a host whose paste never stopped it (once in 400 runs of the cut above, under
+    load). The `if` form is no cure: `if [ -n "$S" ]` misfired too, when the cut command's status
+    was 0. So each choice is made where the trap is set, and a trap's text holds none. And
+    the block runs under `set -e`: a first command alone, given a status not 0, would end the
+    trap there (Codex round 1 on #1378), so it is a `|| …` list, or the trap's only one."""
+    traps = re.findall(r"^\s*trap '([^']*)' EXIT$", BLOCK, re.M)
+    assert len(traps) == 5, traps  # steps 2, 4 and 7's, and step 6's two forms
+    for text in traps:
+        assert not re.search(r"\[|\btest\b|\bif\b|\bcase\b|&&", text), text
+        first, *rest = text.split("; ")
+        assert re.search(r" \|\| (?:true|:)$", first) or not rest, text
+
+
+@pytest.mark.parametrize(
+    ("fail", "marked"), [("validate", False), ("css", True), ("put-back", True)]
+)
+def test_the_mark_is_put_down_only_once_the_file_validates_and_stays_until_caddy_serves_it(
+    host, fail, marked
+):
+    """#1167: a Caddyfile that doesn't validate changes nothing, the mark included. One that
+    Caddy doesn't serve files.css with is put back, and the mark stays, with no harm: the file
+    is the one before, so the next paste installs the release's again. Where the one before
+    couldn't be put back (`put-back`: the rename fails once the release's is in place), the
+    release's file stays with its mark, and the next paste restarts Caddy with it and checks
+    it, rather than saying `already`."""
+    words = {"validate": "validate", "css": "css", "put-back": "css mv-caddy-back"}[fail]
+    done = host.run(fail=words)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert host.caddyfile.with_name(PENDING).exists() is marked
+    if fail != "put-back":
+        return
+    assert "the old one can't be put back" in done.stdout
+    assert host.caddyfile.read_text() == RELEASED  # the release's stays, with its mark
+    before = host.calls()
+    again = host.run()
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "ok: Caddy runs the release's Caddyfile, and serves files.css" in again.stdout
+    assert "systemctl restart caddy" in host.calls().removeprefix(before)
+    assert not host.caddyfile.with_name(PENDING).exists()
 
 
 # --- a host without the helper (#1139) --------------------------------------------------------
@@ -943,15 +1686,21 @@ def test_a_release_or_a_host_the_block_cant_take_stops_it_with_nothing_changed(o
     old.unchanged()
 
 
-#: The line the block says when it installed python3-venv (#1149).
-VENV_INSTALLED = "ok: python3-venv, installed from the distribution's archive"
+#: The line the block says when it installed python3-venv (#1149): that apt-get did, and not
+#: from where, which nothing checks: the distribution's archive, a PPA, or a package left
+#: unpacked on the host (#1162; Codex's review of #1246, round 3).
+VENV_INSTALLED = "ok: python3-venv, installed with apt-get"
+#: The install's command, in the block and in the update by hand's step 2 alike (#1162): no
+#: package removed (`--no-remove`), and no prompt for a changed configuration file.
+APT_INSTALL = ("apt-get install -y -q --no-remove -o Dpkg::Options::=--force-confold "
+               "-o DPkg::Lock::Timeout=300 python3-venv")  # fmt: skip
 
 
 def test_a_host_without_python3_venv_gets_it_once_the_tag_and_the_floor_hold(tmp_path):
-    """#1149: where python3-venv is missing, the block installs it, as root, from the
-    distribution's archive, with the update by hand's own command (step 2), and asks dpkg-query
-    again before it goes on. Only after the tag and the floor: a tag that doesn't verify stops
-    the block first, with nothing installed."""
+    """#1149: where python3-venv is missing, the block installs it, as root, with apt-get, by
+    the update by hand's own command (step 2), and asks dpkg-query again before it goes on.
+    Only after the tag and the floor: a tag that doesn't verify stops the block first, with
+    nothing installed."""
     host = OldHost(tmp_path, "unsigned")
     done = host.run(fail="novenv")
     assert done.returncode == 1 and "not signed by ALLOWED's key" in done.stdout, done.stdout
@@ -967,15 +1716,49 @@ def test_a_host_without_python3_venv_gets_it_once_the_tag_and_the_floor_hold(tmp
     )
     assert [line for line in old.calls().splitlines() if line.startswith("apt-get")] == [
         "apt-get update -q",
-        "apt-get install -y -q -o DPkg::Lock::Timeout=300 python3-venv",
+        APT_INSTALL,
     ]
-    assert "DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l" in flat(BLOCK)
+    again = old.run(fail="novenv")  # it is there now: nothing said of it
+    assert again.returncode == 0 and VENV_INSTALLED not in again.stdout, again.stdout
+
+
+def test_the_block_installs_python3_venv_with_step_2s_own_command_and_says_what_it_is():
+    """#1162 (#1155's review, N1 to N3): the block's apt step and the update by hand's step 2 run
+    one command, which removes no package (`-y` alone lets apt remove one that isn't
+    essential) and asks nothing of a changed configuration file (`DEBIAN_FRONTEND` doesn't
+    cover dpkg's prompt). Its words claim no more than it does: that apt-get installed the
+    package, not from where (the host's APT sources, a PPA included, or a package left
+    unpacked on the host; never checked to be the distribution's archive); and
+    `DPkg::Lock::Timeout` is the install's alone, `apt-get update` stopping at once while
+    another apt holds the lists' lock. In both, the install runs only after an update that
+    exited 0 (`&&`; Codex's review of #1246): pasted in a shell, step 2's install ran on lists
+    that may be old after an update that stopped at the lock."""
     step2 = README[
         README.index("### 2. `python3-venv` (A)") : README.index("### 3. Stage the code")
     ]
-    assert "apt-get install -y -q -o DPkg::Lock::Timeout=300 python3-venv" in flat(step2)
-    again = old.run(fail="novenv")  # it is there now: nothing said of it
-    assert again.returncode == 0 and VENV_INSTALLED not in again.stdout, again.stdout
+    (hand,) = re.findall(r"^```bash\n(.*?)^```$", step2, re.S | re.M)
+    command = re.compile(r"sudo apt-get update -q && sudo env (.*? python3-venv)")
+    assert command.findall(flat(BLOCK)) == command.findall(flat(hand)) == [
+        f"DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l {APT_INSTALL}"]  # fmt: skip
+    # step 2's chain, run with apt-get stood in for: an update stopped at the lock, no install
+    chain = hand.split("\ndpkg-query")[0]
+    for update, said in ((100, "apt-get update -q\n"), (0, f"apt-get update -q\n{APT_INSTALL}\n")):
+        body = (f'sudo() {{ [ "$1" != env ] || shift 3; "$@"; }}\napt-get() {{ echo "apt-get $*"; '
+                f'[ "$1" != update ] || return {update}; }}\n{chain}')  # fmt: skip
+        done = subprocess.run(["/bin/bash", "-c", body], capture_output=True, text=True,  # noqa: S603
+                              check=False, env={"PATH": "/usr/bin:/bin"})  # fmt: skip
+        assert done.stdout == said, (update, done.stdout, done.stderr)
+    assert "distribution's archive" not in README and "waits out unattended-upgrades" not in BLOCK
+    said = ("The install waits up to 300 s for dpkg's locks, which unattended-upgrades holds while "
+            "it installs; `apt-get update` waits for none, and stops at once while another apt "
+            "holds the lists' lock, before anything is installed.")  # fmt: skip
+    assert said in flat(" ".join(line.strip().removeprefix("# ") for line in BLOCK.splitlines()))
+    for said in ("`--no-remove` makes apt stop, with nothing installed, where the install would "
+                 "remove a package", "`--force-confold` keeps a configuration file changed on "
+                 "the host where a package brings a new one, with no prompt",
+                 "Where apt says `Packages need to be removed but remove is disabled.`, it "
+                 "installed nothing"):  # fmt: skip
+        assert said in WORDS, said
 
 
 def test_a_held_python3_venv_is_installed_and_no_apt_runs(old):
@@ -1058,6 +1841,11 @@ def test_after_first_py_ends_otherwise_the_block_claims_nothing_of_the_release(o
                     "right, or has ended")  # fmt: skip
     assert "is not installed" not in last and "is installed" not in last
     assert "systemctl" not in old.calls() and old.other in old.keys.read_text()
+    # needrestart's drop-in (#1186): in place while the install ran; kept after it only if the
+    # release that runs then has one (the release before has none)
+    assert (old.root / "drop-in-during-install").exists()
+    runs = old.root / "opt/zab-files/workshop/adminserver/files-host/needrestart.conf"
+    assert (old.root / "etc/needrestart/conf.d/zab.conf").exists() is runs.exists()
     if fail == "down":  # first.py's own line, which the block's doesn't contradict
         assert "first install: v0.3.1 is installed here, but zab-files doesn't pass" in done.stderr
     # and the README's entry for that line claims no more: what serves is first.py's line's
@@ -1073,6 +1861,17 @@ def test_after_first_py_ends_otherwise_the_block_claims_nothing_of_the_release(o
                  "install", "`internal error`", "`broken`"):  # fmt: skip
         assert case in other and case not in still, case
     assert "$RELEASE is not installed" not in WORDS and "… is not installed" not in WORDS
+
+
+def test_the_drop_in_stays_while_the_first_installs_unit_may_still_run(old):
+    """Codex round 4 on #1205: first.py may return 1 while its unit runs on, the release
+    before still in place. The drop-in stays until that unit is gone, so that needrestart cuts
+    none of that install; the next paste stops at step 1 meanwhile."""
+    done = old.run(fail="returned")
+    assert done.returncode == 1 and (old.root / "drop-in-during-install").exists()
+    assert (old.root / "etc/needrestart/conf.d/zab.conf").exists()
+    again = old.run()
+    assert again.returncode == 1 and "a first install is at work on this host" in again.stdout
 
 
 def test_a_paste_after_a_first_install_was_cut_goes_through_its_helper_again(old):
@@ -1864,11 +2663,24 @@ def test_a_session_lost_while_the_install_runs_ends_the_block_and_not_the_instal
     assert "stopped" not in done.stdout and "ok: v0.3.1 runs" not in done.stdout
     assert list((old.root / "tmp").iterdir()) == []  # the trap's: the fetched tag's repository
     went, ended = old.root / "went-on", old.root / "install-ended"
-    for _ in range(100):
-        if went.exists():
+
+    def state() -> dict[str, object]:
+        """What the stand-in unit left, for a failure's message (#1396): each file read as it is,
+        one renamed or removed meanwhile said so, never an error that hides the assertion."""
+        found: dict[str, object] = {}
+        for name in ("went-on", "went-on.new", "first-install-unit", "install-ended", "ended"):
+            try:
+                found[name] = (old.root / name).read_text()
+            except FileNotFoundError:
+                found[name] = None
+        return {**found, "mark": (old.root / MARK).is_dir(), "calls": old.calls()}
+
+    said = ""
+    for _ in range(100):  # its word, whole: the stand-in renames it into place (#1396)
+        if went.is_file() and (said := went.read_text()):
             break
         time.sleep(0.05)
-    assert went.read_text() == "with its copy and the mark\n"
+    assert said == "with its copy and the mark\n", str(state())  # pytest cuts a dict (#1400)
     assert len(list((old.root / MARK).glob("release.*"))) == 1 and "systemctl" not in old.calls()
     settings = old.root / "etc/zab-files/update.toml"
     held = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in
@@ -1888,7 +2700,7 @@ def test_a_session_lost_while_the_install_runs_ends_the_block_and_not_the_instal
             break
         time.sleep(0.05)
     else:
-        pytest.fail("the install never ended")
+        pytest.fail(f"the install never ended: {state()}")
     # the README's account of a lost connection names the line this paste prints
     lost = WORDS[WORDS.index("**A lost connection ends no install, nor does Ctrl-C.**") :]
     lost = lost[: lost.index("**An install cut**")]
@@ -2164,3 +2976,41 @@ def test_systemctls_own_lines_of_a_failed_start_are_said_where_the_block_stops_f
     assert (done.returncode == 1) is said, done.stdout + done.stderr
     assert ("Job for zab-files-update.service failed" in done.stderr) is said, done.stderr
     assert ("its run couldn't read its request" in done.stdout) is not said
+
+
+def test_the_readme_says_what_each_run_logs_while_the_request_url_doesnt_answer():
+    """#1360 item 3: while the admin server is down, each run of the helper's timer fails with
+    one line, the request's URL's, beside systemd's own; the README says so, with the helper's
+    own words, and that nothing is to be put right (no backoff, nor one line an hour: the
+    decision is #1360's PR)."""
+    updatepy = (HELPER / "update.py").read_text()
+    for line in (
+        'raise Refused(f"the request\'s URL answered {exc.code}")',
+        "raise Refused(f\"the request's URL can't be read: {said}\")",
+        'raise Refused(f"the request\'s URL took over {REQUEST_SECONDS} s")',
+        # read as the URL's own failure too, which step 7 takes (Codex round 3 on #1373)
+        'raise Refused("the request\'s URL answered malformed HTTP")',
+        "REQUEST_BYTES, REQUEST_SECONDS = 4096, 30",
+        'print(f"zab-files-update: {exc}", file=sys.stderr)',
+        # an answer 200 that is no request is said otherwise, and needs a fix (Codex round 1 on
+        # #1373)
+        'raise Refused("the request is not JSON")',
+        'where = found.get("plan", "unread")',
+        "print(f\"zab-files-update: {where}: {found['message']}\", file=sys.stderr)",
+    ):
+        assert line in updatepy, line
+    assert "OnUnitInactiveSec=60s" in (HELPER / "zab-files-update.timer").read_text()
+    assert (
+        "While the admin server doesn't serve `REQUEST_URL` (stopped, say), every run of the "
+        "timer's, a minute or so apart, fails with one line that says why, `zab-files-update: "
+        "the request's URL answered …` (an HTTP error other than 404, or `malformed HTTP`), `… "
+        "can't be read: …` or `… took over 30 s`, beside systemd's own lines for a failed run: "
+        "nothing is to be put right, and the first run once it answers reads requests again "
+        "(#1360). Lines that go on while that server runs are `REQUEST_URL`'s, or its Caddy's, "
+        "to put right, as step 7's `warning: …` says; and a success that is no request, as an "
+        "HTML page or an empty 204, is said otherwise (`zab-files-update: unread: the request "
+        "is not JSON`, say), and stops step 7 before that warning"
+    ) in WORDS
+    # an HTTP error is `answered`; a success, 204 included, is read as a body (Codex round 2)
+    assert "except urllib.error.HTTPError as exc:" in updatepy
+    assert 'echo "warning: $REQUEST_URL answers ${ASKED:-000}, not 404' in README

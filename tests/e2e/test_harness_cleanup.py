@@ -66,6 +66,27 @@ async def test_a_leftover_keeps_the_failure_its_clean_up_ran_after(pauses):
     assert isinstance(caught.value.__cause__.__context__, AssertionError)
 
 
+def test_a_clean_up_of_several_parts_keeps_the_bodys_failure():
+    """#1171: `left` names each part's problem; raised in a `finally`, the body's failure is
+    its `after`; with no problem, the body's own exception goes on, untouched."""
+    with pytest.raises(Leftover) as caught:
+        try:
+            raise TimeoutError("the plan was not answered")
+        finally:
+            cleanup.left("parts are left", ["DELETE bots/7: gone", "the server: no"])
+    assert str(caught.value) == "parts are left (DELETE bots/7: gone; the server: no)"
+    assert caught.value.after == "TimeoutError: the plan was not answered"
+    assert not caught.value.stops
+    with pytest.raises(TimeoutError):
+        try:
+            raise TimeoutError("the plan was not answered")
+        finally:
+            cleanup.left("parts are left", [])
+    with pytest.raises(Leftover) as caught:
+        cleanup.left("parts are left", ["the server: no"])
+    assert caught.value.after == ""  # the body passed: the clean-up's reason alone
+
+
 async def test_a_cancelled_body_is_named_without_a_trailing_colon(pauses):
     """Reviewer on #518: `after` was `CancelledError:`; a cause without a message too (#519)."""
     with pytest.raises(Leftover) as caught:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -57,7 +58,7 @@ def spec(cwd, name, **settings):
     return t.SessionSpec(
         cwd=cwd,
         name=name,
-        settings=t.SessionSettings(**settings),
+        settings=t.SessionSettings(**{"approval": "never"} | settings),
         context_prompt="bridge context",
         git_identity=WHO,
         bot="codex",
@@ -87,9 +88,7 @@ async def test_a_fork_of_an_idle_parent_copies_its_turns_with_explicit_settings(
     parent = await backend.create_session(
         spec("/w/parent", "topic", approval="never", sandbox="read-only", model="gpt-other")
     )
-    await backend.update_settings(
-        parent.native_id, t.SessionSettings(approval="never", sandbox="read-only", effort="high")
-    )
+    await backend.update_settings(parent.native_id, replace(parent.settings, effort="high"))
     first = await turn(backend, parent.native_id, "remember orchid")
     before = json.dumps(fake.threads[parent.native_id], sort_keys=True)
     calls = len(fake.calls)
@@ -193,30 +192,31 @@ async def test_a_fork_needs_an_open_parent_with_an_ended_turn(codex):
     assert refused.value.code == -32600
 
 
-async def test_the_parents_resolved_policy_is_passed_when_it_set_none(codex):
-    """A native fork takes the server's defaults, not the parent's (DECISIONS 2026-10-10). What
-    the parent runs with without having set it goes on `thread/fork` only: the server then
-    builds the whole policy as for `thread/start`, and the child's turns, like the parent's,
+async def test_the_parents_resolved_sandbox_is_passed_when_it_set_none(codex):
+    """A native fork takes the server's defaults, not the parent's (DECISIONS 2026-10-10). The
+    sandbox the parent runs with without having set it goes on `thread/fork` only: the server
+    then builds the whole policy as for `thread/start`, and the child's turns, like the parent's,
     send none, which keeps config.toml's network access and writable roots (review of #568)."""
     fake, backend = codex
-    fake.defaults.update(approval="never", sandbox="read-only")  # what the parent started with
+    fake.defaults.update(sandbox="read-only")  # what the parent started with
     parent = (await backend.create_session(spec("/w/parent", "topic"))).native_id
     await turn(backend, parent, "first")
-    fake.defaults.update(approval="on-request", sandbox="workspace-write")
+    fake.defaults.update(sandbox="workspace-write")
     child = await backend.fork_session(parent, spec("/w/fork", "f"))
     request = fake.requests("thread/fork")[0]
     assert (request["approvalPolicy"], request["sandbox"]) == ("never", "read-only")
-    assert (child.settings.approval, child.settings.sandbox) == (None, None)
+    assert (child.settings.approval, child.settings.sandbox) == ("never", None)
     assert fake.threads[child.native_id]["sandbox"] == "read-only"
     await turn(backend, child.native_id, "side")
     start = fake.requests("turn/start")[-1]
-    assert "sandboxPolicy" not in start and "approvalPolicy" not in start
+    assert "sandboxPolicy" not in start and start["approvalPolicy"] == "never"
     assert not [r for r in fake.requests("turn/start") if "sandboxPolicy" in r]  # nor the parent's
 
 
 async def test_a_settings_update_from_another_client_is_what_a_fork_gets(codex):
-    """Review of #568: `thread/settings/updated` (another client changed the thread's approval or
-    sandbox) also refreshes what a fork falls back to."""
+    """Review of #568: `thread/settings/updated` (another client changed the thread's sandbox)
+    also refreshes what a fork falls back to. An approval policy it changed doesn't: the
+    session's own, `never`, is the fork's (#1520)."""
     fake, backend = codex
     parent = (await backend.create_session(spec("/w/parent", "topic"))).native_id
     await turn(backend, parent, "first")
@@ -236,11 +236,11 @@ async def test_a_settings_update_from_another_client_is_what_a_fork_gets(codex):
         }
     )
     async with asyncio.timeout(5):
-        while backend.policies[parent].sandbox != "danger-full-access":  # noqa: ASYNC110
+        while backend.sandboxes[parent] != "danger-full-access":  # noqa: ASYNC110
             await asyncio.sleep(0.01)
     await backend.fork_session(parent, spec("/w/fork", "f"))
     request = fake.requests("thread/fork")[0]
-    assert (request["approvalPolicy"], request["sandbox"]) == ("untrusted", "danger-full-access")
+    assert (request["approvalPolicy"], request["sandbox"]) == ("never", "danger-full-access")
 
 
 async def test_the_specs_own_values_win_over_the_parents(codex):

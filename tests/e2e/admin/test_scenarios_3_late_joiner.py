@@ -17,20 +17,20 @@ nothing is sent to it, and EC2 shows it `stopped` by itself (`Client.InstanceIni
 within `SPARE_STOP_S` of the launch: its own idle stop, held through the warm-up, which the late
 joiner's part reads on the VM afterwards.
 
-**The late joiner:** that spare, stopped (or one launched when there is none), the row
-`zab-test-d` imported with `zab-tester`'s address, and `!adopt-spare zab-test-d zab-spare-1`. Its
-plan's dry run says `zab-spare-1: stopped, started for the adoption` (#715), and it lists the
-seven steps in order, the waker's between `zulip_provision.py` (held, as the rig's fleet always
-is) and the first `push_config.py`, both of which carry the fleet's release and `--idle-stop
-240`; it applies with every step exiting 0, the spare started by the first. Then: the instance,
-its volume and its Elastic IP are the row's, the roster row has the spare's address and is bound
-to `zab-tester`, `spares.json` says who adopted it; the row's two bots exist, `zab-tester`'s,
-with their keys in `out/`; the waker's config lists them with the instance and `zab-tester`'s ID,
-beside the fleet's; `!status`'s table (#439) reads the release and idle stop with the fleet's
-minutes, as status.py read them on the VM; on the VM, the idle stop is the row's, not the
-spare's (its unit runs `--minutes 240`, without `--spare`), and the spare's log has its warm-up
-hold and its power-off; and `Codex · zab-test-d` answers `zab-tester`'s `!status` DM: the VM runs
-as the row's bots, for its participant.
+**The late joiner:** that spare, stopped (or one launched when there is none), the row `zab-test-d`
+imported with `zab-tester`'s address, and `!adopt-spare zab-test-d zab-spare-1`. Its plan's dry run
+says `zab-spare-1: stopped, started for the adoption` (#715), and it lists the seven steps in
+order, the waker's between `zulip_provision.py` (held, as the rig's fleet always is) and the first
+`push_config.py`, both of which carry the fleet's release and `--idle-stop 240`; it applies with
+every step exiting 0, the spare started by the first. Then: the instance and its volume are the
+row's (no Elastic IP since #917), the roster row has the spare's instance and the address AWS gave
+it at that start, and is bound to `zab-tester`, `spares.json` says who adopted it; the row's two
+bots exist, `zab-tester`'s, with their keys in `out/`; the waker's config lists them with the
+instance and `zab-tester`'s ID, beside the fleet's; `!status`'s table (#439) reads the release and
+idle stop with the fleet's minutes, as status.py read them on the VM; on the VM, the idle stop is
+the row's, not the spare's (its unit runs `--minutes 240`, without `--spare`), and the spare's log
+has its warm-up hold and its power-off; and `Codex · zab-test-d` answers `zab-tester`'s `!status`
+DM: the VM runs as the row's bots, for its participant.
 
 **Fixed rows, as `zab-test-a` and `zab-test-b` are:** every run reuses `zab-test-d`'s two bots,
 which nothing deactivates (no verb reactivates a bot, only its owner or an administrator, §7),
@@ -50,11 +50,11 @@ again, as A8 leaves it), then `!waker off all` (ORGANIZERS §5.2: idle stop off,
 and the two rows taken out of the roster, as root on the server: no bot verb removes a row that
 had a VM. The run's teardown terminates whatever is still left (`run.teardown`).
 
-**What outlives a run** (the review of #457): the audit log, and with it the ledger, survives the
-setup's reset of `ws/`. After A20 the ledger still records `idle-stop=240` as `zab-admin-e2e`'s
-fleet setting, since `!idle-stop 0` names the two rows (ORGANIZERS §5.2) and only a plan of
-`all` counts; a later `!adopt-spare` replays it unless its scenario sends its own rollout of
-`all` first, as A20's first part does. The setup doesn't reset the waker's `config.toml` either:
+**What outlives A20** (the review of #457): for the rest of the run, the ledger records
+`idle-stop=240` as `zab-admin-e2e`'s fleet setting, since `!idle-stop 0` names the two rows
+(ORGANIZERS §5.2) and only a plan of `all` counts; a later `!adopt-spare` replays it unless its
+scenario sends its own rollout of `all` first, as A20's first part does. The next run's setup sets
+the audit log aside, and the ledger with it (#1430), but doesn't reset the waker's `config.toml`:
 a run killed before the last part leaves `zab-test-d`'s entries there until the next A20, as A8's
 would be left.
 """
@@ -189,9 +189,9 @@ def waker_bots(text: str, workshop: str = E2E.name) -> dict[str, dict[str, Any]]
 
 
 def read_waker(server: Any) -> dict[str, dict[str, Any]]:
-    """`waker_bots` of the server's config as it is now (none before the first `!waker on`)."""
-    found = server.run(["sudo", "cat", "--", WAKER], check=False)
-    return waker_bots(found.stdout) if found.ok else {}
+    """`waker_bots` of the server's config as it is now. No config is an error too: it is read
+    only after a `!waker on` or `!waker off`, each of which writes one (#1430)."""
+    return waker_bots(server.read(WAKER))
 
 
 def idle(vm: dict[str, str]) -> str | None:
@@ -289,17 +289,16 @@ async def room_for(
     beside: tuple[str, ...] = (),
 ) -> None:  # fmt: skip
     """`stopped` stopped, then `running` started and running: at most three instances run, the
-    server's included (§7), so any other VM of the rig that runs, but `beside`, makes the part
-    skip, naming it."""
+    server's included (§7), so any other test instance up, but `beside`, makes the part skip,
+    naming its kind (`AwsRig.crowd`)."""
     for slug in stopped:
         if vm_state(aws, slug) in ("pending", "running"):
             await wait_state(aws, slug, "running", within=300)  # a start ends first
             await t.run(f"!stop {slug}", phrase=False)
         if vm_state(aws, slug) is not None:
             await wait_state(aws, slug, "stopped")
-    others = [p for p in ending.running(aws.fleet()) if p not in (*running, *beside)]
-    if others:
-        pytest.skip(f"at most three instances run (§7): {others} run besides {list(running)}")
+    if others := aws.crowd(*running, *beside):
+        pytest.skip(f"at most three instances run (§7): {others} up besides {list(running)}")
     for slug in running:  # a stop still under way: EC2 refuses a start until it is done
         if vm_state(aws, slug) == "stopping":
             await wait_state(aws, slug, "stopped")
@@ -314,6 +313,8 @@ async def launch_spare(t: Talk, aws: Any) -> tuple[dict[str, Any], str]:
     """`zab-spare-1` launched beside `zab-test-b` (`launch.py` waits for its SSH), its own idle
     stop the plan's step right after the launch (#715): (its instance as EC2 shows it, the
     result's text)."""
+    if others := aws.crowd(launching=1):
+        pytest.skip(f"at most three instances run (§7): {others} up before {SPARE}'s launch")
     MADE["spare"] = True
     plan, text = await t.run(f"!launch {B} spares=1", phrase=False)
     assert plan.targets == [B, SPARE], f"the launch plan's targets: {plan.targets}"
@@ -440,7 +441,8 @@ async def test_a20_a_late_joiner_gets_a_spare_with_the_waker(
     await room_for(t, aws, running=(B,), stopped=(A,), beside=(SPARE,))
     spare = await a_spare(t, aws)
     iid, was = spare["InstanceId"], spare["State"]["Name"]
-    eip = await until(lambda: address_of(aws, SPARE, iid), bool, what=f"{SPARE}'s Elastic IP")
+    # #917: a spare launched since has no Elastic IP (Codex round 1 on #1327)
+    assert (eip := address_of(aws, SPARE, iid)) is None, f"{SPARE} has an Elastic IP: {eip}"
     ids = rigged.ids()
     await add_row(t, server, row(D, await email_of(tester), admin_rig.region))
     plan = await t.request(f"!adopt-spare {D} {SPARE}")
@@ -474,19 +476,20 @@ async def test_a20_a_late_joiner_gets_a_spare_with_the_waker(
                     "or the repository exist and be in it (module doc)")  # fmt: skip
     applied(server, since, plan, text, [D, SPARE])
 
-    # the spare is the row's: its instance, address and volume, the roster and spares.json
+    # the spare is the row's: its instance and volume, the roster and spares.json
     inst = await until(lambda: aws.describe(iid), lambda i: tags_of(i).get("participant") == D,
                        what=f"{iid} retagged participant={D}")  # fmt: skip
     tags = tags_of(inst)
     assert (tags.get("Name"), tags.get("workshop")) == (f"ws-{D}", E2E.name), tags
-    await until(lambda: address_of(aws, D, iid), bool, what=f"the Elastic IP retagged {D}")
     await until(lambda: volume_owners(aws, iid), lambda found: bool(found) and set(found) == {D},
                 what=f"its volume retagged {D}")  # fmt: skip
     await until(lambda: vm_states(aws), lambda found: SPARE not in found,
                 what=f"no instance tagged participant={SPARE} any more")  # fmt: skip
     mine = ending.rows_by_slug(server.read(ROSTER))[D]
-    shown = (mine.get("ip"), mine.get("host"), mine.get("zulip_user_id"))
-    assert shown == (eip["PublicIp"], f"ws-{D}", str(ids.tester)), f"{D}'s row: {shown}"
+    # #917: by its instance, at the address AWS gave it at the adoption's start, if stopped
+    shown = (mine.get("instance"), mine.get("ip"), mine.get("host"), mine.get("zulip_user_id"))
+    now = inst.get("PublicIpAddress")
+    assert shown == (iid, now, f"ws-{D}", str(ids.tester)), f"{D}'s row: {shown}, EC2's {now}"
     assert adopted_by(json.loads(server.read(f"{WS}/out/spares.json")), SPARE) == D
 
     # the row's bots, held as the fleet is (the plan's --hold), zab-tester's
@@ -513,6 +516,10 @@ async def test_a20_a_late_joiner_gets_a_spare_with_the_waker(
         entry = bots.get(f"{kind}-{D}") or {}
         found = (entry.get("instance_id"), entry.get("allow_user_ids"))
         assert found == (iid, [ids.tester]), f"the waker's {kind}-{D}: {found}"
+        # its ID alone (#1459), raised, not asserted: an assert's operands would show the address
+        if (emails := entry.get("allow_emails")) != []:
+            count = len(emails) if isinstance(emails, list) else "?"
+            raise AssertionError(f"the waker's {kind}-{D}: {count} e-mail(s) beside its ID")
     fleet = {f"{kind}-{slug}" for kind in KINDS for slug in (A, B)}
     assert fleet <= set(bots), f"the fleet's entries are gone: {sorted(fleet - set(bots))}"
 
@@ -520,12 +527,14 @@ async def test_a20_a_late_joiner_gets_a_spare_with_the_waker(
     vm = (await statuses(t, [D]))[D]
     assert vm.get("zab") == rigged.release[1:], f"{D} runs {vm.get('zab')}"
     assert idle(vm) == minutes_on(minutes), f"{D}'s idle stop: {idle(vm)}"
-    unit = on_vm(server, eip["PublicIp"], "cat", IDLE_UNIT)
+    # its key pinned under its instance (#917), at the address EC2 shows now
+    at = f"{iid}@{described(aws, iid).get('PublicIpAddress')}"
+    unit = on_vm(server, at, "cat", IDLE_UNIT)
     assert unit.ok and f"--minutes {minutes}\n" in unit.stdout and "--spare" not in unit.stdout, (
         f"{D}'s idle-stop unit: {unit.stdout[-300:]}"
     )
     if DONE.get("spare_stopped") == iid:  # the spare of the part before: its whole first boot
-        log = on_vm(server, eip["PublicIp"], "cat", SPARE_LOG)
+        log = on_vm(server, at, "cat", SPARE_LOG)
         assert log.ok, f"{SPARE_LOG}: exit {log.returncode}: {log.stderr.strip()[-200:]}"
         lines = log.stdout.splitlines()
         held = [n for n, ln in enumerate(lines) if " stay up: " in ln and WARM_HOLD in ln]
@@ -585,8 +594,8 @@ async def end_spare(t: Talk, aws: Any) -> bool:
 async def idle_stop_off(t: Talk, aws: Any) -> None:
     """Idle stop off on both VMs, which must run for it; `zab-test-a` stopped again after, as
     A8 leaves it."""
-    others = [p for p in ending.running(aws.fleet()) if p not in (A, B)]
-    assert not others, f"{others} still run: at most three instances (§7), so A isn't started"
+    others = aws.crowd(A, B)
+    assert not others, f"{others} still up: at most three instances (§7), so A isn't started"
     for slug in (A, B):
         if vm_state(aws, slug) == "stopping":
             await wait_state(aws, slug, "stopped")

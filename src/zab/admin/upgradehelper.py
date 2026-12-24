@@ -56,9 +56,10 @@ has run again for its hash (the runner's recheck), with the same request and the
    the signatures, the release's commit, the base's against the plan and `deploys.jsonl`. It
    fetches nothing;
 3. the release's own deploy.sh, from its commit, with a bundle of its tag, twice. First with
-   `--build-wheel`: the release's fleet wheel, built as `zab-build` with the pinned backend and
-   placed for `!rollout`, unless one is there (a failed build changes nothing, and a wheel for a
-   release not yet running is harmless). Then `--server … --in-band P-n`, as a deployer's laptop
+   `--build-wheel`: the release's fleet wheel, built as `zab-build` with the pinned backend,
+   recorded, then placed for `!rollout`, unless one is there (a run that fails places no wheel
+   without its record, #1462 item 24, and a wheel for a release not yet running is harmless).
+   Then `--server … --in-band P-n`, as a deployer's laptop
    has root run it over SSH. It checks everything once more, builds
    at the final path as `zab-build`, switches `current`, records the plan in `deploys.jsonl`,
    installs the units and restarts them, all but the bots': the bot hosts this apply, and
@@ -87,6 +88,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import unicodedata
@@ -129,6 +131,8 @@ HTTPS_HINT = (
     "and the deploy key (BOOTSTRAP §13.4)"
 )
 DEPLOYS = "deploys.jsonl"  # under /opt/zab-admin: deploy.sh's record of each install
+BUILT = "built"  # under /opt/zab-admin: deploy.sh's marker of each finished release (#1464)
+_BUILT = re.compile(rb"([0-9a-f]{40}(?:[0-9a-f]{24})?) [0-9a-f]{64}\n")
 GIT_SECONDS, REVIEW_SECONDS = 300, 600
 CHANGELOG_LINES = 200
 #: The apply: deploy.sh's two runs at most, the fleet wheel's build and the upgrade, each with a
@@ -397,6 +401,8 @@ def deployed(paths: Paths, version: str) -> str:
     try:
         with open(f"{paths.opt}/{DEPLOYS}", encoding="utf-8") as f:
             for line in f:
+                if "[" in line or line.count("{") != 1:  # flat, as deploy.sh writes it
+                    continue  # (#1460's review, B1: no parse depth, which varies by Python)
                 found = _json(line.encode("utf-8"))
                 if not isinstance(found, dict) or found.get("version") != version:
                     continue
@@ -408,6 +414,28 @@ def deployed(paths: Paths, version: str) -> str:
     except OSError as exc:
         raise Refused(f"{paths.opt}/{DEPLOYS}: {exc.strerror}") from None
     return commit
+
+
+def built(paths: Paths, version: str) -> str:
+    """The commit a finished marker of `version` names on this server (deploy.sh's
+    `built/<version>`, the commit and the manifest, one line, beside its tree), or "": deploy.sh
+    uses a finished release as it is, never builds it again, and refuses the version at another
+    commit (#1464), so a plan for that commit could never apply. That case alone is refused here,
+    early; any other tree there (no marker, one that doesn't read as one) is deploy.sh's to
+    refuse, as it reaches its build, after the approval (#1464's Codex, round 3)."""
+    path = f"{paths.opt}/{BUILT}/{version}"
+    if not os.path.lexists(f"{paths.opt}/releases/{version}"):
+        # a marker whose release is gone: deploy.sh's to refuse, at its build (#1464's review, N5)
+        return ""
+    try:  # a regular file, as deploy.sh reads it: never a link's target, never a FIFO's wait
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ""
+    with os.fdopen(fd, "rb") as f:
+        regular = stat.S_ISREG(os.fstat(f.fileno()).st_mode)
+        data = f.read(256) if regular else b""
+    found = _BUILT.fullmatch(data)
+    return found.group(1).decode("ascii") if found else ""
 
 
 def adopt(job: Run, tag: Tag) -> None:
@@ -515,8 +543,8 @@ def sanitized(data: bytes) -> list[str]:
     shown, and never start one (a `## ` after a U+2028 is no heading); a line that is not UTF-8
     with each byte above 0x7F as `<XX>`; then `shown`. An encoded surrogate (`ED A0 80`) is
     decoded, as perl's lax `utf8::decode` decodes it, so that both show `<U+D800>` (#963's
-    review, B1). Perl also decodes code points above U+10FFFF, and `sanitize` then passes their
-    bytes through raw; here such a line stays undecoded, its bytes shown as `<XX>`."""
+    review, B1). Perl also decodes code points above U+10FFFF, but `sanitize` takes such a line
+    as not UTF-8 (#975), as this does: both show its bytes as `<XX>`."""
     lines = data.split(b"\n")
     if lines[-1] == b"":
         lines.pop()  # a final newline ends the last line; it doesn't start another
@@ -530,9 +558,29 @@ def sanitized(data: bytes) -> list[str]:
     return out
 
 
+def unassembled(job: Run, commit: str, name: str) -> list[str]:
+    """For a release without its own `## X.Y.Z` (`changelog`): a line that counts the CHANGELOG
+    fragments at `commit`, `changelog.d/` but its README.md (#1274), whose entries are its notes
+    too but in no section until its version PR assembles them, and says how to see them all;
+    none when there are none (#1281). It reads their names alone, never a fragment."""
+    final = re.sub(r"rc[0-9]+$", "", name[1:])
+    how = f"at {name}, `python3 tools/changelog.py show {final}` prints the whole section"
+    try:
+        names = git(job, "ls-tree", "--name-only", commit, "changelog.d/").splitlines()
+    except Refused:
+        too = "entries of this release too"
+        return [f"(whether changelog.d/ holds CHANGELOG fragments, {too}, is unknown: {how})"]
+    count = sum(1 for each in names if each != "changelog.d/README.md")
+    if not count:
+        return []
+    what = f"{count} CHANGELOG fragment{'s' * (count != 1)}"
+    return [f"(not shown: {what} in changelog.d/, entries of this release too: {how})"]
+
+
 def changelog(job: Run, commit: str, name: str) -> list[str]:
     """The release's section of `CHANGELOG.md`: `## X.Y.Z …`, or for a release candidate with
-    none yet, `## Unreleased`; at most `CHANGELOG_LINES` of it."""
+    none yet, `## Unreleased`; at most `CHANGELOG_LINES` of it. Without its own, `unassembled`'s
+    line on its CHANGELOG fragments ends it (#1281)."""
     try:  # the blob's bytes, shown line by line (review of #893, N-a)
         lines = sanitized(git_bytes(job, "show", f"{commit}:CHANGELOG.md"))
     except Refused:
@@ -550,8 +598,8 @@ def changelog(job: Run, commit: str, name: str) -> list[str]:
             if len(section) > CHANGELOG_LINES:
                 more = len(section) - CHANGELOG_LINES
                 section = [*section[:CHANGELOG_LINES], f"… {more} more lines in CHANGELOG.md"]
-            return section
-    return [f"(CHANGELOG.md has no section {heads[0]})"]
+            return section if head == heads[0] else [*section, *unassembled(job, commit, name)]
+    return [f"(CHANGELOG.md has no section {heads[0]})", *unassembled(job, commit, name)]
 
 
 def policy_line(job: Run, base: Tag, release: Tag) -> str:
@@ -640,6 +688,14 @@ def check(job: Run, request: Request) -> dict[str, Any]:
     fetch(job, url, (request.release, job.running))
     signers = f"{job.paths.etc}/allowed_signers"
     release = verify(job, request.release, signers, cfg)
+    finished = built(job.paths, release.name)
+    if finished and finished != release.commit:  # deploy.sh would refuse it after the approval
+        raise Refused(
+            f"{release.name} is built here from {finished}, but is {release.commit} in "
+            "release_repo: a release once built is never built again (#1464), so this plan "
+            f"could not apply. Deploy {release.name} from a clone whose tag names {finished}, "
+            "with deploy.sh (BOOTSTRAP §13.4); nothing was planned"
+        )
     base = verify(job, job.running, signers)
     recorded = deployed(job.paths, base.name)
     if recorded != base.commit:  # the review's base is the commit running: never another's
@@ -719,14 +775,17 @@ def install(job: Run, request: Request) -> dict[str, Any]:
     argv = [BASH, f"{payload}/deploy.sh", "--server", payload, "--version", release.name]
     argv += ["--commit", release.commit, "--manifest", str(planned.get("tree_sha256"))]
     # first the release's fleet wheel, built here as zab-build unless one is there (#569): a
-    # failed build changes nothing, and a wheel for a release not yet running is harmless
+    # run that fails places no wheel without its record (deploy.sh's `place_wheel`, #1462 item
+    # 24), and a wheel for a release not yet running is harmless
     code = deploy(job, [*argv, "--build-wheel"], WHEEL_SECONDS, WHEEL_LOG)
     now = os.path.basename(os.path.realpath(f"{job.paths.opt}/current"))
     if code != 0:
         tail = logged(job, WHEEL_LOG)
         how = f"exit {code}" if code is not None else f"stopped after {WHEEL_SECONDS} s"
+        # not "was not built": the run may have failed after its build, or after it placed the
+        # wheel (its clean-up, the timeout); its own lines say how far it went (#1462 item 28)
         return {"switched": False, "current": now, "log": tail, "release": release.name,
-                "ok": False, "message": f"the fleet wheel was not built ({how}), so nothing "
+                "ok": False, "message": f"the fleet wheel's run failed ({how}), so nothing "
                 f"was installed: {now} runs, as before: {said(chr(10).join(tail))}"}  # fmt: skip
     # the placed wheel's SHA-256, for the deployer to compare with their own build (#901's
     # review, N4): deploy.sh's last note says it, placed or there already

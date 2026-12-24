@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Central, read-only turn snapshots and share links (SPEC §10.7, §11.4; PM #35, Mon 07:10;
-#710).
+#710). An answer's snapshot ends 30 days after its commit's date, a share when it is revoked
+(#1595).
 
 Git tree parsing and MIME handling adapted from refserve (MIT; notice in
 workshop/files/LICENSE), via #135. HTTPS belongs to Caddy.
@@ -9,7 +10,10 @@ workshop/files/LICENSE), via #135. HTTPS belongs to Caddy.
 from __future__ import annotations
 
 import argparse
+import calendar
 import codecs
+import datetime
+import errno
 import fcntl
 import html
 import http.client
@@ -32,16 +36,20 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, unquote_to_bytes, urlsplit
 
 from zab.workspace.denylist import upload_denied_reason
 
 SLUG = re.compile(r"(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}")
 SHA = re.compile(r"[0-9a-fA-F]{40}")
 REFSPEC = "+refs/zab/turns/*:refs/zab/turns/*"
+#: Answers' snapshots, as a mirror fetches them (`REFSPEC`): what a deployer's `unshare-answer`
+#: and `unshare-answers` revoke (#1596).
+TURNS = "refs/zab/turns/"
 #: Share links (#710): `zab share` pushes `refs/zab/shares/<name>`; a mirror fetches them with
 #: the turns, and the share store keeps each share apart (`Store.adopt`).
 SHARE_REFSPEC = "+refs/zab/shares/*:refs/zab/shares/*"
@@ -62,24 +70,45 @@ KEY = re.compile(r"[0-9a-f]{40}|[0-9a-f]{32}")
 #: repository ID when it was taken, its names on GitHub, and the shares revoked, which are
 #: never taken again.
 SHARE_IDS, SHARE_NAMES, REVOKED = "zab-share-ids", "zab-share-names", "zab-revoked"
+#: The start of the temporary names that `record_revoked` writes the record under, its alone, so
+#: that its sweep takes no copy a deployer made beside the record (Codex round 3 on #1643).
+REVOKED_NEW = "zab-revoked-new."
+#: What a link of a repository whose record can't be read answers, a 503, and after how many
+#: seconds to ask again (`Unreadable`, #1606 item 23): someone has to repair the record first.
+UNREADABLE = b"This link can't be served now; try again later\n"
+RETRY_AFTER = 300
+#: How many such repositories are remembered, and said in the log, at most: with the share stores'
+#: own directory unreadable, any name asked for is one (Codex round 1 on #1686).
+UNREADABLE_MAX = 256
 #: A store's lock between processes (`Store.store_lock`): the service's adoption and a
 #: deployer's `server.py unshare`. Not `*.lock`, which the stale-lock sweep removes.
 STORE_LOCK = "zab-store-flock"
 #: `POST /_zab/recheck/<repo>/<sha>` looks a share up on GitHub at once (#710), so that
-#: `zab share --revoke` takes effect now: each share at most once every `RECHECK_EVERY` seconds,
-#: and at most `RECHECKS_PER_HOUR` in all, so that a link's holder can't spend the token's quota.
+#: `zab share --revoke` takes effect now: each share at most once every `RECHECK_EVERY` seconds.
+#: A check by the repository's ID, which costs an API call, is limited to `RECHECKS_PER_HOUR` in
+#: all, or `REVOCATIONS_PER_HOUR` (below), so that a link's holder can't spend the token's quota.
 RECHECK_PREFIX = "/_zab/recheck/"
 RECHECK_EVERY = 10.0
 RECHECKS_PER_HOUR = 120
 #: No repository spends more than this of the hour's rechecks (#1109's review), so that the
 #: holder of one link can't spend the rest, which revoke the other repositories' shares.
 RECHECKS_PER_REPO_HOUR = 30
-#: A live link's move (#1109), `POST /_zab/recheck/<repo>/live/<token>` while its ref is on
-#: GitHub: one fetch and one lookup of the repository, never the rechecks' budget. Each token
-#: once every `RECHECK_EVERY` seconds, each repository `MOVES_PER_MINUTE` times a minute, and
-#: `MOVES_PER_HOUR` in all, well within the token's 5,000 API calls an hour.
-MOVES_PER_MINUTE = 4
-MOVES_PER_HOUR = 1200
+#: Every recheck, a share's and a live link's (`POST /_zab/recheck/<repo>/live/<token>`, #1109,
+#: #1112), first lists the repository's refs on GitHub (`git ls-remote`, no API call): each key
+#: once every `RECHECK_EVERY` seconds, `LOOKS_PER_HOUR` in all. While the ref is listed it asks
+#: nothing more. A link moves at its new share's first open (`move_live`).
+LOOKS_PER_HOUR = 3600
+#: No repository spends more than this of the hour's listings (#1287, item 6), so that someone
+#: holding one live link, whose versions' commits its redirects show, can't spend the rest, which
+#: list the other repositories' refs.
+LOOKS_PER_REPO_HOUR = LOOKS_PER_HOUR // 4
+#: A revocation, a recheck whose listing finds the ref gone, which only the owner can make so,
+#: spends a budget of its own (#1219): `REVOCATIONS_PER_HOUR` in all, `REVOCATIONS_PER_REPO_HOUR`
+#: for one repository. The rechecks' budget above is left to a recheck whose refs can't be listed
+#: (a renamed repository, or the hour's listings spent) and to a move finished at the recheck
+#: (`finish_live`), so that no one holding a link can spend what its owner's revocation needs.
+REVOCATIONS_PER_HOUR = 120
+REVOCATIONS_PER_REPO_HOUR = 30
 MAX_BLOB = 32 * 1024 * 1024
 #: The GitHub organization whose repositories are mirrored (#693): `--org`, by default
 #: `$ZAB_FILES_ORG`, which the unit reads from `ORG_FILE` (README §3). There is no built-in one,
@@ -97,6 +126,48 @@ API = "https://api.github.com"
 #: deleted or transferred repository's mirror would be served for good.
 CHECK_INTERVAL = 3600.0
 CHECK_DELAY = 300.0
+#: Library updates (#1186; README, *Library updates*). needrestart restarts no zab unit
+#: (`workshop/adminserver/files-host/needrestart.conf`), so the server takes an update up
+#: itself: every `FRESH_INTERVAL` it reads its own mappings as needrestart's library check reads
+#: a process's (`replaced`), and once its interpreter, or a file it maps executable, was replaced
+#: since it started, it stops at a quiet moment with EX_TEMPFAIL, and systemd starts it again 5 s
+#: later (`Restart=on-failure`), on the new files (`Refresh`). Quiet: no update of the helper's
+#: under way (`updating`), then no request in flight, `FRESH_DRAIN` at most once it has stopped
+#: taking requests: about a minute in all under full load, where the serving thread may first
+#: wait out an admission (`Server.admission_timeout`, 35 s) before it sees the shutdown.
+EX_TEMPFAIL = 75
+FRESH_INTERVAL = 600.0
+FRESH_DRAIN = 30.0
+#: The update helper's state (workshop/adminserver/files-host): its status, whose phase names a
+#: run under way (switch.py's IN_PROGRESS, then its CHECKED, the wait before it reads the
+#: journal of the service's invocation, which a restart would change; a test keeps them equal),
+#: and its markers of a switch or a rollback not yet done. The server reads them; it writes
+#: nothing there.
+UPDATE_STATE = Path("/var/lib/zab-files-update")
+UPDATING = ("checking the request", "staging", "testing the staged release", "switching",
+            "checked; the first checks pending")  # fmt: skip
+MARKERS = ("switch-pending", "rollback-pending")
+#: The mappings needrestart leaves out, all eight of Ubuntu 24.04's `blacklist_mappings`
+#: (needrestart.conf, 3.6), each searched as needrestart does, in the path with its
+#: ` (deleted)`: devices, memfd, aio, JIT and temporary files (the review of #1205, B1). A file
+#: a process makes in /tmp or /run, maps executable and unlinks would otherwise be "replaced"
+#: in every new process too.
+NOT_FILES = tuple(re.compile(pattern, re.ASCII) for pattern in (
+    r"^/(SYSV00000000( \(deleted\))?|drm(\s|$)|dev/)",
+    r"^/memfd:",
+    r"^/\[aio\]",
+    r"/orcexec\.[\w\d]+( \(deleted\))?$",
+    r"/#\d+( \(deleted\))?$",
+    r"/jna\d+\.tmp( \(deleted\))?$",
+    r"^(/var)?/tmp/",
+    r"^(/var)?/run/",
+))  # fmt: skip
+#: No second restart within this long for the same files (`Refresh`): a replaced file that a
+#: new process maps again, deleted, which none of the patterns above names, can't make the
+#: service exit more than once an hour. The files of the last exit, and its time, are kept in
+#: the service's own state (`FRESH_MARK`, beside its share store).
+FRESH_AGAIN = 3600.0
+FRESH_MARK = "refreshed.json"
 #: One check removes at most this many mirrors as gone, or a quarter of them if that is more:
 #: more at once looks like a token that lost access to them, and none is removed (#714).
 GONE_AT_ONCE = 3
@@ -106,6 +177,65 @@ LISTING_PAGES = 50
 #: under the same name is a new repository, so the one mirrored is gone.
 ID_FILE = "zab-github-id"
 EXISTS, MISSING, UNKNOWN = "exists", "missing", "unknown"
+#: An answer's snapshot ends this many days after its commit's date (#1595): `--snapshot-days`,
+#: by default `$ZAB_FILES_SNAPSHOT_DAYS`, which the unit reads from `ORG_FILE` (README §3), else
+#: 30; 1 to `MAX_DAYS`, and nothing turns the rule off. Shares and live links keep theirs.
+DAYS_ENV, SNAPSHOT_DAYS, MAX_DAYS = "ZAB_FILES_SNAPSHOT_DAYS", 30, 3650
+DAY, YEAR = 86400, 31536000
+#: The last second an `Expires` can name: a commit's date is whatever its pusher wrote, and
+#: `formatdate` refuses a year past 9999 (the fresh review of #1597).
+LAST_EXPIRES = calendar.timegm((9999, 12, 31, 23, 59, 59))
+#: What every URL of an ended snapshot answers, with a 410: the same page for every path, every
+#: repository and every commit, so it says nothing of what the snapshot held (#1595).
+ENDED = (
+    b'<!doctype html><meta charset="utf-8"><title>This link has ended</title>'
+    b"<h1>This link has ended</h1>"
+    b"<p>This link, from an agent's answer, has ended. Its files may still be in the "
+    b"participant's repository.</p><p>To get a link again, ask the agent to link the file "
+    b"again, or ask it for a share link to pass on.</p>\n"
+)
+#: A share made for a time (#1595): `zab share --days N` writes this line in its commit's
+#: message, as it writes the nonce's, and the share ends N days after its commit's date, as a
+#: snapshot does. A message with two such lines, or one that doesn't read, ends it at once.
+DAYS_LINE = re.compile(r"Days: ([1-9][0-9]{0,3})", re.ASCII)
+#: The largest commit the server reads before a body slot, a share's or a snapshot's (Codex
+#: round 5 on #1598, #1599 item 7): `said` reads its date and its message, before a slot, and
+#: git holds the commit whole to do it. `zab share` refuses a
+#: message over 128 KiB, and the bridge's snapshot commits
+#: carry a line or three, so nothing zab makes comes near this. A larger one, or anything but a
+#: commit, is read no further than its header (`fits`): a share ends at once, as a limit that
+#: doesn't read, and a snapshot is the plain 404. Its parents are never read: each `log` of it
+#: is `--no-walk`, where `log -1` reads them whole to walk them (Codex round 1 on #1602).
+COMMIT_MAX = 256 << 10
+#: How many commits' dates and limits the server keeps in memory (`Store.said`, #1599 item 1,
+#: #1600 item 6), the first read going first: about a megabyte. One dropped is read again.
+SAID_MAX = 4096
+#: What every URL of a share past its time answers, with a 410, as `ENDED` for a snapshot;
+#: nothing of where its files are, since a share outlives its repository (Codex round 5 on
+#: #1598).
+ENDED_SHARE = (
+    b'<!doctype html><meta charset="utf-8"><title>This link has ended</title>'
+    b"<h1>This link has ended</h1>"
+    b"<p>This share link was made for a limited time, which has ended.</p><p>To get a link "
+    b"again, ask the participant for a new share link.</p>\n"
+)
+
+
+class Ended(Exception):
+    """A snapshot or a share past its end (#1595): every URL of it answers `page`."""
+
+    def __init__(self, page: bytes = ENDED) -> None:
+        super().__init__("ended")
+        self.page = page
+
+
+@dataclass(frozen=True)
+class Tip:
+    """Where `Store.prepare` found a commit, and when it ends, as a Unix time: a snapshot's,
+    or a share's made for a time; None for a share served until it is revoked."""
+
+    where: Path
+    ends: float | None
 
 
 def allowed(path: str) -> bool:
@@ -247,6 +377,31 @@ class FetchBusy(OSError):
     """Repository admission exhausted; ask clients to retry instead of claiming absence."""
 
 
+class Spent(FetchBusy):
+    """An hour's budget of rechecks spent (`Store.spend`), not one key's 10 seconds."""
+
+
+class NotRecorded(FetchBusy):
+    """A revocation whose record can't be read or written (#1606 item 15): no busy store."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "its record can't be read or written (a full disk, say): try again once it can"
+        )
+
+
+class Unreadable(NotRecorded):
+    """A repository's record of revocations that is there and can't be read (#1606 item 23): none
+    of its links is served until it can be, since a revoked one would open again."""
+
+    def __init__(self, why: str) -> None:
+        FetchBusy.__init__(
+            self,
+            f"its record of revocations can't be read ({why}): workshop/files/README.md, "
+            "*The record*, says what to do",
+        )
+
+
 @dataclass
 class PendingTip:
     done: threading.Event = field(default_factory=threading.Event)
@@ -263,6 +418,11 @@ class FetchGate:
     #: that began after its request (Codex round 2 on #740), never from a mirror a failed or
     #: deferred fetch left as it was.
     succeeded: float = 0.0
+    #: Finishes of a live link's move, and the checks' refreshes (`Store.refresh`, Codex round 1
+    #: on #1309), holding or awaiting the gate (`Store.finish_live`): counted apart
+    #: from `pending`, whose 8 slots stay the unknown snapshots' (Codex round 5 on #1282);
+    #: no cleanup drops a gate either keeps.
+    pins: int = 0
 
 
 def read_token(directory: str | None = None) -> str:
@@ -336,12 +496,15 @@ class Store:
         shares: Path | None = None,
         org: str = "",
         test_remotes: Path | None = None,
+        days: int = SNAPSHOT_DAYS,
     ) -> None:
         """`org`: the GitHub organization whose repositories are mirrored (#693); "" for a
-        deployer's command (`purge`, `shares`, `unshare`), which never asks GitHub."""
+        deployer's command (`purge`, `shares`, `unshare`), which never asks GitHub. `days`: how
+        long an answer's snapshot is served after its commit's date (#1595)."""
         if org and not ORG_NAME.fullmatch(org):
             raise ValueError(f"not a GitHub organization: {org!r}")
-        self.org = org
+        self.org, self.days = org, days
+        self.clock = time.time  # the snapshots' ends are read against it; tests set it
         # Absolute: git runs with `-C <repository>`, and the share store fetches from a mirror
         # by its path, so a relative `--cache` would be read from inside the store (Codex on
         # #740).
@@ -369,11 +532,17 @@ class Store:
         self.rechecked: dict[tuple[str, str], float] = {}
         self.recheck_times: deque[float] = deque()
         self.recheck_repo_times: dict[str, deque[float]] = {}
-        self.moved: dict[tuple[str, str], float] = {}
-        self.move_times: deque[float] = deque()
-        self.move_repo_times: dict[str, deque[float]] = {}
+        self.looked: dict[tuple[str, str], float] = {}
+        self.look_times: deque[float] = deque()
+        self.look_repo_times: dict[str, deque[float]] = {}
+        self.revoking: dict[tuple[str, str], float] = {}
+        self.revocation_times: deque[float] = deque()
+        self.revocation_repo_times: dict[str, deque[float]] = {}
         self.recheck_lock = threading.Lock()
         self.meta_lock = threading.Lock()  # each store's ID and name files: read, then written
+        self.told: dict[str, tuple[int | None, int | None]] = {}  # `said`'s, by the commit
+        self.told_lock = threading.Lock()
+        self.unreadable: dict[str, str] = {}  # repository → why its record can't be read
         #: The API client of the share checks: one with the token read afresh, or None
         #: without a token. Tests replace it.
         self.api: Any = lambda: GitHubAPI(token) if (token := read_token()) else None
@@ -388,8 +557,9 @@ class Store:
             "CREDENTIALS_DIRECTORY": os.environ.get("CREDENTIALS_DIRECTORY", ""),
         }
 
-    def git(self, repo: Path, *args: str, local: bool = False) -> bytes:
-        """`local`: the file protocol is allowed, for a share's copy from its own mirror."""
+    def git(self, repo: Path, *args: str, local: bool = False, stdin: bytes | None = None) -> bytes:
+        """`local`: the file protocol is allowed, for a share's copy from its own mirror.
+        `stdin`: what git reads there (`fits`), else the service's own."""
         proc = subprocess.Popen(  # noqa: S603 — argument lists, validated repo/path
             [
                 "/usr/bin/git",
@@ -413,12 +583,13 @@ class Store:
                 *args,
             ],
             env=self.env,
+            stdin=None if stdin is None else subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
         try:
-            stdout, stderr = proc.communicate(timeout=30)
+            stdout, stderr = proc.communicate(stdin, timeout=30)
         except subprocess.TimeoutExpired:
             # Git installs SIGTERM handlers that clean its lock files. Signal
             # the whole process group so HTTPS/GC children cannot outlive it.
@@ -435,7 +606,9 @@ class Store:
             raise GitError(proc.returncode, stderr)
         return stdout
 
-    def fetch(self, slug: str, repo: Path, gate: FetchGate | None = None) -> None:
+    def fetch(self, slug: str, repo: Path, gate: FetchGate | None = None, source: str = "") -> None:
+        """`slug`'s mirror fetched from `source` on GitHub (`fetch_now`; by default `slug`), within
+        the cooldown, the negative cache and the new mirrors' budget."""
         # Caller holds the normalized repository's own gate. Waiting for cooldown
         # or the fetch pool never consumes a response/body slot.
         now = time.monotonic()
@@ -478,7 +651,7 @@ class Store:
         if gate is not None:
             gate.started = time.monotonic()
         try:
-            self.fetch_now(slug, repo)
+            self.fetch_now(slug, repo, source)
             if gate is not None:
                 gate.succeeded = gate.started
         except (OSError, subprocess.TimeoutExpired):
@@ -548,6 +721,42 @@ class Store:
         tips = self.git(repo, "for-each-ref", "--format=%(objectname)", "refs/zab/turns/")
         return sha.encode() in tips.splitlines()
 
+    def made(self, repo: Path, sha: str) -> int | None:
+        """The date of the commit `sha`, its committer's (Unix time), read from that commit
+        alone (Codex round 1 on #1597: not every tip's, at every request); None for another
+        object, a tag whose commit `log` would read included, and for a commit over
+        `COMMIT_MAX`, which are never served: `fits` reads their header alone (#1599 item 7).
+        One `said` keeps passed `fits` when it was read, and its size never changes either."""
+        if sha not in self.told and not self.fits(repo, sha):
+            return None
+        return self.said(repo, sha)[0]
+
+    def said(self, repo: Path, sha: str) -> tuple[int | None, int | None]:
+        """What the commit `sha`, one that `fits` passed, says of its end: its committer's date
+        (Unix time; None for one git can't read), and its limit in days (`zab share --days`):
+        None without a `Days:` line, 0 for one that doesn't read (two lines, `Days:7`, a value
+        out of range). Lines end at `\\n` alone, which no path shared holds, where `splitlines`
+        would end one inside a file's name too (`\\u2028`; Codex round 1 on #1598). A commit's id
+        is of its content, so neither changes: each is read once and kept, `SAID_MAX` of them
+        (#1599 item 1, #1600 item 6). Whether the commit is served is never kept: each request
+        reads the refs and the revocations again (`locate`). `--no-walk`: the commit alone, never
+        its parents (Codex round 1 on #1602)."""
+        if (kept := self.told.get(sha)) is not None:
+            return kept
+        shown = self.git(repo, "log", "-1", "--no-walk", "--format=%H%n%ct%n%B", sha)
+        found, at, message = shown.decode("utf-8", "replace").split("\n", 2)
+        limits = [line for line in message.split("\n") if line.startswith("Days:")]
+        days = None
+        if limits:
+            line = DAYS_LINE.fullmatch(limits[0]) if len(limits) == 1 else None
+            days = int(line[1]) if line and int(line[1]) <= MAX_DAYS else 0
+        told = (int(at) if found == sha and at.isdigit() else None), days
+        with self.told_lock:
+            while len(self.told) >= SAID_MAX:
+                del self.told[next(iter(self.told))]
+            self.told[sha] = told
+        return told
+
     def lookup(self, repo: Path, sha: str, path: str) -> Entry | None:
         if self.git(repo, "cat-file", "-t", sha).strip() != b"commit":
             return None
@@ -586,21 +795,74 @@ class Store:
         pairs = ((ref.removeprefix(LIVE_REFS), sha) for sha, ref in self.refs(share, LIVE_REFS))
         return {token: sha for token, sha in pairs if LIVE_TOKEN.fullmatch(token)}
 
-    def prepare(self, slug: str, sha: str, path: str) -> Path | None:
+    def prepare(self, slug: str, sha: str, path: str) -> Tip | None:
         """Validate a URL and refresh unknown tips before taking a body slot; where the tip is
-        served from: its mirror for a turn, the share store for a share (#710), or None."""
-        if (
-            not SLUG.fullmatch(slug)
-            or not SHA.fullmatch(sha)
-            or not allowed(path + "/x" if path else "")
-        ):
+        served from: its mirror for a turn, the share store for a share (#710), or None.
+        `Ended` for a snapshot `days` or more after its commit's date (#1595), or a share past
+        its own days (`share_end`), whatever the path: so the path is checked only after the
+        commit is found, and no path of an ended snapshot or share answers otherwise."""
+        if not SLUG.fullmatch(slug) or not SHA.fullmatch(sha):
             return None
-        arrived = time.monotonic()
         slug, sha = slug.lower(), sha.lower()
+        where = self.locate(slug, sha)
+        if where is None:
+            return None
+        page, ends = ENDED, None
+        if where == self.cache / f"{slug}.git":
+            # from the commit itself, which a fetch that prunes its ref meanwhile leaves
+            if (made := self.made(where, sha)) is None:  # no commit: never served
+                return None
+            ends = made + self.days * DAY
+        else:  # a share, until it is revoked, or for its time
+            page, ends = ENDED_SHARE, self.share_end(where, sha)
+        if ends is not None and self.clock() >= ends:
+            raise Ended(page)
+        return Tip(where, ends) if allowed(path + "/x" if path else "") else None
+
+    def share_end(self, share: Path, sha: str) -> float | None:
+        """When the share `sha` ends (#1595): None for one served until it is revoked, without
+        a `Days:` line; its commit's date and its days, with one; 0, at once, for a limit or a
+        date that doesn't read (`said`). 0 too for a share `fits` refuses, whose message isn't
+        read, and for one a revocation deleted since `locate` found it: `fits` reads it by its
+        ref, at each request, whatever `said` keeps."""
+        if not self.fits(share, SHARE_REFS + sha):
+            return 0.0
+        made, days = self.said(share, sha)
+        if days is None:
+            return None
+        return made + days * DAY if days and made is not None else 0.0
+
+    def fits(self, repo: Path, name: str) -> bool:
+        """Whether the object `name` names in `repo` is a commit of `COMMIT_MAX` bytes at most:
+        its type and size, which git reads from the object's header alone, never the object, nor
+        a tag's commit (Codex round 5 on #1598). A snapshot's by its id, so that a ref a fetch
+        has just pruned reads as its object does (#1599 item 7); a share's by its ref in the
+        store (`share_end`), whose deletion is its revocation, so that a request a revocation
+        overtakes after `locate` ends at once, never served from the objects its gc has yet to
+        prune (the fresh review of #1602). A missing one prints `<name> missing`, which isn't
+        one."""
+        found = self.git(
+            repo,
+            "cat-file",
+            "--batch-check=%(objecttype) %(objectsize)",
+            stdin=f"{name}\n".encode(),
+        )
+        kind, _, size = found.decode("ascii", "replace").strip().partition(" ")
+        return kind == "commit" and size.isdigit() and int(size) <= COMMIT_MAX
+
+    def locate(self, slug: str, sha: str) -> Path | None:
+        """`prepare`'s: where the tip `sha` of `slug`, both lowercase, is served from, after a
+        fetch when it is unknown."""
+        arrived = time.monotonic()
         repo = self.cache / f"{slug}.git"
         share = self.shares / f"{slug}.git"
         try:
-            if sha in self.share_refs(share) and sha not in self.revoked(share):
+            # a share revoked: a 404 at once, never after a fetch that each request after the
+            # first waited `fetch_interval` for (#1287, item 11), nor as a turn that names its
+            # commit too (Codex round 1 on #1332)
+            if sha in self.revoked(share):
+                return None
+            if sha in self.share_refs(share):
                 return share
             if self.known_tip(repo, sha):
                 return repo
@@ -612,7 +874,7 @@ class Store:
             leader = pending is None
             if leader:
                 if len(gate.pending) >= 8 or self.pending_tips >= 32:
-                    if not gate.pending and not repo.exists():
+                    if not (gate.pending or gate.pins) and not repo.exists():
                         self.gates.pop(slug, None)
                     raise FetchBusy("unknown snapshot waiter limit")
                 pending = gate.pending[sha] = PendingTip()
@@ -640,22 +902,54 @@ class Store:
                 pending.done.set()
                 del gate.pending[sha]
                 self.pending_tips -= 1
-                if not gate.pending and not repo.exists():
+                if not (gate.pending or gate.pins) and not repo.exists():
                     self.gates.pop(slug, None)
 
     def found(self, slug: str, repo: Path, share: Path, sha: str, *, fresh: bool) -> Path | None:
         """Where `sha` is served from, under its gate: the mirror for a turn; the share store
         for a share, which takes it from the mirror first, but only when `fresh`, after a fetch
-        that began after the request and succeeded, so that the share is on GitHub now."""
+        that began after the request and succeeded, so that the share is on GitHub now. Then
+        too, each live link whose fetched ref names the share moves to it (`move_live`, #1112)."""
+        if sha in self.revoked(share):  # before a turn that names it (Codex round 1 on #1332)
+            return None
         if self.known_tip(repo, sha):
             return repo
-        if sha in self.revoked(share):
-            return None
+        if fresh:
+            self.move_live(slug, repo, share, sha)
         if sha in self.share_refs(share) or (fresh and self.adopt(slug, repo, share, sha)):
             return share
         return None
 
-    def adopt(self, slug: str, repo: Path, share: Path, sha: str) -> bool:
+    def move_live(self, name: str, repo: Path, share: Path, sha: str) -> None:
+        """At a share's open, under its gate after a fresh fetch (#1112): each live link whose
+        ref, as just fetched, names the share, moved to it (`take_live`, which takes the share
+        first), with one lookup of the repository for them all. A share is opened before the
+        store holds it (`prepare`) only by whoever knows its new commit: its owner, whose
+        `zab share --live` pushes the live ref, then opens the share. So a move needs no request
+        that a holder of the link can make, and no budget that one can spend. `FetchBusy` when
+        the repository's ID can't be read now: the open answers 503, and its retry, the share
+        not taken yet, fetches and moves again."""
+        revoked = self.revoked(share)
+        tokens = [
+            token
+            for token, (_, target) in sorted(self.live_refs(repo).items())
+            if target == sha and token not in revoked
+        ]
+        if not tokens or sha not in self.share_refs(repo):
+            return
+        api = self.api()
+        state, ident, _ = self.lookup_repo(api, name) if api else (UNKNOWN, None, "")
+        if state == MISSING:
+            return  # gone since its fetch
+        if state != EXISTS or ident is None:
+            raise FetchBusy("the repository's GitHub ID can't be read now")
+        for token in tokens:
+            self.take_live(name, token, ident=ident)
+
+    def adopt(
+        self, slug: str, repo: Path, share: Path, sha: str, *, ident: int | None = None,
+        token: str = "",
+    ) -> bool:  # fmt: skip
         """The share `sha`, a tip of the mirror's `refs/zab/shares/*`, copied into the share
         store (#710), under `refs/zab/shares/<sha>`: so a share of a repository made again under
         the name, under the same name, takes nothing from one kept (Codex round 1 on #740); its
@@ -664,34 +958,48 @@ class Store:
         with its repository's GitHub ID, looked up first and recorded, with its names, before
         its ref is installed, so that every share kept can be revoked (`check_shares`; the
         reviewer on #740): without one (no token, no answer, a rate limit) it is `FetchBusy`, a
-        503, which `zab share`'s first opening retries. A share revoked is never taken again."""
+        503, which `zab share`'s first opening retries. A share revoked is never taken again,
+        nor one for a live link `token` revoked (`take_live`'s): both are read under the store's
+        lock, so a deployer's `unshare` of a recorded link just before is never undone (Codex
+        round 6 on #1309, #1287 item 12). `ident`: the ID a caller under the same gate looked
+        up just now (`move_live`)."""
         refs = self.share_refs(repo).get(sha)
         if not refs:
             return False
-        api = self.api()
-        state, ident, _ = self.lookup_repo(api, slug) if api else (UNKNOWN, None, "")
-        if state == MISSING:
-            return False  # gone since its fetch
-        if state != EXISTS or ident is None:
-            raise FetchBusy("the repository's GitHub ID can't be read now")
+        if ident is None:
+            api = self.api()
+            state, ident, _ = self.lookup_repo(api, slug) if api else (UNKNOWN, None, "")
+            if state == MISSING:
+                return False  # gone since its fetch
+            if state != EXISTS or ident is None:
+                raise FetchBusy("the repository's GitHub ID can't be read now")
         share.mkdir(parents=True, exist_ok=True)
         with self.store_lock(share):  # a deployer's `unshare` may run its gc meanwhile
-            if sha in self.revoked(share):
+            if sha in (revoked := self.revoked(share)) or token in revoked:
                 return False
             if not (share / "HEAD").exists():
                 self.git(share, "init", "--bare", "--template=")
-            for lock in share.rglob("*.lock"):  # left by a killed service, as a mirror's
-                with suppress(FileNotFoundError):
-                    if time.time() - lock.stat().st_mtime > 35:
-                        lock.unlink(missing_ok=True)
+            self.sweep_locks(share)
             names = " ".join(r.removeprefix(SHARE_REFS) for r in refs)
             self.record(share, SHARE_NAMES, {sha: names})  # raises, and nothing is taken
             self.record_ids(share, {sha: ident})
             mapped = f"+{refs[0]}:{SHARE_REFS}{sha}"
-            self.git(
-                share, "fetch", "--no-tags", "--no-write-fetch-head", str(repo), mapped, local=True
-            )
+            only = ["--no-tags", "--no-write-fetch-head"]
+            if not self.whole(share):  # nor the gc that git runs by itself after a fetch
+                only.append("--no-auto-gc")
+            self.git(share, "fetch", *only, str(repo), mapped, local=True)
         return sha in self.share_refs(share)
+
+    def sweep_locks(self, share: Path, *only: Path) -> None:
+        """A store's git locks left by a killed service, as a mirror's: older than 35 seconds,
+        while the caller holds `store_lock`, so no live writer's. `adopt` sweeps them all;
+        `take_live`, for a share held already, which skips `adopt` (Codex round 1 on #1282),
+        only the lock of the ref it writes (`only`; round 3: not a walk of the whole store for
+        each link at each hourly check)."""
+        for lock in only or share.rglob("*.lock"):
+            with suppress(FileNotFoundError):
+                if time.time() - lock.stat().st_mtime > 35:
+                    lock.unlink(missing_ok=True)
 
     def read(
         self, slug: str, sha: str, path: str, repo: Path | None = None
@@ -815,36 +1123,68 @@ class Store:
             return False
         return known != str(ident)
 
-    def refresh(self, name: str, source: str = "", then: Any = None) -> bool:
+    def refresh(self, name: str, source: str = "", then: Any = None, *, make: bool = False) -> bool:
         """`name`'s mirror fetched now, from `source` on GitHub (`fetch_now`), under its gate
         and a fetch slot, as a request's fetch is: True when it was, and then `then()` called,
         still under the gate (#1109: a live link taken from the fresh mirror). Requests waiting
-        for that gate take this fetch for theirs."""
+        for that gate take this fetch for theirs. Only a mirror there is, unless `make`
+        (`sync_live`, #1287); a mirror made whose fetch fails is removed again, as `fetch`'s. The
+        gate is pinned from its lookup to its release, as a finish pins it (Codex round 1 on
+        #1309): without a mirror, a request's cleanup would otherwise drop it meanwhile, and a
+        request's fetch under a new gate could make the same mirror at once."""
         if source and not SLUG.fullmatch(source):
             return False
         with self.gates_lock:
             gate = self.gates.setdefault(name, FetchGate())
+            gate.pins += 1
         repo = self.cache / f"{name}.git"
-        if not gate.lock.acquire(timeout=35):
-            return False
         try:
-            if not (repo / "HEAD").exists() or not self.fetch_capacity.acquire(timeout=35):
+            if not gate.lock.acquire(timeout=35):
                 return False
             try:
-                gate.started = time.monotonic()
-                self.fetch_now(name, repo, source)
-                gate.succeeded = gate.started
-            except (OSError, subprocess.TimeoutExpired):
-                return False
+                # a folder without HEAD too: a stop cut its making short (Codex round 2 on #1309)
+                if make and not (repo / "HEAD").exists():
+                    # a request's fetch, within the new mirrors' budget, which removes a mirror
+                    # it made whose fetch failed (Codex round 6 on #1309, #1287 item 13); a folder
+                    # a stop left without HEAD goes first, so that it counts as new (round 2 on
+                    # #1332), and one that can't be removed makes nothing (round 3)
+                    try:
+                        shutil.rmtree(repo)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        return False
+                    asked = time.monotonic()
+                    try:
+                        self.fetch(name, repo, gate, source)
+                    except (OSError, subprocess.TimeoutExpired):
+                        return False
+                    if gate.succeeded < asked:  # deferred, past a limit: the next check's
+                        return False
+                else:
+                    if not (repo / "HEAD").exists() or not self.fetch_capacity.acquire(timeout=35):
+                        return False
+                    try:
+                        gate.started = time.monotonic()
+                        self.fetch_now(name, repo, source)
+                        gate.succeeded = gate.started
+                    except (OSError, subprocess.TimeoutExpired):
+                        return False
+                    finally:
+                        self.fetch_capacity.release()
+                if then is not None:
+                    then()
+                return True
             finally:
-                self.fetch_capacity.release()
-            if then is not None:
-                then()
-            return True
+                gate.lock.release()
         finally:
-            gate.lock.release()
             with self.gates_lock:
-                if not gate.pending and self.gates.get(name) is gate and not repo.exists():
+                gate.pins -= 1
+                if (
+                    not (gate.pending or gate.pins)
+                    and self.gates.get(name) is gate
+                    and not repo.exists()
+                ):
                     self.gates.pop(name, None)
 
     def check(self, api: GitHubAPI) -> dict[str, list[str]]:
@@ -924,7 +1264,11 @@ class Store:
         finally:
             gate.lock.release()
             with self.gates_lock:
-                if not gate.pending and self.gates.get(name) is gate and not repo.exists():
+                if (
+                    not (gate.pending or gate.pins)
+                    and self.gates.get(name) is gate
+                    and not repo.exists()
+                ):
                     self.gates.pop(name, None)
         logging.getLogger("zab.files").warning("mirror removed repo=%s: %s", name, why)
         return True
@@ -958,11 +1302,14 @@ class Store:
         finally:
             os.close(fd)  # which releases the lock
 
-    def recorded(self, share: Path, kind: str) -> dict[str, str]:
-        """A store's `SHARE_IDS` or `SHARE_NAMES`: commit → its value."""
+    def recorded(self, share: Path, kind: str, *, strict: bool = False) -> dict[str, str]:
+        """A store's `SHARE_IDS` or `SHARE_NAMES`: commit → its value. One that can't be read is
+        none; for `record`, `strict`, which would write over it, `NotRecorded` (#1606)."""
         try:
             text = (share / kind).read_text(encoding="ascii")
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as exc:
+            if strict and not isinstance(exc, FileNotFoundError):
+                raise NotRecorded from exc
             return {}
         pairs = (line.split(" ", 1) for line in text.splitlines())
         return {p[0]: p[1] for p in pairs if len(p) == 2 and KEY.fullmatch(p[0])}
@@ -970,26 +1317,118 @@ class Store:
     def record(self, share: Path, kind: str, values: dict[str, str]) -> None:
         """`values` merged into a store's `kind` file, under `meta_lock` (Codex round 1 on
         #740: the adoption and the check may record at once), through a temporary file of its
-        own."""
+        own. One that a kill left goes at the next write (#1606): only the service records, no
+        command does, so `meta_lock`'s holder is their only writer."""
         with self.meta_lock:
-            merged = {**self.recorded(share, kind), **values}
-            handle, temporary = tempfile.mkstemp(dir=share, prefix=kind + ".")
+            merged = {**self.recorded(share, kind, strict=True), **values}
+            for left in share.glob(f"{kind}-new.*"):
+                with suppress(OSError):
+                    left.unlink()
+            handle, temporary = tempfile.mkstemp(dir=share, prefix=f"{kind}-new.")
             with os.fdopen(handle, "w", encoding="ascii") as out:
                 out.write("".join(f"{sha} {v}\n" for sha, v in sorted(merged.items())))
             os.replace(temporary, share / kind)
 
-    def share_ids(self, share: Path) -> dict[str, int]:
-        """Each share's repository ID, as recorded when it was taken."""
-        return {s: int(v) for s, v in self.recorded(share, SHARE_IDS).items() if v.isdigit()}
+    def share_ids(self, share: Path, *, strict: bool = False) -> dict[str, int]:
+        """Each share's repository ID, as recorded when it was taken; `strict` as `recorded`'s."""
+        found = self.recorded(share, SHARE_IDS, strict=strict)
+        return {s: int(v) for s, v in found.items() if v.isdigit()}
 
     def record_ids(self, share: Path, ids: dict[str, int]) -> None:
         self.record(share, SHARE_IDS, {sha: str(ident) for sha, ident in ids.items()})
 
     def revoked(self, share: Path) -> set[str]:
+        """A store's `REVOKED`: its words, split at whitespace as before (Codex round 1 on
+        #1608: two keys on one line both count), each a key by itself (#1608). A word that is
+        no key, one cut short by an append before #1608 or with a byte that is no ASCII, is one
+        that no commit or token equals: it revokes nothing, and every other word still counts.
+        It is kept in the set, not matched with `KEY` here, which would make this read, on every
+        request, about five times as slow; `record_revoked` leaves it out. No record is none
+        revoked; one that can't be read is `Unreadable` (#1606 item 23), said in the log once for
+        each cause, and once when it reads again."""
+        name = share.name.removesuffix(".git")
         try:
-            return set((share / REVOKED).read_text(encoding="ascii").split())
-        except (OSError, UnicodeDecodeError):
-            return set()
+            words = self.read_revoked(share)[1]
+        except OSError as exc:
+            why = exc.strerror or type(exc).__name__
+            with self.told_lock:
+                said = self.unreadable.get(name)
+                if said is None and len(self.unreadable) >= UNREADABLE_MAX:
+                    said = why  # refused all the same, and neither remembered nor said
+                else:
+                    self.unreadable[name] = why
+            if said != why:
+                logging.getLogger("zab.files").warning(
+                    "record of revocations unreadable repo=%s: %s: its links answer 503 until it "
+                    "can be read",
+                    name,
+                    why,
+                )
+            raise Unreadable(why) from exc
+        if name in self.unreadable:
+            with self.told_lock:
+                said = self.unreadable.pop(name, None)
+            if said:
+                logging.getLogger("zab.files").warning(
+                    "record of revocations read again repo=%s: its links are served", name
+                )
+        return set(words)
+
+    def read_revoked(self, share: Path) -> tuple[int | None, list[str]]:
+        """A store's `REVOKED`, for its readers and its writer alike: its mode and its words; None
+        and none when there is no such file. `OSError` for one that is there and can't be read: no
+        permission, an I/O error, a link that leads nowhere, anything but a plain file, which is
+        opened without waiting, since a FIFO's open would wait for good."""
+        path = share / REVOKED
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            return None, []
+        try:
+            status = os.fstat(fd)
+            if not stat.S_ISREG(status.st_mode):
+                raise OSError(errno.EINVAL, "Not a plain file")
+            with open(fd, "rb", closefd=False) as record:
+                words = record.read().decode("ascii", "replace").split()
+        finally:
+            os.close(fd)
+        return stat.S_IMODE(status.st_mode), words
+
+    def record_revoked(self, share: Path, keys: list[str]) -> None:
+        """`keys` added to a store's `REVOKED` (#1608), the caller holding the store's lock as
+        the store's owner (`main` checks it): the record's keys and these written whole to
+        a temporary file of its own, which is then renamed over the record, so that no reader
+        and no later writer sees a line cut short. The record renamed into place is its writer's.
+        Each key is a line of its own; a word that is no key (`revoked`) is left out. The record
+        keeps its mode; a new one is made as `record` makes the store's other files. `OSError`
+        when the record can't be read, never taken for an empty one, or can't be written: the
+        record is then as it was, and the temporary file is gone. Then one
+        `os.sync()` (#1606 item 20) asks that the rename be written too, and the entry of a store
+        just made, before the caller answers. It reports no failure: a disk that fails just then
+        is in the kernel's log alone. A temporary file that a kill left before its rename goes at
+        the next write (item 22): the lock's holder is their only writer."""
+        path = share / REVOKED
+        mode, words = self.read_revoked(share)
+        merged = dict.fromkeys([word for word in words if KEY.fullmatch(word)] + keys)
+        for left in share.glob(f"{REVOKED_NEW}*"):
+            with suppress(OSError):
+                left.unlink()
+        handle, temporary = tempfile.mkstemp(dir=share, prefix=REVOKED_NEW)
+        try:
+            with os.fdopen(handle, "w", encoding="ascii") as out:
+                if mode is not None:
+                    os.fchmod(out.fileno(), mode)
+                out.write("".join(f"{key}\n" for key in merged))
+                out.flush()
+                os.fsync(out.fileno())  # whole on disk before it replaces the record
+            os.replace(temporary, path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(temporary)
+            raise
+        os.sync()
 
     def remote_shares(self, name: str) -> set[tuple[str, str]]:
         """`org/name`'s `refs/zab/shares/*` and `refs/zab/live/*` (#1109) on GitHub, as (ref,
@@ -1030,27 +1469,43 @@ class Store:
         return (EXISTS, now) if isinstance(now, str) and SLUG.fullmatch(now) else (UNKNOWN, "")
 
     def check_shares(
-        self, api: GitHubAPI, name: str, *, only: str = "", strict: bool = False
-    ) -> list[str]:
-        """The shares of `name` (or `only` that one) whose ref is gone from GitHub, revoked
-        (#710): each looked up by the GitHub ID recorded when it was taken (`lookup_id`, the
-        reviewer on #740), so a renamed repository is followed and a new one under the name is
-        another. No share ref on GitHub at its commit, in a repository that exists, revokes it.
+        self, api: GitHubAPI, name: str, *, strict: bool = False, of: str = "",
+        unread: list[str] | None = None,
+    ) -> list[str]:  # fmt: skip
+        """The shares of `name` whose ref is gone from GitHub, revoked (#710): each looked up by
+        the GitHub ID recorded when it was taken (`lookup_id`, the reviewer on #740), so a
+        renamed repository is followed and a new one under the name is another. With `of`, a
+        recheck's share or token, those of its repository alone (#1219): every version of a live
+        link at once, and no other repository's lookup that fails holds it up (Codex round 1 on
+        #1280). No share ref on GitHub at its commit, in a repository that exists, revokes it.
         Its repository gone revokes nothing; nor does a failure, or with `strict` (the recheck),
         a failure that leaves the share undecided is `FetchBusy`. Live links (#1109) likewise,
         by their token: no `refs/zab/live/<name>/<token>` on GitHub revokes one. Returns the
-        shares and links revoked."""
+        shares and links revoked; with `strict`, `FetchBusy` after them while a ref of the store
+        can't be read, since what it names wasn't checked (Codex round 1 on #1743). `unread`: the
+        hourly check's, which gets `name` when its IDs can't be read or lack a share's, never
+        revoked here then (#1606); from the one read that decides (Codex round 4 on #1764)."""
         share = self.shares / f"{name}.git"
-        links = self.live_store(share)
-        keys = [*self.share_refs(share), *links]
-        held = [key for key in keys if not only or key == only]
-        ids = self.share_ids(share)
+        links, shares = self.live_store(share), self.share_refs(share)
+        held, ids, why = [*shares, *links], {}, ""
+        try:  # after the refs, since `adopt` records a share's ID before its ref
+            ids = self.share_ids(share, strict=True)
+            if any(sha not in ids for sha in shares):
+                why = "a share without its ID"
+        except NotRecorded as exc:
+            why = getattr(exc.__cause__, "strerror", None) or type(exc.__cause__).__name__
+        if why and unread is not None:
+            unread.append(f"{name} ({SHARE_IDS}: {why})")
         for token, target in links.items():  # a link whose ID a rollback dropped: its share's
             if token not in ids and target in ids:  # (Codex round 3 after the review of #1110)
                 ids[token] = ids[target]
+        if of and of not in ids:  # its ID and its share's both lost (a rollback's): undecided
+            if strict:  # (Codex round 3 on #1280: never a "kept" that checked nothing)
+                raise FetchBusy("the link's repository can't be told")
+            return []
         by_repo: dict[int, list[str]] = {}
         for sha in held:  # a share without an ID is never taken (`adopt`)
-            if sha in ids:
+            if sha in ids and (not of or ids[sha] == ids.get(of)):
                 by_repo.setdefault(ids[sha], []).append(sha)
         gone = []
         for ident, shas in sorted(by_repo.items()):
@@ -1071,94 +1526,330 @@ class Store:
                     raise FetchBusy("the share can't be checked with GitHub now") from None
                 continue
             gone += [sha for sha in shas if sha not in listed]  # under any name
-        revoked = []
-        for sha in gone:
-            try:
-                if self.unshare(name, sha, "its ref is gone from GitHub"):
-                    revoked.append(sha)
-            except FetchBusy:  # the hourly check tries again; the recheck answers 503
-                if strict:
-                    raise
-        return revoked
+        try:
+            done = self.unshare_all(name, gone, "its ref is gone from GitHub") if gone else []
+            if strict:
+                self.unknown(share)
+            return done
+        except FetchBusy as exc:  # the hourly check tries again; the recheck answers 503
+            if strict:
+                raise
+            logging.getLogger("zab.files").warning(
+                "share check: %d of repo=%s not revoked: %s; the next check tries again",
+                len(gone),
+                name,
+                exc,
+            )
+            return []
 
     def check_all_shares(self, api: GitHubAPI) -> dict[str, list[str]]:
         """`check_shares` for every store: within an hour of a ref's deletion, its share goes."""
-        out = {}
+        out, holding, unread = {}, 0, []
+        try:  # `stores` takes a directory that can't be listed for an empty one (#1606)
+            os.listdir(self.shares)
+        except FileNotFoundError:  # no share taken yet
+            pass
+        except OSError as exc:
+            unread.append(f"every repository (their directory: {exc.strerror})")
         for name in self.stores():
-            if revoked := self.check_shares(api, name):
-                out[name] = revoked
+            try:
+                self.revoked(self.shares / f"{name}.git")
+            except Unreadable:  # nothing of it is served, nor can a revocation be recorded
+                unread.append(name)
+                continue
+            try:  # one whose lock the service can't open, say (#1606 item 21)
+                if revoked := self.check_shares(api, name, unread=unread):
+                    out[name] = revoked
+            except Exception as exc:  # one repository never stops the rest
+                logging.getLogger("zab.files").warning(
+                    "share check failed repo=%s: %s", name, type(exc).__name__
+                )
+            try:
+                self.clear_revoked(name)
+            except Exception as exc:  # one repository never stops the rest
+                logging.getLogger("zab.files").warning(
+                    "revoked refs check failed repo=%s: %s", name, type(exc).__name__
+                )
             try:
                 self.sync_live(name)  # a move that `zab share` didn't announce (#1109)
             except Exception as exc:  # the review of #1110: one repository never stops the rest
                 logging.getLogger("zab.files").warning(
                     "live check failed repo=%s: %s", name, type(exc).__name__
                 )
+            with suppress(OSError, subprocess.TimeoutExpired):  # not a record alone (item 16)
+                share = self.shares / f"{name}.git"
+                holding += bool(self.share_refs(share) or self.live_store(share))
         logging.getLogger("zab.files").warning(
-            "share check: %d repositories with shares; revoked %d",
-            len(self.stores()),
+            "share check: %d repositories with shares; revoked %d%s",
+            holding,
             sum(len(v) for v in out.values()),
+            f"; not checked, record unreadable: {', '.join(unread)}" if unread else "",
         )
         return out
 
-    def unshare(self, name: str, sha: str, why: str) -> bool:
+    def unshare(
+        self, name: str, sha: str, why: str, *, named: frozenset[str] = frozenset()
+    ) -> bool:
         """Revoke one share at once: its refs deleted from the store, its objects pruned, and
         its commit recorded as revoked, so that no later fetch takes it again. False when the
         store held no such share; `FetchBusy` when its repository's gate or the store stays busy
         for `store_wait` seconds (Codex on #740: never a quiet False, which a recheck would
         report as kept). Never logs the commit, which is the link's capability. `sha` may be a
-        live link's token (#1109), revoked the same way: its redirect stops at once."""
-        name, sha = name.lower(), sha.lower()
-        if not SLUG.fullmatch(name) or not KEY.fullmatch(sha):
-            return False
-        share = self.shares / f"{name}.git"
+        live link's token (#1109), revoked the same way: its redirect stops at once. `named`:
+        `unshare_all`'s."""
+        return bool(self.unshare_all(name, [sha], why, named=named))
+
+    def unshare_all(
+        self, name: str, keys: list[str], why: str, *, named: frozenset[str] = frozenset()
+    ) -> list[str]:
+        """`unshare` of each of `keys`, under one hold of the gate and the store's lock, with
+        one prune after them all (Codex round 3 on #1280: a sweep of a live link's versions ran
+        a gc for each, each version served until its turn): those the store held, revoked, each
+        recorded before any ref is deleted; `FetchBusy` when they can't be recorded. A key
+        recorded revoked before is taken again, its ref deleted (`clear_revoked`, #1287); a link
+        recorded but not held yet (`pending`) is recorded revoked, with no ref to delete; so is
+        one of `named`, the live links that a deployer's `unshare` read in the mirror, which the
+        store may know nothing of (#1386 item 1), the store made for the record when the
+        repository has none, as `unshare_answers` makes it."""
+        name = name.lower()
+        keys = [key.lower() for key in keys if KEY.fullmatch(key.lower())]
+        if not SLUG.fullmatch(name) or not keys:
+            return []
+        share, done, new, kept = self.shares / f"{name}.git", [], [], 0
         with self.gates_lock:
             gate = self.gates.setdefault(name, FetchGate())
         if not gate.lock.acquire(timeout=self.store_wait):
             raise FetchBusy("the repository's gate is busy")
         try:
-            if not (share / "HEAD").exists():
-                return False
+            mirror = self.cache / f"{name}.git"
+            # without HEAD, a pending link's store may be
+            if not share.is_dir() and not (named and mirror.is_dir()):
+                return []
+            share.mkdir(parents=True, exist_ok=True)
             with self.store_lock(share):  # Codex round 3 on #740: the service's adoption
-                live = LIVE_TOKEN.fullmatch(sha) is not None
-                if live:
-                    refs = [LIVE_REFS + sha] if sha in self.live_store(share) else []
-                else:
-                    refs = self.share_refs(share).get(sha) or []
-                if not refs:
-                    return False
-                with (share / REVOKED).open("a", encoding="ascii") as out:
-                    out.write(sha + "\n")
+                links, held = self.live_store(share), self.share_refs(share)
+                # (Codex round 2 on #1309)
+                pending = self.pending(share) | named
+                found = {}
+                for key in dict.fromkeys(keys):
+                    if LIVE_TOKEN.fullmatch(key):
+                        found[key] = [LIVE_REFS + key] if key in links else []
+                    else:
+                        found[key] = held.get(key) or []
+                done = [key for key, refs in found.items() if refs or key in pending]
+                known = self.revoked(share)  # read once (Codex round 1 on #1309)
+                new = [key for key in done if key not in known]
+                # every one recorded first, which alone stops serving it (Codex round 4 on
+                # #1280): a ref that then can't be deleted holds up no other
+                try:
+                    if new:
+                        self.record_revoked(share, new)
+                except OSError as exc:
+                    raise NotRecorded from exc
+                # a lock a killed process left, as an adoption sweeps one (#1287): a by-hand
+                # `unshare` took it for done and left the share's files for good
+                refs = [ref for key in done for ref in found[key]]
+                # nothing deleted nor pruned: the hourly check does it once every ref can be read
+                if refs and not self.whole(share):
+                    kept, refs = len(refs), []
+                # One that can't be removed: revoked all the same, its ref counted in `kept`
+                with suppress(OSError):
+                    self.sweep_locks(
+                        share, share / "packed-refs.lock", *(share / f"{r}.lock" for r in refs)
+                    )
                 for ref in refs:
-                    self.git(share, "update-ref", "-d", ref)
-                # its objects, no longer reachable, go; a failed gc leaves them, never served. A
-                # live link's ref may be what still reached a share revoked before it (Codex
+                    try:
+                        self.git(share, "update-ref", "-d", ref)
+                    except (OSError, subprocess.TimeoutExpired):
+                        kept += 1  # the hourly check deletes it (`clear_revoked`)
+                # their objects, no longer reachable, go; a failed gc leaves them, never served.
+                # A live link's ref may be what still reached a share revoked before it (Codex
                 # round 2 on #1110), so its deletion prunes too.
-                with suppress(OSError, subprocess.TimeoutExpired):
-                    self.git(share, "gc", "--prune=now", "--quiet")
+                if refs:
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        self.git(share, "gc", "--prune=now", "--quiet")
         finally:
             gate.lock.release()
-        logging.getLogger("zab.files").warning("share revoked repo=%s: %s", name, why)
-        return True
+        for _ in new:
+            logging.getLogger("zab.files").warning("share revoked repo=%s: %s", name, why)
+        if kept:
+            logging.getLogger("zab.files").warning(
+                "revoked refs kept repo=%s: %d not deleted; the hourly check tries again",
+                name,
+                kept,
+            )
+        return done
+
+    def unshare_answers(self, name: str, commit: str | None, why: str) -> tuple[list[str], int]:
+        """A deployer's revocation of answers' links (#1596): the answer whose snapshot is the
+        commit `commit`, or, with None, every answer this host has fetched, the tips of the
+        mirror's `refs/zab/turns/*`, each recorded in the share store's `zab-revoked`, which
+        `locate` reads first for any commit. No ref is deleted: the turn refs stay, in the mirror
+        and on GitHub, and every request for the commit answers 404. A commit the store holds, a
+        share's or a live link's version, is no answer here: `unshare` revokes it. The tips are
+        read once, in the same hold of the repository's gate and the store's lock as the
+        record's write. The store is made for the record when the repository has none, as
+        `adopt` makes it: a directory, with its lock. Returns the answers revoked, recorded now
+        or before, and how many tips were left out as held; `FetchBusy` when the gate or the
+        store stays busy for `store_wait` seconds or the record can't be read or written; what git
+        raises when the mirror or the store can't be read, with nothing recorded. Never logs a
+        commit."""
+        name = name.lower()
+        commit = None if commit is None else commit.lower()
+        if not SLUG.fullmatch(name) or (commit is not None and not SHA.fullmatch(commit)):
+            return [], 0
+        repo, share, new = self.cache / f"{name}.git", self.shares / f"{name}.git", []
+
+        def answers() -> Iterator[str]:
+            """The tips now that are answers, `commit` alone when it is given: what a request
+            serves (`made`), a commit of `COMMIT_MAX` bytes at most, never a tag or a tree
+            pushed there by hand. Each is checked as it is asked for."""
+            tips = {sha.lower() for sha, _ in self.refs(repo, TURNS)}
+            return (s for s in (tips if commit is None else tips & {commit}) if self.fits(repo, s))
+
+        with self.gates_lock:
+            gate = self.gates.setdefault(name, FetchGate())
+        if not gate.lock.acquire(timeout=self.store_wait):
+            raise FetchBusy("the repository's gate is busy")
+        try:
+            if not (repo / "HEAD").exists():
+                return [], 0  # never mirrored, or removed: no answer fetched
+            # no store made for nothing (#1606 item 17): is there one answer?
+            if not share.is_dir() and next(answers(), None) is None:
+                return [], 0
+            share.mkdir(parents=True, exist_ok=True)
+            with self.store_lock(share):
+                chosen = set(answers())  # the one read that counts
+                held = chosen & {*self.share_refs(share), *self.live_store(share).values()}
+                done = sorted(chosen - held)
+                known = self.revoked(share)
+                new = [sha for sha in done if sha not in known]
+                try:
+                    if new:
+                        self.record_revoked(share, new)
+                except OSError as exc:
+                    raise NotRecorded from exc
+        finally:
+            gate.lock.release()
+        for _ in new:
+            logging.getLogger("zab.files").warning("answer revoked repo=%s: %s", name, why)
+        return done, len(held)
+
+    def whole(self, share: Path, *, packed: bool = True) -> bool:
+        """Whether every directory and file of a store's refs can be read, asked before any gc
+        (#1606): git takes a directory that can't be for an empty one, with no error, and its gc
+        would delete the files of the shares whose refs are there; it leaves a ref whose file can't
+        be out of what it lists (Codex round 2 on #1743). Walked as git walks them: into a link's
+        directory, and past the two kinds of name that it never reads as a ref (round 6). One that
+        can't be read is said in the log; one that isn't there holds none, but a link that leads
+        nowhere is there. With `packed`, nor is `packed-refs` empty, which git never leaves without
+        its header line: emptied, by a failing disk say, it is no refs to git, with no error."""
+        errors: list[OSError] = []
+        try:
+            if packed and not (share / "packed-refs").stat().st_size:
+                errors.append(OSError(errno.ENODATA, "packed-refs is empty"))
+        except OSError as exc:
+            errors.append(exc)
+        for top, _, names in os.walk(share / "refs", onerror=errors.append, followlinks=True):
+            for name in names:
+                if name.startswith(".") or name.endswith(".lock"):
+                    continue
+                try:  # opened without waiting, since a FIFO's open would wait for good
+                    with open(os.open(Path(top, name), os.O_RDONLY | os.O_NONBLOCK), "rb") as ref:
+                        ref.read()
+                except OSError as exc:
+                    errors.append(exc)
+        if failed := [
+            exc
+            for exc in errors
+            if not isinstance(exc, FileNotFoundError) or os.path.islink(exc.filename)
+        ]:
+            logging.getLogger("zab.files").warning(
+                "share refs unreadable repo=%s: %s: no file of a revoked link is deleted until "
+                "they can be read",
+                share.name.removesuffix(".git"),
+                failed[0].strerror or type(failed[0]).__name__,
+            )
+        return not failed
+
+    def unknown(self, share: Path, *, packed: bool = True) -> None:
+        """None, a recheck's 404 for a key the store doesn't show, which `zab share` takes for a
+        revocation; `FetchBusy`, its 503, while the store's refs can't all be read. Asked before a
+        share's recheck answers 200 too."""
+        if not self.whole(share, packed=packed):
+            raise FetchBusy("the store's refs can't be read now")
+
+    def lingering(self, name: str) -> list[str]:
+        """The shares and live links of `name` recorded revoked whose refs the store still holds:
+        never served, but their files stay on disk (#1287)."""
+        share = self.shares / f"{name.lower()}.git"
+        revoked = self.revoked(share)
+        return [key for key in [*self.share_refs(share), *self.live_store(share)] if key in revoked]
+
+    def clear_revoked(self, name: str) -> None:
+        """The hourly check's (#1287): the refs left of shares and links recorded revoked,
+        deleted again. A deletion that failed, the recheck's or a deployer's `unshare`, is
+        otherwise retried only by a check that finds the ref gone from GitHub, which an
+        organizer's revocation, its ref still there, never is (Codex round 5 on #1280)."""
+        if left := self.lingering(name):
+            self.unshare_all(name, left, "its ref deleted again")
 
     def recheck(self, name: str, sha: str) -> str | None:
-        """`POST /_zab/recheck/<repo>/<sha>` (#710): the share looked up on GitHub again at
-        once, as the hourly check does: "revoked" or "kept"; None when it is no share here.
-        `FetchBusy` (a 503) when its limit is reached, there is no token, or GitHub doesn't say
-        (the reviewer on #740: never "kept" for a share left undecided): try later."""
+        """`POST /_zab/recheck/<repo>/<sha>` (#710): the share checked with GitHub at once:
+        "revoked" or "kept"; None when it is no share here. It lists the repository's refs first
+        (`look`): a share whose ref is listed is "kept", with no API call and nothing of either
+        budget spent, so that someone holding the link and asking every 10 seconds spends nothing
+        that its owner's revocation needs (#1219). A ref gone is a revocation: every share and link
+        of the repository checked by its ID (`check_shares`), on the revocations' budget. Refs
+        that can't be listed, or the hour's listings spent, are checked so on the rechecks'
+        budget. `FetchBusy` (a 503) past a limit, without a token, when GitHub doesn't say (the
+        reviewer on #740: never "kept" for a share left undecided), or while a ref can't be read
+        (`unknown`): try later."""
         if not SLUG.fullmatch(name) or not SHA.fullmatch(sha):
             return None
         name, sha = name.lower(), sha.lower()
-        if sha not in self.share_refs(self.shares / f"{name}.git"):
+        share = self.shares / f"{name}.git"
+        # one recorded revoked whose ref a stale lock kept is none either, never a revocation
+        # to spend again (Codex round 5 on #1280), as a revoked token's live recheck. The record
+        # first, as there: a store whose directory can't be read may read as one without refs
+        if sha in self.revoked(share):
             return None
-        api = self.spend_recheck(name, sha)
-        return "revoked" if self.check_shares(api, name, only=sha, strict=True) else "kept"
+        if sha not in self.share_refs(share):
+            return self.unknown(share)
+        try:
+            pairs = self.look(name, sha)
+        except Spent:  # every repository's listings: checked by its ID, on the rechecks' budget
+            pairs = None
+        if pairs is not None and any(r.startswith(SHARE_REFS) and s == sha for r, s in pairs):
+            self.unknown(share)  # `zab share` takes a 200 for every share's (round 3 on #1743)
+            return "kept"
+        api = self.spend_recheck(name, sha, revocation=pairs is not None)
+        return "revoked" if sha in self.check_shares(api, name, strict=True, of=sha) else "kept"
 
-    def spend_recheck(self, name: str, key: str) -> Any:
-        """One recheck of `key` (a share's commit, or a live link's token, revoked), within the
-        limits: each key once every `RECHECK_EVERY` seconds, `RECHECKS_PER_REPO_HOUR` for its
-        repository and `RECHECKS_PER_HOUR` in all. The API client, or `FetchBusy`."""
-        limits = ((RECHECKS_PER_HOUR, 3600.0), (RECHECKS_PER_REPO_HOUR, 3600.0))
-        self.spend(name, key, self.rechecked, self.recheck_times, self.recheck_repo_times, limits)
+    def look(self, name: str, key: str) -> set[tuple[str, str]] | None:
+        """The repository's share and live refs on GitHub (`remote_shares`) for a recheck of
+        `key`: `key` once every `RECHECK_EVERY` seconds (`FetchBusy`), `LOOKS_PER_HOUR` in all
+        and `LOOKS_PER_REPO_HOUR` for the repository (`Spent`); None when they can't be listed."""
+        limits = ((LOOKS_PER_HOUR, 3600.0), (LOOKS_PER_REPO_HOUR, 3600.0))
+        self.spend(name, key, self.looked, self.look_times, self.look_repo_times, limits)
+        try:
+            return self.remote_shares(name)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    def spend_recheck(self, name: str, key: str, *, revocation: bool = False) -> Any:
+        """One check of `key` (a share's commit, or a live link's token) by its repository's ID,
+        within the limits: each key once every `RECHECK_EVERY` seconds; for its repository and in
+        all, `RECHECKS_PER_REPO_HOUR` and `RECHECKS_PER_HOUR`, or for a `revocation`, a listing
+        that found the ref gone (#1219), `REVOCATIONS_PER_REPO_HOUR` and `REVOCATIONS_PER_HOUR`.
+        The API client, or `FetchBusy`."""
+        if revocation:
+            limits = ((REVOCATIONS_PER_HOUR, 3600.0), (REVOCATIONS_PER_REPO_HOUR, 3600.0))
+            spent = self.revoking, self.revocation_times, self.revocation_repo_times
+        else:
+            limits = ((RECHECKS_PER_HOUR, 3600.0), (RECHECKS_PER_REPO_HOUR, 3600.0))
+            spent = self.rechecked, self.recheck_times, self.recheck_repo_times
+        self.spend(name, key, *spent, limits)
         api = self.api()
         if api is None:
             raise FetchBusy("no token for the recheck")
@@ -1168,8 +1859,9 @@ class Store:
         self, name: str, key: str, last: dict[tuple[str, str], float], times: deque[float],
         per_repo: dict[str, deque[float]], limits: tuple[tuple[int, float], tuple[int, float]],
     ) -> None:  # fmt: skip
-        """One use of a limited request, or `FetchBusy`: `key` once every `RECHECK_EVERY`
-        seconds; `limits` (in all, for the repository), each a count within its window."""
+        """One use of a limited request: `key` once every `RECHECK_EVERY` seconds, else
+        `FetchBusy`; `limits` (in all, for the repository), each a count within its window, else
+        `Spent`."""
         now = time.monotonic()
         (most, window), (repo_most, repo_window) = limits
         with self.recheck_lock:
@@ -1182,8 +1874,10 @@ class Store:
                 del last[old]
             for repo in [r for r, q in per_repo.items() if not q and r != name]:
                 del per_repo[repo]
-            if len(times) >= most or len(mine) >= repo_most or (name, key) in last:
+            if (name, key) in last:
                 raise FetchBusy("recheck limit")
+            if len(times) >= most or len(mine) >= repo_most:
+                raise Spent("recheck limit")
             times.append(now)
             mine.append(now)
             last[(name, key)] = now
@@ -1198,13 +1892,16 @@ class Store:
         if not SLUG.fullmatch(name) or not LIVE_TOKEN.fullmatch(token):
             return None
         share = self.shares / f"{name.lower()}.git"
+        self.revoked(share)  # first: `Unreadable`, before git fails on the same directory
         sha = self.live_store(share).get(token)
         revoked, held = self.revoked(share), self.share_refs(share)
         if not allowed(path + "/x" if path else "") or sha is None or sha not in held:
             return None
         return None if token in revoked or sha in revoked else sha
 
-    def take_live(self, name: str, token: str) -> bool:
+    def take_live(
+        self, name: str, token: str, *, ident: int | None = None, held_only: bool = False
+    ) -> bool:
         """The live link `token`, as the mirror has it, into the store: its share taken first
         (`adopt`), then `refs/zab/live/<token>` pointed at it, with the link's name and its
         repository's ID. The repository is looked up on GitHub first, every time (Codex round 1
@@ -1214,7 +1911,9 @@ class Store:
         under the name), or whose share can't be taken, stays as it was; `FetchBusy` when the
         repository's ID can't be read now. The caller holds the repository's gate, after a fetch
         that began after the request and succeeded. True when the store's link names the
-        mirror's share."""
+        mirror's share. `ident`: the repository's ID, looked up just now under the same gate
+        (`move_live`), for a lookup of its own. `held_only`: only to a share the store holds
+        already (`finish_live`), which only an opening takes."""
         repo, share = self.cache / f"{name}.git", self.shares / f"{name}.git"
         named = self.live_refs(repo).get(token)
         if named is None or token in self.revoked(share):
@@ -1222,13 +1921,25 @@ class Store:
         label, sha = named
         if sha not in self.share_refs(repo):
             return False  # never a commit that isn't a share on GitHub now
-        api = self.api()
-        state, ident, _ = self.lookup_repo(api, name) if api else (UNKNOWN, None, "")
-        if state == MISSING:
+        if held_only and sha not in self.share_refs(share):
             return False
-        if state != EXISTS or ident is None:
-            raise FetchBusy("the repository's GitHub ID can't be read now")
-        if sha not in self.share_refs(share) and not self.adopt(name, repo, share, sha):
+        if ident is None:
+            api = self.api()
+            state, ident, _ = self.lookup_repo(api, name) if api else (UNKNOWN, None, "")
+            if state == MISSING:
+                return False
+            if state != EXISTS or ident is None:
+                raise FetchBusy("the repository's GitHub ID can't be read now")
+        if self.live_store(share).get(token) is None and token not in self.share_ids(share):
+            # a link not held yet, recorded before its share is taken (Codex round 5 on #1282,
+            # #1287): a move cut after that, the mirror that alone named the token discarded
+            # since, is still finished (`pending`); with its name, for a deployer's `unshare`
+            share.mkdir(parents=True, exist_ok=True)
+            self.record(share, SHARE_NAMES, {token: label})
+            self.record_ids(share, {token: ident})
+        if sha not in self.share_refs(share) and not self.adopt(
+            name, repo, share, sha, ident=ident, token=token
+        ):
             return False
         ids = self.share_ids(share)
         # the link's own ID; for a link held without one (an older release's rollback dropped
@@ -1241,83 +1952,175 @@ class Store:
         with self.store_lock(share):
             if token in self.revoked(share) or sha in self.revoked(share):
                 return False
+            # the link is what still reaches a share revoked before: it stays there until a prune
+            # is safe, or nothing would delete that share's files (Codex round 1 on #1743); no
+            # share at all may be one whose ref can't be read (round 2), but an emptied
+            # `packed-refs` holds up no link without one: nothing would end that wait
+            left = self.live_store(share).get(token)
+            if left is None or left in self.revoked(share):
+                self.unknown(share, packed=left is not None)
             self.record(share, SHARE_NAMES, {token: label})
             self.record_ids(share, {token: ident})
-            left = self.live_store(share).get(token)
+            # a restart's, cutting this before: never retried into for good
+            self.sweep_locks(share, share / f"{LIVE_REFS}{token}.lock")
             self.git(share, "update-ref", LIVE_REFS + token, sha)
             if left in self.revoked(share):  # the link was what still reached it: prune it
                 with suppress(OSError, subprocess.TimeoutExpired):
                     self.git(share, "gc", "--prune=now", "--quiet")
         return True
 
-    def sync_live(self, name: str, only: str = "") -> bool:
-        """The live links of `name` (or `only` that one) moved to where GitHub's refs name now:
-        the mirror fetched, then each taken (`take_live`): those the store holds, and those only
-        the mirror has, a first run's whose recheck failed (the review of #1110), less those
-        revoked. A link that can't be taken now stays where it was. With `only` (a recheck), a
-        fetch or a take that fails for now is `FetchBusy` (Codex round 1 on #1110: never a
-        quiet success), and the result is `take_live`'s, False when the fetched mirror no longer
-        has the link; otherwise nothing is raised (the hourly check)."""
+    def sync_live(self, name: str) -> None:
+        """The hourly check's (#1109): the live links of `name` moved to where GitHub's refs name
+        now, the mirror fetched, then each taken (`take_live`): those the store holds, and those
+        only the mirror has, a first run's whose move failed (the review of #1110), less those
+        revoked; the mirror made again for such a link the store recorded (`pending`, #1287). A
+        link that can't be taken now stays where it was, and nothing is raised."""
         share, repo = self.shares / f"{name}.git", self.cache / f"{name}.git"
-        if not only and not self.live_store(share) and not self.live_refs(repo):
-            return True
-        took: list[bool] = []
+        pending = self.pending(share)
+        if not self.live_store(share) and not self.live_refs(repo) and not pending:
+            return
 
         def take() -> None:
             held = set(self.live_store(share)) | set(self.live_refs(repo))
-            for token in [only] if only else sorted(held - self.revoked(share)):
-                if only:
-                    took.append(token in self.live_refs(repo) and self.take_live(name, token))
-                    continue
+            for token in sorted(held - self.revoked(share)):
                 with suppress(FetchBusy):  # its repository's ID not readable now
                     self.take_live(name, token)
+            # a recorded link whose ref GitHub no longer has, as this fetch shows, its run's
+            # failed opening deleted: retired, as a held link whose ref is gone is revoked, so
+            # that it costs no fetch an hour for good (Codex round 1 on #1309); only from a
+            # mirror still there once read, never one a `purge` removed meanwhile (round 5)
+            named = self.live_refs(repo)
+            if (repo / "HEAD").exists() and (gone := self.pending(share) - set(named)):
+                with suppress(FetchBusy, OSError), self.store_lock(share):
+                    self.record_revoked(share, sorted(gone))
 
-        if not self.refresh(name, then=take) and only:
-            raise FetchBusy("the repository can't be fetched now")
-        return all(took)
+        self.refresh(name, then=take, make=bool(pending))
+
+    def pending(self, share: Path) -> set[str]:
+        """The live links of a store not held yet, nor revoked, whose IDs `take_live` recorded
+        before taking their shares (#1287): each a move cut short, which only the mirror named."""
+        tokens = {key for key in self.share_ids(share) if LIVE_TOKEN.fullmatch(key)}
+        return tokens - set(self.live_store(share)) - self.revoked(share)
 
     def recheck_live(self, name: str, token: str) -> str | None:
         """`POST /_zab/recheck/<repo>/live/<token>` (#1109), which `zab share --live` asks after
-        moving a link and `--revoke` after deleting one. The mirror is fetched and the link
-        moved to the share its ref names now (`sync_live`): a move, within the moves' own limits
-        (`MOVES_PER_MINUTE`, `MOVES_PER_HOUR`; the review of #1110). When the fetched mirror no
-        longer has the ref, every share and live link of the repository is checked with GitHub
-        (`check_shares`), within the rechecks' budget, so a revoked link and its shares stop at
-        once; past the moves' limits, only that check is made, which can revoke and never
-        moves. "live" once the store's link names the ref's share; "revoked"; "kept" when it
-        stays where it was (a target refused, or its repository gone); None when neither the
-        store nor the mirror knows the token, and nothing is fetched or asked. `FetchBusy` (a
-        503) past a limit, without a GitHub token, and when the fetch or the take fails for
-        now."""
+        its share opened and `--revoke` after deleting the link. The owner's opening of the new
+        share moved the link (`move_live`, #1112). It lists the repository's
+        refs on GitHub (`look`: no API call), the token once every `RECHECK_EVERY` seconds and
+        `LOOKS_PER_HOUR` in all, a 503 past either. While the link's ref is there: "live" when the
+        store's link names the share the ref names; when it names another that the store holds
+        already, a move cut short or put back after a failed opening, the move is finished
+        (`finish_live`, #1219); else "kept" (that share not opened yet), and
+        so when the store doesn't hold the link yet but GitHub's ref names a share (a first run's
+        move that failed, which the hourly check takes, #1227). Once the ref is gone, which only
+        the owner can make so, every share and live link of the repository is checked
+        (`check_shares`), on the revocations' budget, so a revoked link and its shares stop at
+        once: "revoked". So someone holding the link and asking every 10 seconds spends nothing
+        that its owner's moves or revocations need. Refs that can't be listed (a renamed
+        repository, whose redirect the server's git doesn't follow) are checked so on the
+        rechecks' budget. None when neither the store, with its record of a link not held yet
+        (`pending`, #1287), nor the mirror knows the token, and nothing is asked, or when only
+        those do and GitHub no longer lists it; `FetchBusy` (a 503) past a limit, without a GitHub
+        token, when GitHub doesn't say, and for None while a ref can't be read (`unknown`)."""
         if not SLUG.fullmatch(name) or not LIVE_TOKEN.fullmatch(token):
             return None
         name = name.lower()
         share, repo = self.shares / f"{name}.git", self.cache / f"{name}.git"
-        if token in self.revoked(share):
+        revoked = self.revoked(share)
+        if token in revoked:
             return None
-        if token not in self.live_store(share) and token not in self.live_refs(repo):
-            return None
-        limits = ((MOVES_PER_HOUR, 3600.0), (MOVES_PER_MINUTE, 60.0))
-        try:
-            self.spend(name, token, self.moved, self.move_times, self.move_repo_times, limits)
-        except FetchBusy:
-            # the moves' limits spent (Codex round 1 after the review): a revocation-only check,
-            # on the rechecks' budget, which never moves the link
-            api = self.spend_recheck(name, token)
-            if token in self.check_shares(api, name, strict=True):
-                return "revoked"
-            raise
-        if self.api() is None:
-            raise FetchBusy("no token for the recheck")
-        if self.sync_live(name, only=token):
-            return "live"
-        held = token in self.live_store(share)
-        if token in self.live_refs(repo):  # its share not taken, or another repository's
-            return "kept" if held else None
-        api = self.spend_recheck(name, token)  # its ref is gone: a revocation
-        if token in self.check_shares(api, name, strict=True):
+        held = self.live_store(share).get(token)
+        # the recorded IDs, which a link keeps from recorded (`pending`) to held: so a link the
+        # hourly check takes between these reads is no 404 (Codex round 4 on #1309)
+        if (
+            held is None
+            and token not in self.live_refs(repo)
+            and token not in self.share_ids(share)
+        ):
+            return self.unknown(share)
+        pairs = self.look(name, token)
+        if pairs is None and held is None:  # not held: undecided, never a 404
+            raise FetchBusy("the repository's refs can't be listed now")  # (Codex round 2, #1280)
+        if pairs is not None:
+            listed = {live[2]: sha for ref, sha in pairs if (live := LIVE_REF.fullmatch(ref))}
+            shared = {sha for ref, sha in pairs if ref.startswith(SHARE_REFS)}
+            # a share ref `take_live` follows, never a nested one (#1287, item 7)
+            followed = {sha for ref, sha in pairs if SHARE_REF.fullmatch(ref)}
+            target = listed.get(token)
+            # a first run's too (Codex round 2 on #1282); never to a share recorded revoked whose
+            # ref a failed deletion left, which `take_live` refuses after a fetch and a lookup,
+            # at every recheck (round 6)
+            if (
+                target not in (None, held)
+                and target in followed
+                and target not in revoked
+                and target in self.share_refs(share)
+            ):
+                return self.finish_live(name, token)
+            if held is None:
+                # a first run's link whose move failed, or one a server before #1112 opened, to a
+                # share not taken yet: the hourly check takes it while its ref names a share, so
+                # no revocation's 404, which the client takes for an organizer's (#1227); a ref at
+                # a commit that is no share is never followed, and one gone from GitHub has
+                # nothing to revoke
+                return "kept" if target in shared else self.unknown(share)
+            if target is not None:
+                return "live" if target == held else "kept"
+        api = self.spend_recheck(name, token, revocation=pairs is not None)
+        if token in self.check_shares(api, name, strict=True, of=token):
             return "revoked"
-        return "kept" if held else None
+        return "kept" if held is not None else None
+
+    def finish_live(self, name: str, token: str) -> str:
+        """The recheck's (#1219): the link moved to the share its ref names, one that the store
+        holds already: a move that `take_live` cut short between the share and the link (a lock's
+        timeout, a restart), or a live ref put back to a version held, as #1219's client half
+        (#1284) does after an opening it didn't see succeed. A retried opening takes the held
+        share without a move (`prepare`), so nothing else would finish it before the hourly
+        check. Under the repository's gate, after
+        a fresh fetch of the mirror (`fetch`), so that a listing taken before the owner pushed
+        and opened a newer version never moves the link back; and only to a share held already
+        (`take_live`'s `held_only`), which only the owner's opening takes, with the repository
+        looked up as at any move. On the rechecks' budget, since a link that can't move (another
+        repository under the name) is asked about again at each recheck. "live" when the link
+        names the mirror's share then, "kept" when not; `FetchBusy` when it can't be done now, a
+        git error's included, never the 404 that the client takes for a revocation (Codex round 1
+        on #1282)."""
+        self.spend_recheck(name, token)
+        moved: list[bool] = []
+
+        repo = self.cache / f"{name}.git"
+        with self.gates_lock:  # pinned from its lookup to its release, so that no cleanup drops
+            gate = self.gates.setdefault(name, FetchGate())  # it meanwhile for a request to make
+            gate.pins += 1  # another (Codex rounds 4 and 5 on #1282)
+        try:
+            if not gate.lock.acquire(timeout=35):
+                raise FetchBusy("the repository's gate is busy")
+            try:
+                asked = time.monotonic()
+                # a request's fetch, which makes a mirror cleared since again (Codex round 3 on
+                # #1282), within the same limits
+                self.fetch(name, repo, gate)
+                if gate.succeeded < asked:
+                    raise FetchBusy("the repository can't be fetched now")
+                try:
+                    moved.append(self.take_live(name, token, held_only=True))
+                except FetchBusy:
+                    raise
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise FetchBusy("the move can't be finished now") from exc
+            finally:
+                gate.lock.release()
+        finally:
+            with self.gates_lock:
+                gate.pins -= 1
+                if (
+                    not (gate.pending or gate.pins)
+                    and self.gates.get(name) is gate
+                    and not repo.exists()
+                ):
+                    self.gates.pop(name, None)
+        return "live" if moved == [True] else "kept"
 
     def list_live(self, name: str) -> list[tuple[str, str, str]]:
         """A store's live links, for a deployer: (token, its name, the share it redirects to)."""
@@ -1327,13 +2130,29 @@ class Store:
 
     def list_shares(self, name: str) -> list[tuple[str, str, str, list[str], list[str]]]:
         """A store's shares, for a deployer: (sha, date, link path, its names on GitHub, the
-        paths shared)."""
+        paths shared); the date of a share made for a time with its end (#1595)."""
         share = self.shares / f"{name.lower()}.git"
         names, out = self.recorded(share, SHARE_NAMES), []
         for sha in sorted(self.share_refs(share)):
-            date = self.git(share, "log", "-1", "--format=%cI", sha).decode().strip()
-            message = self.git(share, "log", "-1", "--format=%B", sha).decode("utf-8", "replace")
-            paths = [line[6:] for line in message.splitlines() if line.startswith("Path: ")]
+            fits = self.fits(share, sha)  # else read no further, as a request (`share_end`)
+            date = f"(over {COMMIT_MAX >> 10} KiB, or not a commit: not read)"
+            if fits:
+                date = (
+                    self.git(share, "log", "-1", "--no-walk", "--format=%cI", sha).decode().strip()
+                )
+            if (ends := self.share_end(share, sha)) is not None:
+                # a commit's date is whatever its pusher wrote: past the year 9999, which
+                # `datetime` refuses, said so (Codex round 4 on #1598: it stopped `shares`,
+                # and `unshare` of every share of the repository)
+                when = "after 9999-12-31T23:59:59+00:00"
+                if ends <= LAST_EXPIRES:
+                    when = datetime.datetime.fromtimestamp(ends, datetime.UTC).isoformat()
+                date += f", ends {when}"
+            message = b""
+            if fits:
+                message = self.git(share, "log", "-1", "--no-walk", "--format=%B", sha)
+            text = message.decode("utf-8", "replace")
+            paths = [line[6:] for line in text.splitlines() if line.startswith("Path: ")]
             out.append((sha, date, f"/{name.lower()}/{sha}/", names.get(sha, "?").split(), paths))
         return out
 
@@ -1366,6 +2185,90 @@ class Checker(threading.Thread):
                     )
 
 
+def replaced(maps: Path = Path("/proc/self/maps"), exe: Path = Path("/proc/self/exe")) -> list[str]:
+    """The files this process runs that were replaced since it started, as needrestart's library
+    check finds them: its interpreter, and each file it maps executable, which the kernel marks
+    ` (deleted)` once an upgrade has renamed a new file over it. None when it can't tell."""
+    found: list[str] = []
+    with suppress(OSError):
+        target = os.readlink(exe)
+        if target.endswith(" (deleted)"):
+            found.append(target.removesuffix(" (deleted)"))
+    with suppress(OSError):
+        for line in maps.read_text().splitlines():
+            fields = line.split(maxsplit=5)
+            if len(fields) < 6 or "x" not in fields[1] or fields[4] == "0":
+                continue
+            path = fields[5]
+            if path.endswith(" (deleted)") and not any(p.search(path) for p in NOT_FILES):
+                if (path := path.removesuffix(" (deleted)")) not in found:
+                    found.append(path)
+    return found
+
+
+def updating(state: Path = UPDATE_STATE) -> bool:
+    """Whether the update helper is under way: a switch or a rollback marked, or its status's
+    phase that of a run in progress. A host without the helper has neither."""
+    if any(os.path.lexists(state / name) for name in MARKERS):
+        return True
+    try:
+        phase = json.loads((state / "status" / "status.json").read_text()).get("phase")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return phase in UPDATING
+
+
+class Refresh(threading.Thread):
+    """`replaced`, every `interval`; once a file is, at the first moment the helper isn't
+    `updating`, the server's end (above): `code` becomes EX_TEMPFAIL, the server stops taking
+    requests, and `main` waits for those in flight (`Server.drain`) before it returns."""
+
+    def __init__(self, server: Server, *, interval: float = FRESH_INTERVAL,
+                 state: Path = UPDATE_STATE, mark: Path | None = None) -> None:  # fmt: skip
+        super().__init__(name="zab-files-refresh", daemon=True)
+        self.server, self.interval, self.state, self.mark = server, interval, state, mark
+        self.stopped, self.code, self.said = threading.Event(), 0, False
+
+    def _last(self) -> tuple[float, set[str]]:
+        """The last exit's time and files (`FRESH_MARK`); none when there is no mark."""
+        try:
+            found = json.loads(self.mark.read_text()) if self.mark else {}
+            return float(found["at"]), {str(f) for f in found["files"]}
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0.0, set()
+
+    def run(self) -> None:
+        while not self.stopped.wait(self.interval):
+            at, before = self._last()
+            found = replaced()
+            again = time.time() - at < FRESH_AGAIN
+            files = [f for f in found if not (again and f in before)]
+            if found and not files and not self.said:  # within the hour: once, then quiet
+                self.said = True
+                logging.getLogger("zab.files").warning(
+                    "library update: %s replaced again within an hour of a restart for it: "
+                    "no restart for it before that hour is over",
+                    found[0],
+                )
+            if not files or updating(self.state):
+                continue
+            logging.getLogger("zab.files").warning(
+                "library update: %s was replaced since the start: the server restarts", files[0]
+            )
+            if self.mark is not None:
+                with suppress(OSError):
+                    new = self.mark.with_name(self.mark.name + ".new")
+                    new.write_text(json.dumps({"at": time.time(), "files": found}))
+                    os.replace(new, self.mark)
+            self.code = EX_TEMPFAIL
+            self.server.shutdown()
+            return
+
+
+#: The handlers at once (`Server.process_request`).
+ADMISSIONS = 32
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
@@ -1374,7 +2277,7 @@ class Server(ThreadingHTTPServer):
         self.store = store
         self.capacity = threading.BoundedSemaphore(8)
         self.render_capacity = threading.BoundedSemaphore(RENDER_SLOTS)
-        self.admission = threading.BoundedSemaphore(32)
+        self.admission = threading.BoundedSemaphore(ADMISSIONS)
         self.admission_timeout = 35
         super().__init__(address, Handler)
 
@@ -1409,9 +2312,22 @@ class Server(ThreadingHTTPServer):
         finally:
             self.admission.release()
 
+    def drain(self, seconds: float) -> bool:
+        """Once it has stopped taking requests: until none is in flight, every admission taken
+        back, `seconds` at most. Whether none is (#1186)."""
+        deadline, taken = time.monotonic() + seconds, 0
+        while taken < ADMISSIONS:
+            if not self.admission.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                return False
+            taken += 1
+        return True
+
 
 class Handler(BaseHTTPRequestHandler):
     server: Server
+    #: The request's snapshot's end, or its share's made for a time (#1595), which bounds its
+    #: caching; None for a share served until it is revoked.
+    ends: float | None = None
 
     def log_message(self, format: str, *args: object) -> None:
         pass  # SHA URLs are capabilities. Do not put request paths in access logs.
@@ -1440,17 +2356,30 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, f"{said}\n".encode(), "text/plain; charset=utf-8", transient=True)
                 return
             self.reply(404, b"Not found\n", "text/plain; charset=utf-8")
+        except Unreadable:  # the log has it already (`Store.revoked`)
+            with suppress(OSError):
+                self.reply(503, UNREADABLE, "text/plain; charset=utf-8", retry_after=RETRY_AFTER)
         except FetchBusy as exc:
             logging.getLogger("zab.files").warning("recheck refused status=503: %s", exc)
             with suppress(OSError):
                 self.reply(503, b"Busy; retry shortly\n", "text/plain; charset=utf-8")
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # a recheck that couldn't read its store or mirror, or start git, hasn't decided: a
+            # 503, never the 404 that `zab share` takes for a revocation (Codex rounds 2 and 3
+            # on #1282); an unknown token's 404 is the answer above
+            logging.getLogger("zab.files").warning(
+                "recheck refused status=503: %s", type(exc).__name__
+            )
+            if not self.response_started:
+                with suppress(OSError):
+                    self.reply(503, b"Busy; retry shortly\n", "text/plain; charset=utf-8")
+        except ValueError:  # a path that isn't UTF-8
             if not self.response_started:
                 with suppress(OSError):
                     self.reply(404, b"Not found\n", "text/plain; charset=utf-8")
 
     def do_GET(self) -> None:
-        self.response_started = False
+        self.response_started, self.ends = False, None
         try:
             self.serve_get()
         except OSError:
@@ -1462,7 +2391,14 @@ class Handler(BaseHTTPRequestHandler):
             if target.path.startswith(STATIC_PREFIX) and not target.netloc:
                 self.serve_static(unquote(target.path[len(STATIC_PREFIX) :], errors="strict"))
                 return
-            parts = unquote(target.path, errors="strict").split("/", 3)
+            try:
+                parts = unquote(target.path, errors="strict").split("/", 3)
+            except UnicodeDecodeError:
+                # a path that isn't UTF-8, never served, which an ended snapshot answers as any
+                # other, with its 410 (Codex round 1 on #1597); a repository or commit that isn't
+                # stays a 404. Decoded, then split, as above (round 2: a `%2F` splits too)
+                raw = unquote_to_bytes(target.path).split(b"/", 3)
+                parts = [p.decode("utf-8") for p in raw[:3]] + ["\x00"] * (len(raw) > 3)
             if not target.netloc and len(parts) == 4 and parts[0] == "" and parts[2] == "live":
                 token, _, path = parts[3].partition("/")
                 self.serve_live(parts[1], token, path)
@@ -1470,8 +2406,9 @@ class Handler(BaseHTTPRequestHandler):
             if not target.netloc and len(parts) >= 3 and parts[0] == "":
                 slug, sha = parts[1:3]
                 path = parts[3].removesuffix("/") if len(parts) == 4 else ""
-                if where := self.server.store.prepare(slug, sha, path):
+                if tip := self.server.store.prepare(slug, sha, path):
                     slug, sha = slug.lower(), sha.lower()
+                    where, self.ends = tip.where, tip.ends
                     if not self.server.capacity.acquire(timeout=35):
                         logging.getLogger("zab.files").warning(
                             "load shed status=503: response pool busy"
@@ -1499,9 +2436,15 @@ class Handler(BaseHTTPRequestHandler):
                             return
                     finally:
                         self.server.capacity.release()
+        except Unreadable:  # the log has it already (`Store.revoked`)
+            self.reply(503, UNREADABLE, "text/plain; charset=utf-8", retry_after=RETRY_AFTER)
+            return
         except FetchBusy as exc:
             logging.getLogger("zab.files").warning("load shed status=503: %s", exc)
             self.reply(503, b"Busy; retry shortly\n", "text/plain; charset=utf-8")
+            return
+        except Ended as ended:  # its own page, uncached; nothing of what it held (#1595)
+            self.reply(410, ended.page, "text/html; charset=utf-8")
             return
         except (OSError, ValueError, subprocess.TimeoutExpired):
             if self.response_started:
@@ -1574,10 +2517,13 @@ class Handler(BaseHTTPRequestHandler):
         static: bool = False,
         vary: bool = False,
         transient: bool = False,
+        retry_after: int = 0,
     ) -> None:
         """`transient`: this URL may answer differently later, so the reply is `no-store`."""
         self.response_started = True
         self.send_response(status)
+        if retry_after:
+            self.send_header("Retry-After", str(retry_after))
         self.headers_common(status == 200 and not transient, kind, static=static)
         if vary:
             # one URL, two responses: the page for navigation, the bytes for everything else
@@ -1613,9 +2559,17 @@ class Handler(BaseHTTPRequestHandler):
             # names have no hash, so a day, not a year
             self.send_header("Cache-Control", "public, max-age=86400")
             return
-        self.send_header(
-            "Cache-Control", "public, max-age=31536000, immutable" if immutable else "no-store"
-        )
+        if not immutable:
+            self.send_header("Cache-Control", "no-store")
+            return
+        # never cached past its end (#1595); a share without one keeps its year
+        if self.ends is None:
+            self.send_header("Cache-Control", f"public, max-age={YEAR}, immutable")
+            return
+        left = max(0, min(YEAR, int(self.ends - self.server.store.clock())))
+        # never reused stale either, even by a cache cut off from the host (Codex round 3)
+        self.send_header("Cache-Control", f"public, max-age={left}, must-revalidate, immutable")
+        self.send_header("Expires", formatdate(min(self.ends, LAST_EXPIRES), usegmt=True))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1632,7 +2586,15 @@ def main(argv: list[str] | None = None) -> int:
         help=f"the GitHub organization whose repositories are served (default: ${ORG_ENV}, "
         f"which the unit reads from {ORG_FILE}); the service needs it, a command doesn't",
     )
-    commands = parser.add_subparsers(dest="command", metavar="purge|shares|unshare")
+    parser.add_argument(
+        "--snapshot-days",
+        default=os.environ.get(DAYS_ENV, "").strip() or str(SNAPSHOT_DAYS),
+        help=f"days an answer's snapshot is served after its commit's date, 1 to {MAX_DAYS} "
+        f"(default: ${DAYS_ENV}, from the same file, else {SNAPSHOT_DAYS}; #1595)",
+    )
+    commands = parser.add_subparsers(
+        dest="command", metavar="purge|shares|unshare|unshare-answer|unshare-answers"
+    )
     purge = commands.add_parser("purge", help="remove one repository's mirror at once (#714)")
     purge.add_argument("repo", help="the repository's name, as in its links")
     shares = commands.add_parser("shares", help="list the share links kept here (#710)")
@@ -1640,17 +2602,53 @@ def main(argv: list[str] | None = None) -> int:
     unshare = commands.add_parser("unshare", help="revoke share links at once (#710)")
     unshare.add_argument("repo", help="the repository's name, as in its links")
     unshare.add_argument("share", help="a share's link, commit or name, or `all`")
+    answer = commands.add_parser(
+        "unshare-answer",
+        help="revoke every link of one answer, by its commit, once the VM has ended (#1596)",
+    )
+    answer.add_argument("repo", help="the repository's name, as in its links")
+    answer.add_argument(
+        "commit",
+        help="the answer's link, or the 40 hex digits that follow /<repo>/ in it",
+    )
+    answers = commands.add_parser(
+        "unshare-answers",
+        help="revoke the links of every answer the files host has fetched, at once (#1596)",
+    )
+    answers.add_argument("repo", help="the repository's name, as in its links")
     args = parser.parse_args(argv)
     for name in filter(None, (getattr(args, "repo", None),)):
         if not SLUG.fullmatch(name):
             print(f"not a repository name: {name!r}", file=sys.stderr)
             return 2
+    if args.command in ("unshare", "unshare-answer", "unshare-answers"):
+        # as the service's user alone, before anything is opened or made: a lock, a store or a
+        # record of root's the service couldn't open (#1607, #1608; one check, #1606 item 19).
+        # The repository's own too, whoever owns the directories (Codex round 1 on #1673)
+        own = f"{args.repo.lower()}.git"
+        for kept in (args.cache, args.cache / own, args.shares, args.shares / own):
+            if kept.exists() and kept.stat().st_uid != os.geteuid():
+                print(
+                    "nothing revoked: the mirrors or the share stores are another user's: run it "
+                    "as the files service's user, with `sudo -u zab-files`",
+                    file=sys.stderr,
+                )
+                return 2
     if args.command == "purge":
-        removed = Store(args.cache, shares=args.shares).remove(args.repo, "purged by hand")
-        said = f"{'removed' if removed else 'no'} mirror of {args.repo.lower()}"
+        name = args.repo.lower()
+        try:
+            store = Store(args.cache, shares=args.shares)
+            said = f"{'removed' if store.remove(name, 'purged by hand') else 'no'} mirror of {name}"
+            # what couldn't be deleted, or a mirror that a request has made since (#1606), as the
+            # directory lists it: `exists` hides an error on Python 3.14 (Codex round 4 on #1743)
+            listed, both = os.listdir(store.cache), (f"{name}.git", f"{name}.git.gone")
+            if left := [str(store.cache / n) for n in both if n in listed]:
+                said += f"; still on the disk: {', '.join(left)}"
+        except OSError as exc:
+            said, left = f"whether a mirror of {name} is left isn't known: {exc.strerror}", [name]
         journal(f"purge: {said}")
         print(said)
-        return 0
+        return 1 if left else 0
     if args.command == "shares":
         store = Store(args.cache, shares=args.shares)
         for name in [args.repo.lower()] if args.repo else store.stores():
@@ -1661,6 +2659,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "unshare":
         return unshare_by_hand(Store(args.cache, shares=args.shares), args.repo, args.share)
+    if args.command in ("unshare-answer", "unshare-answers"):
+        commit, name = None, args.repo.lower()
+        if args.command == "unshare-answer" and not (commit := answer_commit(name, args.commit)):
+            print(  # before anything is opened, and never what was given
+                f"not an answer's link of {name}, nor its commit: give the link as it was posted, "
+                f"https://<host>/{name}/<commit>/…, or the 40 hex digits after /{name}/ in it",
+                file=sys.stderr,
+            )
+            return 2
+        return unshare_answers_by_hand(Store(args.cache, shares=args.shares), args.repo, commit)
     if not ORG_NAME.fullmatch(args.org):
         said = f"not a GitHub organization: {args.org!r}" if args.org else "no GitHub organization"
         print(
@@ -1669,12 +2677,29 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return EX_CONFIG
-    store = Store(args.cache, shares=args.shares, org=args.org)
+    days = args.snapshot_days
+    if not re.fullmatch(r"[1-9][0-9]{0,3}", days, re.ASCII) or int(days) > MAX_DAYS:
+        print(
+            f"not a number of days: {DAYS_ENV}={days!r}: give 1 to {MAX_DAYS}, in {ORG_FILE}, "
+            f"or no line for {SNAPSHOT_DAYS} (workshop/files/README.md §3)",
+            file=sys.stderr,
+        )
+        return EX_CONFIG
+    store = Store(args.cache, shares=args.shares, org=args.org, days=int(days))
     logging.getLogger("zab.files").warning("serving the repositories of %s", args.org)
+    logging.getLogger("zab.files").warning("answer links end %s days after their snapshot", days)
     Checker(store, delay=args.check_delay).start()
     with Server(("127.0.0.1", args.port), store) as server:
+        refresh = Refresh(server, mark=args.shares.parent / FRESH_MARK)
+        refresh.start()
         server.serve_forever()
-    return 0
+        if refresh.code:  # no listening socket while it drains: a new connection fails at once
+            server.server_close()
+        if refresh.code and not server.drain(FRESH_DRAIN):
+            logging.getLogger("zab.files").warning(
+                "library update: requests still in flight after %.0f s are cut", FRESH_DRAIN
+            )
+    return refresh.code
 
 
 def journal(message: str) -> None:
@@ -1687,50 +2712,182 @@ def journal(message: str) -> None:
         syslog.syslog(syslog.LOG_WARNING, message)
 
 
+def answer_commit(repo: str, given: str) -> str | None:
+    """The commit that `unshare-answer`'s argument names (#1606 item 12, the maintainer's
+    decision): 40 hex digits alone, or the one in a whole link of `repo`'s, in the form the
+    bridge writes (`quote`, then `#L<line>` for a source file's line, #448), whatever its host,
+    which this command isn't told. None for anything else, with no guess: another repository's
+    link, a live link, a query or another fragment, and a path that a browser would open
+    elsewhere (`..`) or that holds a second commit."""
+    link = re.fullmatch(
+        rf"https://[A-Za-z0-9.-]+/(?i:{re.escape(repo)})/([0-9a-fA-F]{{40}})"
+        r"(?!.*[0-9a-fA-F]{40}|.*/\.\.?(?:[/#]|$)|.*%2[eE])"
+        r"(?:/(?:[A-Za-z0-9_.~/-]|%[0-9a-fA-F]{2})*(?:#L[0-9]+)?)?",
+        given,
+        re.ASCII,
+    )
+    return link[1] if link else given if SHA.fullmatch(given) else None
+
+
 def unshare_by_hand(store: Store, repo: str, share: str) -> int:
     """`server.py unshare REPO SHARE`: one share by its link, commit or name, or `all` of the
     repository's; each revoked at once, as the checks revoke one (`Store.unshare`). A live link
-    (#1109) by its link, token or name, with the shares made for it (`live.<name>.…`)."""
-    held = {sha: names for sha, _, _, names, _ in store.list_shares(repo)}
-    live = {token: label for token, label, _ in store.list_live(repo)}
-    match = re.search(r"/(?:live/)?([0-9a-fA-F]{40}|[0-9a-f]{32})(?:/|$)", share)
+    (#1109) by its link, token or name, with the shares made for it (`live.<name>.…`); one
+    recorded but not held yet too (`Store.pending`), which the hourly check would otherwise
+    take later (Codex round 2 on #1309). Read in the order a link goes, recorded, then held,
+    then its shares, so that one the service takes meanwhile is in one read or the next (Codex
+    round 3); the shares again once the links are revoked, which no one takes a share through
+    then, so that one the service took through a link before its revocation goes too (round
+    5). A live link that only the mirror names, fetched and not taken yet, too (#1386 item 1);
+    with a mirror that can't be read, or cut short as it was made (no `HEAD`), that is said, exit
+    1, and the rest is revoked."""
+    stored = store.shares / f"{repo.lower()}.git"
+    named, unread = {}, False
+    try:  # before what the store has recorded, which a link goes to from there
+        mirror = store.cache / f"{repo.lower()}.git"
+        unread = mirror.is_dir() and not (mirror / "HEAD").exists()
+        known = store.live_refs(mirror)
+        # one revoked before too, as `unshare-answer` takes an answer again
+        named = {t: n for t, (n, _) in known.items()}
+    except (OSError, subprocess.TimeoutExpired):  # a damaged one, say
+        unread = True
+    try:
+        pending = store.pending(stored)
+    except Unreadable as exc:  # nothing could be recorded, so nothing would be revoked
+        print(f"nothing revoked of {repo.lower()}: {exc}", file=sys.stderr)
+        return 1
+    labels = store.recorded(stored, SHARE_NAMES)
+    live = named | {token: labels.get(token, "?") for token in pending}
+    live |= {token: label for token, label, _ in store.list_live(repo)}
+    key = r"/(?:live/)?([0-9a-fA-F]{40}|[0-9a-f]{32})(?:/|$)"
+    # what follows the repository's name first, whose name may be 32 or 40 hex digits itself
+    # (#1606 item 18): taken for the token, its link was `no such share`
+    match = re.search(f"/(?i:{re.escape(repo)}){key}", share) or re.search(key, share)
     wanted = match.group(1).lower() if match else share.lower()
     tokens = [t for t, label in live.items() if share in ("all", label) or t == wanted]
     made = tuple(f"live.{live[t]}." for t in tokens)
-    shas = [
-        sha
-        for sha, names in held.items()
-        if share in ("all", *names) or sha == wanted or any(n.startswith(made) for n in names)
-    ]
-    if not shas and not tokens:
+
+    def chosen() -> dict[str, list[str]]:
+        return {
+            sha: names
+            for sha, _, _, names, _ in store.list_shares(repo)
+            if share in ("all", *names) or sha == wanted or any(n.startswith(made) for n in names)
+        }
+
+    first = {} if tokens else chosen()  # with a link, listed after it alone (round 2 on #1332)
+    if unread:
+        print(
+            f"the mirror of {repo.lower()} can't be read, so a live link that only it names isn't "
+            "revoked: workshop/files/README.md, *Live links*, says what to do",
+            file=sys.stderr,
+        )
+    if hidden := not store.whole(stored):  # a live link's versions, say (the review of #1743)
+        print(
+            f"the refs of {repo.lower()}'s share store can't all be read, so a share or a live "
+            "link not named below may open again once they can: workshop/files/README.md, *Another "
+            "part of a store that can't be read*, says what to do; run this again after it",
+            file=sys.stderr,
+        )
+    if not tokens and not first:
         print(f"no such share of {repo.lower()}", file=sys.stderr)
         return 1
-    failed = 0
+    failed = int(unread or hidden)
+
+    def left(key: str, what: str) -> int:
+        """1 when `key`'s ref is still in the store (#1287): revoked, never served, but its files
+        stay on disk, which a deletion request needs gone."""
+        try:
+            if key not in store.lingering(repo):
+                return 0
+        except Unreadable as exc:  # revoked and recorded; the others go on (Codex round 2 on #1686)
+            print(f"{what}: whether its files are gone isn't known: {exc}", file=sys.stderr)
+            return 1
+        print(  # by its link, which matches it whatever else is gone (Codex round 1 on #1309)
+            f"{what}: its ref couldn't be deleted, so its files stay on disk, never served, until "
+            f"the hourly check deletes them; sooner: in a minute, `shares {repo.lower()}`, and "
+            "while it lists this one, `unshare` again with its link",
+            file=sys.stderr,
+        )
+        return 1
+
     for token in sorted(tokens):
         try:
-            done, why = store.unshare(repo, token, "revoked by hand"), "it was revoked meanwhile"
+            done = store.unshare(repo, token, "revoked by hand", named=frozenset(named))
+            why = "it was revoked meanwhile"
+        except NotRecorded as exc:  # never "busy", which a retry gets past
+            done, why = False, str(exc)
         except FetchBusy:
             done, why = False, "the store is busy: try again"
+        except (OSError, subprocess.TimeoutExpired) as exc:  # a full disk as its store is made
+            done, why = False, f"its share store can't be read or written ({type(exc).__name__})"
         if done:
             print(f"revoked live link {live[token]} of {repo.lower()}")
             journal(f"unshare: revoked live link {live[token]} of {repo.lower()}")  # no token
+            failed += left(token, f"live link {live[token]} of {repo.lower()}")
         else:
             failed += 1
             print(f"not revoked: live link {live[token]} of {repo.lower()}: {why}", file=sys.stderr)
+    shas = chosen() if tokens else first  # listed once when no link goes (Codex round 6)
     for sha in sorted(shas):
-        names = ", ".join(held[sha])
+        names = ", ".join(shas[sha])
         try:
             done = store.unshare(repo, sha, "revoked by hand")
             why = "it was revoked meanwhile"
+        except NotRecorded as exc:
+            done, why = False, str(exc)
         except FetchBusy:
             done, why = False, "the store is busy: try again"
+        except (OSError, subprocess.TimeoutExpired) as exc:  # a full disk as its store is made
+            done, why = False, f"its share store can't be read or written ({type(exc).__name__})"
         if done:
             print(f"revoked {names} ({sha[:12]}) of {repo.lower()}")
             journal(f"unshare: revoked {names} of {repo.lower()}")  # never the commit
+            failed += left(sha, f"{names} ({sha[:12]}) of {repo.lower()}")
         else:
             failed += 1
             print(f"not revoked: {names} ({sha[:12]}) of {repo.lower()}: {why}", file=sys.stderr)
     return 1 if failed else 0
+
+
+def unshare_answers_by_hand(store: Store, repo: str, commit: str | None) -> int:
+    """`server.py unshare-answer REPO COMMIT` and `server.py unshare-answers REPO` (#1596): the
+    answer whose snapshot is the commit, or every answer the files host has fetched, revoked at
+    once (`Store.unshare_answers`), after the participant's VM has ended. The caller has read
+    the commit, 40 hex digits, from the argument (`answer_commit`)."""
+    name = repo.lower()
+    each = "answers" if commit is None else f"answer ({commit[:12].lower()})"
+    try:
+        done, kept = store.unshare_answers(name, commit, "revoked by hand")
+    except FetchBusy as exc:
+        why = str(exc) if isinstance(exc, NotRecorded) else "the store is busy: try again"
+        print(f"not revoked: {each} of {name}: {why}", file=sys.stderr)
+        return 1
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(
+            f"not revoked: {each} of {name}: its mirror or share store can't be read "
+            f"({type(exc).__name__})",
+            file=sys.stderr,
+        )
+        return 1
+    held = (
+        f"the files host keeps {'it' if commit else kept} as a share or a live link's version, "
+        f"which `server.py unshare {name} <its link, commit or name>` revokes"
+    )
+    if commit is not None and kept:
+        print(f"not revoked: {each} of {name}: {held}", file=sys.stderr)
+        return 1
+    if not done:
+        said = "none at that commit" if commit is not None else "none"
+        said = held if kept else f"the files host has fetched {said}"
+        print(f"no such answer of {name}: {said}", file=sys.stderr)
+        return 1
+    said = each if commit is not None else f"{len(done)} answer{'s' * (len(done) != 1)}"
+    print(f"revoked {said} of {name}")
+    if kept:
+        print(f"left out: {held}")
+    whole = "answer" if commit is not None else said  # never the commit
+    journal(f"unshare-answer{'s' * (commit is None)}: revoked {whole} of {name}")
+    return 0
 
 
 if __name__ == "__main__":

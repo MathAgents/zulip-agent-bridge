@@ -14,17 +14,20 @@ of small files, generated, re-packs well within the CPU limit.
 from __future__ import annotations
 
 import array
+import contextlib
 import ctypes
 import ctypes.util
 import gzip
 import io
 import itertools
+import locale
 import ntpath
 import os
 import pathlib
 import posixpath
 import re
 import resource
+import shutil
 import socket
 import stat
 import struct
@@ -34,6 +37,7 @@ import tarfile
 import threading
 import time
 import unicodedata
+from collections.abc import Iterator
 
 import archive_check as ac_check
 import collect_exports as ce
@@ -328,9 +332,12 @@ def test_global_pax_attributes_cost_little_within_their_bound(tmp_path, checker)
     """The review of #360: tarfile copies the global attributes for every later member, so
     their number multiplies the work per member (1 MB of them cost 6.3 ms per member). At the
     1 KiB bound, 150 empty keys: 39 µs per member on the development machine, against 24 µs without.
-    The checker takes 1.2 s of CPU here and 3.3 to 7.5 s on CI's runners for these 20,000 members;
-    1 MB of attributes would take two minutes here. The bound was 10 s until the review of
-    #476 found it read before the checker was reaped, when it saw almost none of its CPU."""
+    There were 20,000 members under a bound of 30 s, for which the checker took 1.2 s of CPU
+    here and the whole test 4.8 to 11.2 s on CI's runners (four runs of Dec 23); these 5,000
+    have a quarter of the bound, the same room per member (#1446, C12). With 1 MB of attributes
+    they would take half a minute here. A cost that grows faster than the members is for the
+    `timing` test below, which compares two sizes. The bound was 10 s until the review of #476
+    found it read before the checker was reaped, when it saw almost none of its CPU."""
     path = tmp_path / "x.tar.gz"
     keys = b"".join(pax_record(f"k{i}", b"") for i in range(150))
     assert sum(len(f"k{i}") for i in range(150)) < ac_check.GLOBAL_META
@@ -338,13 +345,13 @@ def test_global_pax_attributes_cost_little_within_their_bound(tmp_path, checker)
         g = tarfile.TarInfo("pax_global_header")
         g.type, g.size = tarfile.XGLTYPE, len(keys)
         gz.write(g.tobuf(format=tarfile.USTAR_FORMAT) + keys + b"\0" * (-len(keys) % 512))
-        for i in range(20_000):
+        for i in range(5_000):
             gz.write(tarfile.TarInfo(f"work/e{i}").tobuf(format=tarfile.USTAR_FORMAT))
         gz.write(b"\0" * 10240)
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     assert check_archive(path) == ""
     cpu = checker_cpu(checker, before)
-    assert cpu < 30, f"the checker took {cpu:.2f} s of CPU"
+    assert cpu < 7.5, f"the checker took {cpu:.2f} s of CPU"
 
 
 @pytest.mark.parametrize("bomb", ["pax", "global"])
@@ -1322,13 +1329,63 @@ def test_long_link_names_and_targets_pass_in_either_format(tmp_path, writer, fmt
     assert f"{deep}/{'s' * 120}\t{'f' * 120}\n".encode() in got[ac_check.MANIFEST]
 
 
+#: UTF-8 locales for libarchive's LC_CTYPE (`utf8_ctype`): glibc's built-in one, then others
+UTF8_LOCALES = ("C.UTF-8", "C.utf8", "en_US.UTF-8")
+
+
+def utf8_locales() -> Iterator[str]:
+    """UTF8_LOCALES, then the locales `locale -a` lists, as on a host that has only
+    `de_DE.UTF-8` (Codex round 2): those named UTF-8 first, with a modifier too
+    (`sr_RS.utf8@latin`), then the rest; `utf8_ctype` checks each one's codeset (round 4)."""
+    yield from UTF8_LOCALES
+    found = shutil.which("locale")
+    if found is None:
+        return
+    listed = subprocess.run([found, "-a"], capture_output=True, text=True, check=False)  # noqa: S603
+    names = listed.stdout.split()
+    utf8 = [n for n in names if "utf8" in n.lower().replace("-", "")]
+    yield from utf8 + [n for n in names if n not in utf8]
+
+
+@contextlib.contextmanager
+def utf8_ctype() -> Iterator[None]:
+    """The C library's LC_CTYPE a UTF-8 one meanwhile, then back (#1052). libarchive's
+    `*_utf8` setters keep a name in the locale's charset too, and in the C locale (ASCII) can't
+    convert a non-ASCII one: they return 0, and in libarchive 3.7.2 the pax writers then crash
+    in `archive_write_header` (SIGSEGV), and the gnutar writer writes the entry with no name.
+    bsdtar writes such names in a participant's UTF-8 locale; the export's suite, though,
+    inherits the maintainer's, which may be `LC_ALL=C`."""
+    old = locale.setlocale(locale.LC_CTYPE)
+    for name in utf8_locales():
+        try:
+            locale.setlocale(locale.LC_CTYPE, name)
+        except locale.Error:
+            continue
+        if locale.nl_langinfo(locale.CODESET) == "UTF-8":
+            break
+    else:
+        locale.setlocale(locale.LC_CTYPE, old)
+        pytest.skip("no UTF-8 locale for libarchive, of UTF8_LOCALES or `locale -a`")
+    try:
+        yield
+    finally:
+        locale.setlocale(locale.LC_CTYPE, old)
+
+
 def libarchive_tar(path: pathlib.Path, fmt: str, members: list[tuple[str, int, str, bytes]]):
     """`members` (name, file type, link target, data), each name and target UTF-8, written to
     `path` by libarchive (bsdtar's library, through ctypes) in its format `fmt`, as bsdtar
-    writes them: a hard link a regular entry with a target and no data."""
+    writes them: a hard link a regular entry with a target and no data. Under a UTF-8 LC_CTYPE
+    (`utf8_ctype`), each name taken whole: a setter that fails stops here, not in libarchive."""
     found = ctypes.util.find_library("archive")
     if not found:
         pytest.skip("no libarchive")
+    with utf8_ctype():
+        _libarchive_tar(found, path, fmt, members)
+    path.write_bytes(gzip.compress(path.read_bytes()))
+
+
+def _libarchive_tar(found: str, path: pathlib.Path, fmt: str, members) -> None:
     la, p, s = ctypes.CDLL(found), ctypes.c_void_p, ctypes.c_char_p
     for name, result, args in (
         ("archive_write_new", p, []),
@@ -1354,20 +1411,19 @@ def libarchive_tar(path: pathlib.Path, fmt: str, members: list[tuple[str, int, s
     assert la.archive_write_open_filename(writer, str(path).encode()) == 0
     for name, kind, target, body in members:
         entry = la.archive_entry_new()
-        la.archive_entry_update_pathname_utf8(entry, name.encode())
+        assert la.archive_entry_update_pathname_utf8(entry, name.encode()) == 1, name
         la.archive_entry_set_filetype(entry, kind)
         la.archive_entry_set_perm(entry, 0o755 if kind == stat.S_IFDIR else 0o644)
         if kind == stat.S_IFLNK:
-            la.archive_entry_update_symlink_utf8(entry, target.encode())
+            assert la.archive_entry_update_symlink_utf8(entry, target.encode()) == 1, target
         elif target:
-            la.archive_entry_update_hardlink_utf8(entry, target.encode())
+            assert la.archive_entry_update_hardlink_utf8(entry, target.encode()) == 1, target
         la.archive_entry_set_size(entry, len(body))
         assert la.archive_write_header(writer, entry) == 0, la.archive_error_string(writer)
         assert la.archive_write_data(writer, body, len(body)) == len(body)
         la.archive_entry_free(entry)
     assert la.archive_write_close(writer) == 0
     la.archive_write_free(writer)
-    path.write_bytes(gzip.compress(path.read_bytes()))
 
 
 @pytest.mark.parametrize("fmt", ["pax_restricted", "pax", "gnutar"])
@@ -1404,6 +1460,61 @@ def test_what_libarchive_writes_passes(tmp_path, fmt):
         b"work/abs\t/" + b"x" * 150,
         f"{uni}-sym\t{uni.removeprefix('work/')}".encode(),
     ]
+
+
+def test_a_utf8_locale_is_found_beyond_the_named_ones(monkeypatch):
+    """Codex round 2 on #1247: with none of UTF8_LOCALES, `utf8_ctype` takes a UTF-8 locale
+    that `locale -a` lists, and puts LC_CTYPE back after. None named at all: a C library such
+    as musl may take a made-up name for a UTF-8 locale (Codex round 3). Whether the host has
+    one is asked of `locale -a` here, not of `utf8_locales`: a discovery that broke fails this
+    test, where it would otherwise skip it (round 5)."""
+    found = shutil.which("locale")
+    names = []
+    if found:
+        listed = subprocess.run([found, "-a"], capture_output=True, text=True, check=False)  # noqa: S603
+        names = listed.stdout.split()
+    named = [n for n in names if "utf8" in n.lower().replace("-", "")]
+    if not named:
+        pytest.skip("`locale -a` lists no locale named UTF-8")
+    monkeypatch.setattr(sys.modules[__name__], "UTF8_LOCALES", ())
+    assert set(named) <= set(utf8_locales())
+    old = locale.setlocale(locale.LC_CTYPE)
+    try:
+        with utf8_ctype():
+            assert locale.nl_langinfo(locale.CODESET) == "UTF-8"
+            assert locale.setlocale(locale.LC_CTYPE) in names
+    except pytest.skip.Exception as e:
+        pytest.fail(f"utf8_ctype skipped, where `locale -a` lists {named[:3]}: {e}")
+    assert locale.setlocale(locale.LC_CTYPE) == old
+
+
+def test_what_libarchive_writes_passes_under_lc_all_c():
+    """#1052: the test above, each format, in a fresh interpreter with `LC_ALL=C`, as the
+    export's suite runs from a maintainer's shell that sets it: libarchive writes under a UTF-8
+    LC_CTYPE all the same (`utf8_ctype`). In a process of its own, since the locale is read at
+    start-up, and since a crash, as libarchive 3.7.2's pax writers had, would end this worker:
+    about half a second here. It skips where the child's cases would (Codex round 1): with no
+    libarchive, or no UTF-8 locale to write in; and reads the child's summary uncoloured."""
+    if not ctypes.util.find_library("archive"):
+        pytest.skip("no libarchive")
+    with utf8_ctype():  # skips, as each of the child's cases would, when there is none
+        pass
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "PYTEST_"))}
+    # Python's own UTF-8 mode, as LC_ALL=C gives it, even when the caller turned it off: what is
+    # tested is the C library's LC_CTYPE, which libarchive reads (Codex round 3). Without that
+    # mode this module doesn't even collect (round 4: its fixtures' non-ASCII names)
+    env |= {"LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "1"}
+    here = pathlib.Path(__file__).resolve()
+    argv = [sys.executable, "-m", "pytest", f"{here}::test_what_libarchive_writes_passes", "-q"]
+    argv += ["-p", "no:xdist", "-p", "no:cacheprovider", "--color=no"]
+    done = subprocess.run(  # noqa: S603 - this test's own argument list
+        argv, env=env, cwd=here.parents[2], capture_output=True, text=True, timeout=60, check=False
+    )
+    said = done.stdout[-3000:] + done.stderr[-2000:]
+    # all three passed, none skipped, whatever else the summary says ("1 warning", …)
+    summary = done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
+    assert done.returncode == 0 and re.match(r"3 passed\b", summary), said
+    assert not re.search(r"\b(skipped|deselected|failed|errors?)\b", summary), said
 
 
 def seen_kinds(data: bytes) -> list[tuple[str, str]]:

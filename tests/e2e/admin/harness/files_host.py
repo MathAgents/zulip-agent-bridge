@@ -97,6 +97,13 @@ from typing import Any
 
 ENVS = ("ZAB_ADMIN_E2E_FILES_HOST", "ZAB_ADMIN_E2E_FILES_IP", "ZAB_ADMIN_E2E_FILES_KNOWN_HOSTS",
         "ZAB_ADMIN_E2E_FILES_REQUEST_URL")  # fmt: skip
+
+
+def named() -> bool:
+    """Whether this run names a test files host, which is then the admin side's (`limit`)."""
+    return bool(os.environ.get(ENVS[0], "").strip())
+
+
 README = Path(__file__).resolve().parents[4] / "workshop" / "files" / "README.md"
 #: SECURITY.md's maintainer key's fingerprint, as the block checks it.
 MAINTAINER_FP = "SHA256:gTGOWot/5rxMwPKceRsy7CGeDWQMLK/LvuDeq0xzQds"

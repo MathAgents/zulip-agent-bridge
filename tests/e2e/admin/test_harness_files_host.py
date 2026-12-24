@@ -13,7 +13,9 @@ from pathlib import Path
 import pytest
 
 from e2e.admin.harness import files_host as fh
+from e2e.admin.harness import rig as rigs
 from e2e.admin.harness import upgrade
+from e2e.admin.test_scenarios_8_files_host import taken_already
 
 REQUEST = "http://198.51.100.7/_zab/files-host/request.json"
 ENV = dict(zip(fh.ENVS, ("203-0-113-5.sslip.io", "203.0.113.5", "/rig/files_known_hosts", REQUEST),
@@ -511,3 +513,15 @@ def test_every_rc_of_one_commit_has_one_files_tree_so_a28_takes_a_later_commit()
         "`running` and `good` among them" in said
     )
     assert "then run `A10,A10b,A28` at a later commit whose files-host paths differ" in said
+
+
+def test_a_host_on_the_servers_files_tree_says_what_to_select_instead():
+    """#1430: a run that required A28 read FAIL for a skip that told only how to reset the host.
+    First the selection without it, which this commit's run can pass; then the one that has it,
+    at another commit or on a host reset."""
+    said = taken_already("v0.2.27rc3", "ab12")
+    assert said.startswith("the test files host runs v0.2.27rc3's files_tree already, ab12, ")
+    named = re.findall(r"A10[A-Za-z0-9,]*\b", said)
+    assert named == ["A10,A10b", "A10,A10b,A28"]
+    without, with_it = (rigs.select(spec) for spec in named)
+    assert set(with_it) - set(without) == {28}

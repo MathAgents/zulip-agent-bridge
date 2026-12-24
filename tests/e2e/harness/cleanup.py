@@ -38,6 +38,11 @@ sed -i '/ # zab-e2e$/d' /etc/hosts
 
 #: What a failed clean-up leaves, as the run problem names it (#517).
 IDLE_STOP_LEFT = "idle stop is still installed on the VM"
+#: What takes it off when the tested build's push_config wouldn't reach the VM (#1411).
+TAKE_OFF = (
+    "take it off with a present build's `push_config.py --idle-stop 0`, the roster's row naming "
+    "the VM's `instance`"
+)
 ZULIP_BLOCKED = "the VM is still cut off from Zulip"
 BRIDGE_STOPPED = "the bridge is still stopped on the VM"
 VM_STOPPED = "the VM is not running"
@@ -50,13 +55,24 @@ class Leftover(RuntimeError):
     """A scenario's clean-up failed after its tries (#517): `what` it left on the VM. With
     `stops`, the later scenarios can't run in that state and the run ends after this one.
     `after`: the scenario's own failure, when its clean-up ran because of one; raised from a
-    `finally`, this exception replaces it, so the report shows it from here (reviewer, N1)."""
+    `finally`, this exception replaces it, so the report shows it from here (reviewer, N1).
+    `cause` is the exception of the step that failed, or the problems of several, as text."""
 
     def __init__(
-        self, what: str, cause: BaseException, *, stops: bool = True, after: str = ""
+        self, what: str, cause: BaseException | str, *, stops: bool = True, after: str = ""
     ) -> None:
-        super().__init__(f"{what} ({described(cause)})")
+        said = cause if isinstance(cause, str) else described(cause)
+        super().__init__(f"{what} ({said})")
         self.what, self.stops, self.after = what, stops, after
+
+
+def left(what: str, problems: list[str], *, stops: bool = False) -> None:
+    """A clean-up of several parts, each tried whatever the others did: `Leftover(what)`
+    naming its `problems`, if it has any. In a `finally`, the scenario's own failure is its
+    `after`, as for `undo`, so that the report's row keeps it rather than the clean-up's
+    reason alone, and the problems are a run problem of their own (#1171)."""
+    if problems:
+        raise Leftover(what, "; ".join(problems), stops=stops, after=failed_with(sys.exc_info()[1]))
 
 
 def failed_with(exc: BaseException | None) -> str:
@@ -115,4 +131,6 @@ async def vm_up(
         ec2.start(instance_id)
     if state != "running":
         ec2.wait_state(instance_id, "running", timeout=600)
+    if (moved := getattr(vm, "at", None)) is not None:  # #917: a new address at each start
+        moved(ec2.public_ip(instance_id))
     await asyncio.to_thread(steady_ssh, vm, vm.host, timeline or Timeline(), sleep)

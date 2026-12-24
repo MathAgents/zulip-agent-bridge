@@ -4,6 +4,8 @@ repository's exported releases and the deploy clone (#958)."""
 
 from __future__ import annotations
 
+import os
+import shlex
 import shutil
 import subprocess
 
@@ -13,10 +15,13 @@ from e2e.admin.harness import rig as rigs
 from e2e.admin.harness import upgrade
 from e2e.admin.harness.gate import Gate
 from e2e.admin.harness.release import (
+    BUILT,
     IDENTITY,
+    RELEASES,
     Releases,
     dropped,
     ensure_keys,
+    kept_releases,
     key,
     local,
     next_version,
@@ -24,7 +29,7 @@ from e2e.admin.harness.release import (
     typed,
     write_ssh,
 )
-from e2e.harness.vm import Result
+from e2e.harness.vm import RemoteError, Result
 
 pytestmark = pytest.mark.skipif(
     not (shutil.which("git") and shutil.which("ssh-keygen")), reason="needs git and ssh-keygen"
@@ -296,6 +301,11 @@ def test_versions_follow_deploy_sh_order():
     assert next_version("0.2.3", "v0.2.4") == "v0.2.5rc1"
     assert next_version("0.3.0rc2", None) == "v0.3.0rc3"
     assert next_version("0.3.0", "v0.2.4rc7") == "v0.3.1rc1"  # a newer commit: its own
+    # past every release the server keeps (#1464): a refused deploy's, and a name not a release's
+    assert next_version("0.2.3", "v0.2.4rc1", ["v0.2.4rc1", "v0.2.4rc2"]) == "v0.2.4rc3"
+    assert next_version("0.2.3", "v0.2.4rc1", ["v0.2.4rc3", ".x", "v0.2.4rc2"]) == "v0.2.4rc4"
+    assert next_version("0.2.3", "v0.2.4", ["v0.2.4", "v0.2.5rc1"]) == "v0.2.5rc2"
+    assert next_version("0.3.0", "v0.2.4rc7", ["v0.2.4rc8"]) == "v0.3.1rc1"  # all below it
     assert older_version("v0.2.4rc2") == "v0.2.4rc1"
     assert older_version("v0.2.4") == "v0.2.4rc0"
     assert older_version("v0.2.4rc0") == "v0.2.3"
@@ -303,6 +313,70 @@ def test_versions_follow_deploy_sh_order():
         older_version("v0.2.0rc0")
     with pytest.raises(ValueError):
         key("main")
+
+
+class Layout:
+    """`kept_releases`' server, here: its fixed script run with `bash -c` on this machine, the
+    server's `releases/` and `built/` moved under `root`, and `Server.run`'s `check=True`, a
+    failed read raising `RemoteError` (#1464's review of 611a6882, N4: a stand-in that answers
+    the listing whatever the script says can't tell one that lists `releases/` alone)."""
+
+    def __init__(self, root) -> None:
+        self.root = root
+
+    def run(self, argv: list[str]) -> Result:
+        assert argv[:2] == ["bash", "-c"] and len(argv) == 3, argv
+        script = argv[2].replace(RELEASES, shlex.quote(f"{self.root}/releases"))
+        script = script.replace(BUILT, shlex.quote(f"{self.root}/built"))
+        done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)  # noqa: S603, S607
+        result = Result(done.returncode, done.stdout, done.stderr)
+        if not result.ok:
+            raise RemoteError(argv, result)
+        return result
+
+
+@pytest.mark.parametrize("under", ["", "a blank"])  # a temporary path with a blank (Codex)
+def test_the_kept_names_are_those_under_releases_and_built(tmp_path, under):
+    """#1464: deploy.sh refuses a version whose tree or marker the server holds at another
+    commit, a marker without its tree included (its review, N5). So the set-up's names skip
+    both: rc3's lone marker makes the next name rc4. A half-written marker (`V.new`) is no
+    release's name. Where no deploy.sh of 0.2.27 or later ran, there is no `built/`."""
+    root = tmp_path / under
+    releases, built = root / "releases", root / "built"
+    for name in ("v0.2.4rc1", "v0.2.4rc2"):
+        (releases / name).mkdir(parents=True)
+    built.mkdir()
+    for name in ("v0.2.4rc1", "v0.2.4rc2", "v0.2.4rc3", "v0.2.4rc5.new"):
+        (built / name).write_text(f"{'0' * 40} {'1' * 64}\n")
+    kept = kept_releases(Layout(root))
+    assert sorted(kept) == ["v0.2.4rc1", "v0.2.4rc1", "v0.2.4rc2", "v0.2.4rc2", "v0.2.4rc3",
+                            "v0.2.4rc5.new"]  # fmt: skip
+    assert next_version("0.2.3", "v0.2.4rc1", kept) == "v0.2.4rc4"
+    shutil.rmtree(built)
+    assert sorted(kept_releases(Layout(root))) == ["v0.2.4rc1", "v0.2.4rc2"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory of mode 0")
+@pytest.mark.parametrize("unread", ["releases", "built", "releases gone"])
+def test_a_kept_names_read_that_fails_stops_the_set_up(tmp_path, unread):
+    """A name taken for free would be refused at its deploy (#1464), so a listing that fails
+    raises, and the set-up stops before it deletes a key pair or deploys anything: an unreadable
+    `releases/` or `built/` (`ls` exits 2), or no `releases/` at all."""
+    releases, built = tmp_path / "releases", tmp_path / "built"
+    (releases / "v0.2.4rc1").mkdir(parents=True)
+    (built / "v0.2.4rc2").mkdir(parents=True)
+    if unread == "releases gone":
+        shutil.rmtree(releases)
+    else:
+        (tmp_path / unread).chmod(0)
+    try:
+        with pytest.raises(RemoteError) as raised:
+            kept_releases(Layout(tmp_path))
+        assert raised.value.result.returncode == 2
+    finally:
+        for d in (releases, built):
+            if d.exists():
+                d.chmod(0o755)
 
 
 def test_deploy_sh_is_called_as_a_deployer_would(tmp_path):

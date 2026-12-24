@@ -46,10 +46,12 @@ the `[global]` one. They share the plan store, the audit log's chain, the scrubb
   have no subscriber but the people it recognizes and itself, and warns there otherwise
   (`PUBLIC`, #347). It changes nothing.
 - **Scrubbing.** Every post and log line goes through the process's `Scrubber` (§2.7), whose
-  secrets are read again whenever a workshop's `out/` changes (`reload_secrets`). The runner
-  checks for that before each progress edit, after its snapshot of the output, and reloads them
-  all before an apply's result. The audit log appends in a thread (`audit`): it blocks
-  on `flock` and `fsync`.
+  secrets are read again whenever a secret's file or a workshop's `out/` changes
+  (`reload_secrets`). The runner checks for that before each progress edit, after its snapshot
+  of the output, and reloads them all before an apply's result. A reload adds what it reads and
+  drops nothing, so a secret replaced on disk stays registered under its old value too until the
+  process restarts (#1300). The audit log appends in a thread (`audit`): it blocks on `flock`
+  and `fsync`.
 - **Commands.** The bot answers the read commands itself (`reads`). Plans, approvals, `!status`
   and `!console` go to its `Planner`, `planning.Planning`, which hosts the runner
   (`runner.Runner`, PR 10) with its EC2 lookup of the targets' VMs (`provider.targets`).
@@ -62,6 +64,11 @@ the `[global]` one. They share the plan store, the audit log's chain, the scrubb
   Zulip messages, and alerts the global admins when none matches (`wakes`, #359).
 - **Disks.** A task of its own grows a filling root volume, and says so in the workshop's
   alerts channel (`autogrow`, #998).
+- **Library updates.** A task of its own tells from apt's history and the units' starts when the
+  zab units run on files an upgrade replaced, and restarts them at a quiet moment, the bots
+  last (`librestart`, #1186).
+- **The GitHub token.** A task of its own reads the token's expiry from GitHub every hour, and
+  warns in the server's channel 30 and 7 days ahead (`ghtoken`, #1238).
 """
 
 from __future__ import annotations
@@ -91,6 +98,8 @@ from zab.admin import (
     checks,
     fileshost,
     fleet,
+    ghtoken,
+    librestart,
     planning,
     provider,
     reads,
@@ -472,6 +481,15 @@ class AdminBot:
             if code_wrapped(m.content):  # a command sent as code: the hint, and nothing runs
                 await self.say(m, AS_CODE)
             return  # ordinary talk: the roster isn't read for it
+        # a command counts for the library-update round's `quiet` from its arrival, the
+        # fleet's read included, not from `Planning.handle` on (#1226): no await before here
+        self.server.handling += 1
+        try:
+            await self._command(m)
+        finally:
+            self.server.handling -= 1
+
+    async def _command(self, m: Incoming) -> None:
         current: Fleet | None = None
         if self.workshop is not None:
             try:
@@ -491,22 +509,27 @@ class AdminBot:
 
     def acknowledge(self, m: Incoming) -> None:
         """👀 on a command the bot took (#466), started before the command's work, beside it:
-        a task of its own, so that a slow Zulip delays nothing. The bots don't remove it."""
-        task = asyncio.get_running_loop().create_task(self.react(m.id))
+        a task of its own, so that a slow Zulip delays nothing. The bots don't remove it.
+
+        Skipped while the request budget is down to the third of its window kept for answers,
+        the reserve the participant bots' poster keeps from housekeeping (SPEC §4.10, #443).
+        That is checked here, as the command is taken, and the task starts eagerly: it runs at
+        once to its request, whose `acquire` takes the reaction's slot before this returns
+        (Codex round 1 on #1381). A task's first step can come after the command's answer has
+        taken a slot, since an `await asyncio.to_thread` whose job is already done doesn't
+        yield (Python 3.13 on), so neither the check nor the slot may wait for it (#1375)."""
+        budget = self.client.budget
+        if budget.delay(budget.limit // 3) > 0:
+            LOG.info("%s bot: no reaction on %d: the budget is kept for answers", self.label, m.id)
+            return
+        loop = asyncio.get_running_loop()
+        task = asyncio.Task(self.react(m.id), loop=loop, eager_start=True)
         self.acks.add(task)
         task.add_done_callback(self.acks.discard)
 
     async def react(self, message_id: int) -> None:
-        """Best effort: never raised, never retried, and skipped while the request budget is
-        down to the third of its window kept for answers, the reserve the participant bots'
-        poster keeps from housekeeping (SPEC §4.10, #443): it never takes a slot an answer
-        waits for."""
-        budget = self.client.budget
-        if budget.delay(budget.limit // 3) > 0:
-            LOG.info(
-                "%s bot: no reaction on %d: the budget is kept for answers", self.label, message_id
-            )
-            return
+        """Best effort: never raised, never retried. Started only while the budget kept its
+        reserve for answers when the command was taken (`acknowledge`)."""
         try:
             await self.client.request("POST", f"messages/{message_id}/reactions", **ACK)
         except ZulipError as exc:
@@ -629,11 +652,20 @@ class AdminServer:
         self.system_bots_read = False
         self.system_bots_lock = asyncio.Lock()
         self.files_copying = asyncio.Lock()  # one copy of the files host's status at a time
+        #: the commands the bots take, each from its arrival (`AdminBot.on_message`) until it
+        #: ends, for the library-update round's `Planning.quiet` (#1226): a `!month-end cancel`
+        #: before it reaches the schedule, an approval, `!console` (Codex round 3 on #1211), a
+        #: read; a request or a `!status` until it is the planner's task. Here, not on the
+        #: planner, which the `Planner` protocol doesn't give one (Codex on #1245)
+        self.handling = 0
         self._secrets_seen: tuple[Any, ...] = ()
         self.backups = backup.Backups(self)
         self.wakes = wakes.Monitor(self)
         self.waker = wakerdown.Watch(self)
         self.grower = autogrow.Grower(self)
+        self.librestart = librestart.Rounds(self)
+        self.holds = librestart.Holds(self)  # a deployer's restart (#1298)
+        self.ghtoken = ghtoken.Watch(self)
         specs = [(ws.bot, ws) for ws in config.workshops]
         specs += [(config.global_bot, None)] if config.global_bot else []
         self.bots = [AdminBot(self, spec, ws) for spec, ws in specs]
@@ -674,16 +706,24 @@ class AdminServer:
         await asyncio.to_thread(self._read_ledger)
         await asyncio.to_thread(self.backups.resume)  # a backup owed from before the start
         floor = max(self.ledger.floor, fleet.plan_dirs_floor(self.paths.layout.runs))
+        self.holds.capable()  # before the store's lock (#1325's Codex, round 5)
         self.store = PlanStore(
             self.paths.state_db,
             ttl_minutes=self.config.plan_ttl_minutes,
             floor=floor,
             clock=self.clock,
         )
+        # A restart held for is done (#1298): once it owns the store, which a second bot never
+        # does (#1325's Codex, round 4)
+        self.holds.start()
         self.approvals = Approvals(self.store, self.config)
         await self.copy_deploys()
         if self.planner is not None:
             await self.planner.start(self)
+            try:  # a hold carried over a crash, taken before any listener (#1341's Codex)
+                await self.holds.look()
+            except Exception as exc:
+                LOG.warning("a restart's hold: its first look failed (%s)", type(exc).__name__)
         LOG.info("%d admin bots started; plans above P-%d", len(self.bots), floor)
 
     def _read_ledger(self) -> None:
@@ -693,6 +733,8 @@ class AdminServer:
             self.wakes.observe(record)
             self.waker.observe(record)
             self.grower.observe(record)
+            self.librestart.observe(record)
+            self.ghtoken.observe(record)
 
     async def run(self) -> None:
         try:
@@ -704,6 +746,9 @@ class AdminServer:
                 group.create_task(self.wakes.run())
                 group.create_task(self.waker.run())
                 group.create_task(self.grower.run())
+                group.create_task(self.librestart.run())
+                group.create_task(self.holds.run())
+                group.create_task(self.ghtoken.run())
         finally:
             with contextlib.suppress(Exception):
                 await self.flush(every=True)
@@ -726,10 +771,12 @@ class AdminServer:
         if self.store is not None:
             self.store.close()
             self.store = None
+        self.holds.close()
 
     async def loop(self) -> None:
-        """Every few seconds: close the warning windows, reload the secrets if `out/`
-        changed, check the channels' members when due, and let the planner expire plans."""
+        """Every few seconds: close the warning windows, reload the secrets if a secret's file
+        or `out/` changed, check the channels' members when due, and let the planner expire
+        plans."""
         while True:
             for name, step in (
                 ("flush", self.flush),
@@ -784,16 +831,21 @@ class AdminServer:
 
     def reload_secrets(self) -> None:
         """Read every secret this process can read into the scrubber (§2.7): at start, when
-        `out/` changes (`watch_secrets`, the runner's progress edits too), and from the runner
-        before an apply's result."""
-        self._secrets_seen = self._secrets_signature()
+        a secret's file or `out/` changes (`watch_secrets`, the runner's progress edits too),
+        and from the runner before an apply's result. Added, never replaced: a secret replaced
+        on disk keeps its old value registered until the bots restart, since a step that read
+        it before the replacement may still print it (#1300). What it saw of the files is
+        recorded only once their values are registered, so that a look meanwhile, a progress
+        edit's while the loop's reload reads, reloads too (Codex round 3 on #1347)."""
+        seen = self._secrets_signature()
         zuliprcs, files = self._secret_files()
-        self.scrubber.set_secrets(read_secrets(zuliprcs=zuliprcs, files=files))
+        self.scrubber.add_secrets(read_secrets(zuliprcs=zuliprcs, files=files))
+        self._secrets_seen = seen
 
     async def watch_secrets(self) -> None:
         if await asyncio.to_thread(self._secrets_signature) != self._secrets_seen:
             await asyncio.to_thread(self.reload_secrets)
-            LOG.info("secrets reloaded: %d registered", len(self.scrubber))
+            LOG.info("secrets reloaded: %d registered since the start", len(self.scrubber))
 
     # ----------------------------------------------------------------------- deploys.jsonl
 
@@ -804,7 +856,8 @@ class AdminServer:
         line 1. Each line carries its own time, so two lines never share a digest. The file
         is root's (deploy.sh's `record`): it is trusted only if it passes the owner and mode
         checks the other trusted files do. The config helper's `changes.jsonl` (§2.9, #418),
-        root's too, is copied the same way, each line a `config` record."""
+        root's too, is copied the same way, each line a `config` record. A line of deploys.jsonl
+        that its other readers skip is copied as `unreadable` (`_deploy_value`)."""
         sources = (
             (self.paths.deploys, "upgrade", fleet.DEPLOYS, "deploy"),
             # the config helper's record of each admin.toml change it made (§2.9, #418)
@@ -828,7 +881,8 @@ class AdminServer:
                 digest = hashlib.sha256(line).hexdigest()
                 if digest in self.ledger.deployed:
                     continue
-                fields = {key: _line_value(line)}
+                value = _deploy_value if source == fleet.DEPLOYS else _line_value
+                fields = {key: value(line)}
                 await self.audit(event, source=source, line=n, line_sha256=digest, **fields)
 
     async def copy_files_host(self, status: fileshost.Status | None = None) -> None:
@@ -1105,6 +1159,22 @@ def _line_value(line: bytes) -> dict[str, Any]:
     return value
 
 
+def _deploy_value(line: bytes) -> dict[str, Any]:
+    """A deploys.jsonl line's value, by the rule of the record's other readers (deploy.sh's
+    `RECORDED_PY`, `upgradehelper.deployed`; #1462 item 25), so that the ledger's release and
+    files_tree (`fleet.Ledger`) are never from a record they skip: UTF-8 alone, and no line with
+    a `[` or other than one `{`, deploy.sh writing none. One difference: a byte that isn't UTF-8
+    stops them, and here makes its own line `unreadable`, since no line stops the bots."""
+    try:
+        text = line.decode("utf-8")
+        if "[" in text or text.count("{") != 1:
+            raise ValueError("not a line the readers of deploys.jsonl take")
+        json.loads(text)  # as text: given bytes, it would guess UTF-16 or 32, or drop a BOM
+    except (ValueError, RecursionError):
+        return {"unreadable": line.decode("utf-8", "replace")[:2000]}
+    return _line_value(line)
+
+
 def _deeper_than(value: Any, limit: int) -> bool:
     """Whether `value` nests more than `limit` deep; without recursion."""
     stack = [(value, 1)]
@@ -1120,13 +1190,15 @@ def _deeper_than(value: Any, limit: int) -> bool:
 
 
 def _read_lines(path: str) -> list[tuple[int, bytes]]:
-    """The file's non-blank lines, each with its line number in the file."""
+    """The file's non-blank lines, each with its line number in the file, split as a text file
+    splits them (a CR too), as deploys.jsonl's other readers do (#1462 item 25)."""
     try:
         with open(path, "rb") as f:
             data = f.read(16 * 1024 * 1024)
     except FileNotFoundError:
         return []
-    return [(n, line) for n, line in enumerate(data.split(b"\n"), 1) if line.strip()]
+    lines = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+    return [(n, line) for n, line in enumerate(lines, 1) if line.strip()]
 
 
 class _ScrubLogs(logging.Filter):
@@ -1157,6 +1229,7 @@ async def serve(server: AdminServer) -> None:
 
     def stop(signum: int) -> None:
         stopped.append(signum)
+        server.holds.stopping = True  # the restart a hold waits for (#1337)
         if len(stopped) == 1:  # a second signal must not cut the flush the first one started
             task.cancel()
         else:
@@ -1193,6 +1266,9 @@ async def check(server: AdminServer) -> int:
         return 1
     finally:
         await server.close()
+    if problem := librestart.capable_problem(server.paths.state):  # the bots start (#1337)
+        print(f"bot check: {problem}")
+        return 1
     print(f"bot check: OK ({len(server.bots)} bots)")
     return 0
 
@@ -1218,7 +1294,8 @@ def main(argv: list[str] | None = None) -> int:
         SignIns(tokens, config.console_url, clock=server.clock) if config.console_url else None
     )
     lookups = {"vms": provider.targets, "tagged": provider.tagged,  # !retire's (#559)
-               "addressed": provider.addressed}  # fmt: skip
+               "addressed": provider.addressed,
+               "reused": provider.reused}  # !launch's (#1559)  # fmt: skip
     server.planner = planning.Planning(
         runner.Runner(server, **lookups), console=console, restart=restart_self
     )

@@ -167,24 +167,37 @@ def read_log(directory: str, modes: Modes) -> tuple[list[Start], str]:
     return found, f"{bad} of its lines are not starts" if bad else ""
 
 
-def read_opt_ins(path: str) -> tuple[frozenset[tuple[str, str]] | None, float]:
-    """The waker's opt-ins, (workshop, instance), and its config's mtime; no config, none.
-    None when it can't be read: then no start is judged by it."""
+def read_config(path: str) -> tuple[dict[str, Any], float] | None:
+    """The waker's config and its mtime; empty without one: the waker idles then, and starts
+    nothing. None when it can't be read: one over `MAX_CONFIG`, never a part of it read as the
+    whole (as `actions.waker_rows`), or one nested past Python's limit, say."""
     try:
         with open(path, "rb") as f:
-            st = os.fstat(f.fileno())
-            data = tomllib.loads(f.read(MAX_CONFIG + 1).decode())
+            written, raw = os.fstat(f.fileno()).st_mtime, f.read(MAX_CONFIG + 1)
+        return (tomllib.loads(raw.decode()), written) if len(raw) <= MAX_CONFIG else None
     except FileNotFoundError:
-        return frozenset(), 0.0  # the waker idles without one: it starts nothing
-    except (OSError, ValueError):
+        return {}, 0.0
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def read_opt_ins(path: str) -> tuple[frozenset[tuple[str, str]] | None, float]:
+    """The waker's opt-ins, (workshop, instance), and its config's mtime; no config, none.
+    None when it can't be read: then no start is judged by it. A `workshop` that is no list, or
+    whose `name` is no string, from a hand edit, opts nobody in: the waker refuses such a config
+    at its start."""
+    if (read := read_config(path)) is None:
         return None, 0.0
+    data, written = read
     pairs = set()
-    for ws in data.get("workshop") or ():
-        bots = ws.get("bots") if isinstance(ws, dict) else None
+    tables = data.get("workshop")
+    for ws in tables if isinstance(tables, list) else ():
+        name = ws.get("name") if isinstance(ws, dict) else None
+        bots = ws.get("bots") if isinstance(name, str) else None
         for bot in bots if isinstance(bots, list) else ():
             if isinstance(bot, dict) and isinstance(bot.get("instance_id"), str):
-                pairs.add((str(ws.get("name")), bot["instance_id"]))
-    return frozenset(pairs), st.st_mtime
+                pairs.add((name, bot["instance_id"]))
+    return frozenset(pairs), written
 
 
 @dataclass(frozen=True, slots=True)

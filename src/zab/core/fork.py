@@ -10,7 +10,6 @@ import json
 import logging
 import posixpath
 import re
-import shlex
 import time
 from collections.abc import AsyncIterator
 from dataclasses import asdict, replace
@@ -21,7 +20,7 @@ from uuid import uuid4
 from zab.core import presentation as view
 from zab.core import types as t
 from zab.core import unmentioned
-from zab.core.creation import context_prompt, topic_lock, topic_worktree
+from zab.core.creation import context_prompt, option_lexer, topic_lock, topic_worktree
 from zab.core.watchdog import waiting_lock
 from zab.zulip.poster import ACK
 
@@ -51,9 +50,7 @@ def fork_options(text: str) -> tuple[str | None, str]:
         if option[0] == "--":
             text = text[2:].lstrip()
             break
-        lexer = shlex.shlex(text, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
+        lexer = option_lexer(text)
         try:
             flag = lexer.get_token() or ""
             value = lexer.get_token() if flag == "--name" else flag.removeprefix("--name=")

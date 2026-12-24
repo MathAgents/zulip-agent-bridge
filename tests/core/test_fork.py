@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_recordings import recording
 from zab.backends import claude as cb
 from zab.backends import codex_rpc
 from zab.config import BackendConfig, BotConfig, BridgeConfig, Config, RenderConfig
@@ -34,7 +35,6 @@ from zab.zulip.client import ZulipClient
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_CLAUDE = ROOT / "src/zab/testing/fake_claude.py"
-FIXTURES = ROOT / "tests/fixtures/claude" / "2.1.283"  # recorded on that version
 OWNER, OTHER = 20, 21
 KINDS = ("claude", "codex")
 STORY = "Write a 200-word story about a lighthouse keeper. Do not use any tools."
@@ -74,22 +74,23 @@ def make_project(tmp_path, monkeypatch) -> Path:
     git(project, "add", "notes.txt")
     git(project, "commit", "-q", "-m", "start")
     (tmp_path / "account").mkdir()
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("simple")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_LOG", str(tmp_path / "calls.jsonl"))
     monkeypatch.delenv("ZAB_FAKE_CLAUDE_HANG", raising=False)
     monkeypatch.setattr(cb, "MODEL_CHECK_DIR", str(tmp_path / "model-check"))
     return project
 
 
-async def serve(kind, tmp_path, made) -> tuple[BackendConfig, FakeAppServer | None]:
-    """A backend's configuration: Claude on `fake_claude.py`, or Codex on a `FakeAppServer`
-    serving its socket, until `made` is closed."""
+async def serve(kind, tmp_path, made, *, steer=True) -> tuple[BackendConfig, FakeAppServer | None]:
+    """A backend's configuration: Claude on `fake_claude.py`, steering unless `steer` is off
+    (SPEC §9.7), or Codex on a `FakeAppServer` serving its socket, until `made` is closed."""
     if kind == "claude":
         return BackendConfig(
             kind="claude",
             binary=str(FAKE_CLAUDE),
             accounts={"test": str(tmp_path / "account")},
             default_account="test",
+            steer=steer,
         ), None
     server = FakeAppServer(str(tmp_path))
     path = str(tmp_path / "s.sock")
@@ -174,8 +175,8 @@ class Rig:
         if self.kind == "codex":
             self.server.hold = on
         else:
-            fixture = "steer_text.jsonl" if on else "simple.jsonl"
-            monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / fixture))
+            scenario = "steer_text" if on else "simple"
+            monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording(scenario)))
 
     async def held(self, prompt, topic="topic"):
         """Wait until the turn of `prompt` runs held. Codex's `start_turn` returns once the app
@@ -201,9 +202,9 @@ class Rig:
 async def make_rig(tmp_path, monkeypatch):
     made = []
 
-    async def make(kind, *, slots=2, workspace="worktree"):
+    async def make(kind, *, slots=2, workspace="worktree", steer=True):
         project = make_project(tmp_path, monkeypatch)
-        backend_config, server = await serve(kind, tmp_path, made)
+        backend_config, server = await serve(kind, tmp_path, made, steer=steer)
         config = Config(
             tmp_path / "config.toml",
             BridgeConfig(default_project=str(project), default_workspace=workspace),
@@ -458,15 +459,28 @@ async def test_the_other_bot_in_a_fork_topic_works_in_the_forks_worktree(make_ri
         await other.close()
 
 
-async def test_a_session_started_in_the_fork_topic_first_wins(make_rig):
+async def test_a_session_started_in_the_fork_topic_first_wins(make_rig, monkeypatch):
     """Codex round 1 on #572: the fork holds its topic's creation lock until its row exists,
-    and gives way to a session that took the topic while it waited for that lock."""
+    and gives way to a session that took the topic while it waited for that lock. The session
+    takes it once the fork waits there, which the lock's acquire says: after a fixed sleep, a
+    slow worker's fork could still be on its way, and chose "topic ⑂ 2" (#1054)."""
     rig = await make_rig("codex")
     await parent(rig)
     lock = topic_lock(1, "topic ⑂ 1")  # an ordinary creation there, in progress
     await lock.acquire()
+    waits, acquire = asyncio.Event(), asyncio.Lock.acquire
+
+    # Patched on the class: an attribute of the lock itself would keep the lock alive in
+    # `topic_lock`'s registry, bound to this test's loop, for the next test of this process.
+    async def acquire_and_say(self):
+        if self is lock:
+            waits.set()  # the fork chose "topic ⑂ 1"; it is queued before we run again
+        return await acquire(self)
+
+    monkeypatch.setattr(asyncio.Lock, "acquire", acquire_and_say)
     forking = asyncio.create_task(rig.say("!fork side"))
-    await asyncio.sleep(0.2)
+    async with asyncio.timeout(30):
+        await waits.wait()
     assert not forking.done() and not rig.server.requests("thread/fork")
     rig.store.insert(
         "sessions",
@@ -834,7 +848,7 @@ async def restarts(tmp_path, monkeypatch):
         git(project, "init", "-q", "-b", "main")
         git(project, "commit", "-q", "--allow-empty", "-m", "start")
         (tmp_path / "account").mkdir()
-        monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+        monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("simple")))
         monkeypatch.setenv("ZAB_FAKE_CLAUDE_LOG", str(tmp_path / "calls.jsonl"))
         monkeypatch.delenv("ZAB_FAKE_CLAUDE_HANG", raising=False)
         monkeypatch.setattr(cb, "MODEL_CHECK_DIR", str(tmp_path / "model-check"))
@@ -1275,10 +1289,7 @@ class Pair:
 
         def idle():
             return not (
-                any(
-                    r["state"] in ("running", "awaiting_approval")
-                    for r in self.store.rows("sessions")
-                )
+                any(r["state"] == "running" for r in self.store.rows("sessions"))
                 or self.store.rows("held")
                 or any(self.store.pending_deliveries(kind) for kind in KINDS)
             )

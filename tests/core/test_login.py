@@ -173,6 +173,9 @@ async def test_authorization_dm_only_and_one_login_per_bot(bridge):
     backend.login.side_effect = lambda *args: None
     b.router.allowlist = frozenset({20, 22, 30})
     b.users[30] = {"user_id": 30, "full_name": "Other Bot", "is_bot": True}
+    # 22, the other allowed human, whom the bridge reads on its own (review of #1509, N3)
+    fake.unlisted.append({"user_id": 22, "full_name": "Other Owner", "is_bot": False,
+                          "is_active": True})  # fmt: skip
     await dm(b, "!login", uid=21)
     await dm(b, "!login", uid=30)
     await dm(b, "!login", recipients=[20, 1, 22])
@@ -400,3 +403,52 @@ async def test_a_backend_lost_during_the_sign_in_is_a_failure_not_a_retry(bridge
     await asyncio.wait_for(b.login.task, 1)
     backend.login.assert_awaited_once()
     assert replies(fake)[-1] == "❌ Login failed or cancelled."
+
+
+async def test_a_dm_older_than_the_sign_in_prompt_is_never_its_code(bridge):
+    """#1223 (Codex on #1214): a DM sent before the bot's sign-in prompt, such as an "ok" to
+    the gate's note, handled late while the listener lagged, came through `receive` as the
+    code. A code is now a DM newer than the bot's last message of the sign-in, by Zulip's
+    message IDs, which only grow."""
+    b, fake, backend = bridge
+    prompted, received = asyncio.Event(), []
+
+    async def login(account, send, receive):
+        await send("Open the link, then paste the code here.")
+        prompted.set()
+        received.append(await receive(1))
+        return True
+
+    backend.login.side_effect = login
+    fake._message_id = 100  # the bot's next messages: 101 on
+    await dm(b, "!login", mid=10)
+    await asyncio.wait_for(prompted.wait(), 1)
+    prompt = max(fake.messages)  # the bot's prompt, its last message
+    await dm(b, "ok", mid=11)  # sent before the prompt, handled after it
+    await dm(b, "CODE-1", mid=prompt + 1)
+    await asyncio.wait_for(b.login.task, 1)
+    assert received == ["CODE-1"] and replies(fake)[-1] == "✅ connected"
+
+
+async def test_a_prompt_with_no_message_id_fails_the_sign_in(bridge, monkeypatch):
+    """Codex on #1254: Zulip's answer to the prompt with no message ID leaves nothing to tell a
+    code from an earlier reply by, so the sign-in fails rather than take any reply."""
+    b, fake, backend = bridge
+    received = []
+    posted = b.login.send
+
+    async def unnumbered(uid, text):
+        await posted(uid, text)
+        return None
+
+    async def login(account, send, receive):
+        await send("Open the link, then paste the code here.")
+        received.append(await receive(1))
+        return True
+
+    backend.login.side_effect = login
+    monkeypatch.setattr(b.login, "send", unnumbered)
+    await dm(b, "!login")
+    await dm(b, "ok")
+    await asyncio.wait_for(b.login.task, 1)
+    assert received == [] and replies(fake)[-1] == "❌ Login failed or cancelled."

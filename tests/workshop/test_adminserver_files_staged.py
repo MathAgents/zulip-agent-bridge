@@ -95,6 +95,12 @@ def test_the_staged_unit_is_readmes_sed():
     [
         ("start", "the staged server didn't start"),
         ("css", "the staged server doesn't answer files.css"),
+        # #1599 item 2: its own line, which only its journal had
+        (
+            "days",
+            "the staged server doesn't answer files.css: it says \"not a number of days: "
+            "ZAB_FILES_SNAPSHOT_DAYS='0': give 1 " + "x" * 542 + '"',  # quoted, 600 at most
+        ),
         ("inactive", "the staged server isn't active"),  # #1120's review, N3
         ("serve", "the staged server doesn't say it serves Example"),
         ("selftest", 'the selftest failed (exit 1): "FAIL: snapshot content unavailable"'),

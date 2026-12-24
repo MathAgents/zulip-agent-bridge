@@ -1,7 +1,7 @@
 """Termination protection and stop-on-shutdown for kept VMs (issue #207; README.md, "protect.py").
 
     uv run --with boto3 python workshop/aws/protect.py --tag workshop=NAME [--tag …] \\
-        --region REGION [--only SLUG …] [--off] [--dry-run] [--no-wait]
+        --region REGION [--only SLUG …] [--off [--roster roster.csv]] [--dry-run] [--no-wait]
 
 Standalone script (boto3 is not a zab dependency), run by the admin bot or a deployer for a
 workshop; agents run it only on test infrastructure, resources tagged `zab-role=test`. For
@@ -18,8 +18,22 @@ An instance without a `participant` tag is never touched (listed as `skip`): onl
 participant's VM or a spare is ever selected (docs/ADMIN.md §3.2).
 
 Idempotent: it reads both attributes first and changes only what differs, printing one line per
-instance. `--dry-run` reads and prints, and changes nothing. A failure on one instance is
-reported and the others still run; the exit code is then 1.
+instance, but for termination protection on, which it writes whatever EC2 reads (`set
+termination protection on again`): a read can lag (#378), and a VM whose protection `--off` lifted
+moments ago may still read as protected (Codex round 2 on #1424). `--dry-run` reads and prints,
+and changes nothing. A failure on one instance is reported and the others still run; the exit
+code is then 1.
+
+**One VM, one row** (`--off --roster`, the admin bot's `!retire`, its month end and
+`!protect off`; #1404). With `--only`, the whole run is refused, nothing changed, dry run or
+not, when a VM it selects is named by a roster row outside `--only`: by that row's `instance`,
+at an address EC2 shows on the VM now, or by the tag that its `host` records (#1760).
+`teardown.py --roster` refuses to end such a VM (its
+"One VM, one row"), so lifting its protection first would leave it running unprotected. The
+refusal names the VM, the rows and which is likely wrong, by the VM's `participant` tag
+(`Naming.fix`), and the exit code is `NAMED` (3). A roster that
+doesn't read refuses the run too (exit 1). Without `--only` no row is outside the run; turning
+protection on never reads the roster.
 
 **EC2 lags** (#378). After a successful `ModifyInstanceAttribute`, EC2 went on reading, and
 enforcing, the old termination protection for up to 157 s (Oct 15). So once it has set it, the
@@ -41,6 +55,7 @@ from typing import Any
 
 from aws_common import (
     Ec2,
+    Naming,
     Scope,
     add_tag_argument,
     error_line,
@@ -48,12 +63,15 @@ from aws_common import (
     not_participant,
     only_slugs,
     parse_tags,
+    read_roster,
     scope_tags,
     scope_text,
     tags_of,
 )
 
 LIVE_STATES = ("pending", "running", "stopping", "stopped")
+#: The exit code of `--off` refused for a VM a row outside `--only` names (module doc).
+NAMED = 3
 #: How long, at most, to read a changed protection back until EC2 shows it, for all the VMs
 #: changed together (#378: it showed 157 s late on Oct 15).
 SETTLE_SECONDS = 300.0
@@ -72,6 +90,7 @@ def protect(
     log: Callable[[str], None] = print,
     sleep: Callable[[float], None] | None = None,  # time.sleep, looked up at the call
     clock: Callable[[], float] | None = None,  # time.monotonic, likewise
+    roster: str | None = None,
 ) -> int:
     only = only_slugs(only)  # a bare string is one slug, not a set of characters
     try:
@@ -96,6 +115,18 @@ def protect(
     if not instances:
         log("nothing matches")
         return 0
+    if off and roster and only:  # before anything is lifted (module doc, "One VM, one row")
+        try:
+            naming = Naming(read_roster(roster))
+        except (OSError, ValueError) as exc:
+            log(f"refused: the roster doesn't read ({exc}), so no protection is lifted: fix "
+                f"{roster}")  # fmt: skip
+            return 1
+        if refused := claimed_elsewhere(naming, only, instances):
+            for why in refused:
+                log(f"refused: {why}")
+            log("nothing changed")
+            return NAMED
     failed = 0
     changed: list[tuple[str, str]] = []  # (who, instance) whose termination protection was set
     for inst in sorted(instances, key=lambda i: tags_of(i).get("participant", "")):
@@ -104,8 +135,11 @@ def protect(
         try:
             protected, behavior = ec2.protection(iid)
             changes = []
-            if protected == off:
-                changes.append(f"termination protection {'off' if off else 'on'}")
+            # on is written whatever EC2 reads, which may lag (#378): a VM read as protected
+            # moments after `--off` lifted it stays protected (Codex round 2 on #1424)
+            if protected == off or not off:
+                again = " again (EC2's reads can lag, #378)" * (protected and not off)
+                changes.append(f"termination protection {'off' if off else 'on'}{again}")
                 if not dry_run:
                     ec2.set_termination_protection(iid, not off)
                     changed.append((who, iid))
@@ -130,6 +164,18 @@ def protect(
         sleep, clock = sleep or time.sleep, clock or time.monotonic
         read_back(ec2, changed, on=not off, wait=wait, log=log, sleep=sleep, clock=clock)
     return 1 if failed else 0
+
+
+def claimed_elsewhere(naming: Naming, selected: Sequence[str], found: Sequence[dict]) -> list[str]:
+    """Why the protection of each VM among `found` is not lifted when a roster row outside
+    `selected` names it (module doc, "One VM, one row")."""
+    return [
+        f"{inst['InstanceId']} (participant {tags_of(inst).get('participant', '?')}) is named in "
+        f"the roster by {by}, a row outside this run among them: its termination protection is "
+        f"never lifted then, as no teardown of this run would end it; {naming.fix(inst)}"
+        for inst in found
+        if (by := naming.outside(inst, selected))
+    ]
 
 
 def read_back(
@@ -190,6 +236,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--off", action="store_true", help="turn termination protection off (before teardown)"
     )
+    parser.add_argument(
+        "--roster",
+        help="with --off and --only: refuse a VM that a roster row outside --only names, whose "
+        "teardown would be refused (#1404)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--no-wait",
@@ -209,6 +260,7 @@ def main(argv: list[str] | None = None) -> int:
         off=opts.off,
         dry_run=opts.dry_run,
         wait=not opts.no_wait,
+        roster=opts.roster,
     )
 
 

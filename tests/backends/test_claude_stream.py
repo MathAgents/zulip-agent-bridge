@@ -1,9 +1,9 @@
 """Contract tests: recorded `claude -p` fixtures → contract events (SPEC §9.4, §15.1, §15.2).
 
 The fixtures under tests/fixtures/claude/<version>/ were recorded with `zab dev record-claude`
-on Claude Code 2.1.283 and scrubbed with `zab dev scrub`. `StreamParser` is exercised directly
-on their stdout objects, and `testing/fake_claude.py` replays them through the real process
-runner.
+and scrubbed with `zab dev scrub`; `claude_recordings.RECORDED` is the version read here.
+`StreamParser` is exercised directly on their stdout objects, and `testing/fake_claude.py`
+replays them through the real process runner.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import sys
 
 import pytest
 
+from claude_recordings import FIXTURES, MODEL, RECORDED, recording
 from zab.backends import claude_stream as cs
 from zab.backends.claude import ClaudeConfig, build_argv, new_turn_id, turn_env
 from zab.core.types import (
@@ -32,17 +33,16 @@ from zab.core.types import (
     TurnStarted,
     TurnStatus,
 )
+from zab.dev.record_claude import SCENARIOS
 
 pytestmark = pytest.mark.contract
 
-FIXTURE_VERSION = "2.1.283"  # the version the fixtures were recorded on
-FIXTURES = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "claude" / FIXTURE_VERSION
 FAKE = pathlib.Path(__file__).resolve().parents[2] / "src" / "zab" / "testing" / "fake_claude.py"
 
 
 def load(name: str) -> tuple[dict, list[dict], int]:
     """(meta, stdout objects, exit code) of a fixture."""
-    records = [json.loads(line) for line in (FIXTURES / f"{name}.jsonl").read_text().splitlines()]
+    records = [json.loads(line) for line in recording(name).read_text().splitlines()]
     meta = next(r for r in records if r["kind"] == "meta")
     objects = [r["data"] for r in records if r["kind"] == "stdout"]
     code = next(r["code"] for r in records if r["kind"] == "exit")
@@ -55,10 +55,18 @@ def session_of(meta: dict) -> str:
     return argv[argv.index(flag) + 1]
 
 
-def replay(name: str, *, session_id: str | None = None, cwd: str | None = None):
+def replay(
+    name: str,
+    *,
+    session_id: str | None = None,
+    cwd: str | None = None,
+    multi_result: bool = False,
+):
     meta, objects, code = load(name)
     sid = session_id or session_of(meta)
-    parser = cs.StreamParser(sid, new_turn_id(sid), pgid=4242, cwd=cwd or meta["cwd"])
+    parser = cs.StreamParser(
+        sid, new_turn_id(sid), pgid=4242, cwd=cwd or meta["cwd"], multi_result=multi_result
+    )
     events = []
     for obj in objects:
         events.extend(parser.feed(obj))
@@ -67,9 +75,10 @@ def replay(name: str, *, session_id: str | None = None, cwd: str | None = None):
 
 
 def test_fixtures_present():
-    names = {p.stem for p in FIXTURES.glob("*.jsonl")}
-    assert {"simple", "tool_use", "error", "denial", "resume", "interrupt"} <= names
-    assert "background_resume" in names
+    """Every scenario of the recorder's has a recording at the version the tests read, and so has
+    `claude --help`: `RECORDED` can't move to a version with some of them missing (#1291)."""
+    missing = [s for s in (*SCENARIOS, "denial_reason") if not recording(s).is_file()]
+    assert not missing and (FIXTURES / "help.txt").is_file()
 
 
 def test_simple_turn():
@@ -85,10 +94,10 @@ def test_simple_turn():
     assert isinstance(done, TurnCompleted)
     assert done.status is TurnStatus.COMPLETED and done.final_text == "pong" and done.error is None
     assert done.usage is not None and done.usage.total_tokens and done.usage.total_tokens > 0
-    assert done.usage.cost_usd is not None and done.usage.context_window == 200000
-    assert parser.info.model == "claude-haiku-4-5-20251001"
+    assert done.usage.cost_usd is not None and done.usage.context_window == 1_000_000
+    assert parser.info.model == MODEL
     assert parser.info.permission_mode == "bypassPermissions"
-    assert parser.info.cli_version == FIXTURE_VERSION
+    assert parser.info.cli_version == RECORDED
     assert not any(isinstance(e, SessionChanged) for e in events)
 
 
@@ -100,30 +109,31 @@ def test_a_turn_reports_its_cache_reads_and_writes():
 
     _parser, events = replay("tool_use")
     usage = events[-1].usage
-    assert (usage.cache_read_tokens, usage.cache_write_tokens) == (179471, 15312)
-    assert usage.input_tokens == 60 + 179471 + 15312 and usage.output_tokens == 1388
+    assert (usage.cache_read_tokens, usage.cache_write_tokens) == (266288, 32535)
+    assert usage.input_tokens == 14 + 266288 + 32535 and usage.output_tokens == 1292
     assert usage.cost_usd is not None  # in the event, not shown
     line = turn_tokens(usage)
-    assert line == "Tokens: in 60 · cache write 15.3k · cache read 179.5k · out 1.4k"
+    assert line == "Tokens: in 14 · cache write 32.5k · cache read 266.3k · out 1.3k"
 
 
 @pytest.mark.parametrize(
     ("name", "counts"),
     [
-        # `usage` has the main loop's alone: a cache write of 11,228, its output 320
-        ("subagent_background_quick", (28, 25121, 38029, 449)),
-        # `--resume`: `modelUsage` starts from what the CLI restored, here 11,523 cache writes
-        ("resume", (10, 104, 25212, 52)),
+        # each `usage` has its main loop's alone: 27,106 and 645 cache writes, 180 and 189 output
+        ("subagent_background_quick", (14, 59128, 145991, 894)),
+        # `--resume`: `modelUsage` starts from what the CLI restored, here 28,096 cache writes
+        ("resume", (2, 45, 39477, 6)),
         # the preamble result, no API call, has only what was restored
-        ("background_resume", (10, 423, 24376, 154)),
+        ("background_resume", (2, 468, 39806, 199)),
     ],
 )
 def test_a_turn_counts_its_sub_agents_and_not_what_a_resume_restored(name, counts):
     """Review of #1101: the turn's counts are `modelUsage`'s, which has the sub-agents' calls,
     less what the CLI restored for a resumed session: [fresh input, cache write, cache read,
-    output] of the turn's first completion."""
-    _parser, events = replay(name)
-    usage = next(e for e in events if isinstance(e, TurnCompleted)).usage
+    output] of the turn's last completion. The first `result` of `subagent_background_quick` came
+    before any call of its sub-agent's was counted: the last one has them all."""
+    _parser, events = replay(name, multi_result=True)
+    usage = [e for e in events if isinstance(e, TurnCompleted)][-1].usage
     fresh = usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens
     assert (fresh, usage.cache_write_tokens, usage.cache_read_tokens, usage.output_tokens) == counts
     assert usage.total_tokens == usage.input_tokens + usage.output_tokens
@@ -149,7 +159,7 @@ def test_tool_use_turn_items_and_plan():
     for e in started:
         by_kind.setdefault(e.item.kind, []).append(e.item.title)
     assert by_kind[ItemKind.FILE_CHANGE] == ["hello.txt"]  # relative to the cwd
-    assert by_kind[ItemKind.COMMAND] == ["cat /work/scratch/hello.txt"]  # verbatim (§9.4)
+    assert by_kind[ItemKind.COMMAND] == ["cat hello.txt"]  # verbatim (§9.4)
     assert by_kind[ItemKind.TOOL_CALL] == ["Read README.md"]
     assert by_kind[ItemKind.OTHER] == ["ToolSearch"]
     assert ItemKind.PLAN not in by_kind  # 3 TaskCreate + 6 TaskUpdate only move the plan
@@ -300,8 +310,9 @@ def test_resume_turn_keeps_session_id():
 
 
 ANSWER = (
-    'I started a background shell command that sleeps for 4 minutes and then writes "built" to '
-    "`build-done.txt`."
+    "I started the background command `sleep 240; echo built > build-done.txt` as a stand-in for a "
+    "long build and didn't wait on it. A later notice says it stopped without a completion record, "
+    "so `build-done.txt` may not have been written; I haven't checked."
 )
 
 
@@ -317,7 +328,7 @@ def test_a_background_task_notification_on_resume_does_not_end_the_turn():
     done = [e for e in events if isinstance(e, TurnCompleted)]
     assert len(done) == 1 and done[0] is events[-1]
     assert done[0].status is TurnStatus.COMPLETED and done[0].final_text == ANSWER
-    assert parser.info.final_text == ANSWER and parser.info.usage.output_tokens == 154
+    assert parser.info.final_text == ANSWER and parser.info.usage.output_tokens == 199
 
 
 def test_an_empty_result_alone_still_ends_the_turn():
@@ -394,6 +405,17 @@ def test_process_death_before_init_still_starts_and_completes():
         ("rate_limit", "", "", ErrorKind.USAGE_LIMIT),
         (None, "Prompt is too long for the context window", "", ErrorKind.CONTEXT_WINDOW),
         (None, "", "fetch failed: ECONNRESET", ErrorKind.NETWORK),
+        # a busy service is no limit of the account's, whatever the code (#1565)
+        (None, "API Error: 529 Overloaded", "", ErrorKind.NETWORK),
+        ("server_error", "API Error: 529 status code (no body)", "", ErrorKind.NETWORK),
+        (
+            "rate_limit",
+            "API Error: Server is temporarily limiting requests (not your usage limit)",
+            "",
+            ErrorKind.NETWORK,
+        ),
+        ("rate_limit", "Opus is experiencing high load, please use /model", "", ErrorKind.NETWORK),
+        ("rate_limit", "API Error: Request rejected (429)", "", ErrorKind.USAGE_LIMIT),
         ("model_not_found", "There's an issue with the selected model", "", ErrorKind.OTHER),
     ],
 )
@@ -654,7 +676,7 @@ def test_todowrite_plan_mapping():
 def fake_env(fixture: str, **extra: str) -> dict[str, str]:
     env = turn_env("/nonexistent/.claude", {"PATH": os.environ["PATH"]})
     env["ZAB_FAKE_CLAUDE_NO_TRANSCRIPT"] = "1"
-    env["ZAB_FAKE_CLAUDE_FIXTURE"] = str(FIXTURES / f"{fixture}.jsonl")
+    env["ZAB_FAKE_CLAUDE_FIXTURE"] = str(recording(fixture))
     env.update(extra)
     return env
 
@@ -838,7 +860,7 @@ def test_recorded_fixtures_raise_no_key_or_provider_notice(scenario):
     parser = cs.StreamParser("s", "s:f")
     parser.start()
     notices = []
-    for line in (FIXTURES / f"{scenario}.jsonl").read_text().splitlines():
+    for line in recording(scenario).read_text().splitlines():
         rec = json.loads(line)
         if rec.get("kind") != "stdout":
             continue
@@ -1012,3 +1034,117 @@ def test_a_title_is_redacted_again_once_its_blanks_are_spaces(blank):
     ):
         _kind, title = cs.classify_tool("Bash", {"command": command})
         assert ZKEY[:4] not in title and "[redacted zulip api key]" in title
+
+
+def mcp_init(servers: object) -> dict:
+    return {"type": "system", "subtype": "init", "session_id": "s", "mcp_servers": servers}
+
+
+def test_mcp_servers_not_connected_at_init_are_logged_once(caplog):
+    """#1106: with the MCP startup wait, a server that hangs delays every turn; the first init of
+    the process names each server not connected, and how long after the spawn init came."""
+    now = [100.0]
+    parser = cs.StreamParser("s", "s:mcp", clock=lambda: now[0])
+    parser.start()  # the spawn callback
+    now[0] = 130.25
+    private = "decoy-value-7f3a"  # configuration the CLI might one day add: never logged
+    servers = [
+        {"name": "lean-lsp", "status": "pending", "command": "uvx", "args": [private]},
+        {"name": "lmfdb", "status": "failed", "url": "https://example.invalid/" + private},
+        {"name": "ok", "status": "connected"},
+        {"name": "off", "status": "disabled"},
+        {"name": "drive", "status": "needs-auth"},
+        {"name": "odd\nname\x1b", "status": None},
+    ]
+    with caplog.at_level("WARNING", logger="zab.backends.claude"):
+        parser.feed(mcp_init(servers))
+        parser.feed(mcp_init(servers))  # a steer's loop repeats init: no second warning
+    lines = [r.getMessage() for r in caplog.records if "MCP servers" in r.getMessage()]
+    assert lines == [
+        "claude: turn s:mcp: MCP servers not connected at init (30.2 s after spawn): "
+        "lean-lsp=pending, lmfdb=failed, drive=needs-auth, odd?name?=NoneType"
+    ]
+    assert private not in caplog.text and "uvx" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "servers",
+    [[], [{"name": "lean-lsp", "status": "connected"}, {"name": "x", "status": "disabled"}],
+     None, "not a list", [["lean-lsp", "pending"]]],
+)  # fmt: skip
+def test_no_warning_when_every_mcp_server_is_connected_or_none_is_listed(caplog, servers):
+    parser = cs.StreamParser("s", "s:ok")
+    with caplog.at_level("WARNING", logger="zab.backends.claude"):
+        events = parser.feed(mcp_init(servers))
+    assert not [r for r in caplog.records if "MCP servers" in r.getMessage()]
+    assert isinstance(events[0], TurnStarted)  # the init is read as before
+
+
+@pytest.mark.parametrize("status", [{}, [], {"state": "pending"}])
+def test_a_status_of_another_type_is_logged_and_the_init_still_read(caplog, status, monkeypatch):
+    """Codex on #1212: an unhashable status raised in `MCP_FINE`'s lookup, and `feed` dropped the
+    whole init, its `SessionChanged` and the model's `TurnStarted` with it. It is logged by its
+    type, and the init read; a diagnostic that fails anyway costs nothing of the init."""
+    parser = cs.StreamParser("s", "s:t")
+    init = mcp_init([{"name": "lmfdb", "status": status}]) | {"session_id": "s2", "model": "m"}
+    with caplog.at_level("WARNING", logger="zab.backends.claude"):
+        events = parser.feed(init)
+    assert [type(e) for e in events] == [TurnStarted, SessionChanged]
+    assert events[0].model == "m" and events[1].new_session_id == "s2"
+    assert f"lmfdb={type(status).__name__}" in caplog.text
+
+    def broken(servers):
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(cs, "mcp_not_connected", broken)
+    parser = cs.StreamParser("s", "s:b")
+    with caplog.at_level("WARNING", logger="zab.backends.claude"):
+        events = parser.feed(init)
+    assert [type(e) for e in events] == [TurnStarted, SessionChanged]
+    assert "skipped init's MCP servers (RuntimeError)" in caplog.text
+
+
+def test_a_name_is_redacted_and_the_warning_bounded(caplog):
+    """Codex round 2 on #1212: a server's name is redacted before its cut (§11.6), and the
+    warning names at most `MCP_SHOWN` servers, then counts the rest, whatever init lists."""
+    decoy = "sk-ant-api03-" + "Ab1" * 30  # an API key's shape, a decoy
+    many = [{"name": f"s{n}", "status": "failed"} for n in range(cs.MCP_SHOWN + 5)]
+    parser = cs.StreamParser("s", "s:r")
+    with caplog.at_level("WARNING", logger="zab.backends.claude"):
+        parser.feed(mcp_init([{"name": decoy, "status": "pending"}, *many]))
+    (line,) = [r.getMessage() for r in caplog.records if "MCP servers" in r.getMessage()]
+    assert decoy[:20] not in line and "redacted" in line
+    assert line.endswith(f"s{cs.MCP_SHOWN - 2}=failed, +6 more")
+
+
+def test_only_the_servers_shown_are_redacted(caplog, monkeypatch):
+    """#1227: the warning redacts and builds only the `MCP_SHOWN` entries it names, however
+    many init lists; the rest are only counted."""
+    calls: list[str] = []
+    real = cs.redact_secrets
+    monkeypatch.setattr(cs, "redact_secrets", lambda text: calls.append(text) or real(text))
+    servers = [{"name": f"s{n}", "status": "failed"} for n in range(cs.MCP_SHOWN * 50)]
+    parser = cs.StreamParser("s", "s:m")
+    with caplog.at_level("WARNING", logger="zab.backends.claude"):
+        parser.feed(mcp_init(servers))
+    assert len(calls) == 2 * cs.MCP_SHOWN  # a name and a status each
+    assert f", +{cs.MCP_SHOWN * 49} more" in caplog.text
+
+
+def test_an_init_without_a_spawn_time_says_so(caplog):
+    parser = cs.StreamParser("s", "s:u")  # fed without the spawn callback, as `replay` does
+    with caplog.at_level("WARNING", logger="zab.backends.claude"):
+        parser.feed(mcp_init([{"name": "lmfdb", "status": "pending"}]))
+    assert "(unknown after spawn): lmfdb=pending" in caplog.text
+
+
+@pytest.mark.parametrize("name", sorted(p.stem for p in FIXTURES.glob("*.jsonl")))
+def test_recorded_turns_log_no_mcp_warning(caplog, name):
+    """The recorded inits list no MCP server (recorded without any)."""
+    _meta, objects, _code = load(name)
+    parser = cs.StreamParser("s", "s:r")
+    with caplog.at_level("WARNING", logger="zab.backends.claude"):
+        for obj in objects:
+            parser.feed(obj)
+    assert any(o.get("subtype") == "init" for o in objects)
+    assert "MCP servers" not in caplog.text

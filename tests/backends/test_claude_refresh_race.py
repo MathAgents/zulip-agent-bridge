@@ -14,7 +14,8 @@ import sys
 
 import pytest
 
-from backends.claude_backend_helpers import FIXTURES, calls, drain, make_backend
+from backends.claude_backend_helpers import calls, drain, make_backend
+from claude_recordings import recording
 from zab.backends import claude as cb
 from zab.backends import claude_stream as cs
 from zab.core.types import (
@@ -45,7 +46,7 @@ RACE_INTERNAL = (
 
 
 def load(name: str) -> list[dict]:
-    return [json.loads(line) for line in (FIXTURES / f"{name}.jsonl").read_text().splitlines()]
+    return [json.loads(line) for line in recording(name).read_text().splitlines()]
 
 
 def upto(records: list[dict], match) -> list[dict]:
@@ -59,22 +60,23 @@ def until_init(name: str = "simple") -> list[dict]:
 
 
 def until_tool_result(*, text: bool = True) -> list[dict]:
-    """The `tool_use` fixture up to its first tool result; without `text`, the agent's text
-    blocks are dropped, so that only the tool call itself is output."""
+    """The `tool_use` recording up to its first tool result: the tool call itself is the only
+    output. With `text`, the agent writes something before the call (on 2.1.311 it wrote
+    nothing there)."""
 
     def tool_result(d: dict) -> bool:
         content = (d.get("message") or {}).get("content")
         return d.get("type") == "user" and isinstance(content, list)
 
-    def has_text(r: dict) -> bool:
-        data = r.get("data") or {}
-        content = (data.get("message") or {}).get("content")
-        return data.get("type") == "assistant" and any(
-            isinstance(b, dict) and b.get("type") == "text" for b in content or []
-        )
-
     records = upto(load("tool_use"), tool_result)
-    return records if text else [r for r in records if not has_text(r)]
+    if text:
+        said = {"id": "m0", "content": [{"type": "text", "text": "I'll make a plan first."}]}
+        first = next(
+            i for i, r in enumerate(records) if r.get("data", {}).get("type") == "assistant"
+        )
+        said = {"kind": "stdout", "t": 1.0, "data": {"type": "assistant", "message": said}}
+        records.insert(first, said)
+    return records
 
 
 def stdout(records: list[dict]) -> list[dict]:
@@ -375,6 +377,29 @@ async def test_close_during_the_wait_returns_at_once(home, races):
     done = [e for e in await drain(backend) if isinstance(e, TurnCompleted)]
     assert len(done) == 1 and done[0].status is TurnStatus.INTERRUPTED
     assert len(calls(home)) == 1
+
+
+@integration
+async def test_a_retry_with_steering_off_keeps_every_result(home, races, monkeypatch):
+    """#1271's review, N2: the parser built again for the try after a lost race parses every
+    `result` too, so that with steering off the retried turn still gives every answer, in
+    order, not the last `result`'s alone. The 2.1.311 recording: two answers, then the note
+    for the sub-agent's own command."""
+    races(1)
+    path = recording("subagent_background_quick", "2.1.311")
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(path))
+    backend, _sid, _tid = await started(home, steer=False)
+    done = [e for e in await drain(backend) if isinstance(e, TurnCompleted)]
+    texts = [
+        json.loads(line)["data"]["result"]
+        for line in path.read_text().splitlines()
+        if json.loads(line).get("kind") == "stdout"
+        and json.loads(line)["data"].get("type") == "result"
+    ]
+    assert len(calls(home)) == 2  # the lost try, then the one that ran
+    assert len(done) == 1 and done[0].status is TurnStatus.COMPLETED
+    assert done[0].final_text == "\n\n".join([*texts, cs.BACKGROUND_NOTE])
+    await backend.close()
 
 
 @integration

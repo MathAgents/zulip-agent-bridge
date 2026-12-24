@@ -11,20 +11,28 @@ and backs the admin bot's `!start` and `!stop`.
 - **Targets**, always named (docs/ADMIN.md §2.2: `all` never includes the spares, and there is
   no implicit "everyone"): `--all`, every roster row with an `ip` in the run's region;
   `--spares`, every spare of this scope and region in `spares.json` that is neither adopted nor
-  handed over (its address in a roster row); both, for the whole fleet; or `--only`
-  (repeatable), roster slugs and spares (`zab-spare-N`), with neither of the others. What
-  `--all` or `--spares` can't serve is listed as `skip`. A name given with `--only` that can't
-  be served is refused, with every other refusal, before any AWS call: no `ip`, another region,
-  unknown, adopted, or handed over.
-- **Two rows with one `ip`** are a roster error, since either would act on the other's VM: both
-  are refused under `--only`, and otherwise listed as `skip` and counted as failures (exit 1).
-- **Matching.** A row's VM is the instance whose public address is the row's `ip`, as
-  `workshop/admin/status.py` finds it: after a hand-over by hand, that is a spare tagged
-  `participant=zab-spare-N`. A spare's VM is the instance at its address in `spares.json`. Only
+  handed over (its instance, its address or its host keys in a roster row); both, for the whole
+  fleet; or `--only` (repeatable), roster slugs and spares (`zab-spare-N`), with neither of the
+  others. What `--all` or `--spares` can't serve is listed as `skip`. A name given with `--only`
+  that can't be served is refused, with every other refusal, before any AWS call: no `ip`, another
+  region, unknown, adopted, or handed over. A row with no VM (no `ip`, no `instance`) is told so
+  before its region is read, which would take an empty one for the first fleet's (#1536): `NO_VM`,
+  `HOST_KEPT` for one whose `host` is kept, as a teardown keeps it (#1550), or `EXCLUDED` for a row
+  `!roster remove` excluded (its `excluded` cell, as the admin bot reads it).
+- **Two rows with one `instance`,** or one `ip` unless both have an `instance`, are a roster
+  error, since either would act on the other's VM: the roster is refused whole
+  (`aws_common.check_duplicates`, #1406).
+- **Matching** (#917). A row's VM is the instance its `instance` names, as
+  `workshop/admin/status.py` finds it; for a row without one, launched before #917, the
+  instance whose public address is the row's `ip`, its Elastic IP. After a hand-over by hand,
+  that is a spare tagged `participant=zab-spare-N`; one that merely sits at an address the row
+  kept is refused (`at_old_address`, #1406). A spare's VM is the instance of its
+  `instance_id` in `spares.json` (or at its address, without one). Only
   instances that carry every scope tag **and** a `participant` tag, and no `zab-admin` tag, are
   candidates (docs/ADMIN.md §3.2): the admin server is never started or stopped, even if the
-  roster names its address. An instance tagged as another participant (a typo in `ip`) is
-  refused too.
+  roster names it. An instance tagged as another participant (a typo in the roster) is
+  refused too. `--wait` tries the port 22 of the address EC2 shows for the VM each round, never
+  the roster's: an address AWS assigns changes at each start.
 - **One region,** `--region`, required (#808): a row whose `region` column names another is
   refused or skipped. A row with a VM and an empty `region` is one launched before launch.py
   recorded it, in us-west-2, as `status.py` reads it (`UNRECORDED_REGION`).
@@ -61,7 +69,7 @@ import pathlib
 import sys
 import threading
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -69,22 +77,27 @@ from typing import Any, TypeVar
 from aws_common import (
     Ec2,
     Scope,
+    Vms,
     add_tag_argument,
+    claims,
     error_line,
+    fingerprint_holder,
     has_participant,
-    instance_ips,
+    instance_of,
     is_spare_name,
+    named_vms,
     only_slugs,
     parse_tags,
     participants,
+    reachable_at,
     read_roster,
     scope_label,
     scope_tags,
     scope_text,
     slug_of,
     ssh_answers,
-    tags_of,
 )
+from aws_common import owner_problem as aws_owner_problem
 from launch import SPARES_FILE
 
 LIVE_STATES = ("pending", "running", "stopping", "stopped")
@@ -93,6 +106,12 @@ LIVE_STATES = ("pending", "running", "stopping", "stopped")
 #: VM it makes (#808: no script takes it as the workshop's region any more). As the admin
 #: bot reads such a row (`zab.admin.actions`).
 UNRECORDED_REGION = "us-west-2"
+#: Why a row with no VM is left out (#1536): never a region, as it has a VM in none. One with
+#: a `host` was launched once, so never "yet" (#1550): a teardown clears `ip` and `instance` and
+#: keeps `host` (#604), but the roster can't tell that its VM is gone (Codex round 3 on #1555)
+NO_VM = "no ip in the roster (no VM yet)"
+HOST_KEPT = "no ip in the roster (no VM recorded, its host kept)"
+EXCLUDED = "excluded from the roster (!roster remove), no VM"
 #: Keyed by `start`: the states in which a VM needs no call (already there, or on its way), and
 #: the one it is started or stopped from. The fourth live state is on its way to the other.
 DONE = {True: ("running", "pending"), False: ("stopped", "stopping")}
@@ -121,14 +140,24 @@ class Target:
     ip: str
     spare: bool = False
     host: str = ""  # the row's recorded `ws-<tag>`, for a VM tagged before slugs
+    instance: str = ""  # its VM's ID, by which it is found (#917); "" for one before #917
+    printed: str = ""  # a row's `host_keys`
+
+    @property
+    def vm(self) -> str:
+        """How the roster names its VM: the instance, else its Elastic IP."""
+        return self.instance or self.ip
 
 
 @dataclass
 class Selection:
     targets: list[Target] = field(default_factory=list)
-    #: (`skip …` line, a failure): left out by `--all` or `--spares`; a failure when the roster
-    #: is wrong (two rows with one `ip`)
-    left: list[tuple[str, bool]] = field(default_factory=list)
+    left: list[str] = field(default_factory=list)  # `skip …` lines, of `--all` or `--spares`
+    #: how each roster row names its VM, its instance or else its address → its slug (#917): a
+    #: spare whose VM a row names was handed over by hand (`power`; Codex on #1311)
+    claimed: dict[str, str] = field(default_factory=dict)
+    #: instance → (name, `host_keys`) of each spare not marked adopted (`at_old_address`)
+    offered: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 def region_of(row: dict[str, str]) -> str:
@@ -170,46 +199,59 @@ def select(
     prefix = f"{scope_label(scope)}/{region}/"
     ours = {e.get("name") or k[len(prefix) :]: e for k, e in spares.items() if k.startswith(prefix)}
     by_slug = {slug_of(r): r for r in participants(rows)}
-    used = {r["ip"]: slug for slug, r in by_slug.items() if r.get("ip")}
+    # how each row names its VM (#917): its instance, else its Elastic IP (`Target.vm`)
+    vm = {slug: instance_of(r) or (r.get("ip") or "") for slug, r in by_slug.items()}
+    used = named_vms(rows)  # and by the tag its `host` records (#1760)
 
-    def row_problem(name: str, row: dict[str, str]) -> tuple[str, bool]:
-        """(why the row can't be served, the roster is wrong)"""
+    def row_problem(name: str, row: dict[str, str]) -> str:
+        if not vm[name]:  # before the region: an empty one is the first fleet's VM's (#1536)
+            if (row.get("excluded") or "").strip():
+                return EXCLUDED
+            return HOST_KEPT if (row.get("host") or "").strip() else NO_VM
         if region_of(row) != region:
-            return f"its VM is in {region_of(row)}, not {region}", False
-        if not row.get("ip"):
-            return "no ip in the roster (no VM yet)", False
-        twins = [s for s, r in by_slug.items() if s != name and r.get("ip") == row["ip"]]
-        if twins:
-            return f"its ip {row['ip']} is also {', '.join(twins)}'s: fix the roster", True
-        return "", False
+            return f"its VM is in {region_of(row)}, not {region}"
+        return ""
 
     def spare_problem(entry: dict[str, Any]) -> str:
         if entry.get("adopted_by"):
             return f"adopted by {entry['adopted_by']}: name that participant"
-        if not entry.get("ip"):
-            return "no address in spares.json: rerun launch.py"
-        owner = used.get(entry["ip"])
-        return f"its address is {owner}'s now (handed over): name {owner}" if owner else ""
+        iid, ip = str(entry.get("instance_id") or ""), str(entry.get("ip") or "")
+        if not iid and not ip:
+            return "no instance or address in spares.json: rerun launch.py"
+        if owner := used.get(iid):
+            return f"its instance is {owner}'s now (handed over): name {owner}"
+        if owner := used.get(ip):
+            return f"its address is {owner}'s now (handed over): name {owner}"
+        # by hand before #917, unmarked, at an address either has lost since (#1406)
+        if owner := fingerprint_holder(rows, "", str(entry.get("host_keys") or "")):
+            return f"its host keys are {owner}'s now (handed over): name {owner}"
+        return ""
 
-    out = Selection()
+    out = Selection(claimed=dict(used))
+    for name, e in ours.items():
+        if (iid := str(e.get("instance_id") or "")) and not e.get("adopted_by"):
+            out.offered[iid] = (name, str(e.get("host_keys") or ""))
     refused: list[str] = []
     names = only_slugs(only)
     every = list(by_slug) if every_row else []
     every += sorted(ours, key=_spare_number) if every_spare else []
     for name in names or every:
-        row, entry, broken = by_slug.get(name), ours.get(name), False
+        row, entry = by_slug.get(name), ours.get(name)
         if row is not None:
-            why, broken = row_problem(name, row)
-            target = Target(name, row.get("ip", ""), host=row.get("host", ""))
+            why = row_problem(name, row)
+            ip, iid = row.get("ip", ""), instance_of(row)
+            printed = row.get("host_keys", "")
+            target = Target(name, ip, host=row.get("host", ""), instance=iid, printed=printed)
         elif entry is not None and is_spare_name(name):
             why = spare_problem(entry)
-            target = Target(name, str(entry.get("ip", "")), spare=True)
+            ip, iid = str(entry.get("ip") or ""), str(entry.get("instance_id") or "")
+            target = Target(name, ip, spare=True, instance=iid)
         else:
             why = f"no such roster row, nor a spare {prefix}{name} in spares.json"
         if why and names:
             refused.append(f"{name}: {why}")
         elif why:
-            out.left.append((f"skip {name}: {why}", broken))
+            out.left.append(f"skip {name}: {why}")
         else:
             out.targets.append(target)
     if refused:
@@ -222,18 +264,33 @@ def _spare_number(name: str) -> tuple[int, str]:
     return (int(tail), name) if tail.isdigit() else (1 << 30, name)
 
 
-def owner_problem(target: Target, inst: dict[str, Any]) -> str:
-    """Why the instance at the target's address is not the target's VM, or "".
+def owner_problem(target: Target, inst: Mapping[str, Any]) -> str:
+    """Why the instance the target names (`Target.vm`) is not the target's VM, or "".
 
     A spare's must carry its own tag. A row's may carry the row's slug, the tag recorded in its
     `host` (a VM tagged before slugs), or a spare's (a hand-over by hand, as `status.py` allows);
-    another participant's tag means the roster's `ip` is wrong."""
-    tag = tags_of(inst).get("participant", "")
-    if tag == target.name:
+    another participant's tag means the roster's `instance` or `ip` is wrong
+    (`aws_common.owner_problem`)."""
+    why = aws_owner_problem(target.name, inst, host=target.host, spare=target.spare)
+    return f"the VM {target.instance or f'at {target.ip}'} is {why}" if why else ""
+
+
+def at_old_address(target: Target, iid: str, offered: Mapping[str, tuple[str, str]]) -> str:
+    """Why the instance found at a row's `ip` isn't the row's VM though it carries a spare's tag,
+    as a VM handed over by hand does, or "" (#1406). The row kept an Elastic IP released with
+    its own VM, and AWS gave it to that spare: `spares.json` has the spare unmarked, and its
+    fingerprints and the row's share none. Without both, nothing tells the two cases apart, and
+    the VM is taken for the row's (`adopt_spare.refuse_handed_over`'s rule)."""
+    if target.spare or target.instance or iid not in offered:
         return ""
-    if not target.spare and (is_spare_name(tag) or target.host == f"ws-{tag}"):
+    spare, printed = offered[iid]
+    theirs, ours = set(target.printed.split()), set(printed.split())
+    if not theirs or not ours or theirs & ours:
         return ""
-    return f"the VM at {target.ip} is tagged participant={tag}, not {target.name}"
+    return (
+        f"the VM at its ip {target.ip} is {spare}, by its host keys: {target.name} kept an address "
+        "released with its own VM; clear its `ip` in the roster"
+    )
 
 
 @dataclass
@@ -243,9 +300,10 @@ class Served:
 
     name: str
     iid: str
-    ip: str
+    ip: str  # as the roster or spares.json has it
     requested: bool
     state: str = ""  # as the last lookup read it
+    at: str = ""  # where it answers, as the last lookup read it (#917, `reachable_at`)
 
 
 def answering(ips: Sequence[str]) -> set[str]:
@@ -274,7 +332,8 @@ def settle(
     takes at most `WAIT_S` plus one round (a lookup that asks for no page past the deadline,
     each request bounded by `EC2_CONFIG`, and 5 s of tries per `SSH_PARALLEL` silent VMs),
     however many VMs fail. Every VM is read at least once (unless the first lookup fails or
-    outlasts the deadline) and tried whenever it runs. One
+    outlasts the deadline) and tried whenever it runs, at the address that lookup shows (#917:
+    one AWS assigns changes at each start). One
     moving the other way, or gone, fails at once; one still where it was (`stopped` after a
     start: EC2's reads lag its writes) is read again until the deadline."""
     want = "running" if start else "stopped"
@@ -295,9 +354,11 @@ def settle(
             for v in list(left.values()):
                 fail(v, f"the EC2 lookup: {error_line(exc)}")
             break
-        states = {i["InstanceId"]: i["State"]["Name"] for i in found}
+        insts = {i["InstanceId"]: i for i in found}
         for v in list(left.values()):
-            v.state = states.get(v.iid, "")
+            inst = insts.get(v.iid)
+            v.state = str(inst["State"]["Name"]) if inst else ""
+            v.at = reachable_at(inst, v.ip)
             if not v.state:
                 fail(v, f"it is gone: no live instance with {scope_text(scope)} has its id")
             elif v.state not in DONE[start] and v.state != FROM[start]:
@@ -305,10 +366,10 @@ def settle(
             elif v.state == want and not start:
                 log(f"{v.name} {v.iid}: stopped")
                 del left[v.iid]
-        up = [v for v in left.values() if start and v.state == want]
-        ok = probe([v.ip for v in up]) if up else set()
+        up = [v for v in left.values() if start and v.state == want and v.at]
+        ok = probe([v.at for v in up]) if up else set()
         for v in up:
-            if v.ip in ok:
+            if v.at in ok:
                 log(f"{v.name} {v.iid}: running, SSH answers")
                 del left[v.iid]
         now = time.monotonic()
@@ -318,7 +379,7 @@ def settle(
     after = f"after {WAIT_S / 60:g} minutes"
     for v in list(left.values()):
         if v.state == want:  # running, and tried in the last round
-            fail(v, f"running, but SSH at {v.ip} does not answer {after}")
+            fail(v, f"running, but SSH at {v.at or 'no address'} does not answer {after}")
         else:
             fail(v, f"{v.state}, not {want}, {after}")
     return failed
@@ -332,12 +393,14 @@ def power(
     start: bool,
     dry_run: bool = False,
     wait: bool = False,
-    failed: int = 0,
     log: Callable[[str], None] = print,
     probe: Callable[[Sequence[str]], set[str]] | None = None,
+    claimed: Mapping[str, str] | None = None,
+    offered: Mapping[str, tuple[str, str]] | None = None,
 ) -> int:
-    """Start or stop each target's VM; one line per target, then a summary that also counts the
-    `failed` found in the selection. 1 on any failure.
+    """Start or stop each target's VM; one line per target, then a summary. 1 on any failure.
+    `claimed`: `Selection.claimed`, how the rows name their VMs, none of which a spare's may be
+    (#917, `aws_common.claims`). `offered`: `Selection.offered`, for `at_old_address`.
 
     `wait`: then wait until each VM served is running and its port 22 answers (`probe`,
     `answering` by default, looked up at call time), or stopped (`settle`); the month-end's
@@ -351,19 +414,30 @@ def power(
         log(f"FAILED: the EC2 lookup: {error_line(exc)}")
         return 1
     # never anything but a participant's VM or a spare (docs/ADMIN.md §3.2)
-    by_ip = {ip: i for i in found if has_participant(i) for ip in instance_ips(i)}
+    vms = Vms(i for i in found if has_participant(i))
+    rows_vms = claims(vms, claimed or {})  # each instance a row names, as found here
     taken: dict[str, str] = {}  # instance id -> the target that took it
     served: list[Served] = []  # what `wait` waits for
-    changed = unchanged = 0
+    changed = unchanged = failed = 0
+    named = {t.name for t in targets}
     for t in targets:
-        inst = by_ip.get(t.ip)
+        inst = vms.of(t.instance, t.ip)
         if inst is None:
             failed += 1
             why = f"no live instance with {scope_text(scope)} and a participant tag has it"
-            log(f"{t.name} {t.ip}: FAILED: {why}")
+            log(f"{t.name} {t.vm}: FAILED: {why}")
             continue
         iid, state = inst["InstanceId"], inst["State"]["Name"]
-        why = owner_problem(t, inst)
+        why = owner_problem(t, inst) or at_old_address(t, iid, offered or {})
+        owners = rows_vms.get(iid, [])
+        if not why and t.spare and owners:  # by hand (Codex on #1311)
+            why = f"its instance is {owners[0]}'s now (handed over): name {owners[0]}"
+        # one VM that two rows name, one by its instance, the other by its address, say: never
+        # acted on for one alone, as the other's approval doesn't cover it; for both, once
+        # (Codex round 4 on #1311)
+        others = [s for s in owners if s != t.name and s not in named]
+        if not why and not t.spare and others:
+            why = f"the VM {iid} is also {', '.join(others)}'s in the roster: fix the roster"
         if not why and iid in taken:
             log(f"{t.name} {iid}: the same VM as {taken[iid]}, above")
             continue
@@ -425,6 +499,24 @@ UNREAD_PREFIX = "its use can't be read: "
 #: After this many VMs in a row that the run started and whose use it couldn't read, it starts
 #: no more: a check broken on every VM would otherwise start the whole fleet and leave it up.
 UNREAD_LIMIT = 3
+#: A row's cell once its run is ending (`StartStop`'s `cancelled`: push_config.py's SIGTERM, #996)
+CANCELLED = "not started: the run is ending"
+#: `_up`'s answers when the run ends and its VM may be up: EC2 shows it `running` (booted, so
+#: perhaps serving its participant already, its use unread), or its latest lookup failed, so
+#: that its state is unread too. Either is left running, never stopped (Codex rounds 5 and 6):
+#: only a VM the latest lookup read `pending`, or a lagging `stopped`, is stopped again
+UP_AT_END = "the run ended once it was running, its use unread"
+UNREAD_AT_END = "the run ended, its state and use unread"
+#: Why a VM this run started is left running just before its stop (`_not_ours`, #1410): EC2 shows
+#: another start of it since (`LaunchTime`), or which start it runs by can't be read. `!stop
+#: <slug>` follows each.
+STARTED_SINCE = "someone else started it again since; if nobody uses it"
+START_UNREAD = "whether someone else started it again since can't be read; if nobody uses it"
+#: `_not_ours`'s other answer, and `_up`'s: EC2 lists no such live VM in the scope any more, so no
+#: `!stop` would find it, and none is offered (N4 of #1667's review, #1410; Codex on #1733).
+GONE = "it is no live VM of the workshop's scope now (terminated, or a tag changed)"
+#: How often a row that waits for a start slot looks whether its run is ending
+SLOT_POLL_S = 0.5
 #: Errors that EC2 may answer with a server status (HTTP 5xx) though the request did nothing: no
 #: capacity for the VM, or the request throttled (`answered`).
 REFUSALS = ("RequestLimitExceeded", "EC2ThrottledException")  # botocore's two for EC2, at 503
@@ -435,14 +527,18 @@ class StartStop:
     """A stopped VM started for its row's work, and stopped again as soon as that is done (#995;
     docs/ADMIN.md §3, action 4): `push_config.py --start-stopped N`, and `trust_fix.py`'s.
 
-    - **Which VMs.** One lookup when it is made maps each row's `ip` to its VM, as `power` does:
-      every scope tag, a participant tag, the row's own (`owner_problem`). A row without one runs
+    - **Which VMs.** One lookup when it is made finds each row's VM, by its `instance` or else its
+      `ip`, as `power` does (#917): every scope tag, a participant tag, the row's own
+      (`owner_problem`). Its port 22 is tried at the address each later lookup shows, which
+      changes at each start for one without an Elastic IP. A row without one runs
       its work as before, with no start or stop; so does every row when that lookup fails
       (`off`, which the script prints).
     - **At its row** (`around`), EC2's state is read again: `running` or `pending`, the work runs
       and the VM is left running. `stopping` is waited for (`START_WAIT_S`). `stopped` takes one
       of `at_once` slots and is started. EC2's `PreviousState` says whose start it was: anything
-      but `stopped`, or none, is someone else's (the waker's), and the VM is left running.
+      but `stopped`, or none, is someone else's (the waker's), and the VM is left running. One
+      found up, or started by someone else, is `forget`ed first (`admin_common.Addresses`):
+      its work reads its address again, whatever the run's read had (#1410).
       **A start that raises is never this run's** (`_unclaimed`): someone else's may have come
       first. A VM EC2 then shows up is left running, and said so; one still stopped is refused,
       and, unless EC2 answered the error (so this start didn't act), said to be one that a start
@@ -452,6 +548,13 @@ class StartStop:
       runs, and then, however the work ended, `in_use(row)` gives the reasons it was used since
       its start, read on the VM (`idle_stop.py --in-use`): with none it is stopped at once
       (`StopInstances`), with any it is left running.
+    - **Stops its own start, as EC2 shows it** (#1410). EC2's `LaunchTime` changes at every start
+      of a stopped VM (DECISIONS' verification log, 2026-12-23): the one that the first read
+      with the VM `running` after this run's start shows is kept (`launched`), and read again
+      just before any stop. Another by then, or none read, or the VM `pending` again: someone
+      else, the waker for its participant, say, may have stopped and started it since, so it is
+      left running. Not seen: a stop and a start while every lookup since this run's own start
+      failed, or between that last read and `StopInstances`.
     - **The bound.** The slot is held from the start to that decision: at most `at_once` VMs
       that this run started are being started, worked on or checked at once. A VM left running
       gives its slot back and stays up; one stopped is still stopping for a while.
@@ -462,7 +565,9 @@ class StartStop:
       halted before this one (#1031): this run starts no VM from the first.
     - **Failures.** A VM that can't be started, or is still stopping, isn't worked on: its row
       gets `refused(why)`. One started that doesn't come up in time is stopped again, and
-      refused. A stop that fails is said in the row's cell, with the command that stops it.
+      refused; so is one that `taken` says another row names too since its start (#1410), at
+      once, its port 22 not tried. A stop that fails is said in the row's cell, with the command
+      that stops it.
     - A line as each VM is started and stopped (`log`), each row's outcome as its cell of the
       script's table (`cells`), and `summary`, under the table. Thread-safe: the script's
       workers call `around` at once."""
@@ -480,33 +585,75 @@ class StartStop:
         log: Callable[[str], None] = print,
         answers: Callable[[str], bool] = ssh_answers,
         ready: Callable[[dict[str, str]], bool] | None = None,
+        taken: Callable[[dict[str, str]], str] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        cancelled: Callable[[], bool] = lambda: False,
+        shared: Callable[[dict[str, str]], str] | None = None,
+        named: Mapping[str, str] | None = None,
+        forget: Callable[[str], None] | None = None,
     ) -> None:
         if at_once < 1:
             raise ValueError("at least one VM at a time")
         self.ec2, self.scope, self.in_use, self.log = ec2, scope, in_use, log
         self.answers, self.ready, self.sleep, self.clock = answers, ready, sleep, clock
+        self.taken = taken or (lambda row: "")
+        self.forget = forget or (lambda iid: None)
+        # the run is ending (push_config.py's SIGTERM, #996): checked after every wait and just
+        # before each start, so that no VM is started that nothing would stop again; `sleep`
+        # is then one the end interrupts (its `TERMINATED.wait`)
+        self.cancelled = cancelled
         self.slots = threading.BoundedSemaphore(at_once)
         self.cells: dict[str, str] = {}
         self.unread_reasons = frozenset(unread_reasons)
         self.off, self.halted = "", halted(halted_in) if halted_in else ""
         self.tripped = False  # this run's own breaker halted it (`admin_common.HALTED_EXIT`)
-        self.unread = 0  # started VMs in a row whose use couldn't be read
-        self.vms: dict[str, tuple[str, str]] = {}  # slug → (instance id, address)
+        self.unread = 0  # started VMs in a row whose use, or whose start, couldn't be read
+        self.vms: dict[str, str] = {}  # slug → instance id
+        self.shared: dict[str, str] = {}  # slug → why it is refused: its VM another row's too
+        #: the rows `shared` refused by raising: its exception (an EC2 read that failed, a VM
+        #: the roster names wrongly), which push_config.py's `--auto-result` tells apart; a
+        #: refusal without one is a VM another row names too (Codex round 9 on #1322)
+        self.raised: dict[str, ValueError] = {}
+        self.launched: dict[str, str] = {}  # instance → the `LaunchTime` of this run's start
         self._lock = threading.Lock()
         try:
             found = ec2.find_instances(scope_tags(scope), LIVE_STATES)
         except Exception as exc:  # botocore: an expired credential, UnauthorizedOperation
             self.off = f"the EC2 lookup failed: {error_line(exc)}"
             return
-        by_ip = {ip: i for i in found if has_participant(i) for ip in instance_ips(i)}
+        vms = Vms(i for i in found if has_participant(i))
+        # and from this read itself, with how the whole roster names its VMs (`named`): the run's
+        # `shared` may stand on another read, which may fail while this one doesn't (Codex
+        # round 8 on #1322)
+        owners = claims(vms, named or {})
         for row in rows:
             slug, ip = slug_of(row), (row.get("ip") or "").strip()
-            inst = by_ip.get(ip) if ip else None
-            target = Target(slug, ip, host=row.get("host", ""))
-            if inst is not None and not owner_problem(target, inst):
-                self.vms[slug] = (inst["InstanceId"], ip)
+            # before the tag: a VM another row names too (`shared`, the run's
+            # `admin_common.Addresses.shared`, README.md §4's "One VM, one row") is never started,
+            # nor worked on, for this one, even tagged as the other's, whose work would then run
+            # there unstarted (Codex rounds 4 to 6 on #1311, round 6 on #1322)
+            try:
+                why = shared(row) if shared is not None else ""
+                why = f"its {why}: fix the roster" if why else ""
+            except ValueError as exc:  # EC2's read for it failed: refused, as `host_of` would
+                why = str(exc)
+                self.raised[slug] = exc  # its kind, for the caller (Codex round 9 on #1322)
+            if why:
+                self.shared[slug] = why
+                continue
+            target = Target(slug, ip, host=row.get("host", ""), instance=instance_of(row))
+            inst = vms.of(target.instance, ip)
+            if inst is None:
+                continue
+            iid = str(inst["InstanceId"])
+            if others := [s for s in owners.get(iid, []) if s != slug]:
+                self.shared[slug] = (
+                    f"its VM {iid} is also {', '.join(others)}'s in the roster: fix the roster"
+                )
+                continue
+            if not owner_problem(target, inst):
+                self.vms[slug] = iid
 
     def around(
         self, row: dict[str, str], work: Callable[[], R], refused: Callable[[str], R],
@@ -516,19 +663,24 @@ class StartStop:
         `keep`, why the work's result leaves the VM running whatever its use (a repair that may
         still run there, `trust_fix.py`'s), or ""."""
         slug = slug_of(row)
+        if slug in self.shared:  # never started nor worked on for this row (above)
+            return refused(self._cell(slug, self.shared[slug]))
         if slug not in self.vms:
             return work()
-        iid, ip = self.vms[slug]
+        iid = self.vms[slug]
         try:
             state = self._settled(iid)
         except Exception as exc:  # unknown: as before, the work alone
             self._cell(slug, f"? (EC2: {error_line(exc)})")
             return work()
         if state == "stopped":
-            with self.slots:
+            while not self.slots.acquire(timeout=SLOT_POLL_S):  # a slot, or the run's end
+                if self.cancelled():
+                    return refused(self._cell(slug, CANCELLED))
+            try:
                 if self.halted:  # said once, when it halted
                     return refused(self._cell(slug, f"not started: {self.halted}"))
-                state, why = self._start(row, slug, iid, ip)
+                state, why = self._start(row, slug, iid)
                 if why:
                     return refused(why)
                 if state == "started":
@@ -539,15 +691,18 @@ class StartStop:
                         held = keep(done[0]) if keep is not None and done else ""
                         self._after(row, slug, iid, held)
                     return done[0]
+            finally:
+                self.slots.release()
         if state == START_FAILED:  # up after a start that failed: never stopped, its cell set
-            self._up(row, iid, ip, self.clock() + START_WAIT_S)
+            self._up(row, iid, self.clock() + START_WAIT_S)
             return work()
         if state not in DONE[True]:
             after = f" after {START_WAIT_S / 60:g} minutes" * (state == "stopping")
             return refused(self._cell(slug, f"not started: it is {state or 'gone'}{after}"))
         if state == "pending":  # someone else's start, the waker's say: up first, left running
-            self._up(row, iid, ip, self.clock() + START_WAIT_S)
+            self._up(row, iid, self.clock() + START_WAIT_S)
         self._cell(slug, RUNNING)
+        self.forget(iid)  # up, whatever the run's read had: its address read again (#1410)
         return work()
 
     def summary(self) -> str:
@@ -559,7 +714,10 @@ class StartStop:
             return [slug for slug, cell in cells.items() if test(cell)]
 
         started = named(lambda c: c.startswith("started"))
-        failed = named(lambda c: c.startswith(("not started", "started, but")))
+        # never ready, yet left running: `_not_ours`'s answer comes after the reason (`_start`)
+        unready = (f"; {STARTED_SINCE}", f"; {START_UNREAD}")
+        failed = named(lambda c: c.startswith(("not started", "started, but"))
+                       or any(left in c for left in unready))  # fmt: skip
         unclaimed = named(lambda c: c.startswith(START_FAILED))
         if not started and not failed and not unclaimed:
             return ""
@@ -584,14 +742,25 @@ class StartStop:
             self.log(f"power: {line}")
 
     def _state(self, iid: str) -> str:
+        return self._read_vm(iid)[0]
+
+    def _read_vm(self, iid: str, recorded: str = "") -> tuple[str, str, str]:
+        """Its state, where it answers now (#917, `reachable_at`) and its `LaunchTime` (#1410),
+        each "" when it is gone. `recorded`: the row's address, taken while EC2 lists it on
+        the instance (an Elastic IP, a row named by its instance since `scan_hosts.py --rekey`
+        too)."""
         found = self.ec2.find_instances(scope_tags(self.scope), LIVE_STATES)
-        return next((str(i["State"]["Name"]) for i in found if i.get("InstanceId") == iid), "")
+        inst = next((i for i in found if i.get("InstanceId") == iid), None)
+        if inst is None:
+            return "", "", ""
+        launched = str(inst.get("LaunchTime") or "")
+        return str(inst["State"]["Name"]), reachable_at(inst, recorded), launched
 
     def _settled(self, iid: str) -> str:
         """Its state, once it isn't `stopping`, or after `START_WAIT_S`."""
         deadline = self.clock() + START_WAIT_S
         state = self._state(iid)
-        while state == "stopping" and self.clock() < deadline:
+        while state == "stopping" and self.clock() < deadline and not self.cancelled():
             self.sleep(POLL_S)
             state = self._state(iid)
         return state
@@ -605,14 +774,16 @@ class StartStop:
                 state = self._state(iid)
             except Exception:  # read again, up to the deadline
                 state = state or ""
-            if state in DONE[True] or self.clock() >= deadline:
+            if state in DONE[True] or self.clock() >= deadline or self.cancelled():
                 return state
             self.sleep(POLL_S)
 
-    def _start(self, row: dict[str, str], slug: str, iid: str, ip: str) -> tuple[str, str]:
+    def _start(self, row: dict[str, str], slug: str, iid: str) -> tuple[str, str]:
         """(`started` once this run started it and it is up, `pending` for someone else's
         start, `START_FAILED` for a VM up after this run's start failed; why its row is
         refused, or "")."""
+        if self.cancelled():  # after the waits for its state and its slot: nothing started
+            return "", self._cell(slug, CANCELLED)
         deadline = self.clock() + START_WAIT_S
         try:
             answer = self.ec2.start([iid]) or []
@@ -629,9 +800,23 @@ class StartStop:
             self._say(f"{slug} {iid}: {said}: left running")
             return "pending", ""
         self._say(f"{slug} {iid}: started for its row")
-        why = self._up(row, iid, ip, deadline)
+        why = self._up(row, iid, deadline)
         if not why:
             return "started", ""
+        if why in (UP_AT_END, UNREAD_AT_END):  # its bridge may be at work: left, as `_after`
+            self._say(f"{slug} {iid}: {why}: left running")
+            return "", self._cell(slug, f"started, left running: {why}")
+        left = self._not_ours(iid)
+        # left up as one whose use is unread, `UNREAD_LIMIT`'s too; a start that reads, whosever
+        # it is, ends a run of those (Codex on #1667)
+        self._count(left == START_UNREAD)
+        if left == GONE:
+            said = f"{why}; {GONE}" if why != GONE else why
+            self._say(f"{slug} {iid}: {said}")
+            return "", self._cell(slug, f"started, but {said}")
+        if left:
+            self._say(f"{slug} {iid}: {why}: left running: {left}: !stop {slug}")
+            return "", self._cell(slug, f"started, left running: {why}; {left}: !stop {slug}")
         stopped = self._stop(iid)
         again = "stopped again" if not stopped else f"NOT stopped again ({stopped}): !stop {slug}"
         self._say(f"{slug} {iid}: {why}: {again}")
@@ -663,22 +848,35 @@ class StartStop:
         except Exception:
             return ""
 
-    def _up(self, row: dict[str, str], iid: str, ip: str, deadline: float) -> str:
+    def _up(self, row: dict[str, str], iid: str, deadline: float) -> str:
         """ "" once it runs, its port 22 answers and it lets a login in (`ready`); why not, at
-        the deadline or before. A failed EC2 lookup is read again until the deadline."""
-        state, failed, reached = "stopped", "", False
+        the deadline or before. A failed EC2 lookup is read again until the deadline. Port 22
+        is tried at the address the lookup shows (#917)."""
+        state, ip, failed, reached = "stopped", "", "", False
         while True:
             try:
-                state, failed = self._state(iid), ""
+                # its roster address, while EC2 lists it on the instance: a rekeyed VM's Elastic
+                # IP on another interface (Codex round 3 on #1322)
+                recorded = (row.get("ip") or "").strip()
+                (state, ip, launched), failed = self._read_vm(iid, recorded), ""
             except Exception as exc:  # throttled, say
                 failed = f"the EC2 lookup failed: {error_line(exc)}"
             if not failed:
-                if state == "running" and self.answers(ip):
+                if state == "running":  # the first, "" too: this run's start or unread (#1410)
+                    self.launched.setdefault(iid, launched)
+                if state == "running" and ip and (said := self.taken(row)):
+                    self.shared[slug_of(row)] = said  # the roster's to fix (`--auto-result`)
+                    return said
+                if state == "running" and ip and self.answers(ip):
                     reached = True
                     if self.ready is None or self._ready(row):
                         return ""
                 if state not in ("pending", "running", "stopped"):  # EC2's reads lag its writes
-                    return f"it is {state or 'gone'} now"
+                    return f"it is {state} now" if state else GONE
+            if self.cancelled():  # read `pending` (or `stopped`): stopped again (`_start`)
+                if failed:
+                    return UNREAD_AT_END
+                return UP_AT_END if state == "running" else "the run is ending"
             if self.clock() >= deadline:
                 break
             self.sleep(POLL_S)
@@ -686,7 +884,7 @@ class StartStop:
         if failed:
             return f"{failed}, still {after}"
         if state == "running":
-            return f"its SSH ({ip}:22) " + (
+            return f"its SSH ({ip or 'no address'}:22) " + (
                 f"lets no login in {after}" if reached else f"doesn't answer {after}")  # fmt: skip
         return f"it is still {state} {after}"
 
@@ -695,6 +893,25 @@ class StartStop:
             return bool(self.ready(row)) if self.ready is not None else True
         except Exception:
             return False
+
+    def _not_ours(self, iid: str) -> str:
+        """Why a VM this run started isn't its to stop now, or "" (class doc): one read, just
+        before the stop. One never read `running`, and not now either, has no `LaunchTime` kept
+        and is taken as still coming up by this run's start: stopped, as before #1410. One read
+        `running` and now `pending` was started again, whatever `LaunchTime` EC2 shows by then
+        (what it shows for a `pending` VM isn't verified)."""
+        try:
+            state, _, launched = self._read_vm(iid)
+        except Exception:
+            return START_UNREAD
+        if not state:
+            return GONE
+        ours = self.launched.get(iid)
+        if ours is None and state in ("pending", "stopped"):
+            return ""
+        if not ours or not launched:
+            return START_UNREAD
+        return "" if launched == ours and state != "pending" else STARTED_SINCE
 
     def _stop(self, iid: str) -> str:
         """ "" once EC2 has the request; its error otherwise."""
@@ -706,15 +923,25 @@ class StartStop:
 
     def _after(self, row: dict[str, str], slug: str, iid: str, held: str = "") -> None:
         """A VM this run started, its work done: stopped, unless its work `held` it, it was used
-        since its start, or its use couldn't be read (`UNREAD`, `UNREAD_PREFIX`; counted towards
-        `UNREAD_LIMIT`)."""
+        since its start, its use couldn't be read (`UNREAD`, `UNREAD_PREFIX`), or its start isn't
+        this run's any more (`_not_ours`); one that can't be read counts towards
+        `UNREAD_LIMIT`."""
         try:
             reasons = [held] if held else [str(r) for r in self.in_use(row)]
         except Exception as exc:  # unknown: left running
             reasons = [f"{UNREAD_PREFIX}{type(exc).__name__}"]
+        left = self._not_ours(iid) if not reasons else ""  # last: just before the stop
+        if left == GONE:
+            self._count(False)
+            self._say(f"{slug} {iid}: {GONE}")
+            self._cell(slug, f"started; {GONE}")
+            return
+        if left:
+            reasons = [f"{left}: !stop {slug}"]
         if not held:  # a work that holds its VM is no read of its use
             unread = self.unread_reasons
-            self._count(any(r in unread or r.startswith(UNREAD_PREFIX) for r in reasons))
+            self._count(left == START_UNREAD or any(
+                r in unread or r.startswith(UNREAD_PREFIX) for r in reasons))  # fmt: skip
         why = "; ".join(reasons)
         if why:
             self._say(f"{slug} {iid}: left running: {why}")
@@ -729,8 +956,8 @@ class StartStop:
         self._cell(slug, STOPPED_AGAIN)
 
     def _count(self, unread: bool) -> None:
-        """One more started VM whose use couldn't be read, or none: at `UNREAD_LIMIT` in a row,
-        the run starts no more."""
+        """One more started VM whose use, or whose start, couldn't be read, or none: at
+        `UNREAD_LIMIT` in a row, the run starts no more."""
         with self._lock:
             self.unread = self.unread + 1 if unread else 0
             halt = self.unread >= UNREAD_LIMIT and not self.halted
@@ -743,7 +970,7 @@ class StartStop:
 def halted(where: str = "") -> str:
     """Why `StartStop` starts no more VMs: its own breaker, or that of the run of the same plan
     in workshop `where` (#1031)."""
-    return (f"the use of {UNREAD_LIMIT} started VMs in a row couldn't be read"
+    return (f"the use or the start of {UNREAD_LIMIT} started VMs in a row couldn't be read"
             + f" in {where}" * bool(where) + ", so no more are started")  # fmt: skip
 
 
@@ -806,12 +1033,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"refusing: {exc}", file=sys.stderr)
         return 1
     print(f"scope: {scope_text(scope)}; region {region}")
-    for line, _ in chosen.left:
+    for line in chosen.left:
         print(line)
-    broken = sum(1 for _, bad in chosen.left if bad)
     if not chosen.targets:
         print("nothing to do")
-        return 1 if broken else 0
+        return 0
     try:
         ec2 = Ec2(region, config=EC2_CONFIG)
     except ImportError:
@@ -824,7 +1050,8 @@ def main(argv: list[str] | None = None) -> int:
         start=opts.start,
         dry_run=opts.dry_run,
         wait=opts.wait,
-        failed=broken,
+        claimed=chosen.claimed,
+        offered=chosen.offered,
     )
 
 

@@ -14,7 +14,7 @@ from typing import Any
 from zab.core.watchdog import waiting
 from zab.zulip.client import GAP, EditRefused, ZulipClient, ZulipError
 
-FINAL, APPROVAL, ACK, STATUS, HOUSEKEEPING = range(5)
+FINAL, ACK, STATUS, HOUSEKEEPING = range(4)
 
 #: An edit held back: its content, priority, paused note, failure callback, and whether final
 _Held = tuple[str, int, str, Callable[[], None] | None, bool]

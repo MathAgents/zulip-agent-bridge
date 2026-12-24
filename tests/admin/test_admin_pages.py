@@ -9,11 +9,17 @@ from pathlib import Path
 
 import pytest
 
-from zab.admin import pages
+from zab.admin import collector, pages
 
 GOLDEN = Path(__file__).parent / "golden" / "collector-snapshot.json"
 CSS = Path(pages.__file__).parent / "static" / "console.css"
 NOW = 1_800_000_000.0 + 120  # two minutes after the snapshot
+#: Numbers `json.loads` reads that are no time: not finite, past `pages.LATEST` (`time.gmtime`
+#: raises OSError on 1e17 and OverflowError on 1e20; it takes 67768036191676792, on which
+#: `time.strftime` raises, and the int 67768036191676799, but not the float it rounds to: Codex
+#: on #1619), or an int too large for a float.
+UNKNOWN = ("NaN", "Infinity", "-Infinity", "1e400", "1e17", "-1e17", "1e20",
+           "67768036191676792", "67768036191676799", "1" + "0" * 400)  # fmt: skip
 EVIL = '<script>alert(1)</script>"><img src=x onerror=alert(2)>'
 
 
@@ -39,6 +45,8 @@ def every_page(snapshot):
     ws = harvard(snapshot)
     yield pages.index(snapshot, ["harvard-2026", "zab-test"], NOW, user="Drew")
     yield pages.workshop("harvard-2026", ws, records(), NOW, user="Drew")
+    sort = (pages.SORTS["last-activity"], True)  # #1515
+    yield pages.workshop("harvard-2026", ws, records(), NOW, user="Drew", sort=sort)
     for row in ws["vms"]:
         yield pages.vm("harvard-2026", ws, row["slug"], NOW, user="Drew")
     yield pages.actions("harvard-2026", records(), NOW, user="Drew")
@@ -183,6 +191,7 @@ def test_a_vms_page_and_its_commands(snapshot):
     assert "<code>!launch carol</code>" in pages.vm("harvard-2026", ws, "carol", NOW, user="O")
     assert pages.vm("harvard-2026", ws, "nobody", NOW, user="Olga") is None
     zed = pages.vm("harvard-2026", ws, "zed", NOW, user="Olga")  # unlisted (Codex on #495)
+    assert "it is no row's VM and no spare" in zed and "may still name a row" in zed  # #1627
     assert "<code>!" not in zed and "No command can name this VM" in zed
     spare = pages.vm("harvard-2026", ws, "zab-spare-1", NOW, user="Olga")
     assert "<code>!start zab-spare-1</code>" in spare and "!status zab-spare-1" not in spare
@@ -200,8 +209,9 @@ def test_the_sentinel_of_each_vm(snapshot):
     row = re.search(r"<tr><td>Sentinel</td><td>([^<]*)</td></tr>",
                     pages.vm("harvard-2026", ws, "alice", NOW, user="O"))  # fmt: skip
     assert row and row[1] == "ok"
-    assert "<th>Doctor</th><th>Sentinel</th><th>Last activity</th>" in pages.workshop(
-        "harvard-2026", ws, records(), NOW, user="O"
+    assert re.search(  # its heading a link since #1515
+        r">Doctor</a></th><th><a [^>]*>Sentinel</a></th><th><a [^>]*>Last activity</a></th>",
+        pages.workshop("harvard-2026", ws, records(), NOW, user="O"),
     )
     down = " (DM !restart is unavailable, and the bridge answers DM !vm itself)"
     for value, shown in (
@@ -290,6 +300,43 @@ def test_ages():
     assert pages.age(None, NOW) == pages.age("nonsense", NOW) == "?"
 
 
+def test_the_furthest_time_is_written_and_the_next_is_unknown():
+    assert pages.LATEST == collector.LARGEST
+    assert pages._utc(2**53) == "285428751-11-12 07:36 UTC"
+    assert pages._utc(-(2**53)).endswith("-02-20 16:23 UTC")  # a year before 0, as libc pads it
+    for value in (2**53 + 2, float(2**53 + 2), -(2**53) - 2):
+        assert pages._utc(value) == pages.age(value, NOW) == "?", value
+
+
+@pytest.mark.parametrize("literal", UNKNOWN, ids=lambda literal: literal[:17])
+def test_a_time_that_is_no_finite_number_is_unknown_on_every_page(snapshot, literal):
+    """#1525: a damaged snapshot's `NaN` or `±Infinity`, which `json.loads` reads, is no time on
+    any page, as a missing one is (`pages._epoch`): `?`, the warnings of a snapshot and an EC2
+    read not known, a read taken as of the VM's boot. At fd9bd02c some showed as `just now`,
+    `_utc` raised on each and `age` on `-Infinity`, and a `NaN` boot hid an unreachable read.
+    #1582: nor is an int too large for a float (`_number` raised) or a time past `time_t`
+    (`_utc` raised)."""
+    t = json.loads(literal)
+    ws = harvard(snapshot)
+    snapshot["at"] = ws["ec2"]["at"] = ws["plans"][0]["expires_at"] = t
+    for row in ws["vms"]:
+        row["launched_at"] = t
+        if row["status"]:
+            row["status"] |= {"at": t, "last_activity": t}
+    ws["vms"][0]["waker"]["last_wake"] = t  # alice's, opted in
+    assert all(isinstance(page, str) for page in every_page(snapshot))
+    index = pages.index(snapshot, ["harvard-2026"], NOW, user="D")
+    assert "The snapshot&#x27;s time is unknown: the collector may be down." in index
+    page = pages.workshop("harvard-2026", ws, [r | {"ts": t} for r in records()], NOW, user="D")
+    assert "EC2 hasn&#x27;t been read yet" in page and "just now" not in page
+    assert page.count("<tr><td>?</td><td>apply_end</td>") == 3  # the records' times
+    assert "<td>running</td>" in page and "on, woke ?" in page  # no uptime, no wake known
+    alice = pages.vm("harvard-2026", ws, "alice", NOW, user="D")
+    assert "<tr><td>Last activity</td><td>? (?)</td></tr>" in alice
+    ws["vms"][0]["status"]["bridge"] = "unreachable"
+    assert pages.rank(ws["vms"][0])[0] == 0  # its boot unknown: the read counts
+
+
 def test_every_class_the_pages_use_is_in_the_stylesheet(snapshot):
     css = CSS.read_text()
     used = set()
@@ -312,6 +359,46 @@ def test_a_slug_no_route_takes_is_shown_unlinked(snapshot, tag):
     assert f"/vm/{escaped}" not in html and f'<span class="">{escaped}</span>' in html
     assert "no command can name it" in html
     assert '<a class="" href="/w/harvard-2026/vm/zab-spare-1">' in html  # a spare, linked
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["unlisted first", "unlisted last"])
+@pytest.mark.parametrize("gone", [False, True], ids=["with a VM", "no VM"])
+def test_a_vms_page_is_the_rows_own_not_an_unlisted_ones(snapshot, last, gone):
+    """#1408, item 3: an old VM still tagged `alice` is unlisted, in either listing order: her
+    page shows her row's VM, or `no VM`, and the old one's line links to no page. An unlisted VM
+    whose slug nothing else has keeps its page."""
+    ws = harvard(snapshot)
+    alice = ws["vms"].pop(0)
+    if gone:
+        alice = {"slug": "alice", "kind": "participant", "state": "no VM", "status": None}
+    old = {"slug": "alice", "kind": "unlisted", "instance": "i-old", "state": "stopped"}
+    ws["vms"] += [alice, old] if last else [old, alice]
+    html = pages.vm("harvard-2026", ws, "alice", NOW, user="Drew")
+    assert "i-old" not in html and "No command can name this VM" not in html
+    assert ("!launch alice" in html) if gone else (alice["instance"] in html)
+    table = pages.workshop("harvard-2026", ws, [], NOW, user="Drew")
+    assert table.count('href="/w/harvard-2026/vm/alice"') == 1
+    assert '<span class="">alice</span> <span class="kind">unlisted</span>' in table
+    assert 'href="/w/harvard-2026/vm/zed"' in table
+    assert "No command can name this VM" in pages.vm("harvard-2026", ws, "zed", NOW, user="Drew")
+
+
+@pytest.mark.parametrize("sort", [None, ("state", False), ("state", True)])
+def test_of_two_vms_with_one_slug_the_link_is_to_the_one_its_page_shows(snapshot, sort):
+    """Codex round 2 on #1654: two VMs that carry alice's tag, neither at her row's address: the
+    first in the snapshot is her page's, and the one the table links, whatever the table's
+    order: the other, unreachable, ranks above it."""
+    ws = harvard(snapshot)
+    alice = ws["vms"][0]
+    first = {"slug": "alice", "kind": "participant", "instance": "i-1st", "state": "stopped"}
+    alice["status"] |= {"bridge": "unreachable", "at": NOW}
+    ws["vms"].insert(0, first)
+    assert pages.rank(alice) < pages.rank(first)
+    assert "i-1st" in pages.vm("harvard-2026", ws, "alice", NOW, user="Drew")
+    by = sort and (pages.SORTS[sort[0]], sort[1])
+    table = pages.workshop("harvard-2026", ws, [], NOW, user="Drew", sort=by)
+    (line,) = [r for r in table.split("<tr>") if 'href="/w/harvard-2026/vm/alice"' in r]
+    assert "stopped" in line and "unreachable" not in line
 
 
 def test_a_read_before_the_boot_ranks_nothing(snapshot):
@@ -361,6 +448,44 @@ def test_a_malformed_section_degrades(section):
         assert isinstance(html, str)
 
 
+def every_field(value, put):
+    """Calls `put(container, key)` for every field of a JSON value, nested ones included."""
+    for key, item in list(value.items() if isinstance(value, dict) else enumerate(value)):
+        put(value, key)
+        if isinstance(item, dict | list):
+            every_field(item, put)
+
+
+def test_no_number_in_any_field_fails_a_page(snapshot):
+    """#1582, the review of #1580's fuzz made exhaustive over the golden snapshot and a record:
+    each field alone, set to an int too large for a float, to a time past `time_t` (both of
+    `time.gmtime`'s errors), or to a list, renders on every page and sorts by every column. At
+    fbbbc438 each raised (a list, on the VM's page, as `protected` or a sign-in)."""
+    values = [json.loads(literal) for literal in ("1e17", "1e20", UNKNOWN[-1], "[]")]
+    ws = harvard(snapshot)
+    record = records(1)
+    snapshot["workshops"] = {"harvard-2026": ws}
+
+    def render(container, key):
+        kept = container[key]
+        for value in values:
+            container[key] = value
+            pages.index(snapshot, ["harvard-2026"], NOW, user="D")
+            found = snapshot["workshops"]
+            found = found.get("harvard-2026") if isinstance(found, dict) else None
+            pages.workshop("harvard-2026", found, record, NOW, user="D")
+            pages.actions("harvard-2026", record, NOW, user="D")
+            rows = found.get("vms") if isinstance(found, dict) else None
+            rows = [vm for vm in rows if isinstance(vm, dict)] if isinstance(rows, list) else []
+            for column in pages.COLUMNS:
+                pages.ordered(rows, (column, True))
+            pages.vm("harvard-2026", found, "alice", NOW, user="D")
+        container[key] = kept
+
+    every_field(snapshot, render)
+    every_field(record, render)
+
+
 @pytest.mark.parametrize("site", ["javascript:alert(1)//", "http://zulip.example.com",
                                   "https://zulip.example.com/x", "https://a b"])  # fmt: skip
 def test_only_an_https_site_is_linked(snapshot, site):
@@ -386,3 +511,58 @@ def test_an_old_ec2_read_is_a_warning(snapshot):
     assert 'class="warn"' not in pages.index(snapshot, ["harvard-2026"], NOW, user="D")
     assert "There is no snapshot yet" in pages.index({}, ["harvard-2026"], NOW, user="D")
     assert "The snapshot is from" in pages.index(snapshot, ["harvard-2026"], later, user="D")
+
+
+# ------------------------------------------------------------ #1108: the tokens of a VM's turns
+
+
+@pytest.mark.parametrize("n, said", [(0, "0"), (999, "999"), (1000, "1k"), (12_345, "12.3k"),
+                                     (999_949, "999.9k"), (999_950, "1M"), (3_440_000, "3.4M"),
+                                     (999_999_999, "1B"), (10**12, "1000B")])  # fmt: skip
+def test_a_count_is_short(n, said):
+    assert pages.short_count(n) == said
+
+
+def counts(turns=1, used=0, made=0, read=None, write=None):
+    return {"turns": turns, "input_tokens": used, "cache_read_tokens": read,
+            "cache_write_tokens": write, "output_tokens": made}  # fmt: skip
+
+
+@pytest.mark.parametrize("found, cell, lines", [
+    (None, "?", []),  # a zab before 0.2.27, or a read of more than an hour ago
+    ({"claude": counts(0), "codex": counts(0)}, "0",
+     ["Claude: no turn counted", "Codex: no turn counted"]),
+    ({"claude": counts(1, 90, 9), "codex": counts(0)}, "Claude 99",
+     ["Claude: 1 turn, input 90, output 9", "Codex: no turn counted"]),
+    ({"claude": counts(2, None, 9), "codex": counts(3, 1000, 500, 900)}, "Claude ?, Codex 1.5k",
+     ["Claude: 2 turns, input ?, output 9",
+      "Codex: 3 turns, input 1k (cache read 900), output 500"]),
+    ({"claude": None, "codex": EVIL}, "?",
+     [f"{name}: ? turns, input ?, output ?" for name in ("Claude", "Codex")]),
+    ({"claude": dict.fromkeys(counts(), EVIL), "codex": counts(1, 10**12 + 1, -1, 1.5, True)}, "?",
+     ["Claude: ? turns, input ?, output ?", "Codex: 1 turn, input ?, output ?"]),
+    ({"claude": counts(None, 10, 10), "codex": counts(0)}, "?",
+     ["Claude: ? turns, input 10, output 10", "Codex: no turn counted"]),
+    ([EVIL], "?", []),
+])  # fmt: skip
+def test_the_tokens_a_vm_reports(snapshot, found, cell, lines):
+    """#1108: what a read reports, whatever it is: numbers and the page's own words alone, the
+    other rows as they were, and the sort's value there exactly where the cell has one."""
+    ws = harvard(snapshot)
+    before = pages.workshop("harvard-2026", ws, [], NOW, user="D")
+    alice = ws["vms"][0]
+    alice["status"]["tokens_last_hour"] = found
+    assert pages.tokens_cell(alice["status"]) == cell
+    assert pages.token_lines(alice["status"]) == lines
+    assert (pages.SORTS["tokens"].key(alice) is None) == (cell == "?")
+    page = pages.vm("harvard-2026", ws, "alice", NOW, user="D")
+    assert f"<td>Tokens {pages.TOKENS_ARE}</td><td>{'<br>'.join(lines) or '?'}</td>" in page
+    table = pages.workshop("harvard-2026", ws, [], NOW, user="D")
+    assert "<img" not in page + table and f"<td>{cell}</td>" in table
+
+    def others(text):
+        return [row for row in re.findall(r"<tr>.*?</tr>", text) if "/vm/alice" not in row]
+
+    assert others(table) == others(before) and len(others(table)) > 3
+    alice["status"]["at"] = None  # read at no known time: of no known hour
+    assert pages.tokens_cell(pages.current(alice, NOW)["status"]) == "?"

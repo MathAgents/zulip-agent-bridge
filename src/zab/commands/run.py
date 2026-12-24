@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import logging
+import os
 import signal
 import sys
+import time
 
-from zab.config import Config, load_config
+from zab.commands.status import SETTINGS_KEY, settings
+from zab.config import CODEX_ASKS, Config, codex_asks, load_config
 from zab.core import detached, lean_reaper, watchdog
 from zab.core import logging as log_setup
 from zab.core import types as t
+from zab.core.admission import GATE_KEPT, Gate
 from zab.core.backends import make_backend
 from zab.core.bridge import BotBridge
 from zab.core.jobreport import ReportHook
@@ -44,14 +47,33 @@ class Runtime:
             hook=ReportHook(self.store, self.bridges),  # the report turn (§7.14 step 3)
         )
         self.job_watch: asyncio.Task | None = None
+        self.mark: int | None = None  # the gate's mark (`Gate.mark`), held from `start` on
 
     async def start(self) -> None:
         from zab.workspace.manager import LocalWorkspaceManager
 
         for bot in self.config.bots:
             self.locks.append(BotLock(self.config.bridge.state_dir, bot.name))
+        # §7.4.1, once every bot's lock is held, so that a second `zab run` beside a live bridge
+        # fails on its lock first and touches nothing (Codex round 1 on #1060): the mark that
+        # this bridge admits under the gate, held while it runs; and a gate left closed, kept
+        # unless it is stale, since the rollout that closed it may still be under way (Codex
+        # round 2): a stale one is removed under the gate's lock, as an admission removes it
+        gate = Gate(self.store.state_dir)
+        self.mark = gate.mark()
+        async with gate.admit() as open_:
+            if not open_:
+                logging.getLogger("zab.runtime").warning(GATE_KEPT)
+        if asks := codex_asks(self.config):
+            logging.getLogger("zab.runtime").warning(CODEX_ASKS, "; ".join(asks))
         for name in {bot.backend for bot in self.config.bots}:
             config = self.config.backends[name]
+            if config.answer_external_approvals:  # until #1520
+                logging.getLogger("zab.runtime").warning(
+                    "backends.%s.answer_external_approvals does nothing now: a terminal's Codex "
+                    "asks in that terminal alone",
+                    name,
+                )
             backend = make_backend(name, config)
             self.backends[name] = backend
             await backend.start()
@@ -101,6 +123,11 @@ class Runtime:
         for name, backend in self.backends.items():
             self.pumps.append(asyncio.create_task(self.pump(name, backend)))
 
+        # the five rollout settings this bridge started with, its defaults, for `zab status`
+        # (#1163; a participant's `!unmentioned` is the store's own): once every bot has started,
+        # so that a start that fails leaves the last ready bridge's (Codex round 1 on #1317)
+        values = settings(self.config, os.environ)
+        self.store.set(SETTINGS_KEY, {"at": time.time(), "values": values})
         watchdog.notify("READY=1")
         if timeout := watchdog.interval():
             self.watchdog = asyncio.create_task(
@@ -146,9 +173,7 @@ class Runtime:
                 elif actor := bridge.actors.get(event.session_id):
                     if isinstance(event, t.SessionChanged) and event.new_session_id:
                         bridge.actors[event.new_session_id] = bridge.actors.pop(event.session_id)
-                    if actor.row["state"] != "detached" or isinstance(
-                        event, (t.TurnCompleted, t.ApprovalResolved)
-                    ):
+                    if actor.row["state"] != "detached" or isinstance(event, t.TurnCompleted):
                         actor.put(event)
 
     async def finish_recovery(self, bridge: BotBridge, actors: list[SessionActor]) -> None:
@@ -177,15 +202,16 @@ class Runtime:
         if self.job_watch:
             tasks.append(self.job_watch)
         for task in tasks:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await watchdog.end_task(task)
         for bridge in self.bridges:
             await bridge.close()
         for backend in self.backends.values():
             await backend.close()
         for lock in self.locks:
             lock.close()
+        if self.mark is not None:
+            os.close(self.mark)
+            self.mark = None
         self.store.close()
 
 

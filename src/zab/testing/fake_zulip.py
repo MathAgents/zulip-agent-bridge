@@ -34,6 +34,11 @@ class FakeZulip:
             "bot_owner_id": 2,
         }
         self.members = [self.user]
+        # Users that `GET /users` leaves out, as Zulip did on Nov 21 (#1093), whom
+        # `GET /users/{id}` still reads (#1449). By default the human the tests' messages come
+        # from, 20, a subscriber of channel 1, whom the bridge reads on its own: the record
+        # `GET /users/{id}` gave every ID before the review of #1509 (N3), now 20's alone.
+        self.unlisted: list[dict[str, Any]] = [self.user | {"user_id": 20, "is_bot": False}]
         self.subscribers: dict[int, list[int]] = {1: [1, 20]}
         self.streams = {
             1: {"stream_id": 1, "name": "zab-dev", "invite_only": True, "is_web_public": False}
@@ -155,13 +160,14 @@ class FakeZulip:
         elif path == "users/me":
             result = self.me(request)
         elif path.startswith("users/"):
-            result = {
-                "user": self.user
-                | {
-                    "user_id": int(path.split("/")[1]),
-                    "is_bot": int(path.split("/")[1]) == self.user["user_id"],
-                }
-            }
+            # A member's own record, or an unlisted user's; Zulip's 400 for an ID it doesn't
+            # know (DECISIONS, Sep 28; #1206), never an active human (review of #1509, N3).
+            uid = int(path.split("/")[1])
+            user = next((u for u in self.members + self.unlisted if u.get("user_id") == uid), None)
+            if user is None:
+                refused = {"result": "error", "code": "BAD_REQUEST", "msg": "No such user"}
+                return httpx.Response(400, json=refused)
+            result = {"user": user}
         elif path.startswith("streams/") and path.endswith("/members"):
             result = {"subscribers": self.subscribers.get(int(path.split("/")[1]), [])}
         elif path.startswith("streams/"):
@@ -205,6 +211,9 @@ class FakeZulip:
             if self.post_failure:
                 code = "SERVER_ERROR" if self.post_failure >= 500 else "BAD_REQUEST"
                 return httpx.Response(self.post_failure, json={"result": "error", "code": code})
+            if not params.get("content", "").strip():  # as Zulip refuses one (#1385)
+                refused = {"result": "error", "code": "BAD_REQUEST"}
+                return httpx.Response(400, json={**refused, "msg": "Message must not be empty"})
             self._message_id += 1
             mid = self._message_id
             self.messages[mid] = {

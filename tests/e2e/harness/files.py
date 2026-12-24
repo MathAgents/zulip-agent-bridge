@@ -161,6 +161,56 @@ async def hop(url: str, base: str, *, transport: httpx.AsyncBaseTransport | None
     return Hop(response.status_code, target, response.headers.get("cache-control", ""))
 
 
+#: What the file server answers for a path that no tip holds: a revoked share and an answer's
+#: snapshot without that file alike (`workshop/files/server.py`, `Not found`, `no-store`).
+NOT_FOUND = "Not found"
+
+
+def listed(page: Page) -> set[str]:
+    """The names a directory listing of the file server links, a folder's without its `/`."""
+    return {
+        href.rstrip("/").rsplit("/", 1)[-1] for href in re.findall(r'href="([^"]*)"', page.text)
+    }
+
+
+async def opens_only_what_it_linked(
+    link: str,
+    base: str,
+    *,
+    page: str,
+    beside: str,
+    other: str,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    """#1596's checks of an answer's link `link` to the HTML page `page`, its path in the
+    commit, on the file server `base` alone: the page opens as HTML; `beside`, an image in
+    its folder that an earlier turn made, opens as a PNG (the folder comes with a page); the
+    commit's root lists the page's folder and not `other`, a file of the repository that the
+    answer didn't link, which answers 404 `Not found`. An AssertionError names the first that
+    fails."""
+    if not link.endswith("/" + page) or not within(link, base):
+        raise ValueError(f"not a file-server link to {page}: {link[:100]}")
+    root = link[: -len(page)]
+    opened = await fetch(link, base, transport=transport)
+    assert opened.status == 200 and opened.html, (
+        f"{link}: HTTP {opened.status}, {opened.content_type or 'no content type'}"
+    )
+    image = await fetch(root + beside, base, navigate=False, transport=transport)
+    assert image.status == 200 and image.content_type == "image/png", (
+        f"{beside}, beside the page: HTTP {image.status}, {image.content_type or 'no type'}"
+    )
+    listing = await fetch(root, base, navigate=False, transport=transport)
+    names = listed(listing)
+    folder = page.rsplit("/", 1)[0]
+    assert listing.status == 200 and folder in names and other not in names, (
+        f"{root}: HTTP {listing.status}, lists {sorted(names)}"
+    )
+    gone = await fetch(root + other, base, navigate=False, transport=transport)
+    assert gone.status == 404 and gone.text.strip() == NOT_FOUND, (
+        f"{other}, not linked: HTTP {gone.status} {gone.text[:60]!r}"
+    )
+
+
 def renders_math(page: Page) -> bool:
     """A rendered Markdown page with math: HTML with KaTeX or MathJax (#256 requirement 1)."""
     text = page.text.lower()

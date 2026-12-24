@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import string
 import time
 import tracemalloc
 import unicodedata
@@ -21,12 +22,15 @@ from zab.admin import scrub as scrub_module
 from zab.admin.scrub import (
     _GUARDED_START,
     _RELAXED,
+    _STRIDE,
     ATTACHMENT_BYTES,
     INLINE_CHARS,
     MAX_SCRUB_CHARS,
+    MIN_SECRET_LEN,
     RECORD_VALUE_CHARS,
     REDACTED,
     Scrubber,
+    base64_forms,
     fence,
     read_secrets,
     span,
@@ -99,6 +103,42 @@ def test_the_base64_of_a_secret_is_redacted(shift: int, encode: Any, pad: bool) 
     assert out.count(REDACTED) == 1
     left = len(out) - len("Authorization: Basic ") - len(REDACTED)
     assert len(enc) - left >= 4 * len(raw) // 3 - 4  # all but a character at each end
+
+
+@pytest.mark.parametrize("length", [MIN_SECRET_LEN, MIN_SECRET_LEN + 1, 19, 32])
+def test_a_secret_is_found_at_every_place(length: int) -> None:
+    """#918: a needle is searched for only where a window of the text shows it, so a secret, the
+    shortest above all, is planted at each place that a window's stride can meet, with nothing,
+    one character or a line after it. Its first characters or its last alone are not redacted."""
+    secret = ZULIP_KEY[:length]
+    scrub = Scrubber([secret, OTHER])
+    for at in range(2 * _STRIDE + 1):
+        for tail in ("", ".", " " * _STRIDE + "\n"):
+            assert scrub("." * at + secret + tail) == "." * at + REDACTED + tail
+            for part in (secret[1:], secret[:-1]):
+                assert scrub("." * at + part + tail) == "." * at + part + tail
+
+
+def test_every_needle_a_text_holds_is_found() -> None:
+    """#918: the spans of the registered secrets are, by their definition, every place where the
+    text has a value or a base64 form of one. In an alphabet of two characters, where values
+    overlap, contain one another and start alike, and with their base64 in the text too."""
+    rng = random.Random(918)  # noqa: S311 - decoys, not secrets
+    held = 0
+    for _ in range(400):
+        values = ["".join(rng.choices("ab", k=rng.randint(0, 20))) for _ in range(12)]
+        values += [values[0] * 2, values[1] + values[2], values[3][1:]]
+        encoded = [base64.b64encode(b"x" * n + values[n].encode()).decode() for n in range(4)]
+        text = "".join(rng.choices([*values, *encoded, "a", " "], k=8))
+        needles = {n for v in values if len(v) >= MIN_SECRET_LEN for n in (v, *base64_forms(v))}
+        wanted = [
+            (i, i + len(n), REDACTED)
+            for n in needles if len(n) >= MIN_SECRET_LEN
+            for i in range(len(text)) if text.startswith(n, i)
+        ]  # fmt: skip
+        assert sorted(Scrubber(values)._detect(text)) == sorted(wanted)
+        held += len(wanted) > 1
+    assert held > 200
 
 
 def test_git_basic_auth_header(scrub: Scrubber) -> None:
@@ -386,6 +426,56 @@ def test_set_secrets_replaces_the_registry(scrub: Scrubber) -> None:
     scrub.set_secrets([new])
     assert scrub(new) == REDACTED
     assert scrub(f"<{OTHER}>") == f"<{OTHER}>"
+
+
+def test_add_secrets_keeps_every_value_registered(scrub: Scrubber) -> None:
+    """#1300: the bot's reload adds what it reads. A secret replaced on disk keeps its old
+    value registered, raw and as base64 at each alignment (an HTTP Basic header), beside its
+    new one; the count is of distinct values, and a value read again adds nothing."""
+    new = "NewBotKey0123456789abcdefghijklm"
+    scrub.add_secrets([ZULIP_KEY, new, "short", "  "])  # what a reload after the change reads
+    scrub.add_secrets([new])
+    assert len(scrub) == 4 and repr(scrub) == "Scrubber(4 secrets)"
+    for old in (OTHER, GH_TOKEN, new):  # OTHER and GH_TOKEN: on no reload's list any more
+        basic = base64.b64encode(f"x-access-token:{old}".encode()).decode()
+        out = scrub(f"<{old}> AUTHORIZATION: basic {basic}")
+        # the prefix's 15 bytes are its first 20 characters; at most the padding's are left
+        head = f"<{REDACTED}> AUTHORIZATION: basic {basic[:20]}{REDACTED}"
+        assert out.startswith(head) and len(out) - len(head) <= 3, out
+    assert scrub("short") == "short"
+
+
+def _registered(keys: int) -> list[str]:
+    """A made-up registry shaped as the bot process's (`AdminServer._secret_files`): `keys`
+    participant bots' Zulip keys, then four admin bots' and the provisioner's, all 32 random
+    characters, the GitHub token, and the 7 lines of an SSH key. The same values at each call."""
+    rng = random.Random(1397)  # noqa: S311 - decoys, not secrets
+
+    def made_up(n: int) -> str:
+        return "".join(rng.choices(string.ascii_letters + string.digits, k=n))
+
+    zulip = [made_up(32) for _ in range(keys + 5)]
+    return [*zulip, f"github_pat_{made_up(82)}", *(made_up(70) for _ in range(6)), made_up(40)]
+
+
+@pytest.mark.timing
+def test_a_scrub_costs_no_more_with_a_large_registry(cpu_ratio_below) -> None:
+    """#918, #1397: at a start the bots and the collector register every participant bot's key
+    in every configured workshop's `out/`, a retired participant's included, and the registry
+    only grows until the restart (#1300). A scrub searches for a value, or a base64 form of
+    one, only where the text shows a window of it, so its time doesn't grow with their number.
+    Here with 1,000 participants' keys, 2,000 values shaped as a server's, against none, on the
+    two shapes the server scrubs: 200 KB of a step's plain output (one view, where the needles
+    weigh most), and 2,000 strings as short as those of the console's snapshot, which the
+    collector scrubs each apart.
+
+    Here it reads 1.0 to 1.1 times. With a search for each value and form in each string, as
+    before #918, it reads 31. `timing`, since it compares CPU times (AGENTS.md §4.4)."""
+    line = "step 12: cloning MathAgents/alice-007 into /home/agent/work, 3 objects, ok\n"
+    texts = [line * (200_000 // len(line)), *(f"p{n} running i-{n:017x}" for n in range(2000))]
+    fleet = Scrubber(_registered(1987))
+    assert len(fleet) == 2000 and [fleet(text) for text in texts] == texts
+    cpu_ratio_below(lambda s: [s(text) for text in texts], Scrubber(), fleet, 2)
 
 
 def test_repr_shows_no_secret(scrub: Scrubber) -> None:
@@ -855,10 +945,52 @@ def test_block_keeps_40_lines_inline(scrub: Scrubber) -> None:
 
 
 def test_block_cuts_long_lines_after_scrubbing(scrub: Scrubber) -> None:
+    """A line too long to fit alone, scrubbed, is left out whole, a note in its place (#1081),
+    and the whole of it is in `full`."""
     b = scrub.block("x" * 3980 + ZULIP_KEY, max_chars=4000)
     assert b.truncated and len(b.inline) <= 4000 and ZULIP_KEY[:10] not in b.inline
-    assert b.inline.split("\n")[1] == "x" * 3980 + REDACTED[:8]
+    width = len("x" * 3980 + REDACTED)
+    assert b.inline.split("\n")[1:-1] == [f"[a line of {width:,} characters: in the attachment]"]
+    assert b.full == "x" * 3980 + REDACTED and ZULIP_KEY not in b.full
     assert not scrub.block("short\n").truncated
+
+
+#: Texts the character budget cuts (#1081): lines of one width, of mixed widths, with a line
+#: too long to fit alone among them, and with backtick runs that widen the fences
+CUT_BY_WIDTH = [
+    "\n".join(f"{i:02d} " + "r" * 297 for i in range(20)),
+    "\n".join(("w" * (37 * i % 900)) for i in range(40)),
+    "short one\n" + "L" * 5210 + "\nshort two\n" + "m" * 3950,
+    "\n".join("`" * (i % 7) + "b" * 400 for i in range(30)),
+]
+
+
+@pytest.mark.parametrize("text", CUT_BY_WIDTH)
+def test_block_cuts_at_a_lines_end_never_inside_one(text: str) -> None:
+    """#1081: each line `inline` shows is a whole line of the text, in order, or the note of a
+    line too long to fit alone; it ends with the last whole line that fits; and it fits."""
+    b = Scrubber().block(text)
+    inner = b.inline.split("\n")[1:-1]
+    assert b.truncated and len(b.inline) <= INLINE_CHARS
+    lines = text.split("\n")
+
+    def note(line: str) -> str:
+        return f"[a line of {len(line):,} characters: in the attachment]"
+
+    for shown, line in zip(inner, lines, strict=False):
+        assert shown in (line, note(line)), (shown[:40], line[:40])
+    after = lines[len(inner)]  # the first line left out: it didn't fit after the others
+    run = scrub_module._longest_run
+    alone = len(after) + 2 * max(3, run(after) + 1) + 6 <= INLINE_CHARS
+    nxt = after if alone else note(after)
+    fences = 2 * max(3, max(map(run, [*inner, nxt])) + 1) + 6
+    assert len("\n".join([*inner, nxt])) + fences > INLINE_CHARS
+
+
+def test_a_line_too_long_alone_is_named_by_its_length() -> None:
+    b = Scrubber().block("first\n" + "L" * 5210 + "\nlast")
+    assert b.inline == "```text\nfirst\n[a line of 5,210 characters: in the attachment]\nlast\n```"
+    assert b.truncated and b.full == "first\n" + "L" * 5210 + "\nlast"
 
 
 @pytest.mark.parametrize(

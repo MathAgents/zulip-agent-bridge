@@ -33,8 +33,9 @@ to install by hand (`workshop/adminserver/README.md`; docs/ADMIN.md §1.2, §1.3
 
 `waker run` refreshes state every 30 seconds, skips running VMs before owner queries, waits up to
 five minutes for stopping VMs, and shares a durable minute cooldown between both bots. Capacity
-failures retry after 60 and 120 seconds. Every owner message in a channel that waited for the
-wake gets a ⏰ from each bot that will answer it and allows its sender, in configured order: each
+failures, starts that AWS throttles and faults of EC2's own (SPEC §13.4) are retried after 60 and
+120 seconds. Every owner message in a channel that waited for the wake gets a ⏰ from each bot that
+will answer it and allows its sender, in configured order: each
 bot it mentions (#679), with Zulip's mention or a typed `@claude` or `@codex`, which names the bot
 whose configured name starts `claude-` or `codex-` (#713); with no mention, each bot, as the bridge
 sends such a message to each of the VM's bots, whatever its topic's earlier messages addressed
@@ -44,7 +45,7 @@ agent not signed in or a detached session, where a bot stays silent: there too, 
 No message body is persisted or logged, and `httpx` logs warnings only. A waker that starts
 catches up on the messages its bots received while it was down (SPEC §13.4.3).
 
-Allowlist rules match the bridge. At least one participant ID or e-mail is required per VM;
+Allowlist rules match the bridge's, but for one of the waker's own: an entry with a Zulip ID takes no e-mail (below). At least one participant ID or e-mail is required per VM;
 a hidden or unresolved e-mail fails closed.
 
 ## Direct mode: a host of its own
@@ -79,8 +80,9 @@ Copy the wheel under its real name, as `uv build` wrote it: pip refuses a file r
 something like `zab.whl`.
 
 On first install, create `/opt/zab-waker` with `python3 -m venv` and install this folder's
-`requirements.txt` there so the operator script can describe EC2. The dry run performs read-only
-EC2 discovery and prints config, never bot-file contents. `--only` is mandatory and repeatable.
+`requirements.txt` there so the operator script can describe EC2 and check the bots' zuliprcs.
+The dry run performs read-only EC2 discovery and prints config, never bot-file contents, and
+refuses a row whose zuliprc no client can use. `--only` is mandatory and repeatable.
 Selected entries are added or updated; existing opt-ins are retained. No VM is started by
 deployment itself. `--apply` must run as root: it installs root-owned 0600 zuliprcs and config
 under 0700 `/etc/zab-waker`, installs the wheel and waker-only boto3 dependency, validates
@@ -98,6 +100,14 @@ derive it from `iam-policy.json` by hand.
 The rendered TOML has `organizers_channel`, `workshop`, `state_dir`, and `[[bots]]` entries:
 `name`, `instance_id`, `region`, `zuliprc`, `allow_user_ids`, `allow_emails`. Config may use a
 top-level `region` as the default. The runtime rejects non-root or non-0600 credential files.
+`push_waker.py` writes a row's entry with its Zulip ID alone once the roster records it, and
+with its e-mail alone before then. An entry keeps what it holds until `push_waker.py` runs for
+its row again: `!waker on` on the admin server, or in direct mode the run above for that
+`--only <slug>`, with `--apply`. From 0.2.27 the waker takes no `allow_emails` beside
+`allow_user_ids`, in an entry written by an older release too, so the address admits nobody
+beside the ID (#1459; SPEC §13.4). A direct-mode waker installed from an older wheel, as for VMs
+before 0.2.27, still admits both lists of an entry that holds both, such as one kept from an
+earlier run.
 
 `sudo /opt/zab-waker/bin/waker status` reports cached states, observation time, and last wake
 attempts without AWS or credential reads.

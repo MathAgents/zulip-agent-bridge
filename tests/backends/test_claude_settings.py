@@ -9,12 +9,15 @@ from dataclasses import replace
 
 import pytest
 
-from backends.claude_backend_helpers import FAKE, FIXTURES, drain
+from backends.claude_backend_helpers import FAKE, drain
+from claude_recordings import MODEL, recording
 from zab.backends import claude as cb
 from zab.backends import claude_stream as cs
+from zab.core.settings import with_resets
 from zab.core.types import (
     ErrorKind,
     InvalidSetting,
+    SessionChanged,
     SessionSettings,
     SessionSpec,
     TurnCompleted,
@@ -204,9 +207,8 @@ async def test_a_turns_first_status_names_the_model_zab_knows(home):
     assert backend.effective_settings(sid).model == "claude-sonnet-5-5"  # the check's
     assert started_models(await turn(backend, sid)) == ["sonnet", "claude-sonnet-5-5"]
     # `!model ""`: the agent's own default, `model default` until init names it
-    await backend.update_settings(sid, replace(STORED, model=None))
-    assert started_models(await turn(backend, sid)) == [None, "claude-haiku-4-5-20251001"]
-    assert "--model" not in calls(home)[-1]["argv"]
+    await backend.update_settings(sid, with_resets(replace(STORED, model=None), {"model": None}))
+    assert started_models(await turn(backend, sid)) == [None, "claude-opus-5-5"]
     assert len(checks(home)) == 3
 
 
@@ -239,8 +241,8 @@ async def test_a_turn_without_overrides_shows_the_default_model_after_it_ran(hom
     assert backend.effective_settings(sid) is None
     events = await turn(backend, sid)
     started = [e for e in events if isinstance(e, TurnStarted)]
-    assert started[-1].model == "claude-haiku-4-5-20251001" and started[-1].effort is None
-    assert backend.effective_settings(sid).model == "claude-haiku-4-5-20251001"
+    assert started[-1].model == MODEL and started[-1].effort is None
+    assert backend.effective_settings(sid).model == MODEL
     assert checks(home) == []  # a turn never needs a check
 
 
@@ -265,7 +267,7 @@ def test_the_recorded_missing_model_result_is_classified():
 
 
 def cs_records(name: str) -> list[dict]:
-    lines = (FIXTURES / f"{name}.jsonl").read_text().splitlines()
+    lines = recording(name).read_text().splitlines()
     return [r["data"] for r in map(json.loads, lines) if r.get("kind") == "stdout"]
 
 
@@ -507,3 +509,57 @@ async def test_a_model_given_before_any_settings_is_checked_afresh(home):
     assert len(checks(home)) == 1
     assert (await backend.update_settings(sid, replace(STORED, model="opus"))).model == "opus"
     assert len(checks(home)) == 2
+
+
+# ------------------------------------------------------------- a reset no turn has used (#1588)
+
+
+def model_flag_of(call: dict) -> str | None:
+    argv = call["argv"]
+    return argv[argv.index("--model") + 1] if "--model" in argv else None
+
+
+@pytest.mark.parametrize(("model", "ran"), [("sonnet", "claude-sonnet-5-5"), (None, MODEL)])
+async def test_a_reset_during_a_turn_is_for_the_next_one(home, monkeypatch, model, ran):
+    """Also where nothing was stored, as after a reset that an older release lost. The running
+    turn ends on its own model: the mark stays, and `!model` names the reset's. The next turn
+    runs on it, and its end reports the settings without the mark; a change made while that
+    report is queued is reported after it, so the core never ends with the older."""
+    backend, sid = await session(home, defaults=SessionSettings(model=model))
+    await turn(backend, sid)
+    gate = await held_turn(backend, sid, monkeypatch)
+    reset = await backend.update_settings(sid, with_resets(STORED, {"model": None}))
+    gate.set()
+    events = await drain(backend)
+    assert started_models(events)[-1] == ran
+    assert not [e for e in events if isinstance(e, SessionChanged)]
+    assert backend._sessions[sid].settings == reset  # marked still
+    assert backend.effective_settings(sid).model == "claude-opus-5-5"
+    assert started_models(await turn(backend, sid)) == [None, "claude-opus-5-5"]
+    assert model_flag_of(calls(home)[-1]) == "default"
+    changed = await backend.update_settings(sid, replace(STORED, model="sonnet"))
+    queued = [backend._events.get_nowait() for _ in range(backend._events.qsize())]
+    assert queued[-1] == SessionChanged(session_id=sid, settings=changed)
+
+
+async def test_a_turn_that_does_not_complete_leaves_the_reset(home, monkeypatch):
+    """A failed or stopped turn may have saved no answer of the reset's model, and a resume
+    without `--model` would go back to the old one. A `!btw` meanwhile asks the reset's model,
+    and a fork of the topic takes the reset with the transcript it copies."""
+    backend, sid = await session(home, defaults=SessionSettings(model="sonnet"))
+    await turn(backend, sid)
+    await backend.update_settings(sid, with_resets(STORED, {"model": None}))
+    with monkeypatch.context() as m:
+        m.setenv("ZAB_FAKE_CLAUDE_CREDIT_MODELS", "claude-opus-5-5")
+        assert (await turn(backend, sid))[-1].status is TurnStatus.FAILED
+    await backend.side_question(sid, "Why?", timeout_s=20)
+    assert model_flag_of(calls(home)[-1]) == "default"
+    spec = SessionSpec(cwd=str(home["work"]), name="f", settings=replace(STORED))
+    child = await backend.fork_session(sid, spec)
+    other = await backend.fork_session(sid, replace(spec, settings=replace(STORED, model="haiku")))
+    assert (child.settings.extra, other.settings.extra) == ({"reset": {"model": None}}, {})
+    for native_id in (sid, child.native_id):
+        assert started_models(await turn(backend, native_id))[-1] == "claude-opus-5-5"
+        assert model_flag_of(calls(home)[-1]) == "default"
+        await turn(backend, native_id)
+        assert model_flag_of(calls(home)[-1]) is None

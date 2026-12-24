@@ -22,17 +22,27 @@ import json
 import os
 import re
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 
 from e2e.admin.conftest import DONE
-from e2e.admin.harness import upgrade
+from e2e.admin.harness import hold, upgrade
 from e2e.admin.harness.chat import Talk
-from e2e.admin.harness.release import Releases, next_version, older_version
+from e2e.admin.harness.release import Releases, kept_releases, next_version, older_version
 from e2e.admin.harness.rig import ADMINS_CHANNEL, GLOBAL_BOT
+from e2e.harness.secret_files import label_of, read_secret
 
 AUDIT = "/var/lib/zab-admin/audit.jsonl"
+#: `!version`'s line of the server's GitHub token on the server's bot (#1238): the expiry GitHub
+#: says, or why there is none.
+TOKEN_LINE = re.compile(
+    r"^GitHub token: (?:expires ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}) UTC, in "
+    r"(?:[0-9]+ days?|less than a day)|no expiry read \((.+)\))$",
+    re.MULTILINE,
+)
 #: As root on the server: the release's venv, as §1.6 says it is built. Prints JSON. `$2` is
 #: the root for the offline test (default /opt/zab-admin).
 VENV_CHECK = r"""
@@ -71,7 +81,8 @@ async def test_deploy_gate(scenario, admin_rig, rigged, server, tester, tmp_path
     log = Path(os.environ["ZAB_ADMIN_E2E_STATE"]).parent / "a10-deploy.log"  # with the report
     running = server.running()
     assert running == rigged.release, f"the server runs {running}, the setup deployed another"
-    good = next_version(rel.base_version(rigged.commit), running)
+    kept = kept_releases(server)  # never built again: past every one (#1464)
+    good = next_version(rel.base_version(rigged.commit), running, kept)
 
     def refused(version: str, why: str, case: str) -> None:
         done = rel.deploy(script, version, out=tmp_path, log=log)
@@ -101,6 +112,7 @@ async def test_deploy_gate(scenario, admin_rig, rigged, server, tester, tmp_path
                                        tmp_path)  # fmt: skip
     commit = rel.export(good, private, fresh=True)  # this run's public history alone (#977)
     clone = rel.deploy_clone(running, tmp_path / "deploy-clone")
+    capable = hold.state(server).capable  # a running bot from #1298 on holds for it (#1337)
     started = time.monotonic()
     done = rel.deploy(script, good, "--expect-diff-sha256", reviewed, out=tmp_path, log=log,
                       repo=clone)  # fmt: skip
@@ -108,6 +120,13 @@ async def test_deploy_gate(scenario, admin_rig, rigged, server, tester, tmp_path
     scenario.timing("deploy of the good rc", time.monotonic() - started)
     assert server.running() == good
     DONE["release"] = good  # what the server runs from now on
+    said = done.result.stderr  # the hold, or the check without one for a bot before #1298
+    assert (hold.HELD if capable else hold.LEGACY) in said, said[-600:]
+    await hold.withdrawn(server)  # no hold left after the restart (#1337)
+    scenario.notes.append(
+        f"its check: {'held, then the restart' if capable else 'a bot before #1298, no hold'}; "
+        "no hold-request left"
+    )
     assert done.diff_sha256 == reviewed, "the public commit's diff isn't the private review's"
     assert "It is the diff you reviewed (--expect-diff-sha256)" in done.result.stderr
     scenario.notes.append(
@@ -151,3 +170,59 @@ async def test_deploy_gate(scenario, admin_rig, rigged, server, tester, tmp_path
         f"{good} deployed: {venv['requirements']} hashed wheels, nothing built; the venv is "
         "root's after the build (§1.6), so `zab-build` is deploy.sh's code path, not observed"
     )
+
+
+def github_expiry(token_file: Path) -> str:
+    """The expiry GitHub's header says for the token in `token_file`, as `!version` writes it,
+    or "" for an answer without one: read here, the token in the request's header alone, never
+    printed. Called through `read_secret`, which keeps no frame of it in a failure's
+    traceback (Codex round 1 on #1267)."""
+    token = token_file.read_text(encoding="utf-8").strip()
+    answer = httpx.get(
+        "https://api.github.com/rate_limit",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=20,
+        follow_redirects=False,
+    )
+    answer.raise_for_status()
+    value = answer.headers.get("github-authentication-token-expiration")
+    if value is None:
+        return ""
+    stamp, _, zone = value.strip().rpartition(" ")  # `UTC`, or a numeric zone (round 2)
+    at = datetime.strptime(f"{stamp} {'+0000' if zone == 'UTC' else zone}", "%Y-%m-%d %H:%M:%S %z")
+    return at.astimezone(UTC).strftime("%Y-%m-%d %H:%M")
+
+
+@pytest.mark.admin_e2e
+@pytest.mark.admin_scenario("A10")
+async def test_version_reads_the_github_tokens_expiry(scenario, admin_rig, rigged, tester, nonce):
+    """#1238: the server's bot reads its GitHub token's expiry from GitHub (`zab.admin.ghtoken`),
+    as its warnings 30 and 7 days ahead do, and `!version` says it. With the rig's own token,
+    the date GitHub's header says, read here as well; with the placeholder that stands for none
+    (`rigged.github_token` false), GitHub's 401. The warnings need an expiry within 30 days:
+    the offline tests cover them (`tests/admin/test_admin_ghtoken.py`)."""
+    ids = rigged.ids()
+    topic = f"e2e-A10-token-{nonce}"
+    admins = Talk(tester, ids.bots[GLOBAL_BOT][0], ids.channels[ADMINS_CHANNEL], topic)
+    reply = None
+    for _ in range(9):  # the bots may still be restarting after A10's deploy
+        try:
+            reply = await admins.ask("!version", r"^zab ", within=30)
+            break
+        except TimeoutError:
+            await asyncio.sleep(5)
+    assert reply is not None, "!version never answered"
+    found = TOKEN_LINE.search(reply["content"])
+    assert found, f"no GitHub token line in !version: {reply['content'][:400]}"
+    if rigged.github_token:
+        label = label_of(admin_rig.github_token, admin_rig.dir)
+        expected = await asyncio.to_thread(
+            read_secret, label, github_expiry, admin_rig.github_token
+        )
+        if expected:
+            assert found[1] == expected, f"the bot read {found[0]!r}; GitHub says {expected} UTC"
+        else:  # a token GitHub takes, which names no expiry
+            assert found[2] == "GitHub names no expiry for it", found[0]
+    else:
+        assert found[2] == "GitHub refuses it (401): expired or revoked", found[0]
+    scenario.notes.append(f"!version on the server's bot: {found[0]}")

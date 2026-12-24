@@ -1,7 +1,9 @@
 """The admin rig's start-up (#804, as #690 for the participant runner): the server's SSH must
 answer steadily before deploy.sh runs, and a deploy.sh that only failed to connect runs again.
 Offline: the setup with fakes on one clock, and `release.connect_failed` on what the real
-deploy.sh prints when its ssh can't connect (the deploy tests' rig, `tests/workshop/`)."""
+deploy.sh prints when its ssh can't connect. Those texts are recorded here, so that every Python
+version reads them, and one test marked `deploy_rig` holds them to what deploy.sh prints now, in
+the deploy tests' rig (`tests/workshop/`; #1446, M1)."""
 
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ from workshop.test_adminserver_deploy import server as server
 IP = "198.51.100.10"  # the server FakeEc2 launches
 TIMED_OUT = f"ssh: connect to host {IP} port 22: Connection timed out"
 PROMPT = "Type v0.2.4rc1 to deploy it to zab-test-admin: "
+#: An upgrade's stderr up to where its ssh first fails: a line of the review, then its prompt
+UPGRADES = f"The review, as shown\n{PROMPT[:-2]}, which runs v0.2.3: "
 #: 13:54:56Z, Oct 28, as #690's replay: the server's clock starts there
 LAUNCHED = dt.datetime(2026, 10, 28, 13, 54, 56, tzinfo=dt.UTC).timestamp()
 
@@ -117,6 +121,8 @@ def test_the_server_must_answer_steadily_before_deploy_sh(tmp_path):
         "13:55:57.5Z +61.5 s: SSH answered in 0.5 s (1 of 3)",
         "13:56:08.0Z +72.0 s: SSH answered in 0.5 s (2 of 3)",
         "13:56:18.5Z +82.5 s: SSH answered in 0.5 s (3 of 3)",
+        "13:56:24.0Z +88.0 s: the bots' earlier records set aside on the server as "
+        "e2e-records-20261223T070000Z",
     ]
 
 
@@ -137,8 +143,9 @@ def test_a_server_that_never_settles_ends_the_setup(tmp_path, lost):
     assert not any(all(ok for _, ok in answers[i : i + 3]) for i in range(len(answers) - 2))
 
 
-#: What deploy.sh prints when its ssh never connects, at each of its `remote` calls (the real
-#: one's, `test_connect_failed_reads_the_real_deploy_sh`): (exit, stderr)
+#: What deploy.sh prints when its ssh never connects, at each of its `remote` calls: (exit,
+#: stderr from its prompt on, an upgrade's from the line before it). Here and in OTHERS, those
+#: that REAL names are the real one's, held by `test_connect_failed_reads_the_real_deploy_sh`.
 CONNECTS = {
     "what the server runs": (1, f"{TIMED_OUT}\n{DEATH}unreachable\n"),
     "the temporary directory": (1, f"{PROMPT}{TIMED_OUT}\n{DEATH}no temporary directory\n"),
@@ -146,6 +153,8 @@ CONNECTS = {
     "the server half": (255, f"{PROMPT}{TIMED_OUT}\n"),
     "the server half, then its rm": (255, f"{PROMPT}{TIMED_OUT}\n{TIMED_OUT}\n"),
     "refused": (1, f"{TIMED_OUT.replace('timed out', 'refused')}\n{DEATH}unreachable\n"),
+    "an upgrade's copy": (1, f"{UPGRADES}{TIMED_OUT}\n{DEATH}could not copy the release\n"),
+    "an upgrade's server half": (255, f"{UPGRADES}{TIMED_OUT}\n"),
 }
 
 
@@ -230,7 +239,7 @@ def test_the_admin_report_has_the_start_up(tmp_path, monkeypatch):
     assert report.Report.read(path).boot == setup.timeline.lines
 
 
-# --------------------------------------------- `connect_failed` on the real deploy.sh's stderr
+# ------------------------------------------- CONNECTS and OTHERS against the real deploy.sh
 
 #: ssh for the deploy tests' rig that loses its connections: from the first call whose
 #: command holds $ZAB_TEST_LOSE, that call and every later one fail as ssh does when no SYN
@@ -248,29 +257,41 @@ LOSING_SSH = FAKE_SSH.replace(
     'exec sh -c "$1"',
 )
 
-#: (the command its ssh first loses, only that one, what ssh says instead of the timeout,
-#: how deploy.sh ends: its `die`'s reason or its exit): whether deploy.sh runs again
-AUTH = f"ubuntu@{IP}: Permission denied (publickey)."
+#: How the real deploy.sh is made to print a text of CONNECTS or OTHERS: the command its ssh
+#: first loses, whether only that one, and what is printed instead of the timeout
 REAL = {
-    "the check of what it runs": ("readlink", False, "", "unreachable", True),
-    "its temporary directory": ("mktemp", False, "", "no temporary directory", True),
-    "its copy": ("tar --warning", False, "", "could not copy the release", True),
-    "its server half": ("sudo bash", False, "", 255, True),
-    "its server half alone": ("sudo bash", True, "", 255, True),
-    "an authentication refused": ("readlink", False, AUTH, "unreachable", False),
-    "a session cut short": ("sudo bash", True, SESSION_CUT, 255, False),
-    "a session cut short, then the rm's connect": ("sudo bash", False, SESSION_CUT, 255, False),
+    "what the server runs": ("readlink", False, ""),
+    "the temporary directory": ("mktemp", False, ""),
+    "the copy": ("tar --warning", False, ""),
+    "the server half": ("sudo bash", True, ""),
+    "the server half, then its rm": ("sudo bash", False, ""),
+    "an authentication refused": (
+        "readlink",
+        False,
+        f"ubuntu@{IP}: Permission denied (publickey).",
+    ),
+    "a session cut short": ("sudo bash", True, SESSION_CUT),
+    "a session cut short, then the rm's connect": (
+        "sudo bash",
+        False,
+        f"installing v0.3.1\n{SESSION_CUT}",
+    ),
 }
+#: deploy.sh's prompt for the rig's upgrade, where PROMPT is the setup's, for a bootstrap
+UPGRADE = "Type v0.3.1 to deploy it to admin.test, which runs v0.3.0: "
 
 
+@pytest.mark.deploy_rig
 @pytest.mark.skipif(bool(_tools_missing()), reason=_tools_missing() or "ok")
 @pytest.mark.parametrize("case", list(REAL))
 def test_connect_failed_reads_the_real_deploy_sh(server, case):
     """The real deploy.sh, upgrading the deploy tests' server, with an ssh that loses its
-    connections from one of its `remote` calls on: `connect_failed` names ssh's line exactly
-    when only a connect failed, whatever the server half's prompt or the exit trap's `rm`
-    print around it."""
-    lose, once, said, ends, again = REAL[case]
+    connections from one of its `remote` calls on: it prints the text recorded for the case, but
+    for the names of the release and the server, and `connect_failed` names ssh's line exactly
+    when only a connect failed, whatever is printed before the prompt too. The runs are bash's,
+    the same under any Python, so they are the rig's (`deploy_rig`); the tests above read the
+    recorded texts under each version."""
+    lose, once, said = REAL[case]
     losing = server.tmp / "bin" / "ssh-losing"
     losing.write_text(LOSING_SSH)
     losing.chmod(0o755)
@@ -281,13 +302,12 @@ def test_connect_failed_reads_the_real_deploy_sh(server, case):
     done = server.deploy("v0.3.1")
     result = Result(done.returncode, done.stdout, done.stderr)
     assert not result.ok and server.current().endswith("v0.3.0"), done.stderr
-    if isinstance(ends, int):  # ssh's own exit: the server half's connection
-        assert done.returncode == ends and "deploy.sh: " not in done.stderr, done.stderr
-    else:
-        assert f"deploy.sh: admin.test: {ends}\n" in done.stderr, done.stderr
-    assert connect_failed(result, IP, host="admin.test") == (TIMED_OUT if again else ""), (
-        done.stderr
-    )
+    assert connect_failed(result, IP, host="admin.test") == (
+        TIMED_OUT if case in CONNECTS else ""
+    ), done.stderr
+    _, prompt, after = done.stderr.rpartition(UPGRADE)  # the whole of it, if it never asked
+    after = after.replace("v0.3.1", "v0.2.4rc1").replace("admin.test", "zab-test-admin")
+    assert (done.returncode, (PROMPT if prompt else "") + after) == (CONNECTS | OTHERS)[case]
 
 
 def test_both_suites_wait_the_same_way():
@@ -323,9 +343,32 @@ def test_the_server_sweeps_what_deploy_sh_left_in_tmp():
     rig = SimpleNamespace(ssh_key=Path("/k/key.pem"), known_hosts=Path("/k/kh"))
     assert Server(IP, rig, runner=runner).sweep_deploy_dirs() == [LEFT]
     assert sent == [
-        "sudo find /tmp -maxdepth 1 -type d -user ubuntu -name 'zab-deploy.??????????' -print "
+        "sudo flock -n -E 75 /run/zab-admin-deploy.lock find /tmp -maxdepth 1 -type d "
+        "-user ubuntu -name 'zab-deploy.??????????' -print "
         "-exec rm -rf -- '{}' +"
     ]
+
+
+@pytest.mark.parametrize("code", [75, 1])
+def test_the_sweep_leaves_a_running_deploys_payload(code):
+    """#1430: it goes under deploy.sh's own lock, held here (flock's 75): nothing removed, and
+    said so, never an empty sweep; any other failure is one."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from e2e.admin.harness import server
+    from e2e.harness.config import CHECKOUT
+    from e2e.harness.vm import RemoteError
+
+    rig = SimpleNamespace(ssh_key=Path("/k/key.pem"), known_hosts=Path("/k/kh"))
+    where = server.Server(IP, rig, runner=lambda argv, timeout, input=None: Result(code, "", "no"))
+    if code == server.LOCK_HELD:
+        assert where.sweep_deploy_dirs() is None
+    else:
+        with pytest.raises(RemoteError):
+            where.sweep_deploy_dirs()
+    script = (CHECKOUT / "workshop" / "adminserver" / "deploy.sh").read_text()
+    assert f'exec 9>"$PREFIX{server.DEPLOY_LOCK}"\n  flock -n 9 ||' in script
 
 
 class Littered(Booting):
@@ -354,3 +397,12 @@ def test_the_setup_sweeps_once_ssh_is_steady_and_after_its_deploys(tmp_path):
     assert [line.split(": ", 1)[1] for line in setup.timeline.lines if "removed" in line] == [
         f"removed what deploy.sh left: {LEFT}"
     ]
+
+
+def test_the_setup_says_that_a_deploy_still_runs(tmp_path):
+    booting = Booting([])
+    booting.sweep_deploy_dirs = lambda: None
+    setup, _ = booting_setup(tmp_path, booting)
+    setup.run(SHA)
+    said = [line for line in setup.timeline.lines if "a deploy is running on the server" in line]
+    assert len(said) == 2  # at each of the two sweeps

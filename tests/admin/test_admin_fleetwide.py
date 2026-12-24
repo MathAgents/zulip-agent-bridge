@@ -12,12 +12,14 @@ from pathlib import Path
 
 import pytest
 
+from zab.admin import actions as actions_mod
 from zab.admin import runner as runner_mod
 from zab.admin.actions import (
     STARTS_HALTED,
     STARTS_HALTED_FAILED,
     ActionError,
     Row,
+    Step,
     halt_starts,
 )
 from zab.admin.approvals import SERVER, requirement
@@ -28,7 +30,7 @@ from zab.admin.grammar import EVERY_WORKSHOP, Command, Context, Roster, Selectio
 from zab.admin.plans import DONE, FAILED, PENDING, REFUSED, STALE, Requirement
 from zab.admin.runner import Runner
 
-from .botkit import ADMINS_CH, DEE, DREW, GLOBAL, incoming
+from .botkit import ADMINS_CH, DEE, DREW, GLOBAL, fake_wheel, incoming
 from .test_admin_actions import CONFIG, FLEET, OTHER, PRODUCTION, layout
 from .test_admin_runner import approve, calls, fake, posts, records, request, server, settle, site
 from .test_admin_trust_fix import trust_fix
@@ -79,12 +81,12 @@ def test_the_plan_is_each_workshops_own_action(layout):
     assert (action.workshop, action.bot, action.targets) == ("", GLOBAL, ("harvard-2026",
                                                                            "zab-test"))  # fmt: skip
     harvard, test = action.parts
-    assert harvard.targets == ("alice", "bob", "carol", "dave") and test.targets == ("erin",)
+    assert harvard.targets == ("alice", "bob", "dave") and test.targets == ("erin",)
     assert harvard.args == ("v0.2.2", "all", "restart-codex")  # what the ledger reads
     assert action.steps == harvard.steps + test.steps and action.hashed == harvard.hashed
     assert action.notes[-1] == LOCKS and "**zab-test:** " not in "".join(action.notes[:2])
     needs = requirement(action, None, CONFIG)
-    assert needs == Requirement(SERVER, 1, ("rollout", "5"))  # every part's rows
+    assert needs == Requirement(SERVER, 1, ("rollout", "4"))  # every part's rows with a VM (#1559)
     trust = build_fleetwide(every("!trust-fix every-workshop"), [FLEET, OTHER], layout=layout,
                             bot=GLOBAL)  # fmt: skip
     assert requirement(trust, None, CONFIG) == Requirement(SERVER, 1, ())
@@ -158,12 +160,12 @@ async def test_one_rollout_of_every_workshop_is_each_workshops_rollout_of_all(si
     replays; the plan is FAILED, and its last line says which failed."""
     wheel = Path(site.paths.layout.wheels) / "zulip_agent_bridge-0.2.5-py3-none-any.whl"
     wheel.parent.mkdir(exist_ok=True)
-    wheel.write_bytes(b"wheel")
+    fake_wheel(wheel, faithful=True)  # one that opens: `kept.lacking` (#1335)
     fake(site, "admin/push_config.py", 'sys.exit(int(not DRY and "harvard-2026" in str(sys.argv)))')
     fake(site, "admin/status.py", STATUS)
     plan = await ask(server, "!rollout v0.2.5 every-workshop")
-    assert plan.state == PENDING and plan.requirement.phrase == ("rollout", "4"), plan.note
-    await approve(server, plan, sender=DREW, bot=GLOBAL, stream=ADMINS_CH, phrase="rollout 4")
+    assert plan.state == PENDING and plan.requirement.phrase == ("rollout", "3"), plan.note
+    await approve(server, plan, sender=DREW, bot=GLOBAL, stream=ADMINS_CH, phrase="rollout 3")
     await settle(server)
     assert server.store.get(plan.id).state == FAILED
     last = posts(site, by=GLOBAL)[-1]
@@ -207,7 +209,7 @@ async def test_a_part_that_doesnt_build_refuses_the_plan(site, server):
 def wheel(site) -> None:
     path = Path(site.paths.layout.wheels) / "zulip_agent_bridge-0.2.5-py3-none-any.whl"
     path.parent.mkdir(exist_ok=True)
-    path.write_bytes(b"wheel")
+    fake_wheel(path, faithful=True)  # one that opens: `kept.lacking` (#1335)
 
 
 async def test_a_dry_run_too_long_to_hash_says_the_way_round(site, server, monkeypatch):
@@ -299,8 +301,14 @@ async def test_a_part_that_halts_its_starts_halts_them_for_the_later_parts(site,
     fake(site, "admin/status.py", STATUS)
     plan = await ask(server, "!rollout v0.2.5 every-workshop")
     assert plan.state == PENDING, plan.note
-    assert HALTS in posts(site, by=GLOBAL)[-2]
-    await approve(server, plan, sender=DREW, bot=GLOBAL, stream=ADMINS_CH, phrase="rollout 4")
+    text = posts(site, by=GLOBAL)[-2]
+    if HALTS not in text:  # left out by the notes before it, which hold the temp paths (#1379)
+        assert re.search(r"\*Cut to fit: (?:[^*]*, )?\d+ lines? of notes", text), text
+        attached = next(
+            v for k, v in site.realm.uploads.items() if k.endswith(f"/{plan.name}-plan.txt")
+        )
+        assert HALTS in attached.decode()
+    await approve(server, plan, sender=DREW, bot=GLOBAL, stream=ADMINS_CH, phrase="rollout 3")
     await settle(server)
     assert server.store.get(plan.id).state == FAILED
     pushes = [c["argv"] for c in calls(site, "admin/push_config.py", dry=False)]
@@ -359,8 +367,8 @@ async def test_a_rollout_that_halts_its_starts_fails_and_with_every_row_done_cou
     if code == STARTS_HALTED:
         assert title.endswith(
             "failed at step 1 of 2: admin/push_config.py exited 3: it halted its starts, as the "
-            "use of 3 VMs in a row that it started couldn't be read, and did every row all the "
-            "same: tell a deployer. The steps after it ran"
+            "use or the start of 3 VMs in a row that it started couldn't be read, and did every "
+            "row all the same: tell a deployer. The steps after it ran"
         ), title
         assert len(statuses) == 1 and end["halted"] is True and end["exit"] == STARTS_HALTED
         assert recorded is not None and recorded.release == "v0.2.5"
@@ -369,6 +377,61 @@ async def test_a_rollout_that_halts_its_starts_fails_and_with_every_row_done_cou
                               "after it ran"), title  # fmt: skip
         assert not statuses and "halted" not in end
         assert recorded is None or not recorded.release
+
+
+async def halted_rollout(site, server, then: str = "") -> tuple[str, dict]:
+    """`!rollout v0.2.5 all`, applied: push_config.py halts its starts with every row done, and
+    the apply's status read runs `then` (its plan's ran as `STATUS`). Its title and record."""
+    wheel(site)
+    fake(site, "admin/push_config.py", f"sys.exit({STARTS_HALTED} * (not DRY))")
+    fake(site, "admin/status.py", STATUS)
+    plan = await request(server, "!rollout v0.2.5 all")
+    assert plan.state == PENDING, plan.note
+    fake(site, "admin/status.py", then or STATUS)
+    phrase = " ".join(plan.requirement.phrase) if plan.requirement.phrase else ""
+    await approve(server, plan, phrase=phrase)
+    await settle(server)
+    assert server.store.get(plan.id).state == FAILED
+    (end,) = records(site, "apply_end")
+    return posts(site)[-1].split("\n")[0], end
+
+
+async def test_a_step_that_fails_after_a_halt_is_named_and_nothing_is_recorded(site, server):
+    """#1031 item 8 (#1033's re-review): after push_config.py's exit 3, the status read fails.
+    The title names that failure first, then the halt; `apply_end` has no `halted`, so the
+    ledger records no release (ORGANIZERS §3.5)."""
+    title, end = await halted_rollout(site, server, then="sys.exit(1)")
+    assert title.endswith(
+        "failed at step 2 of 2: admin/status.py exited 1. Nothing after it ran; step 1 had "
+        "halted its starts: tell a deployer"
+    ), title
+    assert "halted" not in end and end["exit"] == STARTS_HALTED
+    recorded = server.ledger.workshop("harvard-2026")
+    assert recorded is None or not recorded.release
+
+
+async def test_a_halt_before_a_change_stops_the_apply(site, server, monkeypatch):
+    """#1031 item 10: the apply runs on past a halt only into reads (`READS_AFTER_HALT`). A verb
+    that chained a change after push_config.py, as none does yet, stops at the halt, as at any
+    failure: the change and the status read never run, and nothing is recorded."""
+    rollout = actions_mod.VERBS["rollout"]
+
+    def chained(j):
+        push, status = rollout.build(j)
+        change = tuple(w.replace("admin/status.py", "aws/power.py") for w in status.argv)
+        return (push, Step(change), status)
+
+    monkeypatch.setitem(actions_mod.VERBS, "rollout", dataclasses.replace(rollout, build=chained))
+    fake(site, "aws/power.py", 'print("changed")')
+    title, end = await halted_rollout(site, server)
+    assert title.endswith(
+        f"failed at step 1 of 3: admin/push_config.py exited 3: {runner_mod.HALTED_DONE}. "
+        "Nothing after it ran"
+    ), title
+    assert not calls(site, "aws/power.py") and len(calls(site, "admin/status.py")) == 1  # plan's
+    assert "halted" not in end
+    recorded = server.ledger.workshop("harvard-2026")
+    assert recorded is None or not recorded.release
 
 
 def test_the_ledger_takes_a_halted_rollout_with_every_row_done_as_done():

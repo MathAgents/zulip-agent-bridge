@@ -15,7 +15,7 @@ can be, and tested offline against what the product itself prints (`test_harness
 - the throwaway row (`throwaway`, §7: `zab-test-tmp-<runid>`), the roster's input columns
   (`inputs`), a spare's address in `spares.json` (`spare_ip`), and an earlier run's throwaway
   bots (`stale_throwaways`);
-- the audit records of one plan (`of_plan`), and the rig's instances running (`running`);
+- the audit records of one plan (`of_plan`);
 - a VM's bridge after `!uninstall` (`INACTIVE`).
 """
 
@@ -31,7 +31,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from e2e.admin.harness.chat import Plan, Refused, Talk
-from e2e.admin.harness.gate import tags_of
 
 #: The guard's wait after an apply that changes termination protection, as
 #: `zab.admin.actions.PROTECT_SETTLE` (#382; a test compares them once it is on main).
@@ -50,8 +49,11 @@ INACTIVE = ("inactive", "failed", "no zab")
 THROWAWAY = "zab-test-tmp-"
 _THROWAWAY_BOT = re.compile(rf"^(?:Claude|Codex) · ({THROWAWAY}[0-9a-f]+)$")
 _TERMINATE = re.compile(r"^terminate (i-[0-9a-f]+) \S* \([a-z-]+, participant (\S+)\)$", re.M)
+#: Its hint passes `--roster` since #1404 (the review of #1424, N2), its path quoted for a
+#: shell, which may hold spaces (Codex round 4 on #1453).
 _KEEP = re.compile(
-    r"^keep (i-[0-9a-f]+) \S*: termination protection is on \(protect\.py --off --only (\S+) ",
+    r"^keep (i-[0-9a-f]+) \S*: termination protection is on \(protect\.py --off --roster .+? "
+    r"--only (\S+) first, if it is to go\)$",
     re.M,
 )
 _RELEASE = re.compile(r"^release (eipalloc-[0-9a-f]+)\b", re.M)
@@ -315,12 +317,3 @@ def of_plan(records: Iterable[Mapping[str, Any]], plan: str) -> dict[str, list[d
         if record.get("plan") == plan:
             out.setdefault(str(record.get("event")), []).append(dict(record))
     return out
-
-
-def running(instances: Iterable[Mapping[str, Any]]) -> list[str]:
-    """The participants (or, without the tag, the IDs) of the instances pending or running."""
-    return sorted(
-        tags_of(i).get("participant") or str(i.get("InstanceId"))
-        for i in instances
-        if (i.get("State") or {}).get("Name") in ("pending", "running")
-    )

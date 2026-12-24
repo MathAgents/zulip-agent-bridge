@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import json
 import threading
 from types import SimpleNamespace
@@ -55,7 +56,8 @@ class FakeTime:
 
 class FakeEc2:
     """Time passes between lookups: after each one, a VM `pending` runs and one `stopping`
-    stops, unless it is `slow`."""
+    stops, unless it is `slow`. Each start gives a VM a new `LaunchTime`, as EC2's does
+    (DECISIONS' verification log, 2026-12-23)."""
 
     def __init__(self) -> None:
         self.instances: list[dict] = []
@@ -69,6 +71,13 @@ class FakeEc2:
         self.no_ssh: set[str] = set()  # addresses whose port 22 never answers
         self.ssh_checks: list[str] = []
         self.time = FakeTime()
+        self.starts = 0
+
+    def launch(self, inst: dict) -> None:
+        """A start's new `LaunchTime`, this run's or someone else's."""
+        self.starts += 1
+        day = datetime.datetime(2026, 12, 23, tzinfo=datetime.UTC)
+        inst["LaunchTime"] = day + datetime.timedelta(minutes=self.starts)
 
     def ssh_ready(self, ip: str) -> bool:
         if self.dry:
@@ -79,6 +88,7 @@ class FakeEc2:
     def add(self, iid: str, ip: str, state: str, tags: dict[str, str]) -> None:
         inst = {"InstanceId": iid, "State": {"Name": state}, "PublicIpAddress": ip}
         self.instances.append({**inst, "Tags": ac.tag_list(tags)})
+        self.launch(self.instances[-1])
 
     def state(self, iid: str) -> str:
         return next(i["State"]["Name"] for i in self.instances if i["InstanceId"] == iid)
@@ -106,6 +116,8 @@ class FakeEc2:
             if inst["InstanceId"] in ids:
                 if inst["InstanceId"] in broken:
                     raise RuntimeError("IncorrectInstanceState: not now\nsecond line")
+                if call == "start":
+                    self.launch(inst)
                 inst["State"]["Name"] = self.after.get(inst["InstanceId"], new)
 
     def start(self, ids):
@@ -120,9 +132,9 @@ class FakeEc2:
 
 def fleet() -> FakeEc2:
     ec2 = FakeEc2()
-    ec2.add("i-alice", "203.0.113.1", "running", vm("alice"))
-    ec2.add("i-bob", "203.0.113.2", "stopped", vm("bob"))
-    ec2.add("i-spare1", "203.0.113.11", "running", vm("zab-spare-1"))
+    ec2.add("i-0a11ce00", "203.0.113.1", "running", vm("alice"))
+    ec2.add("i-0b0b0b0b", "203.0.113.2", "stopped", vm("bob"))
+    ec2.add("i-05a4e001", "203.0.113.11", "running", vm("zab-spare-1"))
     ec2.add("i-server", "203.0.113.99", "running", SERVER)
     return ec2
 
@@ -171,12 +183,12 @@ def test_all_and_spares_stop_the_fleet_and_never_the_server(setup, capsys):
         "scope: workshop=nt-agents-2026; region us-west-2",
         *ROW_SKIPS,
         *SPARE_SKIPS,
-        "alice i-alice (running): stop requested",
-        "bob i-bob (stopped): unchanged",
-        "zab-spare-1 i-spare1 (running): stop requested",
+        "alice i-0a11ce00 (running): stop requested",
+        "bob i-0b0b0b0b (stopped): unchanged",
+        "zab-spare-1 i-05a4e001 (running): stop requested",
         "stop 2, unchanged 1, failed 0",
     ]
-    assert ec2.changes() == [("stop", ["i-alice"]), ("stop", ["i-spare1"])]
+    assert ec2.changes() == [("stop", ["i-0a11ce00"]), ("stop", ["i-05a4e001"])]
     assert ec2.state("i-server") == "running" and regions == ["us-west-2"]
     assert ec2.calls[0] == ("find_instances", W, power.LIVE_STATES)  # every scope tag
 
@@ -187,33 +199,35 @@ def test_all_never_includes_the_spares_and_spares_never_the_rows(setup, capsys):
     assert with_tag(power.main, [*argv, "--stop", "--all"]) == 0
     assert lines(capsys)[1:] == [
         *ROW_SKIPS,
-        "alice i-alice (running): stop requested",
-        "bob i-bob (stopped): unchanged",
+        "alice i-0a11ce00 (running): stop requested",
+        "bob i-0b0b0b0b (stopped): unchanged",
         "stop 1, unchanged 1, failed 0",
     ]
     assert with_tag(power.main, [*argv, "--stop", "--spares"]) == 0
     assert lines(capsys)[1:] == [
         *SPARE_SKIPS,
-        "zab-spare-1 i-spare1 (running): stop requested",
+        "zab-spare-1 i-05a4e001 (running): stop requested",
         "stop 1, unchanged 0, failed 0",
     ]
-    assert ec2.changes() == [("stop", ["i-alice"]), ("stop", ["i-spare1"])]
+    assert ec2.changes() == [("stop", ["i-0a11ce00"]), ("stop", ["i-05a4e001"])]
 
 
 def test_all_leaves_out_a_row_whose_teardown_cleared_its_ip(setup, capsys):
     """#604, #606: a row a teardown ended keeps its `host`, and its `ip` is cleared. `--all`
     takes only rows with an ip, so it skips that row by itself; which is why the admin bot
-    passes `--all` even with rows retired, once none of them keeps an ip (`_build_power`)."""
+    passes `--all` even with rows retired, once none of them keeps an ip (`_build_power`). Its
+    line says that the roster records no VM and keeps its host, never that it has none yet
+    (#1550), nor that its VM is gone, which the roster can't tell (Codex round 3 on #1555)."""
     argv, ec2, _, roster, _ = setup
     roster.write_text(ROSTER.replace("ws-alice,203.0.113.1,", "ws-alice,,"))
     assert with_tag(power.main, [*argv, "--stop", "--all"]) == 0
     assert lines(capsys)[1:] == [
-        "skip alice: no ip in the roster (no VM yet)",
+        "skip alice: no ip in the roster (no VM recorded, its host kept)",
         *ROW_SKIPS,
-        "bob i-bob (stopped): unchanged",
+        "bob i-0b0b0b0b (stopped): unchanged",
         "stop 0, unchanged 1, failed 0",
     ]
-    assert ec2.changes() == [] and ec2.state("i-alice") == "running"
+    assert ec2.changes() == [] and ec2.state("i-0a11ce00") == "running"
 
 
 @pytest.mark.parametrize("extra", [[], ["--only", "alice", "--all"], ["--only", "x", "--spares"]])
@@ -233,9 +247,9 @@ def test_a_dry_run_prints_the_same_lines_and_changes_nothing(setup, capsys):
     assert lines(capsys)[1:] == [
         *ROW_SKIPS,
         *SPARE_SKIPS,
-        "alice i-alice (running): would stop",
-        "bob i-bob (stopped): unchanged",
-        "zab-spare-1 i-spare1 (running): would stop",
+        "alice i-0a11ce00 (running): would stop",
+        "bob i-0b0b0b0b (stopped): unchanged",
+        "zab-spare-1 i-05a4e001 (running): would stop",
         "would stop 2, unchanged 1, failed 0",
         "dry run: nothing changed",
     ]
@@ -243,11 +257,11 @@ def test_a_dry_run_prints_the_same_lines_and_changes_nothing(setup, capsys):
         with_tag(power.main, [*argv, "--start", "--all", "--wait", "--dry-run"]) == 0
     )  # no SSH wait
     assert lines(capsys)[-3:] == [
-        "bob i-bob (stopped): would start",
+        "bob i-0b0b0b0b (stopped): would start",
         "would start 1, unchanged 1, failed 0",
         "dry run: nothing changed",
     ]
-    assert ec2.changes() == [] and ec2.state("i-alice") == "running" and not ec2.ssh_checks
+    assert ec2.changes() == [] and ec2.state("i-0a11ce00") == "running" and not ec2.ssh_checks
 
 
 def test_only_is_repeatable_and_takes_spares(setup, capsys):
@@ -258,13 +272,13 @@ def test_only_is_repeatable_and_takes_spares(setup, capsys):
     )
     assert rc == 0
     assert lines(capsys)[1:] == [
-        "zab-spare-1 i-spare1 (stopped): start requested",
-        "bob i-bob (stopped): start requested",
-        "zab-spare-1 i-spare1: running, SSH answers",
-        "bob i-bob: running, SSH answers",
+        "zab-spare-1 i-05a4e001 (stopped): start requested",
+        "bob i-0b0b0b0b (stopped): start requested",
+        "zab-spare-1 i-05a4e001: running, SSH answers",
+        "bob i-0b0b0b0b: running, SSH answers",
         "start 2, unchanged 0, failed 0",
     ]
-    assert ec2.changes() == [("start", ["i-spare1"]), ("start", ["i-bob"])]
+    assert ec2.changes() == [("start", ["i-05a4e001"]), ("start", ["i-0b0b0b0b"])]
     assert sorted(ec2.ssh_checks) == ["203.0.113.11", "203.0.113.2"]
     assert len(ec2.lookups()) == 3 and ec2.time.now == power.POLL_S  # both pending, then up
 
@@ -280,14 +294,14 @@ def test_start_wait_needs_ssh_and_covers_a_vm_already_on_its_way(setup, capsys):
         with_tag(power.main, [*argv, "--start", "--only", "alice", "--only", "bob", "--wait"]) == 1
     )
     assert lines(capsys)[1:] == [
-        "alice i-alice (pending): unchanged",
-        "bob i-bob (stopped): start requested",
-        "bob i-bob: running, SSH answers",
-        "alice i-alice: FAILED waiting: running, but SSH at 203.0.113.1 does not answer after "
+        "alice i-0a11ce00 (pending): unchanged",
+        "bob i-0b0b0b0b (stopped): start requested",
+        "bob i-0b0b0b0b: running, SSH answers",
+        "alice i-0a11ce00: FAILED waiting: running, but SSH at 203.0.113.1 does not answer after "
         "10 minutes",
         "start 1, unchanged 0, failed 1",
     ]
-    assert ec2.changes() == [("start", ["i-bob"])]
+    assert ec2.changes() == [("start", ["i-0b0b0b0b"])]
     assert ec2.time.now == power.WAIT_S  # the fake probe takes no time
 
 
@@ -339,37 +353,89 @@ def test_a_spare_whose_address_a_row_uses_is_refused(setup, capsys):
         lines(capsys)
     )
     assert with_tag(power.main, [*argv, "--stop", "--all"]) == 0
-    assert "alice i-spare1 (running): stop requested" in lines(capsys)
-    assert ec2.changes() == [("stop", ["i-spare1"])]
+    assert "alice i-05a4e001 (running): stop requested" in lines(capsys)
+    assert ec2.changes() == [("stop", ["i-05a4e001"])]
 
 
-def test_two_rows_with_one_ip_are_refused_or_failed(setup, capsys):
+def test_a_spare_whose_host_keys_a_row_holds_is_refused(setup, capsys):
+    """#1406, item 3: zab-spare-1 was handed to alice by hand before #917, never marked, and has
+    lost its Elastic IP since. Her row holds its fingerprints alone, as `adopt_spare.py` checks
+    (Codex round 8 on #1327): `--spares` stopped her VM."""
+    argv, ec2, _, roster, spares = setup
+    head, alice, *rest = ROSTER.splitlines()
+    roster.write_text("\n".join([f"{head},host_keys", f"{alice},SHA256:a SHA256:b", *rest]) + "\n")
+    entry = {"name": "zab-spare-1", "ip": "203.0.113.11", "instance_id": "i-05a4e001"}
+    key, why = "nt-agents-2026/us-west-2/zab-spare-1", "alice's now (handed over): name alice"
+    spares.write_text(json.dumps({key: {**entry, "host_keys": "SHA256:b SHA256:c"}}))
+    assert with_tag(power.main, [*argv, "--stop", "--only", "zab-spare-1"]) == 1
+    assert f"zab-spare-1: its host keys are {why}" in capsys.readouterr().err
+    assert with_tag(power.main, [*argv, "--stop", "--spares"]) == 0
+    assert f"skip zab-spare-1: its host keys are {why}" in lines(capsys) and not ec2.calls[1:]
+    spares.write_text(json.dumps({key: {**entry, "host_keys": "SHA256:c"}}))
+    assert with_tag(power.main, [*argv, "--stop", "--spares"]) == 0
+    assert ec2.changes() == [("stop", ["i-05a4e001"])]
+
+
+def test_a_spare_recorded_without_an_address_is_found_by_its_instance(setup, capsys):
+    """#1406, item 2: a stopped spare has none since #917, and is started by its instance."""
+    argv, ec2, _, _, spares = setup
+    key, entry = "nt-agents-2026/us-west-2/zab-spare-1", {"name": "zab-spare-1", "ip": ""}
+    spares.write_text(json.dumps({key: entry}))
+    assert with_tag(power.main, [*argv, "--start", "--only", "zab-spare-1"]) == 1
+    assert "zab-spare-1: no instance or address in spares.json" in capsys.readouterr().err
+    ec2.instances[2]["State"]["Name"] = "stopped"
+    ec2.instances[2].pop("PublicIpAddress")
+    spares.write_text(json.dumps({key: {**entry, "instance_id": "i-05a4e001"}}))
+    assert with_tag(power.main, [*argv, "--start", "--only", "zab-spare-1"]) == 0
+    assert ec2.changes() == [("start", ["i-05a4e001"])]
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+def test_a_spare_at_an_address_a_row_kept_is_never_that_rows_vm(setup, capsys, backwards):
+    """#1406 (the review of #1700, point 4): alice's row, from before `instance`, kept the
+    Elastic IP released with her VM, and AWS gave it to zab-spare-1 at a start. The owner check
+    takes a VM with a spare's tag for the row that names it, as after a hand-over by hand, so
+    `!stop alice` stopped the spare. Refused when `spares.json` has the spare unmarked and its
+    fingerprints and the row's share none; with either's missing, or one shared, as before; and
+    never a row whose `instance` names the spare, whatever fingerprints it kept (#1734's N1)."""
+    argv, ec2, _, roster, spares = setup
+    if backwards:
+        ec2.instances.reverse()
+    head, alice, *rest = ROSTER.replace("203.0.113.1,", "203.0.113.11,").splitlines()
+    key = "nt-agents-2026/us-west-2/zab-spare-1"
+    entry = {"name": "zab-spare-1", "ip": "198.51.100.8", "instance_id": "i-05a4e001"}
+
+    def stop(theirs: str, instance: str = "", **more: str) -> str:
+        mine = f"{alice},{theirs},{instance}"
+        roster.write_text("\n".join([f"{head},host_keys,instance", mine, *rest]) + "\n")
+        spares.write_text(json.dumps({key: {**entry, **more}}))
+        with_tag(power.main, [*argv, "--stop", "--only", "alice", "--dry-run"])
+        return lines(capsys)[1]
+
+    assert stop("SHA256:a", host_keys="SHA256:s") == (
+        "alice i-05a4e001 (running): FAILED: the VM at its ip 203.0.113.11 is zab-spare-1, by its "
+        "host keys: alice kept an address released with its own VM; clear its `ip` in the roster"
+    )
+    would = "alice i-05a4e001 (running): would stop"
+    assert stop("SHA256:s", host_keys="SHA256:s SHA256:t") == would  # by hand (ORGANIZERS §7.2)
+    assert stop("SHA256:a") == would and stop("", host_keys="SHA256:s") == would  # can't be told
+    assert stop("SHA256:a", host_keys="SHA256:s", adopted_by="alice") == would  # marked
+    assert stop("SHA256:a", "i-05a4e001", host_keys="SHA256:s") == would
+
+
+def test_two_rows_with_one_ip_refuse_the_roster_whole(setup, capsys):
     """The review of 591686e: erin was given zab-spare-1 by hand (never marked adopted), then
-    its address was pasted into alice's row too. Neither row may act on that VM."""
+    its address was pasted into alice's row too. Neither row may act on that VM: the roster is
+    refused whole, as every script refuses it (#1406), before any AWS call."""
     argv, ec2, regions, roster, _ = setup
     shared = ROSTER.replace("ws-alice,203.0.113.1", "ws-alice,203.0.113.11")
     roster.write_text(shared + "erin,erin@example.org,ws-erin,203.0.113.11,us-west-2\n")
-    assert with_tag(power.main, [*argv, "--stop", "--only", "alice"]) == 1
-    assert "alice: its ip 203.0.113.11 is also erin's: fix the roster" in capsys.readouterr().err
+    for what in (["--only", "alice"], ["--all"], ["--spares"]):
+        assert with_tag(power.main, [*argv, "--stop", *what]) == 1
+        said = capsys.readouterr()
+        assert said.err.startswith("refusing: duplicate ip '203.0.113.11': rows alice and erin. ")
+        assert not said.out
     assert regions == [] and ec2.calls == []
-    assert with_tag(power.main, [*argv, "--stop", "--all"]) == 1
-    assert lines(capsys)[1:] == [
-        "skip alice: its ip 203.0.113.11 is also erin's: fix the roster",
-        *ROW_SKIPS,
-        "skip erin: its ip 203.0.113.11 is also alice's: fix the roster",
-        "bob i-bob (stopped): unchanged",
-        "stop 0, unchanged 1, failed 2",
-    ]
-    assert ec2.changes() == [] and ec2.state("i-spare1") == "running"
-    roster.write_text(
-        "slug,email,host,ip,region\n"
-        "alice,alice@example.org,ws-alice,203.0.113.11,us-west-2\n"
-        "erin,erin@example.org,ws-erin,203.0.113.11,us-west-2\n"
-    )
-    assert (
-        with_tag(power.main, [*argv, "--stop", "--all"]) == 1
-    )  # nothing else to do: still a failure
-    assert lines(capsys)[-1] == "nothing to do" and regions == ["us-west-2"]
 
 
 def test_the_region_is_required_and_a_row_without_one_is_an_early_one(setup, capsys):
@@ -386,6 +452,54 @@ def test_the_region_is_required_and_a_row_without_one_is_an_early_one(setup, cap
     assert with_tag(power.main, [*argv, "--stop", "--all", "--dry-run"]) == 0
     assert regions == ["us-west-2"] and power.UNRECORDED_REGION == "us-west-2"
     assert "alice" in capsys.readouterr().out
+
+
+#: #1536: a fleet outside us-west-2: the first fleet's row (alice), one by its instance recorded
+#: in us-west-2 (bob), one with no VM yet (carol), dave's VM here, a row excluded before the
+#: launch (erin), and one a teardown ended, its host and region kept (frank, #1550's words)
+EAST = """slug,email,host,ip,instance,region,excluded
+alice,alice@example.org,ws-alice,203.0.113.1,,,
+bob,bob@example.org,ws-bob,,i-0b0b0b0b,us-west-2,
+carol,carol@example.org,,,,,
+dave,dave@example.org,ws-dave,198.51.100.4,i-0d0d0d0d,us-east-2,
+erin,erin@example.org,,,,,yes
+frank,frank@example.org,ws-frank,,,us-west-2,
+"""
+
+
+def test_a_row_without_a_vm_is_skipped_for_that_never_for_a_region(setup, capsys):
+    """#1536: a row with no VM (no `ip`, no `instance`) was skipped by its region first, an
+    empty one read as the first fleet's (`UNRECORDED_REGION`): `its VM is in us-west-2, not
+    us-east-2` for a row excluded before the launch. It says why it has none instead, and a
+    row with a VM in another region keeps its words; no skip is a failure. A row whose `host` a
+    teardown kept says so, never "yet" (#1550), in either region."""
+    argv, ec2, regions, roster, _ = setup
+    roster.write_text(EAST)
+    ec2.add("i-0d0d0d0d", "198.51.100.4", "running", vm("dave"))
+    east = [*argv[:-1], "us-east-2"]
+    assert with_tag(power.main, [*east, "--stop", "--all"]) == 0
+    assert lines(capsys) == [
+        "scope: workshop=nt-agents-2026; region us-east-2",
+        "skip alice: its VM is in us-west-2, not us-east-2",
+        "skip bob: its VM is in us-west-2, not us-east-2",
+        "skip carol: no ip in the roster (no VM yet)",
+        "skip erin: excluded from the roster (!roster remove), no VM",
+        "skip frank: no ip in the roster (no VM recorded, its host kept)",
+        "dave i-0d0d0d0d (running): stop requested",
+        "stop 1, unchanged 0, failed 0",
+    ]
+    assert ec2.changes() == [("stop", ["i-0d0d0d0d"])] and regions == ["us-east-2"]
+    only = ["--only", "erin", "--only", "carol", "--only", "frank"]
+    assert with_tag(power.main, [*east, "--start", *only]) == 1
+    assert capsys.readouterr().err == (
+        "refusing: erin: excluded from the roster (!roster remove), no VM; "
+        "carol: no ip in the roster (no VM yet); frank: no ip in the roster (no VM recorded, its "
+        "host kept)\n"
+    )
+    assert regions == ["us-east-2"]  # refused before any AWS call
+    roster.write_text(EAST.replace("ws-frank,,,us-west-2,", "ws-frank,,,us-east-2,"))  # the run's
+    assert with_tag(power.main, [*east, "--stop", "--only", "frank"]) == 1
+    assert "frank: no ip in the roster (no VM recorded, its host kept)\n" in capsys.readouterr().err
 
 
 def test_a_missing_spares_file_is_an_error_only_when_named(setup, capsys):
@@ -454,7 +568,7 @@ def test_the_server_is_never_selected_even_tagged_as_a_participant(setup, capsys
     ec2.instances[0]["Tags"] = ac.tag_list(vm("alice", **{key: "nt"}))
     assert with_tag(power.main, [*argv, "--stop", "--only", "alice"]) == 1
     assert lines(capsys)[1] == f"alice 203.0.113.1: {NO_VM}"
-    assert ec2.changes() == [] and ec2.state("i-alice") == "running"
+    assert ec2.changes() == [] and ec2.state("i-0a11ce00") == "running"
 
 
 def test_another_workshops_vm_is_never_matched(setup, capsys):
@@ -478,10 +592,10 @@ def test_a_two_tag_scope_needs_both_tags(setup, capsys):
     tags = ["--tag", "zab-role=test", "--tag", "workshop=zab-test"]
     assert with_tag(power.main, [*argv, *tags, "--stop", "--all", "--spares"]) == 1
     assert lines(capsys)[3:] == [
-        "alice i-alice (running): stop requested",
+        "alice i-0a11ce00 (running): stop requested",
         "bob 203.0.113.2: FAILED: no live instance with zab-role=test, workshop=zab-test and a "
         "participant tag has it",
-        "zab-spare-1 i-spare1 (running): stop requested",
+        "zab-spare-1 i-05a4e001 (running): stop requested",
         "stop 2, unchanged 0, failed 1",
     ]
     assert ec2.calls[0] == ("find_instances", rig, power.LIVE_STATES)
@@ -498,7 +612,7 @@ def test_a_wrong_ip_never_stops_another_participant(setup, capsys):
     assert lines(capsys)[1:3] == [
         "alice i-frank (running): FAILED: the VM at 203.0.113.50 is tagged participant=frank, "
         "not alice",
-        "zab-spare-1 i-spare1 (running): FAILED: the VM at 203.0.113.11 is tagged "
+        "zab-spare-1 i-05a4e001 (running): FAILED: the VM at 203.0.113.11 is tagged "
         "participant=zab-spare-4, not zab-spare-1",
     ]
     assert ec2.changes() == []
@@ -514,10 +628,116 @@ def test_a_spare_handed_over_by_hand_and_a_tag_from_before_slugs_are_accepted(se
     ec2.instances[1]["Tags"] = ac.tag_list(vm("Bob"))
     assert with_tag(power.main, [*argv, "--start", "--only", "alice", "--only", "bob"]) == 0
     assert lines(capsys)[1:3] == [
-        "alice i-spare1 (running): unchanged",  # the spare she was given, tagged zab-spare-1
-        "bob i-bob (stopped): start requested",  # tagged Bob, as his `host` records
+        "alice i-05a4e001 (running): unchanged",  # the spare she was given, tagged zab-spare-1
+        "bob i-0b0b0b0b (stopped): start requested",  # tagged Bob, as his `host` records
     ]
-    assert ec2.changes() == [("start", ["i-bob"])]
+    assert ec2.changes() == [("start", ["i-0b0b0b0b"])]
+
+
+INSTANCES = (  # #917: each row's VM named by its instance; alice's `ip`, a former address, bob's
+    ROSTER.replace("ip,region\n", "ip,region,instance\n")
+    .replace("203.0.113.1,us-west-2", "203.0.113.2,us-west-2,i-0a11ce00")
+    .replace("203.0.113.2,us-west-2\n", "203.0.113.2,us-west-2,i-0b0b0b0b\n")
+)
+
+
+def test_a_row_with_an_instance_is_found_by_it_and_reached_where_ec2_says(setup, capsys):
+    """#917: the roster's `instance` names the row's VM, and its `ip` is only the address that VM
+    had, which AWS gives another once it stops (bob's here): never matched. `--wait` tries port
+    22 at the address EC2 shows after the start, a new one. Two rows naming one instance are a
+    roster error; two that kept one former address are not."""
+    argv, ec2, _, roster, spares = setup
+    roster.write_text(INSTANCES)
+    alice = ec2.instances[0]
+    alice["State"]["Name"], alice["PublicIpAddress"] = "stopped", ""
+    started = ec2.start
+
+    def start(ids):
+        started(ids)
+        alice["PublicIpAddress"] = "198.51.100.77"  # AWS's, new at this start
+
+    ec2.start = start
+    assert with_tag(power.main, [*argv, "--start", "--only", "alice", "--wait"]) == 0
+    assert lines(capsys)[1:] == [
+        "alice i-0a11ce00 (stopped): start requested",
+        "alice i-0a11ce00: running, SSH answers",
+        "start 1, unchanged 0, failed 0",
+    ]
+    assert ec2.changes() == [("start", ["i-0a11ce00"])] and ec2.ssh_checks == ["198.51.100.77"]
+    # a spare whose instance a row names was handed over (ORGANIZERS §7.2), whatever its address
+    entry = {"name": "zab-spare-1", "ip": "203.0.113.11", "instance_id": "i-0b0b0b0b"}
+    spares.write_text(json.dumps({"nt-agents-2026/us-west-2/zab-spare-1": entry}))
+    assert with_tag(power.main, [*argv, "--stop", "--only", "zab-spare-1"]) == 1
+    assert "zab-spare-1: its instance is bob's now (handed over): name bob" in (
+        capsys.readouterr().err
+    )
+    roster.write_text(INSTANCES.replace(",i-0a11ce00", ",i-0b0b0b0b"))
+    assert with_tag(power.main, [*argv, "--stop", "--only", "alice"]) == 1
+    # refused at its read now, as every script's (Codex round 8 on #1322)
+    assert "refusing: duplicate instance 'i-0b0b0b0b'" in capsys.readouterr().err
+
+
+def test_a_spare_found_at_its_address_whose_instance_a_row_names_is_never_stopped(setup, capsys):
+    """Codex round 2 on #1311: zab-spare-1's entry, from before #154, has no `instance_id`; its
+    VM, still tagged as the spare, is alice's by hand, her row naming its instance."""
+    argv, ec2, _, roster, _ = setup
+    roster.write_text(INSTANCES.replace(",i-0a11ce00", ",i-05a4e001"))
+    assert with_tag(power.main, [*argv, "--stop", "--spares"]) == 1
+    assert lines(capsys)[-2:] == [
+        "zab-spare-1 i-05a4e001 (running): FAILED: its instance is alice's now (handed over): "
+        "name alice",
+        "stop 0, unchanged 0, failed 1",
+    ]
+    assert ec2.changes() == []
+
+
+def test_an_elastic_ip_on_another_interface_is_tried_where_it_is():
+    """Codex rounds 2 and 3 on #1311: a VM launched before #917, its Elastic IP on an interface
+    other than its first, is tried at the roster's address, where its key is pinned, while EC2
+    lists that among the instance's, with a public address on its first or not; a recorded
+    address it no longer has, never (a VM named by its instance: AWS's, at its start)."""
+    eip, other, now = "203.0.113.40", "203.0.113.41", "198.51.100.42"
+    inst = {"InstanceId": "i-a", "NetworkInterfaces": [{"Association": {"PublicIp": eip}}]}
+    assert ac.reachable_at(inst, eip) == eip and ac.reachable_at(inst, other) == ""
+    assert ac.reachable_at({**inst, "PublicIpAddress": now}, eip) == eip
+    assert ac.reachable_at({**inst, "PublicIpAddress": now}, other) == now
+    assert ac.reachable_at(None, eip) == ""
+    # Codex round 5: one on a secondary private address is listed under it alone
+    second = {"PrivateIpAddresses": [{}, {"Association": {"PublicIp": other}}]}
+    assert ac.instance_ips({"NetworkInterfaces": [second]}) == {other}
+    assert ac.reachable_at({"InstanceId": "i-a", "NetworkInterfaces": [second]}, other) == other
+
+
+def test_a_vm_two_rows_name_is_never_acted_on_for_one_alone(setup, capsys):
+    """Codex round 4 on #1311: alice names zab-spare-1's VM by its instance (handed over by
+    hand), and bob's row, launched before #917, by the address it has now: a spare's tag, which
+    either row's may carry. Bob alone never stops alice's VM; the two together, once."""
+    argv, ec2, _, roster, _ = setup
+    roster.write_text("slug,email,host,ip,region,instance\n"
+                      "alice,a@example.org,ws-alice,203.0.113.70,us-west-2,i-05a4e001\n"
+                      "bob,b@example.org,ws-bob,203.0.113.11,us-west-2,\n")  # fmt: skip
+    assert with_tag(power.main, [*argv, "--stop", "--only", "bob"]) == 1
+    why = "the VM i-05a4e001 is also alice's in the roster: fix the roster"
+    assert f"bob i-05a4e001 (running): FAILED: {why}" in capsys.readouterr().out
+    assert ec2.changes() == []
+    assert with_tag(power.main, [*argv, "--stop", "--only", "alice", "--only", "bob"]) == 0
+    assert "bob i-05a4e001: the same VM as alice, above" in capsys.readouterr().out
+    assert ec2.changes() == [("stop", ["i-05a4e001"])]
+
+
+def test_a_spare_whose_vm_a_row_holds_at_its_elastic_ip_is_never_stopped(setup, capsys):
+    """Codex round 3 on #1311: zab-spare-1's entry names its instance at an address it no
+    longer has; alice's row, launched before #917, holds the Elastic IP it has now."""
+    argv, ec2, _, _, spares = setup
+    ec2.instances[2]["PublicIpAddress"] = "203.0.113.1"  # i-05a4e001, at alice's address now
+    ec2.instances[0]["PublicIpAddress"] = "203.0.113.70"
+    entry = {"name": "zab-spare-1", "ip": "203.0.113.11", "instance_id": "i-05a4e001"}
+    spares.write_text(json.dumps({"nt-agents-2026/us-west-2/zab-spare-1": entry}))
+    assert with_tag(power.main, [*argv, "--stop", "--only", "zab-spare-1"]) == 1
+    assert "zab-spare-1 i-05a4e001 (running): FAILED: its instance is alice's now" in (
+        capsys.readouterr().out
+    )
+    assert ec2.changes() == []
 
 
 # ------------------------------------------------------------------------- states and errors
@@ -528,7 +748,7 @@ def test_a_vm_on_its_way_there_is_left_alone(setup, capsys, start, state):
     argv, ec2, _, _, _ = setup
     ec2.instances[0]["State"]["Name"] = state
     assert with_tag(power.main, [*argv, "--start" if start else "--stop", "--only", "alice"]) == 0
-    assert lines(capsys)[1] == f"alice i-alice ({state}): unchanged"
+    assert lines(capsys)[1] == f"alice i-0a11ce00 ({state}): unchanged"
     assert ec2.changes() == []
 
 
@@ -537,27 +757,27 @@ def test_a_vm_on_its_way_to_the_other_state_fails_and_the_others_still_run(setup
     ec2.instances[0]["State"]["Name"] = "stopping"
     assert with_tag(power.main, [*argv, "--start", "--only", "alice", "--only", "bob"]) == 1
     assert lines(capsys)[1:] == [
-        "alice i-alice (stopping): FAILED: it is stopping: rerun once it is stopped",
-        "bob i-bob (stopped): start requested",
+        "alice i-0a11ce00 (stopping): FAILED: it is stopping: rerun once it is stopped",
+        "bob i-0b0b0b0b (stopped): start requested",
         "start 1, unchanged 0, failed 1",
     ]
     ec2.calls.clear()
     assert with_tag(power.main, [*argv, "--stop", "--only", "bob"]) == 1  # now pending
-    want = "bob i-bob (pending): FAILED: it is pending: rerun once it is running"
+    want = "bob i-0b0b0b0b (pending): FAILED: it is pending: rerun once it is running"
     assert lines(capsys)[1] == want
     assert ec2.changes() == []
 
 
 def test_an_api_error_is_reported_and_only_the_vms_served_are_waited_for(setup, capsys):
     argv, ec2, _, _, _ = setup
-    ec2.broken.add("i-alice")
+    ec2.broken.add("i-0a11ce00")
     assert with_tag(power.main, [*argv, "--stop", "--all", "--spares", "--wait"]) == 1
     assert lines(capsys)[4:] == [
-        "alice i-alice (running): FAILED: RuntimeError: IncorrectInstanceState: not now",
-        "bob i-bob (stopped): unchanged",
-        "zab-spare-1 i-spare1 (running): stop requested",
-        "bob i-bob: stopped",
-        "zab-spare-1 i-spare1: stopped",
+        "alice i-0a11ce00 (running): FAILED: RuntimeError: IncorrectInstanceState: not now",
+        "bob i-0b0b0b0b (stopped): unchanged",
+        "zab-spare-1 i-05a4e001 (running): stop requested",
+        "bob i-0b0b0b0b: stopped",
+        "zab-spare-1 i-05a4e001: stopped",
         "stop 1, unchanged 1, failed 1",
     ]
     assert len(ec2.lookups()) == 3  # the selection; bob stopped, the spare stopping; both
@@ -575,14 +795,14 @@ def test_an_api_error_is_reported_and_only_the_vms_served_are_waited_for(setup, 
 )
 def test_a_failed_wait_is_counted_as_failed_only(setup, capsys, verb, after, why):
     argv, ec2, _, _, _ = setup
-    iid = "i-alice" if verb == "--stop" else "i-bob"
+    iid, slug = ("i-0a11ce00", "alice") if verb == "--stop" else ("i-0b0b0b0b", "bob")
     ec2.slow.add(iid)
     if after:
         ec2.after[iid] = after
     assert with_tag(power.main, [*argv, verb, "--only", "alice", "--only", "bob", "--wait"]) == 1
     out = lines(capsys)
     (line,) = [line for line in out if "FAILED" in line]
-    assert line.startswith(f"{iid[2:]} {iid}: FAILED waiting: {why}")
+    assert line.startswith(f"{slug} {iid}: FAILED waiting: {why}")
     assert out[-1] == f"{verb[2:]} 0, unchanged 1, failed 1"
     at_once = after in ("pending", "terminated")  # in the first round: no sleep at all
     assert ec2.time.now == (0 if at_once else power.WAIT_S)
@@ -594,9 +814,9 @@ def test_a_failed_lookup_while_waiting_fails_each_vm_left(setup, capsys):
     assert with_tag(power.main, [*argv, "--stop", "--all", "--spares", "--wait"]) == 1
     expired = "RuntimeError: ExpiredToken: the security token included in the request"
     assert lines(capsys)[-4:] == [
-        f"alice i-alice: FAILED waiting: the EC2 lookup: {expired}",
-        f"bob i-bob: FAILED waiting: the EC2 lookup: {expired}",
-        f"zab-spare-1 i-spare1: FAILED waiting: the EC2 lookup: {expired}",
+        f"alice i-0a11ce00: FAILED waiting: the EC2 lookup: {expired}",
+        f"bob i-0b0b0b0b: FAILED waiting: the EC2 lookup: {expired}",
+        f"zab-spare-1 i-05a4e001: FAILED waiting: the EC2 lookup: {expired}",
         "stop 0, unchanged 0, failed 3",
     ]
 
@@ -654,7 +874,7 @@ def test_a_lookup_of_many_pages_stops_at_the_deadline(monkeypatch):
     clock = FakeTime()
     monkeypatch.setattr(power, "time", clock)
     tags = ac.tag_list(vm("alice"))
-    alice = {"InstanceId": "i-alice", "State": {"Name": "running"}, "Tags": tags}
+    alice = {"InstanceId": "i-0a11ce00", "State": {"Name": "running"}, "Tags": tags}
     asked: list[int] = []
 
     def client(pages: int) -> ac.Ec2:
@@ -671,12 +891,12 @@ def test_a_lookup_of_many_pages_stops_at_the_deadline(monkeypatch):
 
     ec2 = client(10)
     out: list[str] = []
-    served = [power.Served("alice", "i-alice", "203.0.113.1", requested=False)]
+    served = [power.Served("alice", "i-0a11ce00", "203.0.113.1", requested=False)]
     failed = power.settle(ec2, W, served, start=True, log=out.append, probe=lambda ips: set())
     assert failed == served and clock.now == 605 <= power.WAIT_S + 50  # one page past it
     assert asked == [*range(10), 0, 1]  # all ten in the first round; none past the deadline
     timeout = "TimeoutError: the lookup's pages ran past the wait's deadline"
-    assert out == [f"alice i-alice: FAILED waiting: the EC2 lookup: {timeout}"]
+    assert out == [f"alice i-0a11ce00: FAILED waiting: the EC2 lookup: {timeout}"]
     assert ec2.find_instances(W, power.LIVE_STATES) == [alice]  # no deadline: every page
     asked.clear()
     with pytest.raises(TimeoutError):  # a deadline already past: the first page, then no more
@@ -738,10 +958,10 @@ def test_one_vm_at_two_addresses_is_acted_on_once(setup, capsys):
     roster.write_text(ROSTER + "alice2,alice2@example.org,ws-alice,203.0.113.21,us-west-2\n")
     assert with_tag(power.main, [*argv, "--stop", "--only", "alice", "--only", "alice2"]) == 0
     assert lines(capsys)[1:3] == [
-        "alice i-alice (running): stop requested",
-        "alice2 i-alice: the same VM as alice, above",
+        "alice i-0a11ce00 (running): stop requested",
+        "alice2 i-0a11ce00: the same VM as alice, above",
     ]
-    assert ec2.changes() == [("stop", ["i-alice"])]
+    assert ec2.changes() == [("stop", ["i-0a11ce00"])]
 
 
 # ------------------------------------------------------------------------------ the real Ec2
@@ -799,6 +1019,7 @@ def test_power_pys_client_gives_up_within_a_minute(monkeypatch):
         return object()
 
     boto3.client = client
+    boto3.DEFAULT_SESSION = types.SimpleNamespace(get_credentials=lambda: "found")
     config = types.ModuleType("botocore.config")
     config.Config = lambda **kw: ("Config", kw)
     monkeypatch.setitem(sys.modules, "boto3", boto3)
@@ -886,8 +1107,8 @@ def test_the_admin_bots_lists_run_on_a_fleet_launched_without_spares(tmp_path, m
     fleet = actions.Fleet(workshop, (*rows, actions.Row("carol")), (), pattern)
     ec2 = FakeEc2()
     scoped = {"zab-scope": "mathagents"}  # #422: the bot's lists ask for the fleet-wide scope
-    ec2.add("i-alice", "203.0.113.1", "running", vm("alice", **scoped))
-    ec2.add("i-bob", "203.0.113.2", "stopped", vm("bob", **scoped))
+    ec2.add("i-0a11ce00", "203.0.113.1", "running", vm("alice", **scoped))
+    ec2.add("i-0b0b0b0b", "203.0.113.2", "stopped", vm("bob", **scoped))
     monkeypatch.setattr(power, "Ec2", lambda region, **kw: ec2)
     monkeypatch.setattr(power, "ssh_answers", ec2.ssh_ready)
     for verb, selection in (("stop", Selection(all=True)), ("start", Selection(slugs=("bob",)))):
@@ -897,6 +1118,6 @@ def test_the_admin_bots_lists_run_on_a_fleet_launched_without_spares(tmp_path, m
         assert with_tag(power.main, list(step.dry_run[6:])) == 0, capsys.readouterr().err
         ec2.dry = False
         assert with_tag(power.main, list(step.argv[6:])) == 0, capsys.readouterr().err
-    assert ec2.changes() == [("stop", ["i-alice"]), ("start", ["i-bob"])]
+    assert ec2.changes() == [("stop", ["i-0a11ce00"]), ("start", ["i-0b0b0b0b"])]
     with pytest.raises(actions.ActionError, match="selects nothing"):
         actions.build(Command("stop", selection=Selection(spares=True)), fleet)

@@ -36,8 +36,6 @@ The GB added cost $0.08 a month each, until A9 terminates the VMs and their volu
 
 from __future__ import annotations
 
-import csv
-import io
 import ipaddress
 import re
 import time
@@ -49,9 +47,15 @@ from e2e.admin.conftest import requires
 from e2e.admin.harness.chat import Refused, Talk
 from e2e.admin.harness.rig import E2E
 from e2e.admin.harness.settle import until
-from e2e.admin.test_scenarios_2_bot import refusal, talk, vm_state, vm_states, wait_state
+from e2e.admin.test_scenarios_2_bot import (
+    ip_of,
+    refusal,
+    talk,
+    vm_state,
+    vm_states,
+    wait_state,
+)
 from e2e.admin.test_scenarios_3_late_joiner import room_for
-from e2e.admin.test_scenarios_8_the_end import WS
 
 A, B = "zab-test-a", "zab-test-b"
 GROWN_GB = 2
@@ -63,44 +67,56 @@ SHOWN_KIB = int(GROWN_GB * 2**20 * 0.9)
 SSH_S, RESIZE_S = 300.0, 120.0
 #: The 6-hour refusal of `grow_disk.py`'s dry run (EBS's limit).
 SIX_HOURS = "and EBS allows one modification every 6 hours: request again from"
-#: As `zab-admin` on the server, the workshop and an address as `$1` and `$2`: the root file
+#: As `zab-admin` on the server, the workshop and an address as `$1` and `$2`, and the instance
+#: its key is pinned under as `$3` for a VM named by its instance (#917): the root file
 #: system's `df -Pk /` data line on that VM, over the fleet key (the default identity in
 #: zab-admin's HOME) and the workshop's pinned host keys, with nothing forwarded.
 DF_ON_VM = r"""set -eu
 case $1 in zab-admin-e2e) ;; *) exit 2 ;; esac
+alias=(); [ -z "${3:-}" ] || alias=(-o "HostKeyAlias=$3" -o CheckHostIP=no)
 exec /usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
-  -o "UserKnownHostsFile=/var/lib/zab-admin/ws/$1/out/known_hosts" \
+  -o UpdateHostKeys=no \
+  -o "UserKnownHostsFile=/var/lib/zab-admin/ws/$1/out/known_hosts" "${alias[@]}" \
   -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ForwardX11=no \
   -o ClearAllForwardings=yes "ubuntu@$2" -- 'LC_ALL=C df -Pk / | tail -n 1'
 """
 
 
-def ip_of(server: Any, slug: str) -> str:
-    """The row's `ip`, from the server's roster: the address its scripts connect to."""
-    rows = csv.DictReader(io.StringIO(server.read(f"{WS}/roster.csv")))
-    found = next((row.get("ip") or "" for row in rows if row.get("slug") == slug), "")
-    return str(ipaddress.ip_address(found.strip()))
+def where(server: Any, slug: str) -> str | None:
+    """Where the scripts reach the row's VM now (`ip_of`), read again at each try: a VM named
+    by its instance (#917) has an address only once it runs, another at each start; None while
+    it has none."""
+    try:
+        return ip_of(server, slug)
+    except AssertionError:
+        return None
 
 
-def root_kib(server: Any, ip: str) -> int | None:
-    """The root file system's size in KiB, `df -Pk /`'s, or None when SSH doesn't answer."""
-    done = server.as_admin("/bin/bash", "-c", DF_ON_VM, "bash", E2E.name, ip, timeout=120)
+def root_kib(server: Any, ip: str | None) -> int | None:
+    """The root file system's size in KiB, `df -Pk /`'s, or None when SSH doesn't answer. `ip`
+    as `ip_of` gives it: `<instance>@<address>` for a VM named by its instance."""
+    if not ip:
+        return None
+    alias, _, address = ip.rpartition("@")
+    if alias and not re.fullmatch(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})", alias):
+        raise ValueError(f"not an instance: {alias[:40]!r}")
+    address = str(ipaddress.ip_address(address))
+    done = server.as_admin("/bin/bash", "-c", DF_ON_VM, "bash", E2E.name, address, alias,
+                           timeout=120)  # fmt: skip
     parts = done.stdout.split()
     return int(parts[1]) if done.ok and len(parts) >= 6 and parts[1].isdigit() else None
 
 
 async def root_size(server: Any, slug: str) -> int:
     """`root_kib` of the row's VM, again until its SSH answers (it may just have booted)."""
-    ip = ip_of(server, slug)
-    return await until(lambda: root_kib(server, ip), lambda kib: kib is not None,
+    return await until(lambda: root_kib(server, where(server, slug)), lambda kib: kib is not None,
                        what=f"{slug}'s df over SSH", within=SSH_S, every=15)  # fmt: skip
 
 
 async def grown_from(server: Any, slug: str, before: int) -> int:
     """`root_kib` of the row's VM, again until it is `SHOWN_KIB` above `before`: after a boot,
     SSH may answer before cloud-init's `resizefs` is done (the review of #561, N3)."""
-    ip = ip_of(server, slug)
-    return await until(lambda: root_kib(server, ip),
+    return await until(lambda: root_kib(server, where(server, slug)),
                        lambda kib: kib is not None and kib - before >= SHOWN_KIB,
                        what=f"{slug}'s df at least {SHOWN_KIB} KiB above {before} KiB",
                        within=SSH_S + RESIZE_S, every=15)  # fmt: skip

@@ -10,7 +10,7 @@ check protects. boto3 is imported lazily (`uv run --with boto3`), as in `worksho
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from e2e.harness.config import TEST_ROLE
@@ -74,6 +74,14 @@ class TestEc2:
             ids = ", ".join(i["InstanceId"] for i in found) or "none"
             raise LookupError(f"expected one live instance tagged {wanted}, found {ids}")
         return dict(self.guard(found[0]))
+
+    def test_instances(self, states: Iterable[str]) -> list[dict[str, Any]]:
+        """Every instance of the region tagged `zab-role=test` in one of `states`, whatever its
+        scope: to count them (`limit`), never to act on them."""
+        filters = [{"Name": f"tag:{TEST_ROLE[0]}", "Values": [TEST_ROLE[1]]}]
+        filters.append({"Name": "instance-state-name", "Values": list(states)})
+        pages = self.client.get_paginator("describe_instances").paginate(Filters=filters)
+        return [i for page in pages for r in page["Reservations"] for i in r["Instances"]]
 
     def describe(self, instance_id: str) -> dict[str, Any]:
         """The instance as EC2 has it now, checked by `guard`."""

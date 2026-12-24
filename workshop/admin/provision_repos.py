@@ -80,7 +80,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -90,12 +90,14 @@ from admin_common import (
     DEFAULT_KNOWN_HOSTS,
     ConnectRetry,
     Runner,
+    add_lookup,
     column_snapshot,
     first_line,
     format_table,
     host_of,
     load_roster,
     load_zuliprc,
+    lookup,
     redact,
     run_parallel,
     save_roster_changes,
@@ -103,7 +105,14 @@ from admin_common import (
     stderr_line,
     subprocess_runner,
 )
-from zulip_provision import ZulipAdmin, _field_value, find_user, github_field_id, recorded_id
+from zulip_provision import (
+    ZulipAdmin,
+    _field_value,
+    find_user,
+    github_field_id,
+    recorded_id,
+    unlisted_users,
+)
 
 ORG = "MathAgents"
 TEMPLATE_DIR = pathlib.Path(__file__).resolve().parents[1] / "template"
@@ -149,17 +158,46 @@ def github_token(env: Mapping[str, str] | None = None, runner: Runner = subproce
 # ------------------------------------------------------------------------------------ GitHub
 
 
+#: The most of GitHub's `errors` a `GitHubError` names, and the characters of each (#1352).
+GITHUB_ERRORS, GITHUB_ERROR_CHARS = 3, 120
+
+
+def github_why(payload: Any) -> str:
+    """What GitHub says of a refusal: its `message`, then each of its `errors`' own `message`
+    (or `code`), such as a 422's `key is already in use`, which a deploy key already registered
+    gets (#1352). Each on one line, redacted (`first_line`: SPEC §11.6's patterns) and cut, the
+    first `GITHUB_ERRORS` of them, with how many more there were."""
+    if not isinstance(payload, dict):
+        return ""
+    said = first_line(str(payload.get("message") or ""), GITHUB_ERROR_CHARS)
+    errors = payload.get("errors")
+    errors = errors if isinstance(errors, list) else []
+    why = []
+    for error in errors[:GITHUB_ERRORS]:
+        text = error.get("message") or error.get("code") if isinstance(error, dict) else error
+        if text := first_line(str(text or ""), GITHUB_ERROR_CHARS):
+            why.append(text)
+    if len(errors) > GITHUB_ERRORS:
+        why.append(f"and {len(errors) - GITHUB_ERRORS} more")
+    return ": ".join(part for part in (said, "; ".join(why)) if part)
+
+
 class GitHubError(RuntimeError):
-    """An unexpected GitHub API answer; the message names the call, never the token."""
+    """An unexpected GitHub API answer; the message names the call and what GitHub said of it
+    (`github_why`), never the token."""
 
     def __init__(self, method: str, path: str, status: int, payload: Any) -> None:
-        message = payload.get("message", "") if isinstance(payload, dict) else ""
-        super().__init__(f"GitHub {method} {path}: HTTP {status} {message}".strip())
+        super().__init__(f"GitHub {method} {path}: HTTP {status} {github_why(payload)}".strip())
         self.status = status
 
 
 class GitHub:
-    """The few REST calls this script makes (https://docs.github.com/en/rest)."""
+    """The few REST calls this script makes (https://docs.github.com/en/rest). Each listing reads
+    every page (`_pages`): the deploy keys, the invitations and the private repositories (#1352).
+    `repo_empty` reads one commit on purpose: whether there is any."""
+
+    #: The most pages of 100 a listing reads (`_pages`): 5,000 items, far past any repository's.
+    PAGES = 50
 
     def __init__(self, token: str, *, urlopen: Callable[..., Any] = urllib.request.urlopen) -> None:
         self._token = token
@@ -188,6 +226,27 @@ class GitHub:
         except ValueError:
             payload = None
         return status, payload
+
+    def _pages(self, path: str, pages: int = PAGES) -> Iterator[Any]:
+        """Each item of the listing at `path`, page by page, 100 a page, until a page holds
+        fewer (#1352: a repository's 101st deploy key was on the second page, unread, so a
+        repeat run posted the key again, and GitHub answered 422); GitHubError if a page
+        fails, or if there are more than `pages` of them: `pages` full ones are followed by
+        one more read, which must be empty (Codex round 2 on #1353). A page's items come
+        before the next page is read, so that a caller keeps only what it needs of each
+        (`private_repos` its names, as it did: Codex round 3 on #1353)."""
+        page = 0
+        while True:
+            page += 1
+            paged = f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}"
+            status, payload = self._call("GET", paged)
+            if status != 200 or not isinstance(payload, list):
+                raise GitHubError("GET", paged, status, payload)
+            if page > pages and payload:
+                raise GitHubError("GET", path, 0, {"message": f"over {pages} pages"})
+            yield from payload
+            if len(payload) < 100:
+                return
 
     def repo(self, org: str, name: str) -> dict[str, Any] | None:
         """The repository's metadata, or None when it does not exist."""
@@ -221,10 +280,8 @@ class GitHub:
         return not payload
 
     def deploy_keys(self, org: str, name: str) -> list[dict[str, Any]]:
-        status, payload = self._call("GET", f"/repos/{org}/{name}/keys?per_page=100")
-        if status != 200 or not isinstance(payload, list):
-            raise GitHubError("GET", f"/repos/{org}/{name}/keys", status, payload)
-        return payload
+        """Every deploy key of the repository, all pages read (#1352)."""
+        return list(self._pages(f"/repos/{org}/{name}/keys"))
 
     def delete_deploy_key(self, org: str, name: str, key_id: int) -> None:
         status, payload = self._call("DELETE", f"/repos/{org}/{name}/keys/{key_id}")
@@ -257,29 +314,16 @@ class GitHub:
             raise GitHubError("GET", path, status, payload)
         return str(payload.get("permission") or "none")
 
-    def private_repos(self, org: str, pages: int = 50) -> list[str]:
-        """The names of `org`'s private repositories that the token lists, page by page, 100 a
-        page; GitHubError if a page fails, or there are more than `pages` of them."""
-        names: list[str] = []
-        for page in range(1, pages + 1):
-            path = f"/orgs/{org}/repos?type=private&per_page=100&page={page}"
-            status, payload = self._call("GET", path)
-            if status != 200 or not isinstance(payload, list):
-                raise GitHubError("GET", path, status, payload)
-            names += [
-                str(r.get("name", "")) for r in payload if isinstance(r, dict) and r.get("private")
-            ]
-            if len(payload) < 100:
-                return names
-        raise GitHubError("GET", f"/orgs/{org}/repos", 0, {"message": f"over {pages} pages"})
+    def private_repos(self, org: str, pages: int = PAGES) -> list[str]:
+        """The names of `org`'s private repositories that the token lists, every page read;
+        GitHubError if a page fails, or there are more than `pages` of them."""
+        listed = self._pages(f"/orgs/{org}/repos?type=private", pages)  # names alone kept
+        return [str(r.get("name", "")) for r in listed if isinstance(r, dict) and r.get("private")]
 
     def invitations(self, org: str, name: str) -> list[dict[str, Any]]:
-        """The repository's open invitations (`id`, `invitee.login`, `expired`, …)."""
-        path = f"/repos/{org}/{name}/invitations?per_page=100"
-        status, payload = self._call("GET", path)
-        if status != 200 or not isinstance(payload, list):
-            raise GitHubError("GET", path, status, payload)
-        return payload
+        """The repository's open invitations (`id`, `invitee.login`, `expired`, …), all pages
+        read (#1352)."""
+        return list(self._pages(f"/repos/{org}/{name}/invitations"))
 
     def add_collaborator(self, org: str, name: str, login: str) -> bool:
         """Invite `login` as an admin (#714); True when an invitation was created (201), False
@@ -518,6 +562,7 @@ class Options:
     dry_run: bool = False
     invite: bool = True
     known_hosts: str = str(DEFAULT_KNOWN_HOSTS)
+    addresses: Any = None  # the run's `admin_common.lookup` (#917): VMs named by their instance
     template: pathlib.Path = TEMPLATE_DIR
     remote_base: str = GIT_BASE
     force: bool = False  # provision rows whose `repo` names another repository too
@@ -570,13 +615,16 @@ class ZulipView:
         return "" if found in taken else found
 
 
-def zulip_github_logins(admin: Any) -> ZulipView:
+def zulip_github_logins(admin: Any, rows: list[dict[str, str]] = ()) -> ZulipView:
     """Zulip user id (as the roster writes it) → the value of that user's "GitHub" custom
-    profile field (BOOTSTRAP §5.7), for every human user; "" when the field is empty."""
+    profile field (BOOTSTRAP §5.7), for every human user; "" when the field is empty. The user
+    of a recorded `zulip_user_id` of `rows` that the bulk listing leaves out is read on its own
+    (`unlisted_users`, #1093), so that its row isn't "Zulip user N not found"."""
     field_id = github_field_id(admin.profile_fields())
     if field_id is None:
         raise ValueError("the Zulip organization has no custom profile field named GitHub")
-    users = tuple(admin.users())
+    listed = list(admin.users())
+    users = tuple(listed + unlisted_users(admin, list(rows), listed))
     logins = {
         str(user["user_id"]): normalize_login(_field_value(user, field_id))
         for user in users
@@ -684,7 +732,7 @@ def provision_row(
         )
         return result
     try:
-        result.host = host_of(row)
+        result.host = host_of(row, opts.addresses)  # #917: where EC2 says, for an instance
     except ValueError as exc:
         result.failures.append(str(exc))
         return result
@@ -1229,6 +1277,7 @@ def main(
     parser.add_argument("--parallel", type=int, default=4)
     parser.add_argument("--known-hosts", default=str(DEFAULT_KNOWN_HOSTS))
     parser.add_argument("--template", default=str(TEMPLATE_DIR))
+    add_lookup(parser)  # #917
     args = parser.parse_args(argv)
     runner = ConnectRetry(runner, log=stderr_line)  # one per run (#1009)
     if not _SLUG_RE.match(args.org):
@@ -1244,6 +1293,8 @@ def main(
             recorded_id(row)  # an id that isn't ASCII digits (a hand edit) refuses (#327)
         chosen = select(rows, args.only)
         token = github_token(env, runner)
+        # where each VM named by its instance answers (#917); --invites-only connects nowhere
+        addresses = None if args.invites_only else lookup(args, chosen)
     except (OSError, ValueError) as exc:
         print(redact(str(exc)), file=sys.stderr)
         return 2
@@ -1258,7 +1309,8 @@ def main(
         try:
             admin = (make_zulip or _zulip_admin)(args.zuliprc)
             try:
-                zulip_logins = zulip_github_logins(admin)
+                # the whole roster's: `wanted_logins` checks every row's claim, --only or not
+                zulip_logins = zulip_github_logins(admin, rows)
             finally:
                 getattr(admin, "close", lambda: None)()
         except Exception as exc:  # one message, never a traceback with a key
@@ -1269,6 +1321,7 @@ def main(
         dry_run=args.dry_run,
         invite=not args.no_invite,
         known_hosts=args.known_hosts,
+        addresses=addresses,
         template=pathlib.Path(args.template),
         force=args.force,
         no_rebind=args.no_rebind,

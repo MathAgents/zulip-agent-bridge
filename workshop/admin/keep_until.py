@@ -38,6 +38,7 @@ from admin_common import (
     slug_of,
     write_roster,
 )
+from aws_common import roster_locked
 
 COLUMN = "keep_until"
 NOTHING = 3  # a dry run that changes no row: the admin bot's `actions.NOTHING` (#708)
@@ -120,10 +121,12 @@ def main(argv: list[str] | None = None) -> int:
         print("dry run: nothing written")
         return 0
     try:
-        if digest(args.roster) != before:
-            print("refused: the roster changed while this ran; nothing written", file=sys.stderr)
-            return 1
-        write_roster(args.roster, rows)
+        with roster_locked(args.roster):  # from the check to the write (#1406)
+            if digest(args.roster) != before:
+                print("refused: the roster changed while this ran; nothing written",
+                      file=sys.stderr)  # fmt: skip
+                return 1
+            write_roster(args.roster, rows)
     except OSError as exc:
         print(f"roster NOT written: {exc}", file=sys.stderr)
         return 1

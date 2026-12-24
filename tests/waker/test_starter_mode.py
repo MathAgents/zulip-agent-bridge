@@ -4,15 +4,20 @@ SDK. Direct mode's tests are test_service.py and test_config.py, unchanged."""
 
 import ast
 import asyncio
+import contextlib
 import importlib.util
 import json
 import logging
 import os
+import signal
 import socket
+import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -25,9 +30,9 @@ from zab.config import BotConfig
 from zab.core.store import Store
 from zab.testing.fake_zulip import FakeZulip
 from zab.waker import __main__ as cli
-from zab.waker import service
+from zab.waker import queues, service, starter_client
 from zab.waker.service import Target, Waker
-from zab.waker.starter_client import StarterClient
+from zab.waker.starter_client import StarterClient, StarterError
 from zab.zulip.client import ZulipClient
 
 pytestmark = pytest.mark.integration
@@ -38,6 +43,7 @@ _spec = importlib.util.spec_from_file_location(
 fakes = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fakes)
 A, B, G = fakes.A, fakes.B, "i-0ccccccccccccccc3"
+THREADS = 6  # the waker's, on the server's 2 vCPUs
 ZULIPRC = "[api]\nemail=bot@example.test\nkey=DECOY-KEY\nsite=https://zulip.example\n"
 
 
@@ -130,6 +136,26 @@ def test_the_admin_layout_loads_every_workshop(tmp_path, admin_ids):
     assert entries[0][0].allow_user_ids == [20]
 
 
+def test_the_admin_layout_reads_a_bound_entry_as_its_id_alone(tmp_path, admin_ids):
+    """#1459, starter mode: an entry that push_waker.py wrote before 0.2.27, the ID and the
+    roster e-mail, loads with its ID alone; `bob`'s entry, rewritten as an unbound row's (no ID,
+    the e-mail), keeps its e-mail. `!upgrade-server`'s restart of the waker so closes every row
+    that had its ID at its last `!waker on`, with no push."""
+    path = admin_config(tmp_path)
+    text = path.read_text().split("[[workshop]]")
+    text[1] = text[1].replace("allow_emails = []", 'allow_emails = ["alice@example.test"]')
+    unbound = 'allow_user_ids = []\nallow_emails = ["bob@example.test"]'
+    text[2] = text[2].replace("allow_user_ids = [20]\nallow_emails = []", unbound)
+    write(path, "[[workshop]]".join(text))
+    lists = {b.name: (b.allow_user_ids, b.allow_emails) for b, _ in cli.load(path)[1]}
+    assert lists == {
+        "codex-alice": ([20], []),
+        "claude-alice": ([20], []),
+        "codex-bob": ([], ["bob@example.test"]),
+        "claude-bob": ([], ["bob@example.test"]),
+    }
+
+
 def test_the_starter_key_and_the_layout_go_together(tmp_path, admin_ids, monkeypatch):
     """A root 0600 config naming a starter, or an admin-layout one without, is refused."""
     path = admin_config(tmp_path)
@@ -167,6 +193,18 @@ def test_the_admin_config_is_strict(tmp_path, admin_ids, edit, error):
         cli.load(path)
 
 
+@pytest.mark.parametrize(
+    "tables",
+    ["workshop = true", "workshop = 7", 'workshop = ["alpha"]',
+     *[f'[[workshop]]\nname = "alpha"\norganizers_channel = 42\nbots = {bots}'
+       for bots in ("true", "7", '["codex-alice"]')]],
+)  # fmt: skip
+def test_a_shape_that_is_no_table_is_refused_in_words(tmp_path, admin_ids, tables):
+    path = write(tmp_path / "config.toml", f'starter = "/run/x.sock"\n{tables}\n')
+    with pytest.raises(ValueError, match=r"\[\[workshop\]\]|a bot has"):
+        cli.load(path)
+
+
 def test_a_zuliprc_outside_the_layout_is_refused(tmp_path, admin_ids):
     path = admin_config(tmp_path / "waker")
     (tmp_path / "waker" / "alpha" / "alice" / "codex.zuliprc").chmod(0o644)
@@ -189,11 +227,21 @@ def test_a_zuliprc_outside_the_layout_is_refused(tmp_path, admin_ids):
 
 
 @pytest.fixture
+def sockdir():
+    """AF_UNIX paths are short: a directory of our own under /tmp."""
+    with tempfile.TemporaryDirectory(prefix="zs-", dir="/tmp") as directory:
+        yield Path(directory)
+
+
+@pytest.fixture
 async def rig(tmp_path):
     """The real starter on a real socket, with alpha's VM in us-east-1 (scope workshop=alpha and
     zab-role=test) and beta's in us-west-2; a waker per workshop sharing one store and one
     client, as `run_fleets` builds them."""
-    east, west = fakes.FakeEc2(fakes.vm(A)), fakes.FakeEc2(fakes.vm(B, "beta", "us-west-2b"))
+    east, west = (
+        fakes.FakeEc2(fakes.vm(A)),
+        fakes.FakeEc2(fakes.vm(B, "beta", "us-west-2b", participant="bob")),
+    )
     clock = [1000.0]
     with tempfile.TemporaryDirectory(prefix="zs-", dir="/tmp") as directory:
         path = Path(directory) / "start.sock"
@@ -209,7 +257,13 @@ async def rig(tmp_path):
         task = asyncio.create_task(service_.serve(listener))
         fake = FakeZulip()
         fake.members += [
-            {"user_id": 20, "full_name": "Owner", "email": "o@example.test", "is_bot": False}
+            {
+                "user_id": 20,
+                "full_name": "Owner",
+                "email": "o@example.test",
+                "is_bot": False,
+                "is_active": True,
+            }
         ]
         client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
         store = Store(tmp_path / "waker")
@@ -284,26 +338,704 @@ async def test_a_vm_the_starter_does_not_vouch_for_is_missing(rig, caplog):
     assert not rig.east.starts()
 
 
-async def test_a_starter_refusal_is_a_failed_wake(rig, caplog):
+async def test_a_wake_for_a_replaced_vm_starts_nothing_and_its_owner_is_told(rig, caplog):
+    """#1407: alice's row was relaunched and her entry still names her old VM. While EC2 lists
+    that one, retagged as another participant's (a spare adopted since), or once it is gone, a
+    message starts neither it nor the new VM. A stranger's changes nothing and is answered
+    nothing. Alice is told in a DM what to ask for, alpha's channel what to send, once a day."""
+    alpha, new = rig.wakers["alpha"], fakes.vm("i-0ddddddddddddddd4")
+    old = rig.east.vms[0]
+    next(t for t in old["Tags"] if t["Key"] == "participant")["Value"] = "carol"
+    rig.east.vms.append(new)
+
+    async def poll():
+        await alpha.refresh(force=True)
+        await alpha.reconsider()
+        await asyncio.gather(*alpha.tasks.values())
+
+    await poll()
+    sent = len(rig.fake.messages)
+    await wake(alpha, rig.fake.post_as(99, "DECOY stranger"), ())
+    await poll()
+    assert len(rig.fake.messages) == sent + 1  # the stranger's own
+    await wake(alpha, rig.fake.post_as(20, "DECOY hi"), ())
+    await poll()
+    rig.east.vms.remove(old)
+    await wake(alpha, rig.fake.post_as(20, "DECOY again"), ())
+    await poll()
+    assert not rig.east.starts() and not alpha.waiting
+    told = [m for m in rig.fake.messages.values() if "`!waker on alice`" in m["content"]]
+    assert [m["content"] for m in told] == [
+        "While your VM is stopped, a message to me can't start it: the VM I was set to start is "
+        "gone or no longer yours. Please ask the organizers to send `!waker on alice`.",
+        f"VM {A}, which the waker has for `alice`, is gone or no longer theirs: their messages "
+        "start nothing. Send `!waker on alice`, or `!waker off alice` if they have no VM now.",
+    ]
+    assert [m["type"] for m in told] == ["private", "stream"] and told[1]["stream_id"] == 42
+    assert caplog.text.count(f"no longer alice's by its participant tag: {A}") == 1
+    assert "DECOY" not in caplog.text
+
+
+async def test_a_wake_in_flight_ends_when_its_vm_became_anothers(rig):
+    """#1407: the cache still says alice's VM is stopped; the wake's own refresh, just before its
+    start request, reads the tag that changed since. She and the channel are told then: the
+    wake drops her message, so no later poll could (Codex round 1)."""
+    tags = rig.east.vms[0]["Tags"]
+    next(t for t in tags if t["Key"] == "participant")["Value"] = "carol"
+    await wake(rig.wakers["alpha"], rig.fake.post_as(20, "hi", "wake"))
+    assert not rig.east.starts()
+    told = [m["type"] for m in rig.fake.messages.values() if "`!waker on alice`" in m["content"]]
+    assert told == ["private", "stream"]
+
+
+async def test_a_waiting_message_is_told_of_when_its_vm_becomes_another_rows(rig):
+    """#1407 (Codex round 3): alice's message waits while the VM runs; the next poll finds it
+    stopped and bob's, whose entry names it too. It starts for nobody, and she is told."""
+    old, stopped = rig.wakers["alpha"], rig.east.vms[0]
+    stopped["State"]["Name"] = "running"
+    alice = old.targets[0]
+    bob = Target(BotConfig(name="codex-bob", allow_user_ids=[21]), A, alice.client)
+    waker = Waker([alice, bob], old.ec2, rig.store, 42, "alpha")
+    await waker.refresh(force=True)
+    await waker.message(alice, rig.fake.post_as(20, "hi", "wake"), ["mentioned"])
+    stopped["State"]["Name"] = "stopped"
+    next(t for t in stopped["Tags"] if t["Key"] == "participant")["Value"] = "bob"
+    await waker.refresh(force=True)
+    await waker.reconsider()
+    await asyncio.gather(*waker.tasks.values())
+    assert not rig.east.starts() and not waker.waiting.get(A)
+    told = [m["type"] for m in rig.fake.messages.values() if "`!waker on alice`" in m["content"]]
+    assert told == ["private", "stream"]
+
+
+@pytest.mark.parametrize("seen", ["a poll", "the last read", "the starter"])
+async def test_a_vm_retagged_during_the_wakes_owner_check_is_not_started(
+    rig, monkeypatch, caplog, seen
+):
+    """#1407 (Codex round 2): alice's VM becomes bob's after her wake's refresh. Whether a poll
+    during its owner check sees that, whose tag her start must not then name, or the wake's last
+    read after it, or, retagged later still, only the starter's own read, which refuses the start
+    (item 6), it isn't started, and she and the channel are told."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    alpha, checks = rig.wakers["alpha"], []
+    allows, start = alpha.allows, alpha.ec2.start_instances
+
+    def retag():
+        tags = rig.east.vms[0]["Tags"]
+        next(t for t in tags if t["Key"] == "participant")["Value"] = "bob"
+
+    def late(**kwargs):
+        retag()
+        return start(**kwargs)
+
+    if seen == "the starter":
+        monkeypatch.setattr(alpha.ec2, "start_instances", late)
+
+    async def retagged(target, uid):
+        checks.append(uid)
+        if len(checks) == 2 and seen != "the starter":  # the message's own check, then the wake's
+            retag()
+            if seen == "a poll":
+                await alpha.refresh(force=True)
+        return await allows(target, uid)
+
+    monkeypatch.setattr(alpha, "allows", retagged)
+    await wake(alpha, rig.fake.post_as(20, "hi", "wake"))
+    assert len(checks) == 3 and not rig.east.starts()  # the third: `tell_gone`'s
+    assert ("result=refused" in caplog.text) == (seen == "the starter")
+    told = [m["type"] for m in rig.fake.messages.values() if "`!waker on alice`" in m["content"]]
+    assert told == ["private", "stream"]
+
+
+async def test_wakes_at_once_share_the_wakers_reads(rig, monkeypatch):
+    """#1639: twelve participants write in the same moment. Their wakes read EC2 four times
+    together, two for the reads before their owner checks and two for those after, not twice
+    each; then each start has the starter's own read of its VM. `wake_burst.py` has the times."""
+    old, n = rig.wakers["alpha"], 12
+    ids = [f"i-{k:017x}" for k in range(n)]
+    rig.east.vms[:] = [fakes.vm(i, participant=f"p{k}") for k, i in enumerate(ids)]
+    client = StarterClient(str(rig.path), dict.fromkeys(ids, "alpha"), timeout=5)
+    zulip = old.targets[0].client
+    targets = [
+        Target(BotConfig(name=f"codex-p{k}", allow_user_ids=[20]), i, zulip)
+        for k, i in enumerate(ids)
+    ]
+    waker = Waker(targets, client, rig.store, 42, "alpha")
+    monkeypatch.setattr(rig.starter.turns["us-east-1"][1], "wait", lambda: 0.0)
+    # Two processes on the server, one here: the waker's calls must leave the starter threads.
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2 * n))
+    await waker.refresh(force=True)
+    allows, checks, passed = waker.allows, [], asyncio.Event()
+
+    async def together(target, uid):
+        allowed = await allows(target, uid)
+        checks.append(uid)
+        if len(checks) == 2 * n:  # each message's own check, then each wake's
+            passed.set()
+        if len(checks) > n:
+            await passed.wait()
+        return allowed
+
+    monkeypatch.setattr(waker, "allows", together)
+    rig.east.calls.clear()
+    messages = [rig.fake.post_as(20, "hi", "wake") for _ in targets]
+    await asyncio.gather(*map(waker.message, targets, messages))
+    await asyncio.gather(*waker.tasks.values())
+    assert sorted(rig.east.starts()) == [[i] for i in ids]
+    reads = [
+        next(f["Values"] for f in call["Filters"] if f["Name"] == "instance-id")
+        for name, call in rig.east.calls
+        if name == "describe_instances"
+    ]
+    assert sorted(r for r in reads if len(r) == 1) == [[i] for i in ids]  # the starter's own
+    # Two each time, not one: the first wake's read is under way when the others ask.
+    assert sum(r == ids for r in reads) == 4 and len(reads) == n + 4
+
+
+@pytest.mark.parametrize("tag", ["bob", "zab-spare-1"])
+async def test_two_rows_entries_for_one_vm_each_count_on_their_own(rig, tag):
+    """#1407 (Codex round 1): alice's stale entry still names a VM that is bob's now, and bob has
+    opted in too. Her message doesn't start it, and she is told; his does, with his bot's ⏰
+    alone. While the tag is a spare's, it can't say whose the VM is: it starts for neither."""
+    old = rig.wakers["alpha"]
+    next(t for t in rig.east.vms[0]["Tags"] if t["Key"] == "participant")["Value"] = tag
+    rig.fake.members.append(
+        {"user_id": 21, "full_name": "Bob", "email": "b@example.test", "is_bot": False,
+         "is_active": True}
+    )  # fmt: skip
+    alice = old.targets[0]
+    bob = Target(BotConfig(name="codex-bob", allow_user_ids=[21]), A, alice.client)
+    for order in ([alice, bob], [bob, alice]):  # whichever entry comes last
+        waker = Waker(order, old.ec2, rig.store, 42, "alpha")
+        await waker.refresh(force=True)
+        await waker.message(alice, rig.fake.post_as(20, "hi", "wake"), ["mentioned"])
+        await waker.reconsider()
+        await asyncio.gather(*waker.tasks.values())
+        assert not rig.east.starts()
+    message = rig.fake.post_as(21, "hi", "wake")
+    for target in (alice, bob):
+        await waker.message(target, message, [])
+    await waker.reconsider()
+    await asyncio.gather(*waker.tasks.values())
+    assert rig.east.starts() == ([[A]] if tag == "bob" else [])
+    assert len(rig.fake.messages[message["id"]].get("reactions", [])) == (tag == "bob")
+    texts = [m["content"] for m in rig.fake.messages.values()]
+    assert sum("send `!waker on alice`" in t.replace("Send", "send") for t in texts) == 2
+    assert sum("send `!waker on bob`" in t.replace("Send", "send") for t in texts) == (
+        0 if tag == "bob" else 2
+    )
+
+
+async def test_a_spare_handed_over_by_hand_starts_by_the_tag_it_was_found_by(rig):
+    """#1639, item 3: alice's VM is a spare given to her by hand, whose tag is still the spare's
+    (ORGANIZERS §7.2). Her start names that tag, not her slug, which the starter would refuse."""
+    tags = rig.east.vms[0]["Tags"]
+    next(t for t in tags if t["Key"] == "participant")["Value"] = "zab-spare-1"
+    await rig.wakers["alpha"].refresh(force=True)
+    message = rig.fake.post_as(20, "hi", "wake")
+    await wake(rig.wakers["alpha"], message)
+    assert rig.east.starts() == [[A]] and rig.fake.messages[message["id"]]["reactions"]
+
+
+@pytest.mark.parametrize("seen", ["the waker", "the starter"])
+async def test_a_stale_rows_wake_leaves_the_new_owners_message(rig, monkeypatch, seen):
+    """#1407, item 1: alice's entry is stale. Her wake finds her VM bob's, by its own read or by
+    the starter's refusal of her start, and bob, opted in too, writes while she is being told. Her
+    wake ends without a start and drops her message, not his: the next poll starts his VM for it,
+    with its ⏰, as a start refused before EC2 was asked begins no cooldown (Codex round 1)."""
+    old = rig.wakers["alpha"]
+    rig.fake.members.append(
+        {"user_id": 21, "full_name": "Bob", "email": "b@example.test", "is_bot": False,
+         "is_active": True}
+    )  # fmt: skip
+    alice = old.targets[0]
+    bob = Target(BotConfig(name="codex-bob", allow_user_ids=[21]), A, alice.client)
+    waker, posted = Waker([alice, bob], old.ec2, rig.store, 42, "alpha"), []
+    await waker.refresh(force=True)
+    notify, start = waker.notify, old.ec2.start_instances
+
+    def retag():
+        next(t for t in rig.east.vms[0]["Tags"] if t["Key"] == "participant")["Value"] = "bob"
+
+    def late(**kwargs):
+        retag()
+        return start(**kwargs)
+
+    if seen == "the waker":
+        retag()
+    else:
+        monkeypatch.setattr(old.ec2, "start_instances", late)
+
+    async def meanwhile(target, *args, **params):
+        if not posted:
+            posted.append(rig.fake.post_as(21, "hi", "wake"))
+            await waker.message(bob, posted[0], ["mentioned"])
+        return await notify(target, *args, **params)
+
+    monkeypatch.setattr(waker, "notify", meanwhile)
+    await waker.message(alice, rig.fake.post_as(20, "hi", "wake"), ["mentioned"])
+    await asyncio.gather(*waker.tasks.values())
+    assert not rig.east.starts() and list(waker.waiting[A]) == [posted[0]["id"]]
+    await waker.refresh(force=True)
+    await waker.reconsider()
+    await asyncio.gather(*waker.tasks.values())
+    assert rig.east.starts() == [[A]] and not waker.waiting
+    assert len(rig.fake.messages[posted[0]["id"]]["reactions"]) == 1
+
+
+async def test_an_answer_without_the_participants_is_no_answer(rig, monkeypatch):
+    """#1407: a starter of an earlier release gives states alone: refused as a failed refresh,
+    never read as every VM gone, which would tell each participant so."""
+    client = rig.wakers["alpha"].ec2
+    monkeypatch.setattr(client, "request", lambda payload: {"ok": True, "states": {A: "stopped"}})
+    with pytest.raises(StarterError, match="bad-reply"):
+        await rig.wakers["alpha"].refresh(force=True)
+
+
+async def test_a_starter_refusal_is_a_failed_wake(rig, monkeypatch, caplog):
     """Logged with the starter's reason, the workshop and the message (#1017)."""
     caplog.set_level(logging.INFO, "zab.waker")
-    rig.starter.starts[A] = rig.clock[0]  # rate-limited
+
+    def full(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(rig.starter, "log_start", full)  # no start without its record
     message = rig.fake.post_as(20, "hi", "wake")
     await wake(rig.wakers["alpha"], message)
     assert "Wake failed (StarterError)" in caplog.text
     assert f"Wake start: workshop=alpha vm={A} bot=codex-alice message={message['id']}" in (
         caplog.text
     )  # fmt: skip
-    assert "result=rate-limited" in caplog.text
+    assert "result=unlogged" in caplog.text and not rig.wakers["alpha"].waiting.get(A)
     assert not rig.east.starts() and not rig.fake.messages[message["id"]].get("reactions")
+
+
+def refusal(code: str) -> Exception:
+    error = Exception()
+    error.response = {"Error": {"Code": code}}
+    return error
+
+
+def full(rig, monkeypatch) -> None:
+    """The waker's disk is full: its store takes no write, and reads as before."""
+
+    def refuse(*_):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(rig.store, "set", refuse)
+    monkeypatch.setattr(rig.store, "delete", refuse)
+
+
+@pytest.mark.parametrize("code", ["UnauthorizedOperation", "unlogged", "a full disk"])
+async def test_a_refused_start_is_told_to_the_organizers_once_a_day(rig, monkeypatch, code):
+    """#1746: AWS refuses each start, or the starter can't log one. Alpha's channel is told which,
+    once a day a VM, and again if Zulip refused that; alice is answered nothing. So it is too when
+    the disk is full, and the waker can't write either (#1639)."""
+    if code == "a full disk":
+        full(rig, monkeypatch)
+        code = "unlogged"
+    if code == "unlogged":
+        monkeypatch.setattr(starter, "LOG_DIR", "gone")
+    for bucket in (rig.starter.bucket, *(b for _, b in rig.starter.turns.values())):
+        monkeypatch.setattr(bucket, "wait", lambda: 0.0)  # the starter's pace, a call a second
+    rig.east.error = rig.west.error = refusal(code)
+    alpha, began = rig.wakers["alpha"], time.time()
+    clock = [began]
+    monkeypatch.setattr(service, "time", SimpleNamespace(
+        time=lambda: clock[0], monotonic=time.monotonic))  # fmt: skip
+    notify, sent, lost = alpha.notify, [], [True]
+
+    async def once(target, endpoint="messages", **params):
+        sent.append((params["to"], params["topic"], params["content"]))
+        return not lost.pop() if lost else await notify(target, endpoint, **params)
+
+    monkeypatch.setattr(alpha, "notify", once)
+    text = (
+        f"VM {A}, which the waker has for `alice`, was not started: `{code}`. The waker doesn't "
+        "ask again by itself, only at a message that `alice` sends a minute or more later. A "
+        "deployer needs to look."
+    )
+    for hours, said in ((0, 1), (1, 2), (2, 2), (24, 2), (26, 3)):  # Zulip refuses the first
+        clock[0], rig.clock[0] = began + hours * 3600, 1000 + hours * 3600
+        await wake(alpha, rig.fake.post_as(20, "hi"))
+        assert sent == [(42, "VM wake failures", text)] * said
+    await wake(rig.wakers["beta"], rig.fake.post_as(20, "hi"))  # another VM: its own
+    told = [(m["type"], m["content"]) for m in rig.fake.messages.values() if m["content"] != "hi"]
+    assert told == [("stream", text)] * 2 + [
+        ("stream", text.replace(A, B).replace("`alice`", "`bob`"))
+    ]
+
+
+async def test_a_refused_starts_post_holds_up_no_wake(rig, monkeypatch):
+    """#1746 (Codex round 1): while Zulip is slow to take the organizers' post, alice's next
+    message, a minute later, isn't dropped with the refused wake: it is asked a start of its own.
+    That one, refused too, posts nothing beside the first; and the exit still cancels that."""
+    rig.east.error = refusal("UnauthorizedOperation")
+    alpha, ahead, sent, held = rig.wakers["alpha"], [0], [], asyncio.Event()
+    monkeypatch.setattr(service, "time", SimpleNamespace(
+        time=lambda: time.time() + ahead[0], monotonic=time.monotonic))  # fmt: skip
+
+    async def slow(target, endpoint="messages", **params):
+        sent.append(params["topic"])
+        return await held.wait()
+
+    monkeypatch.setattr(alpha, "notify", slow)
+    try:
+        for n in (1, 2):
+            await alpha.message(alpha.targets[0], rig.fake.post_as(20, "hi"), [])
+            async with asyncio.timeout(5):
+                while A in alpha.tasks:  # noqa: ASYNC110
+                    await asyncio.sleep(0.01)
+            assert rig.east.starts() == [[A]] * n and sent == ["VM wake failures"]
+            ahead[0], rig.clock[0] = 61, rig.clock[0] + 61
+        assert len(alpha.tasks) == 1 and alpha.told(f"refused:{A}")  # an exit now posts no other
+    finally:
+        held.set()
+    await asyncio.gather(*alpha.tasks.values())
+    assert not alpha.tasks and alpha.told(f"refused:{A}")
+
+
+@pytest.mark.parametrize("code", ["unread", "not-stopped", "ReadTimeoutError", "unlogged"])
+async def test_a_start_that_is_no_refusal_is_told_to_nobody(rig, monkeypatch, code):
+    """#1746: the message of a start whose VM can't be read waits for the next poll; a VM that was
+    still stopping, or that a start without an answer started all the same, wasn't refused one.
+    A VM that became another row's meanwhile (the last case) has its own notices alone (#1407)."""
+    old, vm = rig.wakers["alpha"], rig.east.vms[0]
+    bob = Target(BotConfig(name="codex-bob", allow_user_ids=[21]), A, old.targets[0].client)
+    waker, starts = Waker([old.targets[0], bob], old.ec2, rig.store, 42, "alpha"), []
+    await waker.refresh(force=True)
+
+    async def start(*_):
+        starts.append(code)
+        if code == "ReadTimeoutError":
+            vm["State"]["Name"] = "pending"
+        elif code == "unlogged":
+            next(t for t in vm["Tags"] if t["Key"] == "participant")["Value"] = "bob"
+        return {"ok": False, "error": "aws" if code == "ReadTimeoutError" else code, "code": code}
+
+    monkeypatch.setattr(rig.starter, "start", start)
+    await wake(waker, rig.fake.post_as(20, "hi"))
+    said = [m["content"] for m in rig.fake.messages.values()]
+    assert starts == [code] and said[0] == "hi"
+    assert len(said) == (3 if code == "unlogged" else 1)
+    assert not any("was not started" in text for text in said)
+
+
+def capacity() -> Exception:
+    error = Exception()
+    error.response = {"Error": {"Code": "InsufficientInstanceCapacity"}}
+    return error
+
+
+async def poll(waker: Waker) -> None:
+    """One pass of `poll_states`, and the wakes it begins."""
+    await waker.refresh(force=True)
+    await waker.reconsider()
+    await asyncio.gather(*waker.tasks.values())
+
+
+def away(rig, monkeypatch, how: str):
+    """From alpha's next start request on, the starter is away; the function returned brings it
+    back. `how`: its socket is gone; systemd has just made it anew, and hasn't given it to the
+    waker's group yet; nobody listens on it; or the starter is killed with the request, before it
+    recorded a start, once it had recorded one, or after `StartInstances`, which AWS refused for
+    capacity or took."""
+    client, start = rig.wakers["alpha"].ec2, rig.wakers["alpha"].ec2.start_instances
+    kept, dead = rig.path.with_name("kept"), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    served = rig.starter.start
+
+    async def killed(workshop, instance, *rest):
+        if how == "recorded":
+            rig.starter.starts[instance] = rig.clock[0]
+        if how in ("refused", "started"):
+            await served(workshop, instance, *rest)
+        raise RuntimeError("killed")  # `handle` closes the connection without an answer
+
+    def leaving(**kwargs):
+        if how in ("no socket", "nobody") and not kept.exists():
+            rig.path.rename(kept)
+            if how == "nobody":
+                dead.bind(str(rig.path))
+        if how == "not the group's":
+            rig.path.chmod(0)
+        return start(**kwargs)
+
+    def back():
+        dead.close()
+        if kept.exists():
+            kept.replace(rig.path)
+        rig.path.chmod(0o600)
+        rig.east.error = None
+        monkeypatch.setattr(rig.starter, "start", served)
+        monkeypatch.setattr(client, "start_instances", start)
+
+    monkeypatch.setattr(client, "start_instances", leaving)
+    if how == "refused":
+        rig.east.error = capacity()
+    if how not in ("no socket", "not the group's", "nobody"):
+        monkeypatch.setattr(rig.starter, "start", killed)
+    return back
+
+
+@pytest.mark.parametrize(
+    ("how", "result"),
+    [
+        ("no socket", "FileNotFoundError"),
+        pytest.param("not the group's", "PermissionError", marks=pytest.mark.skipif(
+            os.geteuid() == 0, reason="root may connect to any socket")),
+        ("nobody", "ConnectionRefusedError"),
+        ("killed", "no-reply"),
+        ("recorded", "no-reply"),
+        ("refused", "no-reply"),
+        ("started", "no-reply"),
+    ],
+)  # fmt: skip
+async def test_a_start_while_the_starter_is_away_is_asked_for_again(
+    rig, monkeypatch, caplog, how, result
+):
+    """#1639, item 6: a deploy stops the starter while the waker runs. The start that fails leaves
+    no cooldown and one line, and its message waits and holds the bot's mark, for the next poll or
+    the next run. Then the VM starts, once: a starter killed with its start recorded refuses the
+    next one for 30 s, whether AWS had refused it or never got it, and one killed after AWS took
+    it finds the VM up."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    alpha, back = rig.wakers["alpha"], away(rig, monkeypatch, how)
+    message = rig.fake.post_as(20, "hi", "wake")
+    await wake(alpha, message)
+    (record,) = (r for r in caplog.records if r.name == "zab.waker")
+    assert record.getMessage().endswith(f"result={result}") and record.exc_info is None
+    assert rig.store.get(f"wake:{A}") is None and list(alpha.waiting[A]) == [message["id"]]
+    assert alpha.mark("codex-alice") == message["id"] - 1
+    back()
+    await poll(alpha)
+    asked = [[A]] * (how in ("refused", "started"))  # `StartInstances` before the kill
+    if how in ("recorded", "refused"):
+        assert "result=rate-limited" in caplog.text and rig.east.starts() == asked
+        assert rig.store.get(f"wake:{A}") is None and list(alpha.waiting[A]) == [message["id"]]
+        rig.clock[0] += starter.INTERVAL
+        await poll(alpha)
+    await poll(alpha)
+    assert rig.east.starts() == [[A]] * (1 + (how == "refused")) and not alpha.waiting.get(A)
+    reactions = rig.fake.messages[message["id"]].get("reactions", [])
+    assert len(reactions) == (how != "started")  # started unseen: the VM's bridge answers
+
+
+async def test_a_full_disk_loses_no_wake_and_repeats_no_notice(rig, monkeypatch, caplog):
+    """#1639: while the waker's store takes no write, a message whose start finds no starter waits
+    for the next poll, which asks again. The minute between two starts holds, for a waker built anew
+    in the process too. A VM that became another row's is told of once, and no message for it fails
+    its queue, which would give it again."""
+    alpha, back = rig.wakers["alpha"], away(rig, monkeypatch, "no socket")
+    full(rig, monkeypatch)
+    message = rig.fake.post_as(20, "hi", "wake")
+    await wake(alpha, message)
+    assert list(alpha.waiting[A]) == [message["id"]] and not rig.east.starts()
+    back()
+    await poll(alpha)
+    assert rig.east.starts() == [[A]] and rig.fake.messages[message["id"]]["reactions"]
+    rig.east.vms[0]["State"]["Name"] = "stopped"
+    anew = Waker(alpha.targets, alpha.ec2, rig.store, 42, "alpha", "waker_states:alpha")
+    await anew.refresh(force=True)
+    await wake(anew, rig.fake.post_as(20, "hi", "wake"))
+    assert rig.east.starts() == [[A]] and rig.store.get(f"wake:{A}") is None
+    next(t for t in rig.east.vms[0]["Tags"] if t["Key"] == "participant")["Value"] = "bob"
+    await anew.refresh(force=True)
+    for _ in range(2):
+        await wake(anew, rig.fake.post_as(20, "hi", "wake"))
+    said = [m["content"] for m in rig.fake.messages.values() if m["content"] != "hi"]
+    assert said == [service.GONE.format(slug="alice"),
+                    service.GONE_ALERT.format(instance=A, slug="alice")]  # fmt: skip
+    assert caplog.text.count(f"wake:{A} kept in memory") == 1
+
+
+async def test_with_room_again_the_store_holds_and_memory_lets_go(rig, monkeypatch):
+    """#1639: a value kept in memory while the disk was full never stands over the newer one the
+    store takes later. An old cooldown that did would hide the new one, and let each message ask."""
+    alpha = rig.wakers["alpha"]
+    with monkeypatch.context() as while_full:
+        full(rig, while_full)
+        alpha.save(f"wake:{A}", 1.0)  # long over
+        await alpha.refresh(force=True)
+    assert alpha.stored(f"wake:{A}") == 1.0 and rig.store.get(f"wake:{A}") is None
+    await wake(alpha, rig.fake.post_as(20, "hi", "wake"))
+    assert rig.east.starts() == [[A]] and alpha.cooling(A) and not alpha.unsaved
+    assert rig.store.get(f"wake:{A}") == alpha.stored(f"wake:{A}") > 1.0
+
+
+async def test_a_workshops_catch_up_counts_from_before_its_first_reads(monkeypatch):
+    """#918: while the first read of EC2 fails, as when the starter isn't up yet, `supervise` makes
+    a new waker after each wait, minutes apart in the end. Its bots stopped listening at the first
+    try, and after a run that failed, at that run's end."""
+    now, seen, fourth = [1000.0], [], asyncio.Event()
+    monkeypatch.setattr(cli, "RETRY", 0.0)
+    clock = SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic)
+    monkeypatch.setattr(cli, "time", clock)
+
+    class Made:
+        def __init__(self):
+            self.targets, self.source = [], SimpleNamespace(behind=None)
+
+        async def refresh(self, force):
+            seen.append(self.source.behind)
+            now[0] += 100
+            if len(seen) == 4:
+                fourth.set()
+                await asyncio.sleep(3600)
+            if len(seen) < 3:
+                raise ConnectionRefusedError
+
+        async def run(self):
+            now[0] += 5000
+            raise RuntimeError
+
+    task = asyncio.create_task(cli.supervise("alpha", Made))
+    await asyncio.wait_for(fourth.wait(), 5)
+    task.cancel()
+    assert seen == [1000, 1000, 1000, 6300]
+
+
+async def test_a_start_that_a_hanging_starter_never_answers_is_asked_for_again(
+    rig, monkeypatch, caplog
+):
+    """#1639: the starter reads a start and hangs, past the client's `START_TIMEOUT`. The message
+    that asked is over nine minutes old by then, and is given up; one that came meanwhile isn't
+    dropped with it, and starts the VM. The first start, which the starter still has, is refused
+    when its turn comes, the VM being up."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    alpha, served, hung = rig.wakers["alpha"], rig.starter.start, asyncio.Event()
+    client, ended, refused = alpha.ec2, asyncio.Event(), []
+    start = client.start_instances
+
+    async def hang(*args):
+        monkeypatch.setattr(rig.starter, "start", served)
+        await hung.wait()
+        refused.append(await served(*args))
+        ended.set()
+        return refused[0]
+
+    def short(**kwargs):  # for this start alone: a read of the VMs keeps its own timeout
+        monkeypatch.setattr(client, "start_instances", start)
+        monkeypatch.setattr(client, "timeout", 0.1)
+        try:
+            return start(**kwargs)
+        finally:
+            monkeypatch.setattr(client, "timeout", 5)
+
+    monkeypatch.setattr(starter_client, "START_TIMEOUT", 0.1)
+    monkeypatch.setattr(rig.starter, "start", hang)
+    monkeypatch.setattr(client, "start_instances", short)
+    old, new = (
+        rig.fake.post_as(20, text, "wake") | {"timestamp": time.time() - age}
+        for text, age in (("hi", 560), ("anyone?", 420))
+    )
+    try:
+        await alpha.message(alpha.targets[0], old, ["mentioned"])
+        await wake(alpha, new)  # it joins the wake under way
+        assert "result=TimeoutError" in caplog.text and "Wake failed" not in caplog.text
+        assert rig.store.get(f"wake:{A}") is None
+        assert list(alpha.waiting[A]) == [old["id"], new["id"]]
+        await poll(alpha)
+        assert "messages=1 (given up: sent over 9 minutes ago)" in caplog.text
+        assert rig.east.starts() == [[A]] and not alpha.waiting.get(A)
+        marked = [len(rig.fake.messages[m["id"]].get("reactions", [])) for m in (old, new)]
+        assert marked == [0, 1]
+    finally:  # the starter's end waits for its requests
+        hung.set()
+    await asyncio.wait_for(ended.wait(), 5)
+    assert refused[0]["error"] == "not-stopped" and rig.east.starts() == [[A]]
+
+
+@pytest.mark.parametrize("change", ["retagged", "retagged late", "up", "gone"])
+async def test_a_vm_that_changed_while_the_starter_was_away_is_not_started(
+    rig, monkeypatch, caplog, change
+):
+    """#1634's rule on the retry: between the failed start and the next one, alice's VM becomes
+    bob's (seen by the poll, or by the starter alone), comes up, or is terminated."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    alpha, back = rig.wakers["alpha"], away(rig, monkeypatch, "no socket")
+    await wake(alpha, rig.fake.post_as(20, "hi", "wake"))
+    back()
+    start = alpha.ec2.start_instances
+
+    def retag(**kwargs):
+        tags = rig.east.vms[0]["Tags"]
+        next(t for t in tags if t["Key"] == "participant")["Value"] = "bob"
+        return start(**kwargs) if kwargs else None
+
+    if change == "retagged":
+        retag()
+    elif change == "retagged late":
+        monkeypatch.setattr(alpha.ec2, "start_instances", retag)
+    elif change == "up":
+        rig.east.vms[0]["State"]["Name"] = "running"
+    else:
+        rig.east.vms.clear()
+    await poll(alpha)
+    assert not rig.east.starts() and not alpha.waiting.get(A)
+    assert ("result=refused" in caplog.text) == (change == "retagged late")
+    told = [m["type"] for m in rig.fake.messages.values() if "`!waker on alice`" in m["content"]]
+    assert told == ([] if change == "up" else ["private", "stream"])
+
+
+@pytest.mark.parametrize(("age", "kept"), [(530, True), (550, True), (550, False), (None, True)])
+async def test_a_message_kept_too_long_is_given_up(rig, monkeypatch, caplog, age, kept):
+    """#1639, item 8: the starter stays away. Meanwhile each poll fails at its read, and asks for
+    nothing. When it is back, a message that a failed start left waiting is given up, in one line,
+    once it is older than a catch-up goes back, and Zulip gets nothing; one that waited for another
+    reason, or without Zulip's send time, isn't."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    alpha, back = rig.wakers["alpha"], away(rig, monkeypatch, "no socket")
+    message = rig.fake.post_as(20, "hi", "wake") | {"timestamp": time.time()}
+    await wake(alpha, message)
+    for _ in range(3):
+        with pytest.raises(FileNotFoundError):
+            await poll(alpha)
+    assert len(caplog.records) == 1 and list(alpha.waiting[A]) == [message["id"]]
+    entry = alpha.waiting[A][message["id"]]
+    assert entry.kept
+    entry.sent, entry.kept = age and entry.sent - age, kept
+    back()
+    await poll(alpha)
+    await poll(alpha)
+    late = kept and age is not None and age > queues.OLDEST
+    assert rig.east.starts() == ([] if late else [[A]]) and not alpha.waiting.get(A)
+    said = [r.getMessage() for r in caplog.records if "given up" in r.getMessage()]
+    line = f"Wake not started: workshop=alpha vm={A} messages=1 (given up: "
+    assert said == [line + "sent over 9 minutes ago)"] * late
+    assert not (late and rig.fake.messages[message["id"]].get("reactions"))
+    assert not late or list(rig.fake.messages)[-1] == message["id"]
+
+
+async def test_the_starters_own_read_that_fails_drops_nothing(rig, monkeypatch, caplog):
+    """#1407, item 5 (Codex round 2): EC2 doesn't answer the starter's read just before a start.
+    The starter says so, `StartInstances` was not called, and the message waits: the next poll
+    wakes the VM, with no minute's cooldown."""
+    caplog.set_level(logging.INFO)
+    alpha, describe, reads = rig.wakers["alpha"], rig.east.describe_instances, []
+
+    def flaky(**kwargs):
+        reads.append(kwargs)
+        if len(reads) == 3:  # the wake's two reads, then the starter's own
+            raise TimeoutError
+        return describe(**kwargs)
+
+    monkeypatch.setattr(rig.east, "describe_instances", flaky)
+    message = rig.fake.post_as(20, "hi", "wake")
+    await wake(alpha, message)
+    assert not rig.east.starts() and list(alpha.waiting[A]) == [message["id"]]
+    assert "result=unread" in caplog.text
+    assert f"Can't start {A}: it can't be read (TimeoutError)" in caplog.text
+    await alpha.refresh(force=True)
+    await alpha.reconsider()
+    await asyncio.gather(*alpha.tasks.values())
+    assert rig.east.starts() == [[A]] and not alpha.waiting
+    assert len(rig.fake.messages[message["id"]]["reactions"]) == 1
 
 
 async def test_capacity_failures_retry_through_the_starter(rig, monkeypatch):
     """InsufficientInstanceCapacity three times: the waker's retries after 60 and 120 s pass the
     starter's own limit, then the owner and alpha's organizers channel are told."""
-    error = Exception()
-    error.response = {"Error": {"Code": "InsufficientInstanceCapacity"}}
-    rig.east.error = error
+    rig.east.error = capacity()
     monkeypatch.setattr(
         service, "time", SimpleNamespace(time=lambda: rig.clock[0], monotonic=lambda: rig.clock[0])
     )
@@ -320,7 +1052,7 @@ async def test_capacity_failures_retry_through_the_starter(rig, monkeypatch):
         m for m in rig.fake.messages.values() if "InsufficientInstanceCapacity" in m["content"]
     ]
     assert [(m["stream_id"], m["subject"]) for m in notices] == [(42, "VM wake failures")]
-    assert any("Could not start your VM" in m["content"] for m in rig.fake.messages.values())
+    assert any(service.FAILED == m["content"] for m in rig.fake.messages.values())
 
 
 async def test_the_queue_source_is_the_wakers_only_input(rig):
@@ -368,7 +1100,7 @@ async def test_a_workshop_the_starter_does_not_know_leaves_the_others_running(
         def make():
             zulip = ZulipClient("https://zulip.example", "b", "d", transport=rig.fake.transport)
             zulips.append((name, zulip))
-            bot = BotConfig(name=f"codex-{name}", allow_user_ids=[20])
+            bot = BotConfig(name="codex-alice", allow_user_ids=[20])
             key = f"waker_states:{name}"
             built[name] = Waker([Target(bot, instance, zulip)], client, rig.store, 42, name, key)
             return built[name]
@@ -413,6 +1145,7 @@ async def test_a_failing_waker_is_rebuilt_and_never_stops_another(tmp_path, monk
 
     class Broken:
         targets: ClassVar[list] = []
+        source = SimpleNamespace()
 
         def __init__(self):
             builds.append(self)
@@ -478,6 +1211,29 @@ def test_ready_at_moves_only_once_a_waker_has_run_a_minute(tmp_path, monkeypatch
     store.close()
 
 
+async def test_ready_at_waits_for_a_read_that_works_after_a_poll_that_failed(rig, monkeypatch):
+    """#1746: it never moves back (Codex round 1); and a wake's read that fails doesn't hold it, as
+    a slow Zulip may keep the next one away for minutes (round 2)."""
+    alpha, works, clock = rig.wakers["alpha"], rig.wakers["alpha"].ec2, [1000.0]
+    monkeypatch.setattr(cli, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    async def after(read, ec2):
+        monkeypatch.setattr(alpha, "ec2", ec2)
+        with contextlib.suppress(AttributeError):
+            await read()
+        clock[0] += 30
+        cli.ready(rig.store, ["alpha"], {"alpha": 0.0})
+        return rig.store.get(f"{service.READY}alpha")
+
+    def wakes():
+        return alpha.refresh(force=True)
+
+    assert await after(alpha.poll, works) == 1030.0
+    assert await after(wakes, object()) == 1060.0
+    assert await after(alpha.poll, object()) == await after(wakes, object()) == 1060.0
+    assert await after(wakes, works) == 1150.0
+
+
 async def test_the_status_file_shows_a_waker_that_never_stays_up(tmp_path, monkeypatch):
     """#717: the status file is written at once and every `PUBLISH`, a failing waker's too, but
     only the waker that runs moves its workshop's `ready_at`."""
@@ -488,6 +1244,7 @@ async def test_the_status_file_shows_a_waker_that_never_stays_up(tmp_path, monke
 
     class Broken:
         targets: ClassVar[list] = []
+        source = SimpleNamespace()
 
         async def refresh(self, force=False):
             pass
@@ -533,6 +1290,7 @@ async def test_an_odd_error_never_escapes_the_supervisor(tmp_path, monkeypatch, 
 
     class Failing:
         targets: ClassVar[list] = []
+        source = SimpleNamespace()
 
         async def refresh(self, force=False):
             tries.append(1)
@@ -694,6 +1452,7 @@ async def test_the_status_file_and_the_exit_on_a_new_config(
 
     class Idle:
         targets: ClassVar[list] = []
+        source = SimpleNamespace()
 
         async def refresh(self, force=False):
             pass
@@ -728,6 +1487,275 @@ async def test_the_status_file_and_the_exit_on_a_new_config(
     await asyncio.wait_for(task, 2)
     assert "Status file not written (FileNotFoundError)" in caplog.text
     store.close()
+
+
+def test_at_most_six_calls_are_out_and_no_name_lookup_waits_for_them(tmp_path, monkeypatch):
+    """#1639, item 2: a start's answer is waited for `START_TIMEOUT` seconds, which holds for the
+    reads that can be ahead of it, its run's and, after a restart, the last run's (`2 * CALLS - 1`),
+    its own and `StartInstances`, 30 s each. That bound is every workshop's together, however many
+    CPUs the host has. #918: while the starter answers none of them, and more wait for a thread, a
+    name lookup, which every new connection to Zulip needs, is answered at once."""
+    assert (2 * starter_client.CALLS - 1 + 2) * 30 < starter_client.START_TIMEOUT
+    out, answer, six = [], threading.Event(), threading.Event()
+
+    class Starter(starter_client.StarterClient):
+        def describe_instances(self, *, Filters):
+            out.append(Filters)
+            if len(out) == starter_client.CALLS:
+                six.set()
+            assert answer.wait(10)
+            return {"Reservations": []}
+
+    async def serve(makers, *_):
+        reads = [asyncio.create_task(make().refresh(force=True)) for _, make in makers]
+        loop = asyncio.get_running_loop()
+        assert await loop.run_in_executor(waiting, six.wait, 10)
+        assert await asyncio.wait_for(loop.getaddrinfo("127.0.0.1", 443), 5)
+        assert len(out) == starter_client.CALLS
+        answer.set()
+        await asyncio.gather(*reads)
+
+    waiting = ThreadPoolExecutor(1)
+    monkeypatch.setattr(starter_client, "StarterClient", Starter)
+    monkeypatch.setattr(cli, "serve", serve)
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    fleets = [cli.Fleet(f"ws{n}", 42, []) for n in range(20)]
+    path, store = write(tmp_path / "config.toml", ""), Store(tmp_path)
+    try:
+        cli.run_fleets(path, {"starter": "", "fleets": fleets}, [], store)
+    finally:
+        answer.set()
+        store.close()
+    assert len(out) == 20
+
+
+async def test_a_restart_loses_no_wake_whose_start_waits_for_a_thread(rig, tmp_path, monkeypatch):
+    """#1639: five participants write at once, and the waker has two threads. A new config ends its
+    run with two starts under way and three waiting for a thread. None leaves a cooldown, so the
+    next run, on the same store, catches up on the five messages and asks for the five starts.
+    Those that waited are never made by the first run; for the two under way, the starter gets two
+    requests each, and starts nothing twice."""
+    ids = [f"i-{k:017x}" for k in range(5)]
+    rig.east.vms[:] = [fakes.vm(i, participant=f"p{k}") for k, i in enumerate(ids)]
+    for bucket in (rig.starter.bucket, rig.starter.turns["us-east-1"][1]):
+        monkeypatch.setattr(bucket, "wait", lambda: 0.0)  # their pacing takes seconds
+    monkeypatch.setattr(cli, "PUBLISH", 0.01)
+    zulip = rig.wakers["alpha"].targets[0].client
+    path = write(tmp_path / "waker.toml", "")
+    sent = {
+        f"codex-p{k}": rig.fake.post_as(20, "hi", "wake") | {"timestamp": time.time()}
+        for k in range(5)
+    }
+
+    async def recent(target, senders, after, *_):
+        message = sent[target.bot.name]
+        return [message] if after is None or message["id"] > after else []
+
+    monkeypatch.setattr(queues, "recent", recent)
+    began, release, client = [], threading.Event(), StarterClient(str(rig.path), {}, timeout=5)
+    client.workshops = dict.fromkeys(ids, "alpha")
+    start = client.start_instances
+
+    def slow(**kwargs):
+        began.extend(kwargs["InstanceIds"])
+        assert release.wait(10)
+        return start(**kwargs)
+
+    monkeypatch.setattr(client, "start_instances", slow)
+    pool = ThreadPoolExecutor(2)
+
+    class Source(queues.BotQueues):
+        """A registration's catch-up, without its queue."""
+
+        async def listen(self, target, deliver):
+            where = self.since(target)
+            await queues.catch_up(target, deliver, where, set(), 10**6)
+            self.done(target)
+            await asyncio.Event().wait()
+
+    def make():
+        targets = [
+            Target(BotConfig(name=f"codex-p{k}", allow_user_ids=[20]), i, zulip)
+            for k, i in enumerate(ids)
+        ]
+        waker = Waker(targets, client, rig.store, 42, "alpha", opted_in=time.time() - 60, pool=pool)
+        waker.source = Source(targets, waker.since, waker.settled)
+        waker.source.began = time.monotonic()
+        return waker
+
+    async def run(until):
+        """The waker's run, until `until()`; then its config changes."""
+        serving = asyncio.create_task(cli.serve([("alpha", make)], path, {}, [], rig.store))
+        for _ in range(500):
+            if until():
+                break
+            await asyncio.sleep(0.01)
+        assert until()
+        path.write_text(path.read_text() + "#\n")
+        await asyncio.wait_for(serving, 5)
+
+    def cooled():
+        return [i for i in ids if rig.store.get(f"wake:{i}") is not None]
+
+    monkeypatch.setattr(zulip, "close", lambda: asyncio.sleep(0))  # one client, two runs
+    await run(lambda: len(began) == 2 and len(cooled()) == 5)
+    first = list(began)
+    assert not cooled()
+    pool = ThreadPoolExecutor(8)  # `slow` has the first run's two threads still
+
+    def answered():
+        if len(began) == 7:  # the second run's five too
+            release.set()
+        return len(rig.east.starts()) == 5
+
+    await run(answered)
+    assert sorted(began) == sorted(ids + first)
+    assert sorted(rig.east.starts()) == [[i] for i in ids]
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_a_wake_cut_short_between_its_tries_leaves_no_cooldown(rig, monkeypatch, started):
+    """#1639: the run ends while a wake waits a minute to try again, AWS having had no capacity:
+    without its cooldown, the next run doesn't drop the message, and the starter still holds the
+    VM's next start for 30 s. Cut short in its acknowledgments, once the VM was started, a wake
+    keeps its cooldown."""
+    alpha, reached = rig.wakers["alpha"], asyncio.Event()
+    if not started:
+        rig.east.error = capacity()
+
+    async def halt(*_):
+        reached.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(alpha, "acknowledge", halt)
+    monkeypatch.setattr(service, "asyncio", SimpleNamespace(**vars(asyncio) | {"sleep": halt}))
+    await alpha.message(alpha.targets[0], rig.fake.post_as(20, "hi", "wake"), ["mentioned"])
+    await asyncio.wait_for(reached.wait(), 5)
+    assert rig.east.starts() == [[A]] and rig.store.get(f"wake:{A}") is not None
+    (task,) = alpha.tasks.values()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert (rig.store.get(f"wake:{A}") is not None) == started
+
+
+def test_a_waker_that_stops_waits_for_no_start(sockdir, tmp_path, monkeypatch):
+    """A new config ends the waker while six starts are out and EC2 hangs, more waiting behind
+    them. The process waits for its threads, up to `START_TIMEOUT`, and the next run catches up on
+    five minutes alone: it ends at once instead. The starter makes the starts it has read
+    all the same."""
+    ids = [f"i-{k:017x}" for k in range(8)]
+    ec2, answer = fakes.FakeEc2(*[fakes.vm(i) for i in ids]), threading.Event()
+    describe, reading, six = ec2.describe_instances, [], threading.Event()
+
+    def hung(**kwargs):
+        reading.append(kwargs)
+        assert answer.wait(30)
+        return describe(**kwargs)
+
+    ec2.describe_instances = hung
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(sockdir / "start.sock"))
+    listener.listen()
+    (tmp_path / starter.LOG_DIR).mkdir()
+    regions = {"us-east-1": starter.Ec2(ec2), "us-west-2": starter.Ec2(ec2)}
+    running = starter.Starter(parse_admin_config(fakes.CONFIG), regions, tmp_path, {os.getuid()})
+    monkeypatch.setattr(running.turns["us-east-1"][1], "wait", lambda: 0.0)
+    asked, answered = [], running.answer
+
+    async def counted(request, peer=None):
+        asked.append(request["instance"])
+        if len(asked) == THREADS:
+            six.set()
+        return await answered(request, peer)
+
+    running.answer = counted
+    loop = asyncio.new_event_loop()
+    serving = loop.create_task(running.serve(listener))
+
+    def starter_process():
+        with contextlib.suppress(asyncio.CancelledError):
+            loop.run_until_complete(serving)
+        loop.close()
+
+    process = threading.Thread(target=starter_process)
+    process.start()
+    clients, client = [], starter_client.StarterClient
+    monkeypatch.setattr(
+        starter_client, "StarterClient", lambda *a: clients.append(client(*a)) or clients[0]
+    )
+
+    waiting = ThreadPoolExecutor(1)
+
+    async def serve(makers, *_):
+        """`cli.serve` with eight wakes at their start, when the config changes."""
+        ((_, make),), start = makers, clients[0].start_instances
+        call = make().call
+        wakes = [
+            asyncio.create_task(call(start, InstanceIds=[i], participant="alice")) for i in ids
+        ]
+        assert await asyncio.get_running_loop().run_in_executor(waiting, six.wait, 10)
+        for wake in wakes:
+            wake.cancel()
+        await asyncio.gather(*wakes, return_exceptions=True)
+
+    monkeypatch.setattr(cli, "serve", serve)
+    monkeypatch.setattr(cli.ZulipClient, "from_zuliprc", lambda path: None)
+    fleet = cli.Fleet("alpha", 42, [(BotConfig(name="codex-alice"), i) for i in ids])
+    config = {"starter": str(sockdir / "start.sock"), "fleets": [fleet]}
+    late = threading.Timer(10, answer.set)  # EC2 answers then, whatever the waker waits for
+    late.start()
+    store = Store(tmp_path)
+    try:
+        cli.run_fleets(write(tmp_path / "config.toml", ""), config, [], store)
+        assert not answer.is_set() and not ec2.starts()
+        # a seventh, whose thread took it before the exit and sends it only now
+        last = next(i for i in ids if i not in asked)
+        with pytest.raises(StarterError, match="closed"):
+            clients[0].start_instances(InstanceIds=[last], participant="alice")
+        assert not answer.is_set()
+        answer.set()
+        for _ in range(1000):
+            if len(ec2.starts()) > THREADS:
+                break
+            time.sleep(0.01)
+        assert sorted(ec2.starts()) == sorted([i] for i in {*asked, last})
+        assert len(asked) == THREADS + 1
+    finally:
+        late.cancel()
+        answer.set()
+        store.close()
+        loop.call_soon_threadsafe(serving.cancel)
+        process.join(10)
+
+
+def test_a_sigterm_ends_the_run_as_a_new_config_does(tmp_path, monkeypatch, caplog):
+    """#1639: `systemctl restart` (a deploy, a library update) cancels the run, by which a wake
+    cut short takes its cooldown back
+    (`test_a_restart_loses_no_wake_whose_start_waits_for_a_thread`), and closes the client, rather
+    than kill the process with every cooldown stored."""
+    clients, client, cancelled = [], starter_client.StarterClient, []
+    monkeypatch.setattr(
+        starter_client, "StarterClient", lambda *a: clients.append(client(*a)) or clients[0]
+    )
+
+    async def serve(*_):
+        os.kill(os.getpid(), signal.SIGTERM)
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(clients[0].closed)
+            raise
+
+    monkeypatch.setattr(cli, "serve", serve)
+    caplog.set_level(logging.INFO)
+    before = signal.signal(signal.SIGTERM, lambda *_: None)  # unhandled, it would end pytest
+    try:
+        config = {"starter": str(tmp_path / "start.sock"), "fleets": []}
+        cli.run_fleets(write(tmp_path / "config.toml", ""), config, [], None)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert cancelled == [False] and clients[0].closed
+    assert "Stopped by SIGTERM: exiting" in caplog.text
 
 
 def test_only_direct_mode_imports_the_aws_sdk():

@@ -13,7 +13,8 @@ for the scenario either (as a part that failed on the rig's side twice, #877).
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+import re
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -164,6 +165,11 @@ class ScenarioResult:
     #: External causes, one line each: a Codex request OpenAI refused with a 429 (#842), or a
     #: failure on the rig's side (#877), and how the part's second run went (`harness.refusal`)
     external: list[str] = field(default_factory=list)
+    #: The parts that ran in another form than their own, one line each: the admin suite's A2
+    #: e-mail part, refused while the rig's organization hides an address (#1589). Named beside
+    #: the scenario on the `Required:` line, and in its Details line or its line under *Not
+    #: completely run*, its Result cell marked (#1594); the verdict is as before
+    forms: list[str] = field(default_factory=list)
 
     @property
     def shown(self) -> str:
@@ -227,7 +233,58 @@ class ScenarioResult:
         undecided = [t.text() for t in self.undecided()]
         unsure = f"{UNDECIDED}: {', '.join(undecided)}" if undecided else ""
         external = [f"external cause: {e}" for e in self.external]
-        return "; ".join(filter(None, [self.reason, over, unsure, *external, *self.notes]))
+        return "; ".join(
+            filter(None, [self.reason, over, unsure, *external, *self.forms, *self.notes])
+        )
+
+
+#: An IPv4 address: a VM's, in a cell or a line of a script's output that a scenario notes
+#: (#1342), or any in summary.md (`postable`). The rigs' VMs have no other kind. Not the end of an
+#: Ubuntu package's version, as in `20230311ubuntu0.24.04.1` (#1430), and that alone: after any
+#: other letter it is masked, since the letter may end an escape (a `repr`'s `\\n`, a colour's
+#: `\\x1b[0m`).
+ADDRESS = re.compile(r"(?<![\d.])(?<!\dubuntu)(?:\d{1,3}\.){3}\d{1,3}(?!\.?\d)")
+
+
+def masked(text: str) -> str:
+    """`text` for a note: each IPv4 address in it written `<address>` (`ADDRESS`)."""
+    return ADDRESS.sub("<address>", text)
+
+
+#: What `postable` takes out beside the addresses `masked` does: an address dashed, in the test
+#: files host's name (`203-0-113-5.sslip.io`), escaped too, as in the pattern a failed wait
+#: quotes, or in AWS's for a VM (`ip-203-0-113-5`); an EC2 instance's ID, after a letter too,
+#: which may end an escape (a `repr`'s `\\n`), but not the end of an image's or an interface's
+#: (`ami-`, `eni-`); and an AWS account ID, any 12 digits in a row, but not a hash's: those
+#: inside one, or a commit's or a digest's first 12, which a report writes after a backtick, `+`
+#: (a version), `-` (a project's name) or the word `commit`.
+HIDDEN = (
+    (re.compile(r"(?<![\d-])(?:\d{1,3}\\*-){3}\d{1,3}(?=\\*\.sslip\\*\.io)"), "<address>"),
+    (re.compile(r"(?:(?<=ip-)|(?<=ec2-))(?:\d{1,3}-){3}\d{1,3}(?!\d)"), "<address>"),
+    (re.compile(r"(?<!am)(?<!en)i-[0-9a-f]{17}(?![0-9a-f])|\bi-[0-9a-f]{8,16}\b"), "<instance>"),
+    (re.compile(r"(?<![0-9a-f`+-])(?<!commit )\d{12}(?![0-9a-f])"), "<account>"),
+)
+
+
+def postable(summary: str) -> str:
+    """`summary.md`'s text, which goes on a pull request, from the report's: every IPv4 address,
+    instance ID and AWS account ID in it hidden, wherever it stands: the header, a note of any
+    scenario's, a run problem, the *Start-up* (#1430: the headers showed a VM's). Of one cut
+    short before it came here, what is left may show."""
+    text = masked(summary)
+    for shown, instead in HIDDEN:
+        text = shown.sub(instead, text)
+    return text
+
+
+def _known(path: Path, data: dict[str, Any], kind: type) -> dict[str, Any]:
+    """`data` when each of its keys is a field of `kind` (`Report.read`); else ValueError."""
+    if unknown := sorted(set(data) - {f.name for f in fields(kind)}):
+        raise ValueError(
+            f"{path} was written by a newer harness than this one: {kind.__name__} key(s) "
+            f"{', '.join(unknown)} unknown here; read it with the harness that wrote it"
+        )
+    return data
 
 
 _RANK = {"skipped": 0, "passed": 1, "failed": 2}
@@ -248,6 +305,7 @@ def combine(a: ScenarioResult, b: ScenarioResult) -> ScenarioResult:
         list(dict.fromkeys(a.passed_parts + b.passed_parts)),
         a.label or b.label,
         a.external + b.external,
+        a.forms + b.forms,
     )
 
 
@@ -282,8 +340,9 @@ class Report:
         """`FAIL`: a run problem, a scenario failed, or a required one did not pass every part
         (a part skipped, or never run: `missed`). Else `NO-RESULT`: no scenario passed, or one
         was skipped in whole or in part: the run vouches for less than was asked, so it is no
-        merge gate (reviewer on #286). Else `PASS`. A part left out of the selection (a slow
-        part in a fast run) counts only for a required scenario."""
+        merge gate (reviewer on #286), except for its required scenarios (AGENTS.md §4.3 item 4).
+        Else `PASS`. A part left out of the selection (a slow part in a fast run) counts only
+        for a required scenario."""
         if self.problems or self.missed() or any(r.effective == "failed" for r in self.results):
             return "FAIL"
         passed = any(r.effective == "passed" for r in self.results)
@@ -301,11 +360,15 @@ class Report:
 
     @classmethod
     def read(cls, path: Path) -> Report:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        """A report as `write` wrote it; a file of an older harness reads with the defaults of
+        what it lacks. A key this harness doesn't know is refused, never dropped: a newer
+        harness wrote it, and a row without its `forms` or `external` would say more than was
+        run (#1594). That is a ValueError naming the key, as `merge` refuses another build."""
+        data = _known(path, json.loads(path.read_text(encoding="utf-8")), cls)
         results = []
         for r in data.pop("results", []):
-            timings = [Timing(**t) for t in r.pop("timings", [])]
-            results.append(ScenarioResult(**r, timings=timings))
+            timings = [Timing(**_known(path, t, Timing)) for t in r.pop("timings", [])]
+            results.append(ScenarioResult(**_known(path, r, ScenarioResult), timings=timings))
         return cls(**data, results=results)
 
     def merge(self, other: Report) -> None:
@@ -348,17 +411,21 @@ class Report:
         lines += [f"**Run problem:** {p}" for p in self.problems]
         if self.required:
             names = {r.number: r.shown for r in self.results}
+            forms = {r.number: f" ({'; '.join(r.forms)})" for r in self.results if r.forms}
+            required = [names.get(n, str(n)) + forms.get(n, "") for n in self.required]
             missed = [names.get(n, str(n)) for n in self.missed()]
             lines.append(
-                f"Required: {', '.join(names.get(n, str(n)) for n in self.required)}"
+                f"Required: {', '.join(required)}"
                 + (f" · **not passed: {', '.join(missed)}**" if missed else "")
             )
         lines += ["", "| # | Scenario | Result | Time | Timings |", "|---|---|---|---|---|"]
         icon = {"passed": "✅ pass", "failed": "❌ FAIL", "skipped": "⏭ skip"}
         for r in sorted(self.results, key=lambda r: r.number):
             timings = "<br>".join(t.text() for t in r.timings) or "-"
-            # a part refused by OpenAI and run again (#842): never a plain pass in the table
+            # a part refused by OpenAI and run again (#842), or run in another form (#1594):
+            # never a plain pass in the table
             result = icon.get(r.effective, r.effective) + (" · ⚠️ external" if r.external else "")
+            result += " · ⚠️ another form" if r.forms else ""
             lines.append(f"| {r.shown} | {r.name} | {result} | {r.seconds:.0f} s | {timings} |")
         skips = [r for r in self.results if r.effective != "failed" and not r.complete]
         if skips:
@@ -367,12 +434,13 @@ class Report:
                 said = [f"skipped: {', '.join(r.open_skips())}"] if r.open_skips() else []
                 said += [f"not run: {', '.join(r.unrun())}"] if r.unrun() else []
                 parts = f" ({'; '.join(said)})" if said else ""
-                # a refused part is named here too: such a row gets no Details line (#842)
+                # a refused part is named here too, and a part's form (#1589): such a row gets
+                # no Details line (#842)
                 external = [f"external cause: {e}" for e in r.external]
                 undecided = [t.text() for t in r.undecided()]
                 unsure = [f"{UNDECIDED}: {', '.join(undecided)}"] if undecided else []
                 reason = r.reason or ("" if undecided else "no reason given")
-                why = "; ".join(filter(None, [reason, *unsure, *external]))
+                why = "; ".join(filter(None, [reason, *unsure, *external, *r.forms]))
                 lines.append(f"- **{r.shown}. {r.name}**{parts}: {why}")
         details = [r for r in self.results if r.explanation() and r not in skips]
         if details:

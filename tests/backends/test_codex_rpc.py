@@ -1,9 +1,13 @@
 import asyncio
+import gc
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from websockets.asyncio.server import unix_serve
 
+from zab.backends import codex_rpc
 from zab.backends.codex_rpc import CodexRpc
 from zab.core.types import BackendUnavailable
 
@@ -64,6 +68,40 @@ async def test_disconnect_fails_pending_requests(tmp_path):
         with pytest.raises(BackendUnavailable):
             await asyncio.wait_for(rpc.call("account/read", {}), 1)
         await rpc.close()
+
+
+async def test_a_send_that_fails_with_the_connection_leaves_no_unread_error():
+    """#1646: the reader ends while a request is being sent, and fails its waiter; the send then
+    fails too, so nobody awaits that waiter. asyncio logged "Future exception was never
+    retrieved" for it once it was collected."""
+    logged, loop = [], asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: logged.append(context["message"]))
+    rpc = CodexRpc()
+
+    async def recv():
+        raise ConnectionError
+
+    async def send(payload):
+        await asyncio.wait({rpc.reader})
+        raise ConnectionError
+
+    rpc.socket, rpc.up = SimpleNamespace(recv=recv, send=send), True
+    rpc.reader = asyncio.create_task(rpc._read())
+    with pytest.raises(ConnectionError):
+        await rpc.call("account/read", {})
+    gc.collect()
+    assert not rpc.pending and logged == []
+
+
+async def test_a_request_past_its_limit_ends_as_a_timeout(monkeypatch):
+    """The reviews of #1751 (N4) and #1754 (N5): its waiter is cancelled by then, and to read an
+    error off it would raise `CancelledError`, which no caller takes for a failed request."""
+    monkeypatch.setattr(codex_rpc, "CALL_TIMEOUT_S", 0.01)
+    rpc = CodexRpc()
+    rpc.socket, rpc.up = SimpleNamespace(send=AsyncMock()), True
+    with pytest.raises(TimeoutError):
+        await rpc.call("account/read", {})
+    assert not rpc.pending
 
 
 async def test_close_clears_socket_for_stdio_reconnect():

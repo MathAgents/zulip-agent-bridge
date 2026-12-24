@@ -41,7 +41,13 @@ def test_select_labels_ranges_and_the_go_criteria():
     assert rigs.select("A26-A27") == [26, 27]  # #1043's A27 beside #998's A26
     assert rigs.select("A29") == [29] and 29 in rigs.select("all") and 29 not in rigs.GO
     assert rigs.select("A27-A29") == [27, 28, 29]  # #1142's A29
-    for bad in ("", "A30", "10", "A1-A99"):
+    assert rigs.select("A30") == [30] and 30 in rigs.select("all") and 30 not in rigs.select("go")
+    assert rigs.select("A37") == [37] and 37 in rigs.select("all") and 37 not in rigs.select("go")
+    assert rigs.select("A2,A4-A7,A18,A37") == [2, 4, 5, 6, 7, 18, 37]  # A37's run (#1031)
+    assert rigs.select("A30-A37") == [30, 34, 36, 37]  # A31 to A33, A35: claimed by designs
+    assert rigs.select("A34") == [34] and 34 in rigs.select("all") and 34 not in rigs.select("go")
+    assert rigs.select("A36") == [36] and 36 in rigs.select("all") and 36 not in rigs.select("go")
+    for bad in ("", "A31", "10", "A1-A99"):
         with pytest.raises(ValueError):
             rigs.select(bad)
 
@@ -141,6 +147,31 @@ def test_report_rows_carry_the_admin_labels(tmp_path):
     assert "**A10b. !upgrade-server**" in text
     with pytest.raises(ValueError):
         rec.row(3)
+
+
+def test_required_scenarios_that_passed_every_part_leave_a5s_skips_no_result():
+    """AGENTS.md §4.3 item 4 (Drew, Dec 7; #1402): A5's `test_a5_provision_repos`, which ends
+    in a skip by design, leaves the verdict NO-RESULT, never FAIL, when only A10 is required
+    and passed every part; the summary names the skipped part with its reason. A5 required as
+    well: FAIL."""
+    rec = Recorder(titles={5: "Provisioning", 10: "Deploy gate"}, labels={5: "A5", 10: "A10"})
+    rec.expect(5, ["test_a5_provision_zulip", "test_a5_provision_repos"])
+    rec.expect(10, ["test_a10_gate"])
+    rec.finish(5, "test_a5_provision_zulip", "passed", 60, "")
+    rec.finish(5, "test_a5_provision_repos", "skipped", 30, "GitHub is not checked here")
+    rec.finish(10, "test_a10_gate", "passed", 120, "")
+    run = rec.report()
+    run.required = [10]
+    assert (run.verdict, run.missed()) == ("NO-RESULT", [])
+    text = run.markdown()
+    assert text.startswith("## End-to-end: NO-RESULT (2 passed, 0 failed, 0 skipped)")
+    assert "Required: A10\n" in text
+    assert (
+        "- **A5. Provisioning** (skipped: test_a5_provision_repos): "
+        "test_a5_provision_repos: GitHub is not checked here"
+    ) in text
+    run.required = [5, 10]
+    assert (run.verdict, run.missed()) == ("FAIL", [5])
 
 
 def test_old_reports_still_read(tmp_path):

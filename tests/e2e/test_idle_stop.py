@@ -18,7 +18,7 @@ import time
 import pytest
 
 from e2e.harness import installed
-from e2e.harness.admin import admin_dir, push_config
+from e2e.harness.admin import admin_dir, idle_stop_off, push_config
 from e2e.harness.cleanup import IDLE_STOP_LEFT, undo, vm_up
 from e2e.harness.flows import DM_STATUS_RE, Chat
 
@@ -94,6 +94,7 @@ async def test_idle_stop(chat: Chat, rig, ec2, instance_id, vm, scenario):
         turn = await chat.dm("claude", "!status")
         _, took = await chat.reply(turn, DM_STATUS_RE, within=600)
         scenario.timing("woken by a DM: its answer", took)
+        vm.at(ec2.public_ip(instance_id))  # #917: woken at a new address, without an Elastic IP
         log = vm.run(["sudo", "tail", "-n", "20", "/var/log/zab-idle-stop.log"]).stdout
         # this run's power-off only: stamped between the install and the stop (reviewer on #285)
         verdicts = this_runs_power_offs(log, installed_at - 60, stopped_at + 60)
@@ -108,7 +109,7 @@ async def test_idle_stop(chat: Chat, rig, ec2, instance_id, vm, scenario):
         # #517 item 4); then push_config, retried: the mitigation for its own SSH. Else the run
         # stops here: a 10-minute idle stop would break the later scenarios (4's block, 8's).
         await undo(IDLE_STOP_LEFT, lambda: vm_up(ec2, instance_id, vm), attempts=1)
-        await undo(IDLE_STOP_LEFT, lambda: push_config(rig, "--idle-stop", "0"))
+        await undo(IDLE_STOP_LEFT, lambda: idle_stop_off(rig, vm.host))
 
 
 #: Part 2's job (#655): longer than the timeout, so that only the job holds the VM up past it
@@ -185,6 +186,7 @@ async def test_a_background_job_holds_the_vm_up(
         await asyncio.sleep(35)  # the waker's state refresh
         turn = await chat.dm("claude", "!status")
         await chat.reply(turn, DM_STATUS_RE, within=600)
+        vm.at(ec2.public_ip(instance_id))  # #917: woken at a new address, without an Elastic IP
         log = vm.run(["sudo", "tail", "-n", "60", "/var/log/zab-idle-stop.log"]).stdout
         held = job_verdicts(log, began_at - 60, stopped_at + 60)
         assert held, f"no verdict naming the job in the log: {log[-400:]!r}"
@@ -194,6 +196,6 @@ async def test_a_background_job_holds_the_vm_up(
         scenario.notes.append("held: " + held[-1][:200])
     finally:
         await undo(IDLE_STOP_LEFT, lambda: vm_up(ec2, instance_id, vm), attempts=1)
-        await undo(IDLE_STOP_LEFT, lambda: push_config(rig, "--idle-stop", "0"))
+        await undo(IDLE_STOP_LEFT, lambda: idle_stop_off(rig, vm.host))
         with contextlib.suppress(Exception):  # gone with the stop, unless the VM never stopped
             vm.run(vm.as_agent("/home/agent/.local/bin/zab", "job", "stop", name), check=False)

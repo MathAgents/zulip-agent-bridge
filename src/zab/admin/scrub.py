@@ -45,7 +45,8 @@ Nothing is redacted before stripping, and the raw text never reaches the output.
   8192 characters, or not at all (a JWT). Registered secrets and their base64 are found in
   every view with no budget or window, and so are pattern tokens whose boundary the view
   shows: neither is affected. The cost is bounded per call but uneven: a U+009B before every
-  token-like place makes 1 MB take about 1.4 s, against main's 0.6 s (`Scrubber.__call__`).
+  token-like place makes 1 MB take about 1.4 s with no secret registered, against main's
+  0.6 s (`Scrubber.__call__`).
   Accepted (issue #351, closed): only output built on purpose uses up a budget, and the
   window and the tail limit need a token over 8 KB or an escape tail over 64 characters,
   which ordinary programs don't print. Only a VM could produce any of them, and the tokens
@@ -62,6 +63,7 @@ from __future__ import annotations
 import base64
 import configparser
 import re
+import threading
 from array import array
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping
@@ -76,6 +78,13 @@ REDACTED = "[redacted secret]"
 #: Shorter values are not registered: they would redact ordinary words, and the only short
 #: values among the secrets are the last line of a private key, a fragment of a few bytes.
 MIN_SECRET_LEN = 12
+#: To learn which needles a text can hold, `_detect` reads a window of `_WINDOW` characters at
+#: every `_STRIDE`th place of it, and takes the needles that have one of those windows at one of
+#: their own first `_STRIDE` places. It misses no needle that the text holds: one of the needle's
+#: first `_STRIDE` characters there is at a place that is read, and the window read there lies
+#: whole inside the needle, whose length is at least `MIN_SECRET_LEN`, `_STRIDE - 1 + _WINDOW`.
+_WINDOW = 6
+_STRIDE = MIN_SECRET_LEN - _WINDOW + 1
 INLINE_LINES = 40
 INLINE_CHARS = 4000
 ATTACHMENT_BYTES = 1_000_000
@@ -554,6 +563,12 @@ class Block:
     inline: str
     full: str
     truncated: bool  # `inline` leaves something out: attach `full`
+    cut: bool = False  # `full` leaves something out too: past `MAX_SCRUB_CHARS` or the cap
+
+
+def _registrable(secrets: Iterable[str]) -> frozenset[str]:
+    """The values of `secrets` the registry takes: stripped, and at least `MIN_SECRET_LEN`."""
+    return frozenset(v for v in (strip(s).strip() for s in secrets) if len(v) >= MIN_SECRET_LEN)
 
 
 class Scrubber:
@@ -562,34 +577,65 @@ class Scrubber:
     The repr shows only how many secrets are registered, never one of them.
     """
 
-    __slots__ = ("_count", "_needles")
+    __slots__ = ("_lock", "_needles", "_values")
 
     def __init__(self, secrets: Iterable[str] = ()) -> None:
-        self._count = 0
-        self._needles: tuple[str, ...] = ()
+        self._lock = threading.Lock()
+        self._values: frozenset[str] = frozenset()
+        self._needles: dict[str, list[str]] = {}  # a window: the needles that have it
         self.set_secrets(secrets)
 
     def set_secrets(self, secrets: Iterable[str]) -> None:
-        """Replace the registry, as at start and on each change of `out/` (§2.7)."""
-        values = {v for v in (strip(s).strip() for s in secrets) if len(v) >= MIN_SECRET_LEN}
-        needles = values.union(*(base64_forms(v) for v in values))
-        self._count = len(values)
-        self._needles = tuple(sorted(n for n in needles if len(n) >= MIN_SECRET_LEN))
+        """Replace the registry. The bot and the collector never do: they `add_secrets`."""
+        values = _registrable(secrets)
+        with self._lock:
+            self._register(values)
+
+    def add_secrets(self, secrets: Iterable[str]) -> None:
+        """Add to the registry, keeping every value it holds: the bot's and the collector's
+        reloads, at start and on each change of a secret's file (§2.7). A secret replaced on
+        disk (BOOTSTRAP §16) stays registered, its old value beside its new one, until the
+        process restarts, so a step still using the old value is scrubbed against it (#1300).
+        The registry grows only by distinct values, each with its base64 forms. Under a lock:
+        two reloads in their threads at once both add what they read."""
+        values = _registrable(secrets)
+        with self._lock:
+            if not values <= self._values:
+                self._register(self._values | values)
+
+    def _register(self, values: frozenset[str]) -> None:
+        """Make `values` the registry, under the lock. Each `_detect` reads `_needles` once,
+        the old ones or the new, but one scrub calls it more than once: `_scan` once per view,
+        up to three, `json_text` scans twice and `record`'s `_value` three times. So a scrub in
+        another thread that overlaps a change can use the old needles for one view and the new
+        ones for another. The bot and the collector only add (`add_secrets`), so the old ones
+        are among the new: such a scrub redacts at least what the registry held when it
+        started, and `_value` may redact a value whole that it would redact in part (the review
+        of #1307, N1)."""
+        needles: dict[str, list[str]] = {}
+        for needle in values.union(*(base64_forms(v) for v in values)):
+            if len(needle) >= MIN_SECRET_LEN:
+                for k in range(_STRIDE):
+                    needles.setdefault(needle[k : k + _WINDOW], []).append(needle)
+        self._needles = needles
+        self._values = values
 
     def __len__(self) -> int:
-        return self._count
+        return len(self._values)
 
     def __repr__(self) -> str:
-        return f"Scrubber({self._count} secrets)"
+        return f"Scrubber({len(self._values)} secrets)"
 
     def __call__(self, text: str) -> str:
         """Strip, redact once on the stripped text, disarm mentions. Idempotent.
 
         At most `MAX_SCRUB_CHARS` of `text` are scrubbed; the rest is cut at a line, with a
         note (`_bounded`), so a VM's output can't make one call take gigabytes, nor more than
-        about 1.4 s on a fast x86 core. That is the slowest input measured: a U+009B before
-        every token-like place, once glued prefixes have spent the run budgets (ADMIN.md §2.7,
-        an accepted limit; issue #351).
+        about 1.4 s on a fast x86 core with no secret registered. That is the slowest input
+        measured: a U+009B before every token-like place, once glued prefixes have spent the
+        run budgets (ADMIN.md §2.7, an accepted limit; issue #351). Registered secrets add about
+        0.01 s to it, and a search of the text for each one, or form of one, that `_detect` can't
+        rule out: of random ones, as keys are, few but those that the text holds (#918).
         """
         return self._redacted(*self._scan(_bounded(text, MAX_SCRUB_CHARS)))
 
@@ -635,9 +681,13 @@ class Scrubber:
         return shown, index, _merge(found)
 
     def _detect(self, text: str) -> list[Span]:
-        """Every registered secret (or base64 form) and every pattern match in `text`."""
+        """Every registered secret (or base64 form) and every pattern match in `text`. Only the
+        needles with a window that the text shows are searched for: it holds no other."""
         found: list[Span] = []
-        for needle in self._needles:
+        needles = self._needles
+        places = range(0, len(text), _STRIDE)
+        shown = {w for k in places if (w := text[k : k + _WINDOW]) in needles}
+        for needle in sorted({n for w in shown for n in needles[w]}):
             i = text.find(needle)
             while i >= 0:
                 found.append((i, i + len(needle), REDACTED))
@@ -712,21 +762,38 @@ class Scrubber:
         """Script or VM output for a post: scrubbed first, then cut, never the other way.
 
         `inline` is at most `max_lines` lines, and at most `max_chars` characters with its
-        fences, which grow with the longest backtick run. `full` is the scrubbed text, at most
-        `ATTACHMENT_BYTES` of UTF-8, a closing note included. Input beyond `MAX_SCRUB_CHARS`
-        is neither scrubbed nor shown: a note says how much was left out (the runner keeps
-        any fuller copy, scrubbed in line-aligned pieces of at most that size).
+        fences, which grow with the longest backtick run. It is cut at a line's end, never
+        inside a line (#1081): it ends with the last whole line that fits, and a line too long
+        to fit even alone is left out whole, `[a line of 5,210 characters: in the attachment]`
+        in its place. `full` is the scrubbed text, at most `ATTACHMENT_BYTES` of UTF-8, a
+        closing note included. Input beyond `MAX_SCRUB_CHARS` is neither scrubbed nor shown: a
+        note says how much was left out (the runner keeps any fuller copy, scrubbed in
+        line-aligned pieces of at most that size). `cut` says that `full` was cut either way,
+        for a reply that would otherwise call the attachment whole (#1218).
         """
+        cut = len(text) > MAX_SCRUB_CHARS
         text = self(text)
         lines = text.removesuffix("\n").split("\n")
-        shown = "\n".join(lines[:max_lines])
         truncated = len(lines) > max_lines
-        # Both fences, the info string and two newlines; a cut never lengthens the fence.
-        budget = max_chars - 2 * max(3, _longest_run(shown) + 1) - len("text") - 2
-        if len(shown) > budget:
-            shown, truncated = shown[: max(0, budget)], True
+
+        def room(run: int) -> int:  # both fences, a backtick longer than `run`, "text", two \n
+            return max_chars - 2 * max(3, run + 1) - len("text") - 2
+
+        kept: list[str] = []
+        used, run = -1, 0  # the characters of "\n".join(kept), and its longest backtick run
+        for line in lines[:max_lines]:
+            if len(line) > room(_longest_run(line)):  # not even alone
+                line, truncated = f"[a line of {len(line):,} characters: in the attachment]", True
+            longest = max(run, _longest_run(line))  # a run never crosses a line's end
+            if used + 1 + len(line) > room(longest):
+                truncated = True
+                break
+            kept.append(line)
+            used, run = used + 1 + len(line), longest
+        shown = "\n".join(kept)
         raw = text.encode("utf-8")
         if len(raw) > ATTACHMENT_BYTES:
             note = f"\n[cut at {ATTACHMENT_BYTES} bytes]\n"
             text = raw[: ATTACHMENT_BYTES - len(note)].decode("utf-8", errors="ignore") + note
-        return Block(inline=fence(shown), full=text, truncated=truncated)
+            cut = True
+        return Block(inline=fence(shown), full=text, truncated=truncated, cut=cut)

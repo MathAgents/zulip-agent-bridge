@@ -6,7 +6,14 @@ import re
 from dataclasses import dataclass, field
 
 from zab.core.types import DiffFile, DiffResult, RenderContext, Upload
-from zab.render.diff import code_span, fence_for, human_size, render_diff, summary_line
+from zab.render.diff import (
+    code_span,
+    fence_for,
+    human_size,
+    linkable_files,
+    render_diff,
+    summary_line,
+)
 from zab.render.markdown import MarkdownRenderer, protect_code
 
 ACTIVE = re.compile(r"@(?:\*\*[^*\n]+\*\*|\*[^*\n]+\*)")  # a literal Zulip mention form
@@ -558,8 +565,8 @@ async def test_every_listed_file_links_into_the_snapshot_except_hidden_and_delet
 
     calls = []
 
-    async def provide():
-        calls.append(1)
+    async def provide(linked):
+        calls.append(sorted(linked))
         return PublishedSnapshot(sha="c" * 40, url="https://files.example/r/" + "c" * 40)
 
     resolver = _SnapshotResolver()
@@ -573,7 +580,7 @@ async def test_every_listed_file_links_into_the_snapshot_except_hidden_and_delet
     assert f"- [`plots/fig1.png`]({base}/plots/fig1.png) new, binary" in out
     assert "- `old/notes.txt` deleted" in out and "- `.env` changed (contents hidden)" in out
     assert "/repo/.env" not in resolver.asked[0] and "/repo/old/notes.txt" not in resolver.asked[0]
-    assert calls == [1]
+    assert calls == resolver.asked  # #1596: the snapshot is asked with the paths it links
     only_hidden = DiffResult(
         files_changed=2,
         insertions=0,
@@ -583,4 +590,26 @@ async def test_every_listed_file_links_into_the_snapshot_except_hidden_and_delet
         files=(SEVEN[2], SEVEN[4]),  # a deletion and a hidden file: nothing to link
     )
     await renderer.render_diff(only_hidden, ctx)
-    assert calls == [1]  # the provider was not asked
+    assert len(calls) == 1  # the provider was not asked
+
+
+async def test_the_snapshot_is_asked_for_the_files_the_list_leaves_out_too() -> None:
+    """#1596: the turn's snapshot holds every file the diff links, those that the "(n more)"
+    of a list too long for the message leaves out included: the core seeds it with all of
+    them (`linkable_files`), and the diff asks for the same."""
+    from zab.core.types import PublishedSnapshot
+
+    calls = []
+
+    async def provide(linked):
+        calls.append(sorted(linked))
+        return PublishedSnapshot(sha="c" * 40, url="https://files.example/r/" + "c" * 40)
+
+    files = tuple(DiffFile(path=f"out/r{i:03}.csv", status="new") for i in range(400))
+    diff = DiffResult(files_changed=400, insertions=0, deletions=0, stat="", patch="", files=files)
+    ctx = _ctx(_LinkWorkspace(), None)
+    ctx.snapshot, ctx.max_message_length = provide, 3000
+    out = await MarkdownRenderer(_SnapshotResolver()).render_diff(diff, ctx)
+    assert "more)" in out and "out/r399.csv" not in out  # the list is cut
+    assert calls == [sorted(f"/repo/{f.path}" for f in files)]
+    assert [f"/repo/{p}" for p in linkable_files(diff)] == calls[0]

@@ -23,7 +23,7 @@ from zab.admin.approvals import CHANGE
 from zab.admin.grammar import Command, Selection
 from zab.admin.plans import DONE, FAILED, PENDING, PLANNING, REFUSED, REJECTED, Requirement
 
-from .botkit import HARVARD, OLGA, incoming, until
+from .botkit import HARVARD, OLGA, fake_wheel, incoming, until
 from .test_admin_actions import FLEET
 from .test_admin_runner import (
     GATED,
@@ -70,6 +70,7 @@ class Ec2:
     def find_instances(self, tags, states):
         return [{"InstanceId": f"i-{ip[-1]}", "PublicIpAddress": ip,
                  "State": {"Name": "running" if ip in UP else "stopped"},
+                 "LaunchTime": "2026-12-23T00:00:00Z",  # nobody else starts one here (#1410)
                  "Tags": [{"Key": k, "Value": v}
                           for k, v in {**self.scope, "participant": slug}.items()]}
                 for ip, slug in SLUGS.items()]
@@ -90,7 +91,7 @@ class Ec2:
         UP.difference_update(ip for ip in SLUGS if f"i-{ip[-1]}" in ids)
 
 
-def start_stop(opts, rows, runner, *, log):
+def start_stop(opts, rows, runner, *, log, addresses=None):
     scope = dict(tag.split("=", 1) for tag in opts.scope_tag)
     kh = opts.known_hosts
     return power.StartStop(
@@ -319,7 +320,7 @@ async def test_the_trust_fix_waits_for_a_rollout_or_a_final_sync(site, server, c
     pending is answered `busy:` (§2.4 step 5); once the other ends, it plans and applies."""
     wheel = Path(site.paths.layout.wheels) / "zulip_agent_bridge-0.2.5-py3-none-any.whl"
     wheel.parent.mkdir(exist_ok=True)
-    wheel.write_bytes(b"wheel")
+    fake_wheel(wheel, faithful=True)  # one that opens: `kept.lacking` (#1335)
     gate = site.tmp / "gate"
     gate.mkdir()
     fake(site, script, GATED.format(gate=str(gate)))
@@ -358,7 +359,7 @@ async def test_a_rollout_and_a_final_sync_wait_for_the_trust_fix(site, server):
     approval answered `busy:` as for any two plans of a workshop."""
     wheel = Path(site.paths.layout.wheels) / "zulip_agent_bridge-0.2.5-py3-none-any.whl"
     wheel.parent.mkdir(exist_ok=True)
-    wheel.write_bytes(b"wheel")
+    fake_wheel(wheel, faithful=True)  # one that opens: `kept.lacking` (#1335)
     gate = site.tmp / "gate"
     gate.mkdir()
     trust_fix(site, gate=gate)

@@ -8,7 +8,8 @@ What the collector sees of each VM, sampled every minute, is all it prices:
   creation, its volume's attachment, to the last time the collector saw it. A size read is
   priced from its first read on, and the first one from the VM's creation (`Seen.volumes`);
   until one is read, and where the role can't read it, 80 GB, `launch.py`'s root volume;
-- **its public IPv4 address,** an Elastic IP, held running or stopped, over the same time;
+- **its public IPv4 address:** an Elastic IP, held running or stopped, over the same time; one
+  AWS assigns at each start (#917), while it runs (#1408; `Seen.elastic`);
 - **its volumes' initialization** at a provisioned rate (#1007; `launch.py --init-rate`): once
   per volume, in the month of its creation, at `init_price` of the rate EC2 shows on it, per GB
   of its size when first read. EBS charges per GB of the snapshot's data, which the collector
@@ -74,7 +75,7 @@ _PRICE = {
 PRICES = {(region, kind): price for region in REGIONS for kind, price in _PRICE.items()}
 VOLUME_GB = 80  # launch.py's gp3 root volume (`aws_common.ROOT_GB`): a VM's until a size is read
 GP3_GB_MONTH = 0.08
-IPV4_HOUR = 0.005  # an Elastic IP, attached or not
+IPV4_HOUR = 0.005  # a public address: an Elastic IP, attached or not, or one in use
 #: EBS's provisioned rate for volume initialization (#1007), USD per GB of snapshot data, once
 #: per volume, by the top rate of each tier in MiB/s: AWS's public list prices (us-east-1,
 #: Nov 2026), taken for every region of `REGIONS`; not yet compared with a bill.
@@ -86,13 +87,14 @@ def init_price(rate: int | None) -> float:
     return next((price for top, price in INIT_GB if rate and 0 < rate <= top), 0.0)
 
 
-def fixed_hour(gb: float) -> float:
+def fixed_hour(gb: float, held: float = 1.0) -> float:
     """A VM's volume of `gb` GB and its address, per hour; the volume over a 730-hour month
-    (module doc)."""
-    return gb * GP3_GB_MONTH / 730 + IPV4_HOUR
+    (module doc). `held`: the share of the time it has the address, 1 for an Elastic IP, else
+    the share it runs."""
+    return gb * GP3_GB_MONTH / 730 + held * IPV4_HOUR
 
 
-#: `fixed_hour` of `launch.py`'s volume: about $20 a month (§11.2).
+#: `fixed_hour` of `launch.py`'s volume with an Elastic IP (§11.2).
 FIXED_HOUR = fixed_hour(VOLUME_GB)
 RECENT = 7 * 24 * HOUR  # the window whose share of running time projects the rest
 #: How long a VM's history is kept once it is no longer seen: past any month it counts in.
@@ -150,6 +152,9 @@ class Seen:
     #: [volume, created, GB, rate]: each volume EC2 showed created at a provisioned
     #: initialization rate (#1007), at its size when first read (module doc)
     inits: list[list[Any]] = field(default_factory=list)
+    #: [since, whether it holds an Elastic IP], in order: charged for its address stopped too
+    #: where it does, as before the first (#1408)
+    elastic: list[list[Any]] = field(default_factory=list)
 
     def observe(
         self,
@@ -158,13 +163,17 @@ class Seen:
         now: float,
         volume_gb: int | None = None,
         inits: Sequence[Sequence[Any]] = (),
+        elastic: bool | None = None,
     ) -> None:
         """One sighting: in `state`, last started at `launched`; with its volumes' size, when
         EC2 showed it. The first size counts from the VM's creation, a change from `now`. Each
-        of `inits` not seen before is kept as it is first seen."""
+        of `inits` not seen before is kept as it is first seen. `elastic`, whether it holds an
+        Elastic IP, counts as a size does."""
         self.last = max(self.last, now)
         if volume_gb is not None and (not self.volumes or self.volumes[-1][1] != volume_gb):
             self.volumes.append([min(self.created, now) if not self.volumes else now, volume_gb])
+        if elastic is not None and (not self.elastic or self.elastic[-1][1] is not elastic):
+            self.elastic.append([min(self.created, now) if not self.elastic else now, elastic])
         known = {init[0] for init in self.inits}
         self.inits += [list(init) for init in inits if init[0] not in known]
         if state != "running" or launched is None or launched > now:
@@ -199,7 +208,8 @@ class Seen:
             share = _overlap(self.runs, since, now) / span if span >= HOUR else 0.0
             if span < HOUR and self.runs and self.runs[-1][1] >= now:
                 share = 1.0  # too young for a share: as it runs now
-            projected += (end - now) * (fixed_hour(self.volume_gb) + share * price) / HOUR
+            held = 1.0 if not self.elastic or self.elastic[-1][1] else share
+            projected += (end - now) * (fixed_hour(self.volume_gb, held) + share * price) / HOUR
         return Cost(round(month, 2), round(projected, 2), round(today, 2), round(hours, 2))
 
     @property
@@ -208,12 +218,19 @@ class Seen:
         return self.volumes[-1][1] if self.volumes else VOLUME_GB
 
     def _fixed(self, lo: float, hi: float) -> float:
-        """USD of its volume and address within [lo, hi], each size from its time on."""
+        """USD of its volume and address within [lo, hi], each size from its time on; the
+        address over its runs alone while it holds no Elastic IP."""
         steps = [[-math.inf, VOLUME_GB], *self.volumes, [math.inf, 0]]
-        return sum(
-            max(0.0, min(end, hi) - max(start, lo)) * fixed_hour(gb) / HOUR
+        volume = sum(
+            max(0.0, min(end, hi) - max(start, lo)) * fixed_hour(gb, 0.0) / HOUR
             for (start, gb), (end, _) in itertools.pairwise(steps)
         )
+        held = [[-math.inf, True], *self.elastic, [math.inf, True]]
+        address = sum(
+            _overlap([[lo, hi]] if always else self.runs, max(start, lo), min(end, hi))
+            for (start, always), (end, _) in itertools.pairwise(held)
+        )
+        return volume + address * IPV4_HOUR / HOUR
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -225,6 +242,7 @@ class Seen:
             "runs": self.runs,
             "volumes": self.volumes,
             "inits": self.inits,
+            "elastic": self.elastic,
         }
 
     @classmethod
@@ -255,7 +273,15 @@ class Seen:
         if not isinstance(inits, list) or not all(map(_init, inits)):
             return None
         kept_inits = [[v, float(at), gb, rate] for v, at, gb, rate in inits]
-        return cls(*text, *times, kept, sizes, kept_inits)  # type: ignore[arg-type]
+        # a history from before #1408 keeps its estimate: the address in any state until now
+        elastic = data.get("elastic", [[times[0], True]])
+        if not isinstance(elastic, list) or not all(
+            isinstance(e, list) and len(e) == 2 and _number(e[0]) and isinstance(e[1], bool)
+            for e in elastic
+        ) or [e[0] for e in elastic] != sorted(e[0] for e in elastic):  # fmt: skip
+            return None
+        held = [[float(since), on] for since, on in elastic]
+        return cls(*text, *times, kept, sizes, kept_inits, held)  # type: ignore[arg-type]
 
 
 def _number(value: Any) -> bool:
@@ -315,7 +341,9 @@ class History:
         entry.slug, entry.type = slug, vm["type"]  # retagged (`!adopt-spare`), or resized
         size = vm.get("volume_gb")
         inits = [init for init in vm.get("inits") or () if _init(init)]
-        entry.observe(vm["state"], vm.get("launched"), now, size if _gb(size) else None, inits)
+        gb, held = size if _gb(size) else None, vm.get("elastic")
+        held = held if isinstance(held, bool) else None
+        entry.observe(vm["state"], vm.get("launched"), now, gb, inits, held)
 
     def prune(self, now: float) -> None:
         """Forget an instance not seen for `KEEP`, and runs that no estimate needs any more."""
@@ -327,6 +355,8 @@ class History:
             entry.runs = [run for run in entry.runs if run[1] >= horizon]
             before = [v for v in entry.volumes if v[0] < horizon]  # the last is still in force
             entry.volumes = before[-1:] + [v for v in entry.volumes if v[0] >= horizon]
+            before = [e for e in entry.elastic if e[0] < horizon]  # likewise
+            entry.elastic = before[-1:] + [e for e in entry.elastic if e[0] >= horizon]
 
     def workshop(self, name: str, present: set[str], now: float, region: str) -> dict[str, Any]:
         """The workshop's totals over every instance seen in it this month, gone ones too:

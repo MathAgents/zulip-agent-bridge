@@ -31,14 +31,16 @@ def state_of(backend) -> dict:
     """The backend's per-thread bookkeeping, which a side question must leave as it was."""
     return {
         name: dict(getattr(backend, name))
-        for name in ("settings", "specs", "observed", "policies", "defaults", "usage_observations")
+        for name in ("settings", "specs", "observed", "sandboxes", "defaults", "usage_observations")
     } | {"active": dict(backend.mapper.active), "closed": set(backend.mapper.closed)}
 
 
 async def parent_with_a_turn(fake, backend):
     sid = (await backend.create_session(spec("/w/parent", "topic", model="gpt-other"))).native_id
     first = await turn(backend, sid, "remember orchid")
-    await backend.update_settings(sid, t.SessionSettings(model="gpt-other", effort="high"))
+    await backend.update_settings(
+        sid, t.SessionSettings(model="gpt-other", effort="high", approval="never")
+    )
     return sid, first
 
 
@@ -77,7 +79,10 @@ async def test_an_ephemeral_fork_answers_read_only_and_leaves_nothing(codex):
     assert backend.queue.empty() and child not in backend.mapper.closed
 
 
-#: The VMs' Codex config (workshop/ami/build.sh): two MCP servers and the lean4-skills plugin.
+#: The VMs' Codex config (workshop/ami/build.sh): two MCP servers, and the lean4-skills plugin
+#: that the images from AMI v2 through Nov 18 carry where its best-effort install succeeded,
+#: which the VMs launched from them keep. Images from #1302 on have no plugin; a plugin enabled
+#: in the config is still turned off for the fork, by name.
 VM_CONFIG = {
     "mcp_servers": {
         "lmfdb": {"url": "https://mcp.lmfdb.org/mcp"},
@@ -259,7 +264,7 @@ async def test_an_approval_is_declined_and_never_reaches_the_core(codex, request
     assert {k: v for k, v in response.items() if k in answer} | (
         {"error": {"code": response["error"]["code"]}} if "error" in response else {}
     ) == answer
-    assert backend.queue.empty() and not backend.requests  # no ApprovalRequested
+    assert backend.queue.empty()  # nothing of it for the core
 
 
 async def test_an_approval_after_the_answer_is_declined_too(codex):
@@ -276,7 +281,7 @@ async def test_an_approval_after_the_answer_is_declined_too(codex):
         while "srv-late" not in fake.responses:  # noqa: ASYNC110
             await asyncio.sleep(0.01)
     assert fake.responses["srv-late"]["result"] == {"decision": "decline"}
-    assert backend.queue.empty() and not backend.requests and not backend.side
+    assert backend.queue.empty() and not backend.side
 
 
 async def test_a_tool_stops_the_side_question(codex):
@@ -396,7 +401,21 @@ async def test_a_result_its_cancelled_caller_missed_is_cleaned_up(codex):
     assert seen == [{"thread": {"id": "fork-1"}}] and not backend.side_cleanups  # nothing made
 
 
-async def test_a_failed_turn_is_one_line(codex):
+LIMIT = {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}
+
+
+@pytest.mark.parametrize(
+    ("error", "line"),
+    [
+        (LIMIT, r"\. Usage limit reached\. .* The error: You've hit"),
+        ({"message": " \n"}, r" \(other\): failed$"),
+        ({"message": "\n The stream ended.\nMore"}, r" \(other\): The stream ended\.$"),
+    ],
+    ids=["limit", "blank", "below-a-blank"],
+)
+async def test_a_failed_turn_is_one_line(codex, error, line):
+    """The first that isn't blank; the turn's status, where there is none (the review of #1752,
+    N3)."""
     fake, backend = codex
     sid, _ = await parent_with_a_turn(fake, backend)
     fake.hold_side = True
@@ -408,13 +427,10 @@ async def test_a_failed_turn_is_one_line(codex):
         await asyncio.sleep(0.01)
     failed = fake._turn_json(thread["turns"][-1]) | {
         "status": "failed",
-        "error": {
-            "message": "You've hit your usage limit.",
-            "codexErrorInfo": "usageLimitExceeded",
-        },
+        "error": error,
     }
     await fake._send(fake._note("turn/completed", threadId=thread["id"], turn=failed))
-    with pytest.raises(ValueError, match=r"^Codex couldn't answer \(usage_limit\): You've hit"):
+    with pytest.raises(ValueError, match=f"^Codex couldn't answer{line}"):
         await task
 
 

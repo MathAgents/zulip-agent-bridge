@@ -232,3 +232,65 @@ async def test_fallback_after_update_reuses_the_native_session(bridge):
     assert backend.update_settings.await_count == 2
     assert backend.update_settings.call_args.args[1].effort is None
     assert json.loads(b.store.rows("sessions")[0]["settings_json"])["effort"] is None
+
+
+def test_a_new_topics_default_is_the_backends_unless_a_project_names_it():
+    """#1529 (SPEC §7.2 step 2): `!model` and `!effort` compare with the backend's configured
+    default, and claim none where a project's `backend_defaults` names the field for that
+    backend, whose channel they don't look up: the answer is then ` (default)`, as before."""
+    from zab.config import BackendConfig, BridgeConfig, Config, ProjectConfig, RenderConfig
+    from zab.core.settings import display_setting, new_topic_defaults
+
+    config = Config(
+        None,
+        BridgeConfig(),
+        [],
+        {"codex": BackendConfig(kind="codex", defaults={"model": "new", "effort": ""})},
+        [ProjectConfig(channel="c", backend_defaults={"codex": {"model": "p"}})],
+        RenderConfig(),
+    )
+    assert new_topic_defaults(config, "codex") == t.SessionSettings()
+    config.projects[0].backend_defaults = {"claude": {"model": "p"}}
+    assert new_topic_defaults(config, "codex") == t.SessionSettings(model="new")
+    assert new_topic_defaults(config, "claude") == t.SessionSettings()
+    old = t.SessionSettings(model="old", effort="low")
+    assert display_setting("effort", t.SessionSettings(), old, None) == "` low (default) `"
+
+
+OPUS, HAIKU = "claude-opus-5-5", "claude-haiku-4-5"
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored", "shown", "default", "noted"),
+    [
+        ("claude", OPUS, OPUS, "claude-opus-5-6", True),
+        ("claude", "opus", OPUS, "claude-opus-5-6", True),  # the alias resolved: a full name
+        ("claude", OPUS, OPUS, "opus", False),  # what `opus` means, the bridge can't tell
+        ("claude", "sonnet", "claude-sonnet-5-5", "opus", False),  # nor here
+        ("claude", "opus", None, OPUS, False),  # not resolved yet, as after a restart
+        ("claude", "Opus", OPUS, "opus", False),  # Claude Code takes an alias in any case
+        ("claude", "claude-opus-4-1", OPUS, "claude-opus-4-1", False),  # run as another model
+        ("claude", HAIKU, HAIKU, f"{HAIKU}-20251001", False),  # the dated name of the same model
+        ("claude", f"{HAIKU}-20251001[1m]", None, f"{HAIKU}[1m]", False),
+        ("claude", f"{OPUS}[1m]", f"{OPUS}[1m]", OPUS, True),
+        ("codex", "gpt-b", "gpt-a", "gpt-a", False),  # a terminal's change to the default
+        ("codex", "gpt-b", "gpt-b", None, False),  # no default known
+    ],
+)
+def test_a_stored_model_has_the_note_only_where_the_names_tell(kind, stored, shown, default, noted):
+    """#1588 (SPEC §7.9): never a note that may be false. An alias and a full name, or two
+    aliases, may be the same model."""
+    from zab.core.settings import display_setting
+
+    overrides, effective = t.SessionSettings(model=stored), t.SessionSettings(model=shown)
+    note = f" (the default for new topics is ` {default} `)" if noted else ""
+    answer = display_setting("model", overrides, effective, default, kind=kind)
+    assert answer == f"` {shown or stored} `" + note
+
+
+def test_a_configured_effort_in_capitals_is_the_one_stored():
+    """#1588: Claude's backend stores an effort in lower case, whatever the config's case."""
+    from zab.core.settings import display_setting
+
+    high = t.SessionSettings(effort="high")
+    assert display_setting("effort", high, high, "High", kind="claude") == "` high `"

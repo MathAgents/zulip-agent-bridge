@@ -56,6 +56,10 @@ DONE, FAILED, REFUSED, REJECTED = "done", "failed", "refused", "rejected"
 EXPIRED, STALE, INTERRUPTED, UNCHANGED = "expired", "stale", "interrupted", "unchanged"
 _HASH = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _PLAN_DIR = re.compile(r"/P-([0-9]+)(?=/|$)", re.ASCII)  # runs/P-<n>/…, tmp/P-<n>
+#: `state.db.marks`'s tries, and the pause between two (#1338): half a second in all
+#: The store's wait for a lock on `state.db` that another connection holds, in seconds
+BUSY = 5.0
+MARKS_TRIES, MARKS_PAUSE = 50, 0.01
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS plans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,6 +73,10 @@ CREATE TABLE IF NOT EXISTS plans (
     targets TEXT NOT NULL DEFAULT '[]', hash TEXT NOT NULL DEFAULT '', expires REAL,
     plan_message INTEGER, approval_message INTEGER, note TEXT NOT NULL DEFAULT '',
     approved REAL               -- when its approvals were complete
+);
+CREATE TABLE IF NOT EXISTS handed (  -- each workshop's apply, until its task ends (#1298)
+    workshop TEXT PRIMARY KEY,
+    plan INTEGER NOT NULL
 );
 """
 _SELECT = (  # Plan's fields, in order
@@ -151,15 +159,35 @@ class PlanStore:
         except BlockingIOError:
             os.close(self._lock)
             raise PlanError(f"{path} is open in another process, which owns it") from None
-        try:  # a store that fails to open owns nothing: the lock goes
-            self.db = sqlite3.connect(str(path), timeout=5.0)
+        # Held while this store is open, as `state.db.lock` is: its `handed` marks are live
+        # (#1298). A store before #1298 holds none, so the marks it leaves are dead to the
+        # check, whichever bot runs (#1321's Codex: a rollback over a killed backup)
+        self._marks = -1
+        try:  # a store that fails to open owns nothing: the locks go (#1321's Codex, round 3)
+            self.db = sqlite3.connect(str(path), timeout=BUSY)
         except BaseException:
             os.close(self._lock)
             raise
         try:
             self._setup(floor)
+            with self.db:  # the last bot's marks, dead with its tasks, go before its marks' lock
+                self.db.execute("DELETE FROM handed")  # is taken (#1321's Codex, round 4)
+            self._marks = os.open(f"{path}.marks", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            for _ in range(MARKS_TRIES):  # a check's probe holds it for an instant, shared; any
+                try:  # longer is another store's: never a wait without end (#1338)
+                    fcntl.flock(self._marks, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(MARKS_PAUSE)
+            else:
+                try:  # once more after the last pause, which a probe may have ended in (#1356)
+                    fcntl.flock(self._marks, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    waited = MARKS_TRIES * MARKS_PAUSE
+                    raise PlanError(f"{path}.marks is held by another process after {waited:g} "
+                                    "s: is a store of it open there?") from None  # fmt: skip
         except BaseException:
-            self.close()  # the connection, then the lock
+            self.close()  # the connection, then the locks
             raise
 
     def _setup(self, floor: int) -> None:
@@ -176,6 +204,8 @@ class PlanStore:
     def close(self) -> None:
         self.db.close()
         if self._lock >= 0:  # once: the descriptor's number may be reused afterwards
+            if self._marks >= 0:
+                os.close(self._marks)
             os.close(self._lock)
             self._lock = -1
 
@@ -294,7 +324,30 @@ class PlanStore:
         resumes on its own (§2.4, step 6). A PENDING plan stays pending until it expires."""
         live = (PLANNING, APPROVED, APPLYING)
         rows = self.db.execute("SELECT id FROM plans WHERE state IN (?, ?, ?)", live).fetchall()
+        with self.db:  # the last start's applies ended with it, their results' tasks too
+            self.db.execute("DELETE FROM handed")
         return [self.move(row[0], live, INTERRUPTED, "the bot restarted") for row in rows]
+
+    def hand(self, workshop: str, plan_id: int) -> None:
+        """`plan_id` is `workshop`'s apply, from its approval, or a month-end run's start, until
+        its task ends, its result and the backup after it included (`Planning._hand`): for
+        `zab.admin.inflight`, which can't see the bot's tasks (#1298)."""
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO handed (workshop, plan) VALUES (?, ?)",
+                            (workshop, plan_id))  # fmt: skip
+
+    def unhand(self, workshop: str, plan_id: int, *, wait: bool = True) -> None:
+        """`wait`: False for a retry at a tick, which mustn't hold up the bot for the busy
+        timeout: a lock still held fails at once, for the next tick (#1346's Codex)."""
+        if not wait:
+            self.db.execute("PRAGMA busy_timeout = 0")
+        try:
+            with self.db:
+                self.db.execute("DELETE FROM handed WHERE workshop = ? AND plan = ?",
+                                (workshop, plan_id))  # fmt: skip
+        finally:
+            if not wait:
+                self.db.execute(f"PRAGMA busy_timeout = {int(BUSY * 1000)}")
 
     def pending(self, bot: int) -> list[Plan]:
         """The bot's own pending plans, for `!plans`."""

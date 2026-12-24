@@ -51,6 +51,18 @@ DYNAMIC = frozenset(
     | {"exec_module", "load_module", "find_spec", "find_module", "exec", "eval", "compile"}
     | {"resolve_name", "locate"}  # pkgutil.resolve_name, pydoc.locate
 )
+#: Each use of a `DYNAMIC` name that imports nothing and runs nothing, by module, with why: a
+#: deliberate edit here, in the reviewed diff, as ALLOWED's.
+#: - `zab.admin.kept`'s `compile`, of a release's `zab/config.py` or `zab/pins.py` already
+#:   parsed (`ast.parse`, never a string), for the compiler's own checks alone, as an import of
+#:   it makes them: its code object is dropped at once, never kept, run or returned (#1364,
+#:   Codex round 1 on #1416).
+DYNAMIC_ALLOWED = frozenset({("zab.admin.kept", "compile")})
+
+
+def unexplained(dynamic: list[str]) -> list[str]:
+    """The uses in `dynamic` that `DYNAMIC_ALLOWED` doesn't explain."""
+    return [d for d in dynamic if (d.split(":")[0], d.rsplit(" ", 1)[-1]) not in DYNAMIC_ALLOWED]
 
 
 def module_file(src: Path, name: str) -> Path | None:
@@ -146,7 +158,40 @@ def test_the_admin_closure_is_allowlisted():
         "added to ALLOWED (docs/ADMIN.md §1.6), and one it no longer runs removed"
     )
     assert third <= THIRD_PARTY, f"third-party imports not in THIRD_PARTY: {third - THIRD_PARTY}"
-    assert dynamic == [], f"dynamic imports defeat the closure check: {dynamic}"
+    assert unexplained(dynamic) == [], f"dynamic imports defeat the closure check: {dynamic}"
+    # each explained use is there, once: another is another edit of `DYNAMIC_ALLOWED`
+    used = sorted((d.split(":")[0], d.rsplit(" ", 1)[-1]) for d in dynamic)
+    assert used == sorted(DYNAMIC_ALLOWED), used
+
+
+def test_the_one_compile_in_kept_runs_nothing():
+    """`DYNAMIC_ALLOWED`'s `compile` is `kept._uncompiled`'s own: of the tree `ast.parse` made of
+    the member's bytes, its result dropped (a bare expression statement), never a string's,
+    never kept, returned or run (#1364; the review of #1416, B1: the closure test alone counts
+    the name, and took `types.FunctionType(compile(raw, …), {})()`). Any other `compile` there
+    is another edit here."""
+    tree = ast.parse((SRC / "zab/admin/kept.py").read_text(encoding="utf-8"))
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "compile"]
+    (fn,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_uncompiled"]
+    calls = [
+        s.value
+        for s in ast.walk(fn)
+        if isinstance(s, ast.Expr)
+        and isinstance(s.value, ast.Call)
+        and isinstance(s.value.func, ast.Name)
+        and s.value.func.id == "compile"
+    ]
+    assert len(names) == len(calls) == 1
+    (call,) = calls
+    assert isinstance(call.args[0], ast.Name) and call.args[0].id == "tree"
+    trees = [
+        ast.unparse(a.value)
+        for a in ast.walk(fn)
+        if isinstance(a, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr))
+        and "tree"
+        in {getattr(t, "id", None) for t in getattr(a, "targets", [getattr(a, "target", None)])}
+    ]
+    assert trees == ["ast.parse(raw)"], trees
 
 
 def test_importing_the_admin_package_loads_nothing_else():

@@ -84,6 +84,7 @@ from e2e.admin.test_scenarios_2_bot import (
     wait_state,
 )
 from e2e.harness import config as rig263
+from e2e.harness import limit
 from e2e.harness.zulip_user import TestUser, topic_narrow
 from zab.admin.config import parse_admin_config
 
@@ -207,12 +208,16 @@ def addresses_of(aws: Any, participant: str) -> list[dict[str, Any]]:
     return [a for a in aws.addresses() if tags_of(a).get("participant") == participant]
 
 
-def vm263(aws: Any) -> dict[str, str]:
-    """The #263 test VM, as EC2 shows it: instance → state."""
+def vm263(aws: Any, *, states: bool = True) -> dict[str, str]:
+    """The #263 test VM, as EC2 shows it: instance → state; without `states`, only that it is
+    there and not ending."""
     filters = tag_filters(rig263.load().instance_tags)
     found = aws.aws.ec2("describe_instances", Filters=filters)["Reservations"]
-    return {i["InstanceId"]: i["State"]["Name"] for r in found for i in r["Instances"]
-            if i["State"]["Name"] != "terminated"}  # fmt: skip
+    now = {i["InstanceId"]: i["State"]["Name"] for r in found for i in r["Instances"]}
+    if states:
+        return {iid: state for iid, state in now.items() if state != "terminated"}
+    ending_now = ("shutting-down", "terminated")
+    return {iid: "there" for iid, state in now.items() if state not in ending_now}
 
 
 async def statuses(t: Talk, slugs: list[str], *, tries: int = 12) -> dict[str, dict[str, Any]]:
@@ -375,26 +380,28 @@ async def test_a9_a_spare_comes_and_goes(scenario, rigged, server, aws, tester, 
         await t.run(f"!stop {A}")
     await wait_state(aws, A, "stopped")
     if vm_state(aws, B) != "running":
+        if others := aws.crowd(B):  # before the start too: a spare left, say (#1625's N3)
+            pytest.skip(f"at most three instances run (§7): {others} up before {B}'s start")
         await t.run(f"!start {B}")
         await wait_state(aws, B, "running")
-    others = [p for p in ending.running(aws.fleet()) if p != B]
-    if others:
-        pytest.skip(f"at most three instances run (§7): {others} run besides {B} and the server")
+    if others := aws.crowd(launching=1):  # beside zab-test-b, which counts
+        pytest.skip(f"at most three instances run (§7): {others} up before {SPARE}'s launch")
     before = {slug: inst["InstanceId"] for slug, inst in vm_states(aws).items()}
     plan, _ = await t.run(f"!launch {B} spares=1", phrase=False)
     assert plan.targets == [B, SPARE], f"the launch plan's targets: {plan.targets}"
     spare = await until(lambda: vm_states(aws).get(SPARE), lambda inst: bool(inst) and
                         inst["State"]["Name"] == "running", what=f"{SPARE} running",
                         within=600, every=10)  # fmt: skip
-    address = (await until(
-        lambda: [a for a in addresses_of(aws, SPARE) if a.get("InstanceId") == spare["InstanceId"]],
-        bool, what=f"{SPARE}'s Elastic IP"))[0]  # fmt: skip
+    # #917: no Elastic IP: the address AWS assigned it at its launch, which spares.json records
+    assert not addresses_of(aws, SPARE), f"{SPARE} has an Elastic IP: {addresses_of(aws, SPARE)}"
     spares = json.loads(server.read(f"{WS}/out/spares.json"))
-    assert ending.spare_ip(spares, SPARE) == address["PublicIp"], "spares.json's address"
+    assert ending.spare_ip(spares, SPARE) == spare.get("PublicIpAddress"), "spares.json's address"
     now = {slug: inst["InstanceId"] for slug, inst in vm_states(aws).items() if slug != SPARE}
     assert now == before, f"launch.py changed the participants: {before} → {now}"
 
-    rig = (vm263(aws), (aws.server() or {}).get("InstanceId"))
+    # through Jan 3 a participant run may stop or start its VM meanwhile (#1711): no state then
+    alone = not limit.both_rigs()
+    rig = (vm263(aws, states=alone), (aws.server() or {}).get("InstanceId"))
     since = last_seq(server)
     plan, guarded = await ending.after_the_guard(t, "!teardown spares")
     if guarded:
@@ -403,26 +410,29 @@ async def test_a9_a_spare_comes_and_goes(scenario, rigged, server, aws, tester, 
     assert ending.TWO_OR_AN_ADMIN in plan.text, "the plan doesn't say who completes it"
     dry = ending.dry_run(plan.text)
     assert dry.terminate == {SPARE: spare["InstanceId"]} and not dry.keep, dry
-    assert dry.release == [address["AllocationId"]], dry
+    assert dry.release == [], dry  # nothing to release (#917)
     text = await approved_alone(t, plan, server, since)  # a global admin's, alone (#558)
     applied(server, since, plan, text, [SPARE])
     await terminated(aws, spare["InstanceId"])
-    await until(lambda: addresses_of(aws, SPARE), lambda found: not found,
-                what=f"{SPARE}'s Elastic IP released")  # fmt: skip
-    # #607: the spare torn down leaves spares.json, so that no plan offers it any more
-    removed = rf"(?m)^spares\.json: \S+/{SPARE} removed \(its address "
-    removed += rf"{re.escape(address['PublicIp'])} released\)$"
+    # all that it ended, by teardown.py's own list as it ran: no VM of another rig, whose state may
+    # not be compared below. The script has no call that stops one
+    assert ending.dry_run(text) == dry, f"the teardown's own list: {ending.dry_run(text)}"
+    # #607, #917: the spare torn down leaves spares.json, by its instance, so that no plan
+    # offers it any more
+    removed = rf"(?m)^spares\.json: \S+/{SPARE} removed \(its instance "
+    removed += rf"{re.escape(spare['InstanceId'])} terminated\)$"
     assert re.search(removed, text), f"the teardown's result: {text[-600:]}"
     left = json.loads(server.read(f"{WS}/out/spares.json"))
     assert ending.spare_ip(left, SPARE) is None, f"spares.json still has {SPARE}: {left}"
     after = {slug: inst["InstanceId"] for slug, inst in vm_states(aws).items()}
     assert after == before, f"the participants changed with the spare's teardown: {after}"
     server_now = aws.server() or {}
-    assert (vm263(aws), server_now.get("InstanceId")) == rig, "the rig's other instances"
+    now = (vm263(aws, states=alone), server_now.get("InstanceId"))
+    assert now == rig, "the rig's other instances"
     assert server_now.get("State", {}).get("Name") == "running", "the admin server"
     scenario.notes.append(
         f"{SPARE} launched and torn down on a global admin's approval alone; "
-        "the #263 VM and the server as before"
+        f"the #263 VM {'as before' if alone else 'still there'}, the server as before"
     )
 
 
@@ -434,9 +444,8 @@ async def test_a9_a_spare_comes_and_goes(scenario, rigged, server, aws, tester, 
 @requires("launched")
 async def test_a9_uninstall(scenario, rigged, server, aws, tester, nonce):
     t = talk(tester, rigged, E2E.name, f"e2e-A9-uninstall-{nonce}")
-    others = [p for p in ending.running(aws.fleet()) if p not in (A, B)]
-    if others:
-        pytest.skip(f"at most three instances run (§7): {others} run besides {A} and {B}")
+    if others := aws.crowd(A, B):
+        pytest.skip(f"at most three instances run (§7): {others} up besides {A} and {B}")
     for slug in (A, B):  # a stop still under way: EC2 refuses a start until it is done
         if vm_state(aws, slug) == "stopping":
             await wait_state(aws, slug, "stopped")
@@ -744,9 +753,8 @@ async def test_a9_retire(scenario, admin_rig, rigged, server, aws, tester, teste
     t, t2 = pair(tester, tester2, rigged, f"e2e-A9-retire-{nonce}")
     r1, r2, r3 = (ending.RETIRE_KEEPER, ending.retiring(rigged.started),
                   ending.never(rigged.started))  # fmt: skip
-    others = [p for p in ending.running(aws.fleet()) if p not in (r1, r2)]
-    if others:
-        pytest.skip(f"at most three instances run (§7): {others} run besides the server")
+    if others := aws.crowd(launching=2):
+        pytest.skip(f"at most three instances run (§7): {others} up besides the server")
     roster = ending.inputs(server.read(f"{WS}/roster.csv"), ROSTER_COLUMNS)
     new = [row(s, f"zab-admin-e2e-{s.removeprefix('zab-test-')}@example.com", admin_rig.region)
            for s in (r1, r2, r3) if s not in {r["slug"] for r in roster}]  # fmt: skip
@@ -893,8 +901,10 @@ async def the_retired_rows(t: Talk, server: Any, retired: list[str], scenario: A
             await t.ask(f"!reject {plan.id}", rf"{plan.id} rejected")
             pytest.fail(f"a !launch of {slug}, retired, whose roster keeps its host")
         said = await refusal(t, refused.value)
-        assert "the roster keeps its host or ip" in said, said[:400]
-        assert "clears its host and ip in roster.csv and reactivates its bots" in said, said
+        assert "its row keeps a host, ip or instance" in said, said[:400]
+        assert "clears its host, ip and instance in roster.csv and reactivates its bots" in said, (
+            said
+        )
         scenario.notes.append(f"!launch {slug}: refused, its roster keeping its host")
     scenario.notes.append(f"retired, and left out of all, !status all and the console: {retired}")
 

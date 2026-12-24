@@ -6,8 +6,11 @@
 # 0660), for its VMs' states and for starts; connect() needs no writable mount, so it writes
 # nothing outside its own state. That state is 0711 for status/ (tmpfiles.conf), where it
 # writes the status file the collector reads. It exits when its config changes, and restarts.
-# MemoryMax: its start-up peaks under 90 MB for 150 to 340 bots, and at up to about 270 MB
-# after a long outage in a channel the VMs share (tests/waker/load_rig.py, #717): 512M is nearly twice that.
+# MemoryMax: with 1,000 bots it peaks at up to about 290 MB, after an outage of Zulip's that kept
+# their queues (tests/waker/scale_rig.py, #918), and with 340 at up to about 270 MB, after a long one in
+# a channel the VMs share (tests/waker/load_rig.py, #717): 512M is nearly twice that.
+# LimitNOFILE: 1,000 bots hold a connection each, and their wakes 300 more at the peak
+# (tests/waker/scale_rig.py, #918). At systemd's 1,024 their requests failed.
 [Unit]
 Description=zab waker: start opted-in workshop VMs on their owners' messages
 Wants=network-online.target zab-admin-imds.service zab-admin-starter.socket
@@ -26,6 +29,7 @@ IPAddressDeny=169.254.169.254 fd00:ec2::254
 Restart=always
 RestartSec=5
 MemoryMax=512M
+LimitNOFILE=4096
 TasksMax=64
 UMask=0077
 NoNewPrivileges=true

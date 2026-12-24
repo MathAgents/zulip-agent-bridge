@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 
 import pytest
 
 from zab.admin import monthend
 from zab.admin import runner as runner_mod
-from zab.admin.actions import PROTECT_SETTLE, Protection, Step
+from zab.admin.actions import PROTECT_SETTLE, Layout, Protection, Step, build
 from zab.admin.grammar import keep_until_end
 from zab.admin.monthend import NOTICE, NOTICE_S, SENT, Entry
 from zab.admin.plans import APPLYING, DONE, FAILED, INTERRUPTED, PENDING, PLANNING
@@ -283,6 +284,34 @@ async def test_a_failed_sync_stops_its_row_and_the_others_go_on(site, server, wa
     assert records(site, "apply_start")[-1]["plan"] == run
 
 
+async def test_a_vm_another_row_came_to_name_keeps_its_protection_at_its_end(site, server, waits):
+    """#1404, item 1: weeks after the schedule, carol's row came to name alice's kept VM (an
+    import of a legacy row at its address, say). The run's protection off refuses it before
+    lifting anything: alice stops at protect, still protected, and her line says why and which
+    row to fix; bob, whose VM no other row names, is retired."""
+    (site.tmp / "protected").write_text("alice bob")
+    await scheduled(site, server)
+    await look(site, server, ENDS - NOTICE_S + 60)
+    (site.tmp / "claimed-late").write_text("alice carol\n")
+    await look(site, server, ENDS + 60)
+    run = records(site, "apply_start")[-1]["plan"]
+    assert states(server) == {
+        "alice": (monthend.STOPPED,
+                  f"stopped at protect (failed: another row names its VM) in {run}"),
+        "bob": (monthend.DONE, f"retired by {run}"),
+    }  # fmt: skip
+    assert (site.tmp / "protected").read_text().split() == ["alice"]  # never lifted
+    assert "aws/teardown.py" not in [s for r, s in ran(site) if r == "alice"]
+    result = next(p for p in posts(site) if p.startswith(f"❌ **{run}**"))
+    line = next(x for x in result.split("\n") if x.startswith("- alice stopped at protect"))
+    assert line.startswith(
+        "- alice stopped at protect: another row of the roster names its VM, so nothing was "
+        "lifted or torn down: its VM runs, with idle stop off, the waker off, its bridge "
+        "uninstalled. Fix the roster"
+    ), line
+    assert "protect on" not in line, line  # never lifted: no sentence (#1484)
+
+
 async def test_a_cancel_during_the_run_stops_the_row_before_its_next_step(
     site, server, waits, monkeypatch
 ):
@@ -442,12 +471,182 @@ async def test_a_new_schedule_never_inherits_an_earlier_ones_progress(site, serv
     assert states(server)["alice"][0] == monthend.DONE
 
 
+WAY_BACK = (
+    "  To put it back in service instead: {}. The rollout restarts the bridge, which i"
+    "nterrupts a turn running on the VM. A participant who signed the VM out of Codex "
+    "and Claude (ORGANIZERS §5.2) then sends `!login` to both bots."
+)
+
+
+@pytest.mark.parametrize("n", range(7))
+def test_a_cancelled_rows_line_gives_the_whole_way_back(tmp_path, n):
+    """#1238 (Codex round 7 on #1269): the line of a month-end run's row cancelled during it
+    named no command and no release ("the commands below the steps it ran"). It gives the whole
+    way back, whichever `n` steps ran, with the row's own release, a canary's here, and the
+    fleet's minutes, says what the rollout costs, and nothing of her VM's state (Codex rounds 1,
+    3 and 4 on #1631); and each command parses and builds with the planner, for alice alone. In a
+    fleet whose waker isn't on, a rollout without idle stop is given too, for an alice who wasn't
+    opted in (#1484)."""
+    from .botkit import fake_wheel
+    from .test_admin_actions import FLEET, command
+
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    fake_wheel(wheels / "zulip_agent_bridge-0.2.23-py3-none-any.whl", faithful=True)
+    layout = dataclasses.replace(Layout(), wheels=str(wheels))
+    fleet = dataclasses.replace(FLEET, release="v0.2.18", releases={"alice": "v0.2.23"},
+                                waker=True, settings=("lean-shared", "idle-stop=45"))  # fmt: skip
+    cells = {**dict.fromkeys(CHAIN[:n], "ok"), **dict.fromkeys(CHAIN[n:], "not run")}
+    cells[CHAIN[n]] = runner_mod.CANCELLED_CELL
+    first, way = runner_mod.stopped_row(fleet, "alice", cells).split("\n")
+    assert first == (
+        f"- alice stopped before {CHAIN[n]}: its month end was cancelled during the run. "
+        "`!retire alice` ends it."
+    )
+    given = ["!waker on alice", "!rollout v0.2.23 alice lean-shared idle-stop=45"]
+    assert way == WAY_BACK.format(", then ".join(f"`{text}`" for text in given))
+    way = runner_mod.stopped_row(dataclasses.replace(fleet, waker=False), "alice", cells)
+    plain = "!rollout v0.2.23 alice lean-shared"
+    assert way.split("\n")[1] == WAY_BACK.format(
+        f"`{given[0]}` (if it was opted in), then `{given[1]}` (if it wasn't opted in, `{plain}`)"
+    )
+    for text in (*given, plain):
+        assert build(command(text, fleet), fleet, layout=layout).targets == ("alice",), text
+
+
+async def test_a_resume_cancelled_before_its_first_step_still_gives_the_way_back(
+    site, server, waits, monkeypatch
+):
+    """Codex round 4 on #1631: a restart cut alice's run after her idle stop and her waker went
+    off, before her uninstall. The resume forgets those stages, to do them again
+    (`monthend.unsaved`), and a cancel comes before its first step: her cells show nothing done,
+    and her line said that her VM is as it was, with no command."""
+    roster = ROSTER.replace("MathAgents/bob,2027-02-15", "MathAgents/bob,")
+    await scheduled(site, server, roster)
+    await look(site, server, ENDS - NOTICE_S + 60)
+    (alice,) = monthend.entries(server.store.db, "harvard-2026")
+    for stage in FIRST[:3]:
+        monthend.record(server.store.db, alice, stage, 77, ENDS, ENDS + 1)
+    monthend.begin_run(server.store.db, 77, alice.plan, [alice])
+    await stopped_gracefully(server, 77, {"alice": FIRST[:3]})
+    real = RunHooks.before
+
+    async def before(self, step_, shown):
+        monthend.cancel(server.store.db, "harvard-2026", ["alice"], "by Olga", site.clock())
+        return await real(self, step_, shown)
+
+    monkeypatch.setattr(RunHooks, "before", before)
+    await look(site, server, ENDS + 60)
+    assert states(server)["alice"][0] == monthend.CANCELLED
+    # but for the start of every VM before the rows: none of her steps
+    assert ran(site) == [("alice", "aws/power.py")]
+    assert not [c for c in calls(site, "aws/power.py") if "--wait" in c["argv"]]
+    result = next(p for p in posts(site) if p.startswith("❌ **P-") and "!retire alice" in p)
+    lines = result.split("\n")
+    at = lines.index("- alice stopped before start: its month end was cancelled during the run. "
+                     "`!retire alice` ends it.")  # fmt: skip
+    commands = re.findall(r"`(![a-z-]+ [^`]+)`", lines[at + 1])
+    rollout = "!rollout <release> alice"
+    assert commands == ["!waker on alice", f"{rollout} idle-stop=60", rollout], lines[at + 1]
+
+
+#: What a resumed row's line says in place of its VM's state, and its way back in the rig's
+#: fleet, whose waker isn't on record as on (#1484).
+EARLIER = (
+    "an earlier run may have done some of its steps, so its idle stop and its waker may be off, "
+    "and its bridge uninstalled; `!status {}` shows whether its VM runs"
+)
+WHOLE = (
+    "`!waker on {0}` (if it was opted in), then `!rollout <release> {0} idle-stop=60` (if it "
+    "wasn't opted in, `!rollout <release> {0}`)"
+)
+
+
+@pytest.mark.parametrize("restarts", [1, 2])
+async def test_a_resumed_row_whose_start_fails_is_not_said_to_be_as_it_was(
+    site, server, waits, restarts
+):
+    """#1484 (7974878501): a restart cut alice's run after her idle stop and her waker went off.
+    The resume, which does them again, fails at her start: her line said that her VM "is otherwise
+    as it was", with no way back. It says that an earlier run may have done some of her steps, and
+    gives the whole way back, as a cancelled row's does. The same after a second restart, which
+    cut a resume that had forgotten those steps and recorded none (Codex round 1 on #1725)."""
+    from .test_admin_runner import fake
+
+    roster = ROSTER.replace("MathAgents/bob,2027-02-15", "MathAgents/bob,")
+    await scheduled(site, server, roster)
+    await look(site, server, ENDS - NOTICE_S + 60)
+    (alice,) = monthend.entries(server.store.db, "harvard-2026")
+    for stage in FIRST[:3]:
+        monthend.record(server.store.db, alice, stage, 77, ENDS, ENDS + 1)
+    monthend.begin_run(server.store.db, 77, alice.plan, [alice])
+    await stopped_gracefully(server, 77, {"alice": FIRST[:3]})
+    if restarts == 2:
+        monthend.forget(server.store.db, alice, FIRST[:3])
+        monthend.begin_run(server.store.db, 78, alice.plan, [alice])
+        await stopped_gracefully(server, 78, {"alice": ()})
+        assert not monthend.done(server.store.db, alice)
+    fake(site, "aws/power.py", 'sys.exit("--wait" in sys.argv)')
+    await look(site, server, ENDS + 60)
+    result = next(p for p in posts(site) if p.startswith("❌ **P-") and "!retire alice" in p)
+    assert (
+        f"- alice stopped at start (`failed: exit 1`): {EARLIER.format('alice')}. Fix the cause, "
+        "then send `!retire alice` again, or `!retire alice unsynced` to tear it down with its "
+        f"work.\n{WAY_BACK.format(WHOLE.format('alice'))}"
+    ) in result, result
+
+
+@pytest.mark.parametrize(
+    ("done", "stage"), [((), "start"), (FIRST[:2], "start"), (FIRST, "teardown")]
+)
+async def test_a_resumed_row_that_its_run_never_reached_is_not_said_to_run(
+    site, server, waits, monkeypatch, done, stage
+):
+    """#1484 (7974878501): a run resumed after a restart stops at alice's first step, whose
+    record can't be written, before bob's turn. An earlier run did bob's first pass, his start
+    with it, and his line said "its VM runs", which nobody had read; or his start and his idle
+    stop off, to do again, and he was said not reached, with no word of either. With no step of
+    his on record his line is the same: none may be left of those done (Codex round 1 on
+    #1725)."""
+    await scheduled(site, server)
+    await look(site, server, ENDS - NOTICE_S + 60)
+    alice, bob = monthend.entries(server.store.db, "harvard-2026")
+    for ended in done:
+        monthend.record(server.store.db, bob, ended, 77, ENDS, ENDS + 1)
+    monthend.begin_run(server.store.db, 77, bob.plan, [alice, bob])
+    await stopped_gracefully(server, 77, {"alice": (), "bob": done})
+    real = server.audit
+
+    async def audit(event, **fields):
+        if event == "retire_step":
+            raise OSError("no space left on the device")
+        return await real(event, **fields)
+
+    monkeypatch.setattr(server, "audit", audit)
+    await look(site, server, ENDS + 60)
+    assert not [s for r, s in ran(site) if r == "bob"]
+    result = next(p for p in posts(site) if p.startswith("❌ **P-") and "!retire alice bob" in p)
+    (line,) = [x for x in result.split("\n") if x.startswith("- bob ")]
+    way = WAY_BACK.format(WHOLE.format("bob")).partition("instead: ")[2]
+    said = (
+        f"- bob left before {stage}, the run having stopped: {EARLIER.format('bob')}. Send "
+        f"`!retire bob` again, or put it back in service: {way}"
+    )
+    assert line.startswith(said), line
+    assert ("Its protection off ran: " in line.removeprefix(said)) is (stage == "teardown")
+    assert "not reached" not in result, result
+
+
 @pytest.mark.parametrize("lookup", ["replaced", "fails"])
 async def test_the_teardown_stops_unless_its_vm_is_still_the_approved_one(
     site, server, waits, monkeypatch, lookup
 ):
     """The guard reads the VMs afresh after the wait: another VM, or a read that fails, stops
-    the row before its teardown; nothing uncertain proceeds."""
+    the row before its teardown; nothing uncertain proceeds. Its protection off ran on the
+    approved VM, and the line ends with the sentence that says so, the same after another VM
+    and after a read that fails, with no command: `!protect on alice` selects by her tag, which
+    may no longer reach the VM lifted, and a failed read excludes no change of VM (Codex round 4
+    and 7627235041 on #1495; review round 4: ORGANIZERS §5.3 says what to do)."""
     roster = ROSTER.replace("MathAgents/bob,2027-02-15", "MathAgents/bob,")
     await scheduled(site, server, roster)
     await look(site, server, ENDS - NOTICE_S + 60)
@@ -474,10 +673,15 @@ async def test_the_teardown_stops_unless_its_vm_is_still_the_approved_one(
     title = result.split("\n", 1)[0]
     assert title.endswith(": 0 of 1 rows retired; alice stopped at teardown. The other rows "
                           "went on; send it again for those stopped"), title  # fmt: skip
-    assert (
+    line = next(x for x in result.split("\n") if x.startswith("- alice stopped before teardown"))
+    note = (  # either way, and no command (review round 4)
+        " Its protection off ran: its VM, if it is still there, may no longer be protected "
+        "(ORGANIZERS §5.3). The VM it was approved for: `i-1`."
+    )
+    assert line == (
         f"- alice stopped before teardown, which didn't run: {cell}. Check the row, then "
-        "`!retire alice`." in result
-    ), result
+        f"`!retire alice`.{note}"
+    ), line
 
 
 def test_a_row_stopped_before_a_step_stopped_there_whatever_failed_before():
@@ -665,6 +869,7 @@ async def test_a_run_an_error_ends_never_keeps_the_workshop_busy(
         if failing[0]:
             raise OSError("no space left on the device")
 
+    marked = []  # #1321's Codex: the run's failure posted under its mark for the plans check
     if where == "rows":
         begin = monthend.begin_run
 
@@ -673,6 +878,13 @@ async def test_a_run_an_error_ends_never_keeps_the_workshop_busy(
             return begin(*args)
 
         monkeypatch.setattr(monthend, "begin_run", begin_run)
+        abandoned = server.planner._abandoned
+
+        async def recorded(plan, *args):
+            marked.append(server.store.db.execute("SELECT plan FROM handed").fetchall())
+            return await abandoned(plan, *args)
+
+        monkeypatch.setattr(server.planner, "_abandoned", recorded)
     elif where == "request":
         audit = server.audit
 
@@ -699,9 +911,11 @@ async def test_a_run_an_error_ends_never_keeps_the_workshop_busy(
 
         monkeypatch.setattr(server, "reload_secrets", reloaded)
     await look(site, server, ENDS + 60)
-    ((_, state),) = run_plans(server)
+    ((run_id, state),) = run_plans(server)
     assert state == FAILED, state
     assert server.planner.busy("harvard-2026") is None and not server.planner.runner.applying
+    assert marked == ([[(run_id,)]] if where == "rows" else [])
+    assert server.store.db.execute("SELECT plan FROM handed").fetchall() == []  # released
     left = {state for state, _ in states(server).values()}
     assert left == ({monthend.SCHEDULED} if where == "rows" else {monthend.RUNNING}), left
     steps = len(ran(site))
@@ -1556,10 +1770,10 @@ async def test_a_run_stopped_by_its_log_says_where_each_row_was_left(
     assert "- alice stopped at teardown: its VM may be gone. Send `!retire alice` again; if its " \
            "plan finds no VM, `!retire alice unsynced`." in result, result  # fmt: skip
     assert "failed: may not be on the audit log" in result
-    assert (
-        "- bob left before teardown, the run having stopped: its VM runs, synced, its "
-        "termination protection off. Send `!retire bob` again, or `!protect on bob` to keep "
-        "the VM."
+    assert (  # its protection off: the one sentence, appended (#1484)
+        "- bob left before teardown, the run having stopped: its VM runs, synced. Send `!retire "
+        "bob` again. Its protection off ran: its VM, if it is still there, may no longer be "
+        "protected (ORGANIZERS §5.3)."
     ) in result, result
     assert states(server)["bob"][1].startswith("left before teardown in P-")
     assert "not reached" not in result

@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
+import json
 import os
 import re
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from zab.admin import checks
+from zab.admin import checks, kept
 from zab.admin.actions import Layout
 from zab.admin.bot import AdminServer, Incoming, Paths
 from zab.admin.config import RELEASE_PATTERNS, Roots, parse_admin_config
@@ -247,3 +250,32 @@ async def until(check: Callable[[], bool], seconds: float = 30.0) -> None:
             return
         await asyncio.sleep(0.01)
     raise TimeoutError("the condition never held")
+
+
+def record_wheel(path: Path) -> Path:
+    """deploy.sh's `wheel` record of the wheel at `path` as it is now (`place_wheel`), in the
+    test's own `kept.DEPLOYS` (`tests/conftest.py`): the bot refuses a wheel with none (#1462)."""
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    with open(kept.DEPLOYS, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"event": "wheel", "wheel": path.name, "sha256": sha}) + "\n")
+    return path
+
+
+def fake_wheel(path: Path, lacks: tuple[str, ...] = (), *, faithful: bool = False) -> Path:
+    """A release's wheel as far as the admin bot reads one (`kept.lacking`, which
+    `actions.adoption_check` requires to read, #1166): a zip whose `zab/config.py` has every
+    field of `kept.FIELDS` but `lacks`, whatever the version in its name: the tests'
+    releases stand for today's. `faithful`: the fields that version had (`kept.ABSENT`).
+    deploy.sh's record names it (`record_wheel`)."""
+    if faithful:
+        found = re.match(r"zulip_agent_bridge-([0-9]+)\.([0-9]+)\.([0-9]+)", path.name)
+        at = tuple(int(part) for part in found.groups()) if found else (99, 0, 0)
+        lacks = tuple(key for key, since in kept.ABSENT.items() if at < since)
+    classes: dict[str, list[str]] = {}
+    for key, (cls, name, _) in kept.FIELDS.items():
+        if key not in lacks:
+            classes.setdefault(cls, []).append(f"    {name}: object = None")
+    text = "\n\n".join(f"class {cls}:\n" + "\n".join(lines) for cls, lines in classes.items())
+    with zipfile.ZipFile(path, "w") as whl:
+        whl.writestr("zab/config.py", text + "\n")
+    return record_wheel(path)

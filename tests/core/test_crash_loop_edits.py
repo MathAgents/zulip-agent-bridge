@@ -47,9 +47,7 @@ class Loop:
         backend = self.backend = AsyncMock()
         backend.update_settings.side_effect = lambda sid, settings: settings
         backend.workspace = lambda root, cwd: LocalWorkspace(root, cwd)
-        backend.capabilities = t.Capabilities(
-            steer=True, approvals=True, live_attach=True, rename=True
-        )
+        backend.capabilities = t.Capabilities(steer=True, live_attach=True, rename=True)
         backend.create_session.return_value = info = t.SessionInfo(
             native_id="native",
             cwd=str(tmp_path),

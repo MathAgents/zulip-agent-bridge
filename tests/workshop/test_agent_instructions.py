@@ -3,6 +3,7 @@ issue #36, Mon 19:00): a managed block replaced on every push, the participant's
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import subprocess
@@ -10,6 +11,8 @@ import sys
 
 import agent_instructions as ai
 import pytest
+
+from claude_recordings import recording
 
 FILES = pathlib.Path(__file__).resolve().parents[2] / "workshop" / "ami" / "files"
 SCRIPT = (
@@ -255,11 +258,19 @@ def test_the_shipped_text_matches_the_pms_items():
     assert "number theory" not in doc and "Oct 9" not in doc
     assert "separate what is proved from what is observed" in doc
     flat = " ".join(doc.split())
-    assert "the workshop's file server" in doc and "Anyone who has one such link" in flat
+    assert "the workshop's file server" in doc and "for anyone who has the link" in flat
     # PM on #36 (Mon 22:30, #169 item 1): images and PDFs go to Zulip; SVG only inside HTML
     assert "Images (PNG, JPEG, GIF) and PDFs are uploaded to Zulip" in flat
     assert "use SVG only inside HTML pages" in flat
-    assert "open every file of that snapshot" in flat
+    # #1596, D1: an answer's links open only what it and its diff link; a page's folder
+    assert (
+        "An answer's links open only the files that answer and its diff link, as they were "
+        "when you answered. A linked HTML or Markdown file brings the rest of its folder, "
+        "except at the repository's root: keep a page that has files of its own (images, "
+        "scripts, data) in a folder of its own, with them, and keep a page at the root "
+        "self-contained."
+    ) in flat
+    assert "open every file of that snapshot" not in flat
     # #1113: the shared section only for what holds in every topic; a topic's notes stay there
     assert "only for facts about the participant and standing instructions meant for every" in flat
     assert (
@@ -357,7 +368,7 @@ def test_the_agents_note_progress_while_a_subagent_runs():
     """#668 (Drew, Nov 7: option 1 for both agents): while a background sub-agent runs, the
     agent keeps reading its log and notes progress after every check. Claude Code's launch
     message for a background agent says "You know nothing about its results until that
-    notification arrives — do not report, assume, or predict them" (the 2.1.283 fixture
+    notification arrives — do not report, assume, or predict them" (the recording
     `subagent_background.jsonl`), and with v0.2.11's text Claude went 130 s without a note
     (DECISIONS, 2026-10-26): the text says that the warning is about findings, not progress."""
     doc = (FILES / "agent-instructions.md").read_text()
@@ -381,7 +392,7 @@ def test_the_agents_note_progress_while_a_subagent_runs():
         assert needle in section, needle
     # the loop stays one code span on one line
     assert "\n    `for i in $(seq 4); do sleep 10; done; tail -n 5 sub.log`." in doc
-    fixture = FILES.parents[2] / "tests/fixtures/claude/2.1.283/subagent_background.jsonl"
+    fixture = recording("subagent_background")
     assert "do not report, assume, or predict them" in fixture.read_text()  # what it answers
 
 
@@ -395,10 +406,29 @@ def test_the_agents_run_long_work_as_background_jobs():
     section = doc.split("## Long-running commands")[1].split("\n## ")[0]
     flat = " ".join(section.split())
     for needle in (
-        # #926's review, B2: a Codex exec session runs on until its thread unloads (SPEC §7.14)
-        "Claude Code stops its background commands a few seconds after the turn ends; a Codex "
-        "command may run on after it; and nothing reports the end of either.",
-        "`zab job start` is the only way zab tracks a command and reports its end.",
+        # #1065: 2.1.311 holds the turn for a background command until it ends or reaches its
+        # time limit, then runs a loop that tells the agent; with steering on, the bridge takes
+        # messages meanwhile (SPEC §9.7; the live checks L3 and L3b; Codex on #1266: steering
+        # can be off, `push_config.py --no-claude-steer`); #926's review, B2: a Codex exec
+        # session runs on until its thread unloads
+        # #1291 (Codex on #1266): only a main-thread command holds the turn
+        "In Claude Code, a command you started in the background yourself holds the turn open "
+        "until it ends, then you are told in the same turn: all that time the turn keeps one of "
+        "the VM's turn slots and shows Working, and with zab's steering on, its default, the "
+        "participant's messages still reach you meanwhile.",
+        # R4b: 30 minutes in stream-json input; L3: 600 s in text input, as with steering off
+        "stops such a command at its time limit, the `timeout` you gave it, else 30 minutes by "
+        "default (10 with zab's steering off), and tells you so.",
+        # the 2.1.311 fixture `subagent_background_quick` (below)
+        # #1303's review: Codex has sub-agents too; what to do instead; the next turn may tell
+        "In Claude Code, a command that a sub-agent starts in the background doesn't hold the "
+        "turn: it is stopped a few seconds after your last reply, and nothing in that turn "
+        "tells you. So have a sub-agent run its commands in the foreground, and run what must "
+        "outlast the sub-agent as a background job (below).",
+        "A Codex command may run on after the turn, and nothing reports its end.",
+        "anything longer than a few minutes goes to a background job: `zab job start` is "
+        "the only way zab tracks a command past your turn and reports its end, and it frees the "
+        "turn's slot.",
         "A command of a few minutes, whose result the participant is waiting for: start it so "
         "that it keeps running between your tool calls",
         "Anything longer (a long computation, a search, a long build), or anything the "
@@ -477,6 +507,32 @@ def test_the_agents_run_long_work_as_background_jobs():
     assert "\n    `zab job start --name rank-search -- python3 -u search.py --bound 1e7`." in doc
 
 
+def test_a_subagents_background_command_is_stopped_after_the_last_reply():
+    """#1291 (Codex on #1266): what the instructions say of a sub-agent's command is what the
+    2.1.311 recording `subagent_background_quick` shows. The command (`owned_by_subagent`) is
+    stopped about 5 s after the last `result`, and no loop follows to tell the agent; only the
+    main thread's commands hold the turn (SPEC §7.14, §9.7)."""
+    fixture = recording("subagent_background_quick", "2.1.311")
+    out = []
+    for line in fixture.read_text().splitlines():
+        rec = json.loads(line)
+        if rec.get("kind") == "stdout":
+            out.append((rec["t"], rec["data"]))
+    owned = {d["task_id"] for _, d in out if d.get("subtype") == "task_started"} & {
+        d["task_id"] for _, d in out if d.get("owned_by_subagent")
+    }
+    assert len(owned) == 1
+    results = [t for t, d in out if d.get("type") == "result"]
+    stopped = [
+        t
+        for t, d in out
+        if d.get("subtype") == "task_notification"
+        and d["task_id"] in owned
+        and d["status"] == "stopped"
+    ]
+    assert len(stopped) == 1 and 4 < stopped[0] - results[-1] < 6  # after the last reply
+
+
 def test_the_agents_write_times_as_zulip_times():
     """#673 (Drew, Oct 27): a time goes in Zulip's `<time:…>`, in UTC, which each reader sees in
     their own time zone; Claude's answer had said "The job started at 01:08:38", in UTC with no
@@ -515,12 +571,13 @@ def test_every_language_the_instructions_name_is_rendered_with_line_numbers():
 
 def test_the_agents_share_files_with_zab_share_never_with_an_answers_link():
     """#710 criterion 6: a share link from `zab share`, what it opens, that it lasts until
-    revoked, and how to revoke it; never an answer's own link, which opens the whole snapshot."""
+    revoked, and how to revoke it; never an answer's own link, which opens every file that
+    answer and its diff link, for 30 days (#1596)."""
     sharing = (FILES / "agent-instructions.md").read_text().split("## Sharing results in Zulip")[1]
     flat = " ".join(sharing.split("\n## ")[0].split())
     for needle in (
-        "Never offer an answer's own link to the file server for sharing: it opens the whole "
-        "snapshot.",
+        "Never offer an answer's own link to the file server for sharing: it opens every file "
+        "that answer and its diff link, and ends after 30 days.",
         "run `zab share PATH…` (see `zab share --help`) in the topic's checkout, and give the "
         "link it prints",
         "the link opens only what was shared, for anyone who has it",
@@ -546,6 +603,52 @@ def test_the_agents_make_a_live_link_for_a_page_that_changes():
         assert needle in flat, needle
 
 
+def test_a_share_or_live_link_is_the_answers_link_to_click():
+    """#1180: on Dec 4 a live-link answer linked the file's name to the answer's snapshot (the
+    bridge links a path in backticks or a markdown link to it), and gave the live link as a bare
+    URL in bold, which Zulip doesn't autolink: its URL pattern wants a space or one of a few
+    characters before a URL, and `*` isn't one; inside the bold, Zulip doesn't look for URLs
+    again. The share or live link is a markdown link with the file's name as its text; the file
+    is named in plain text; any snapshot link says what it is."""
+    sharing = (FILES / "agent-instructions.md").read_text().split("## Sharing results in Zulip")[1]
+    flat = " ".join(sharing.split("\n## ")[0].split())
+    for needle in (
+        "In an answer that gives a share link or a live link, make that link the one to click: a "
+        "markdown link whose text says what it opens, `[dash.html](<the link it printed>)`: the "
+        "file's name for one file, the folder's for a folder, and words such as \"the shared "
+        'files" for several, whose link opens a listing of them.',  # Codex round 2 on #1192
+        # #1199: an updated live link's URL keeps its first run's path (Codex on #1216)
+        "A live link's URL keeps the path its first run gave it: the one file or folder that run "
+        "shared, which each update must share again, or, if it shared several, the listing of "
+        "the newest version's files. Label it by that: the first run's file or folder, or \"the "
+        'shared files".',
+        "Never give it as a bare URL in bold: Zulip doesn't make a URL inside `**…**` clickable.",
+        # #1199: an image or a PDF uploads first (`zab.render.links._render`), else falls
+        # back to the snapshot (Codex on #1216)
+        "name the files in plain text, without backticks or a link to their paths. Those become "
+        "links of the answer's own, which a reader takes for the share: a Zulip upload for an "
+        "image or a PDF it can upload, else an answer's link, as for any other file.",
+        "say that link is this version in the repository, not for sharing.",
+    ):
+        assert needle in flat, needle
+
+
+def test_the_bridge_leaves_a_share_link_as_written_and_links_a_named_path():
+    """#1180: what the instructions rest on. The bridge rewrites a path in backticks or a
+    markdown link to its file (a snapshot link), but never a markdown link to a URL, nor a
+    file named in plain text (`zab.render.links.find_candidates`)."""
+    from zab.render.code import protect_code
+    from zab.render.links import find_candidates
+
+    url = "https" + "://files.example.org/repo/live/0123abcd/dash.html"
+    for text, paths in (
+        (f"I made [dash.html]({url}), a live link to dash.html.", []),
+        ("See `dash.html`, or [dash.html](dash.html).", ["dash.html", "dash.html"]),
+    ):
+        protected, table = protect_code(text)
+        assert sorted(c.path for c in find_candidates(protected, table)) == paths, text
+
+
 def test_the_instructions_name_no_host_or_organization():
     """#693 criterion 3: every deployment's VMs get this text, the AMI's copy included, which
     is built before any file server is known: so it says "the workshop's file server", and
@@ -554,4 +657,19 @@ def test_the_instructions_name_no_host_or_organization():
     assert "mathagents" not in doc.lower()
     assert "://" not in doc and not re.search(r"\b[a-z0-9-]+\.(?:org|com|net|io)\b", doc)
     flat = " ".join(doc.split())
-    assert "open in the browser from the workshop's file server, in a snapshot" in flat
+    assert "open in the browser from the workshop's file server, for anyone who has" in flat
+
+
+def test_the_agents_revoke_an_answers_link_when_asked():
+    """#1596 (PR 2), D1's bullet: an answer's link, or every one of the repository, revoked by
+    `zab share`, in the topic's checkout; what it printed told; another answer's link stays."""
+    sharing = (FILES / "agent-instructions.md").read_text().split("## Sharing results in Zulip")[1]
+    flat = " ".join(sharing.split("\n## ")[0].split())
+    assert (
+        "When the participant wants an answer's link to stop working, run `zab share --revoke "
+        "<the link>` in the topic's checkout: it revokes every link of that answer, which the "
+        "file server stops serving at its next fetch of the repository, and asks it for one. For "
+        "every answer's link of this repository so far, run `zab share --revoke-answers`. Tell "
+        "them what it printed, and that they can open the link to see `Not found` once it has "
+        "stopped. Another answer's link to the same file is another link, and keeps working."
+    ) in flat

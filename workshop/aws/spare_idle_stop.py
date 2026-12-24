@@ -16,10 +16,13 @@ with the row's (`push_config.py --adopt-spare`).
 
 For each spare named, in turn; one that fails is reported, and the others go on (exit 1):
 1. **Its entry** in `spares.json` (`launch.py`), for this scope and region. A spare adopted, or
-   at an address a roster row has (handed over by hand, ORGANIZERS §7.2), is skipped: it is a
-   participant's VM now. So is a name without an entry.
-2. **Its VM in EC2**: the instance at the entry's address, tagged as the spare (as `power.py`
-   finds it). One pending or running is waited for until its port 22 answers, under one
+   whose instance a roster row has, or its address a row without an `instance` (handed over by
+   hand, ORGANIZERS §7.2), is skipped: it is a participant's VM now. So is a name without an
+   entry.
+2. **Its VM in EC2**: the instance of the entry's `instance_id`, or without one the instance at
+   the entry's address, tagged as the spare (as `power.py` finds it, #917). One pending or
+   running is waited for until its port 22 answers, at the address EC2 shows for it in each
+   round (one AWS assigns changes at each start), under one
    deadline for all of them, `WAIT_S`. One stopped or stopping is skipped: it gets idle stop at
    its next `!start`. With `--started` (the bot's `!start`, after `power.py --start` without
    `--wait`), it is waited for as well: EC2 can still read a VM it was just asked to start as
@@ -53,14 +56,18 @@ from admin_common import Runner, first_line, host_key_fingerprint, subprocess_ru
 from aws_common import (
     Ec2,
     Scope,
+    Vms,
     add_tag_argument,
+    claims,
     error_line,
+    fingerprint_holder,
     has_participant,
-    instance_ips,
+    instance_of,
     is_spare_name,
     only_slugs,
     parse_tags,
     participants,
+    reachable_at,
     read_roster,
     scope_label,
     scope_tags,
@@ -89,17 +96,24 @@ def entries(spares: dict[str, Any], scope: Scope, region: str) -> dict[str, dict
     }
 
 
-def unavailable(name: str, entry: dict[str, Any] | None, taken: dict[str, str]) -> str:
-    """Why the spare `name` is skipped (step 1), or ""."""
+def unavailable(
+    name: str, entry: dict[str, Any] | None, taken: dict[str, str], rows: list[dict[str, str]]
+) -> str:
+    """Why the spare `name` is skipped (step 1), or "". `taken`: how each of `rows` names its VM,
+    its instance or else its address (#917), → its slug."""
     if entry is None:
         return "not in spares.json for this scope and region"
     if entry.get("adopted_by"):
         return f"adopted by {entry['adopted_by']}: a participant's VM"
-    ip = entry.get("ip")
-    if not isinstance(ip, str) or not ip:
-        return "no address in spares.json: rerun launch.py"
+    iid, ip = str(entry.get("instance_id") or ""), str(entry.get("ip") or "")
+    if not iid and not ip:
+        return "no instance or address in spares.json: rerun launch.py"
+    if iid in taken:
+        return f"its instance is {taken[iid]}'s (handed over): a participant's VM"
     if ip in taken:
         return f"its address is {taken[ip]}'s (handed over): a participant's VM"
+    if owner := fingerprint_holder(rows, "", str(entry.get("host_keys") or "")):  # #1406
+        return f"its host keys are {owner}'s (handed over): a participant's VM"
     return ""
 
 
@@ -124,17 +138,26 @@ def pinned(ip: str, printed: str, runner: Runner, folder: str) -> tuple[str, str
 
 
 def wait_ssh(
-    ips: Sequence[str],
+    iids: Sequence[str],
     *,
+    read: Callable[[], dict[str, str]],
     probe: Callable[[Sequence[str]], set[str]],
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
-) -> set[str]:
-    """The addresses whose port 22 answers within `WAIT_S`, all tried together each round."""
-    deadline, left, up = clock() + WAIT_S, list(ips), set[str]()
+) -> dict[str, str]:
+    """Each of the instances `iids` whose port 22 answers within `WAIT_S` → that address: each
+    round reads their addresses (`read`, EC2's; #917), then tries them all together. A read
+    that fails is a round without addresses."""
+    deadline, left, up = clock() + WAIT_S, list(iids), dict[str, str]()
     while left:
-        up |= probe(left)
-        left = [ip for ip in left if ip not in up]
+        try:
+            now = read()
+        except Exception:  # botocore: read again next round, up to the deadline
+            now = {}
+        at = {iid: now[iid] for iid in left if now.get(iid)}
+        answered = probe(list(at.values())) if at else set()
+        up |= {iid: ip for iid, ip in at.items() if ip in answered}
+        left = [iid for iid in left if iid not in up]
         if not left or clock() >= deadline:
             break
         sleep(min(POLL_S, max(0.0, deadline - clock())))
@@ -161,32 +184,40 @@ def give(
     """Steps 1 to 4 for each of `names`; one line each, then a summary. 1 on any failure.
     `started`: the spares were just asked to start, so a stopped one is waited for too."""
     ours = entries(spares, scope, region)
-    taken = {r["ip"]: r.get("slug", "") for r in participants(rows) if r.get("ip")}
+    keyed = ((instance_of(r) or r.get("ip"), r.get("slug", "")) for r in participants(rows))
+    taken = {key: slug for key, slug in keyed if key}  # how each row names its VM (#917)
     done = skipped = failed = 0
-    todo: list[tuple[str, str, str]] = []  # (name, ip, instance) to wait for
+    todo: list[tuple[str, str]] = []  # (name, instance) to wait for
     try:
         found = ec2.find_instances(scope_tags(scope), LIVE_STATES)
     except Exception as exc:  # botocore: an expired credential, UnauthorizedOperation
         log(f"FAILED: the EC2 lookup: {error_line(exc)}")
         return 1
-    by_ip = {ip: i for i in found if has_participant(i) for ip in instance_ips(i)}
+    vms = Vms(i for i in found if has_participant(i))
+    rows_vms = claims(vms, taken)  # each instance a row names, as found here (Codex on #1311)
     for name in names:
         entry = ours.get(name)
-        why = unavailable(name, entry, taken)
+        why = unavailable(name, entry, taken, rows)
         if why:
             skipped += 1
             log(f"skip {name}: {why}")
             continue
         assert entry is not None
-        ip = str(entry["ip"])
-        inst = by_ip.get(ip)
-        if inst is None or tags_of(inst).get("participant") != name:
+        ip, named = str(entry.get("ip") or ""), str(entry.get("instance_id") or "")
+        inst = vms.of(named, ip)
+        if inst is None or tags_of(dict(inst)).get("participant") != name:
             failed += 1
-            tag = tags_of(inst).get("participant") if inst else None
+            tag = tags_of(dict(inst)).get("participant") if inst else None
             what = f"is tagged participant={tag}" if inst else "is no live VM of this scope"
-            log(f"{name} {ip}: FAILED: the instance at its address {what}")
+            at = named or "at its address"
+            log(f"{name} {named or ip}: FAILED: the instance {at} {what}")
             continue
         iid, state = inst["InstanceId"], inst["State"]["Name"]
+        if iid in rows_vms:  # a row's VM, named by its instance or its address (by hand)
+            skipped += 1
+            owner = rows_vms[iid][0]
+            log(f"skip {name}: its instance is {owner}'s (handed over): a participant's VM")
+            continue
         if state in ("stopped", "stopping") and not started:
             skipped += 1
             log(f"{name} {iid} ({state}): skipped: it gets idle stop at its next !start {name}")
@@ -195,16 +226,31 @@ def give(
             done += 1
             log(f"{name} {iid} ({state}): would install idle stop after {minutes} min")
             continue
-        todo.append((name, ip, iid))
-    ips = [ip for _, ip, _ in todo]
-    up = wait_ssh(ips, probe=probe, clock=clock, sleep=sleep) if todo else set()
+        todo.append((name, iid))
+
+    last: dict[str, str] = {}  # each one's address, as the latest read had it
+    # an Elastic IP, before #917
+    recorded = {iid: str(ours[name].get("ip") or "") for name, iid in todo}
+
+    def read() -> dict[str, str]:  # each round's addresses (#917)
+        listed = ec2.find_instances(scope_tags(scope), LIVE_STATES)
+        now = {
+            i["InstanceId"]: reachable_at(i, recorded.get(i["InstanceId"], ""))
+            for i in listed if has_participant(i)
+        }  # fmt: skip
+        last.update(now)
+        return now
+
+    iids = [iid for _, iid in todo]
+    up = wait_ssh(iids, read=read, probe=probe, clock=clock, sleep=sleep) if todo else {}
     with tempfile.TemporaryDirectory(prefix="zab-spare-kh-") as folder:
-        for name, ip, iid in todo:
-            if ip not in up:
+        for name, iid in todo:
+            if iid not in up:
                 failed += 1
-                log(f"{name} {iid}: FAILED: its SSH ({ip}:22) doesn't answer after {WAIT_S:.0f} s")
+                at = last.get(iid) or "no address"
+                log(f"{name} {iid}: FAILED: its SSH ({at}:22) doesn't answer after {WAIT_S:.0f} s")
                 continue
-            entry = ours[name]
+            ip, entry = up[iid], ours[name]
             known_hosts, why = pinned(ip, str(entry.get("host_keys") or ""), runner, folder)
             why = why or install_spare_idle_stop(ip, name, minutes, runner, known_hosts=known_hosts)
             if why:

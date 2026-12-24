@@ -16,8 +16,8 @@
   result in the plan's topic, which says that its commands go to its workshop's own bot; one
   that fails doesn't stop the next. Their records say `part`; `plan_end` follows the last, so
   that the console shows the plan applying until then. Then one line for them all.
-- **One breaker** (#1031). A part whose script halted its starts (the use of 3 VMs in a row
-  that it started couldn't be read: `actions.STARTS_HALTED`) halts them for the whole plan:
+- **One breaker** (#1031). A part whose script halted its starts (the use or the start of 3 VMs in
+  a row couldn't be read: `actions.STARTS_HALTED`) halts them for the whole plan:
   each later part runs with `--halted-in` (`actions.halt_starts`), starts no VM, and refuses
   its rows of a stopped VM; the last line names the halt (`HALTS`).
 - **Bounds.** The rollout's dry runs together stay within the hash's limit (`runner.KEEP // 2`,
@@ -41,8 +41,8 @@ LOCKS = (
 )
 #: The note on stopped VMs across the parts (#1031).
 HALTS = (
-    "**Stopped VMs, across the workshops:** once a part halts its starts (the use of 3 VMs in a "
-    "row that it started couldn't be read), the later parts start no VM: their rows of a "
+    "**Stopped VMs, across the workshops:** once a part halts its starts (the use or the start of "
+    "3 VMs in a row couldn't be read), the later parts start no VM: their rows of a "
     "stopped VM read `not started: …`, and the last line names the halt."
 )
 
@@ -65,7 +65,7 @@ def build_fleetwide(
     parts: list[Action] = []
     left: list[str] = []
     for fleet in fleets:
-        if not any(row.ip and fleet.in_all(row.slug) for row in fleet.rows):
+        if not any(row.launched and fleet.in_all(row.slug) for row in fleet.rows):
             left.append(fleet.workshop.name)
             continue
         try:

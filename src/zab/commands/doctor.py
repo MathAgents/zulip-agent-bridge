@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 
-from zab.config import Config, allowed_users, load_config
+from zab.config import CODEX_ASKS, Config, allowed_users, codex_asks, load_config
 from zab.core.backends import make_backend
 from zab.core.reason import asked_by
 from zab.core.store import BotLock
@@ -112,6 +112,8 @@ async def sentinel_checks(config: Config, bot_ids: dict[str, int]) -> list[Check
 
 async def checks(config: Config) -> list[Check]:
     results = [Check(name="config", ok=True, detail=str(config.path))]
+    if asks := codex_asks(config):
+        results.append(Check(name="codex approval", ok=False, detail=CODEX_ASKS % "; ".join(asks)))
     bot_ids: dict[str, int] = {}  # the bots that answered `users/me`, for their sentinel
     git = shutil.which("git")
     results.append(Check(name="git", ok=bool(git), detail=git or "not found"))

@@ -5,10 +5,12 @@ and HTTP to local bare repositories, GitHub's API faked; offline, no credentials
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
@@ -154,8 +156,8 @@ def test_a_share_is_served_from_its_store_and_lists_only_what_was_shared(site):
     # the mirror fetches the shares with the turns, and serves the turns alone
     mirror = site.store.cache / "alice.git"
     assert "refs/zab/shares/s1" in git(mirror, "for-each-ref", "--format=%(refname)")
-    assert site.store.prepare("alice", sha, "") == store
-    assert site.store.prepare("alice", site.turns["alice"], "") == mirror
+    assert site.store.prepare("alice", sha, "").where == store
+    assert site.store.prepare("alice", site.turns["alice"], "").where == mirror
 
 
 def test_a_store_given_relative_paths_still_takes_a_share(tmp_path, monkeypatch):
@@ -288,17 +290,26 @@ def test_a_share_is_not_taken_without_its_repositorys_id(site, lookup):
     assert site.store.recorded(store, server.SHARE_NAMES) == {sha: "s1"}
 
 
+def later(store):
+    """Past every key's `RECHECK_EVERY` seconds: its listings', rechecks' and revocations'."""
+    for last in (store.looked, store.rechecked, store.revoking):
+        last.clear()
+
+
 def test_the_recheck_revokes_at_once_and_is_limited(site, monkeypatch):
     sha = site.share("alice", {"a.txt": "shared"})
     assert site.request(f"/alice/{sha}/a.txt")[0] == 200
     url = f"/_zab/recheck/alice/{sha}"
-    assert site.request(url, "POST") == (200, b"kept\n")
+    calls = len(site.api.calls)
+    assert site.request(url, "POST") == (200, b"kept\n")  # listed on GitHub: nothing asked (#1219)
+    assert len(site.api.calls) == calls and not site.store.recheck_times
     assert site.request(url, "POST")[0] == 503  # once every RECHECK_EVERY seconds each
-    site.store.rechecked.clear()
+    later(site.store)
     git(site.remotes / "alice.git", "update-ref", "-d", "refs/zab/shares/s1")
     assert site.request(url, "POST") == (200, b"revoked\n")
+    assert len(site.store.revocation_times) == 1 and not site.store.recheck_times
     assert site.request(f"/alice/{sha}/a.txt")[0] == 404
-    site.store.rechecked.clear()
+    later(site.store)
     calls = len(site.api.calls)
     assert site.request(url, "POST")[0] == 404  # no share now: no GitHub call
     assert site.request(f"/_zab/recheck/alice/{'a' * 40}", "POST")[0] == 404
@@ -308,31 +319,54 @@ def test_the_recheck_revokes_at_once_and_is_limited(site, monkeypatch):
     assert site.request(f"/alice/{sha}/x", "POST")[0] == 404
 
 
-def test_the_recheck_has_an_hourly_budget_and_needs_a_token(site, monkeypatch):
+def test_each_check_by_id_has_its_hourly_budget_and_needs_a_token(site, monkeypatch):
+    """#1219: a share listed on GitHub is kept with neither budget spent; a ref gone spends the
+    revocations' budget, and refs that can't be listed the rechecks'; each needs the token."""
     sha = site.share("alice", {"a.txt": "shared"})
     assert site.request(f"/alice/{sha}/a.txt")[0] == 200
     url = f"/_zab/recheck/alice/{sha}"
-    monkeypatch.setattr(server, "RECHECKS_PER_HOUR", 1)
-    assert site.request(url, "POST")[0] == 200
-    site.store.rechecked.clear()
-    assert site.request(url, "POST")[0] == 503
-    site.store.recheck_times.clear()
-    site.store.rechecked.clear()
+    monkeypatch.setattr(server, "REVOCATIONS_PER_HOUR", 0)
+    monkeypatch.setattr(server, "RECHECKS_PER_HOUR", 0)
+    assert site.request(url, "POST") == (200, b"kept\n")
+    git(site.remotes / "alice.git", "update-ref", "-d", "refs/zab/shares/s1")
+    later(site.store)
+    assert site.request(url, "POST")[0] == 503  # the revocations' hour spent
+    monkeypatch.setattr(server, "REVOCATIONS_PER_HOUR", 120)
     site.store.api = lambda: None
-    assert site.request(url, "POST")[0] == 503
+    later(site.store)
+    assert site.request(url, "POST")[0] == 503  # no token
+    site.store.api = lambda: site.api
+    real, unlisted = site.store.remote_shares, [True]
+
+    def listing(name):  # the recheck's own listing fails; its check by ID lists by the name now
+        if unlisted:
+            unlisted.pop()
+            raise server.GitError(128, b"fatal: unable to access")
+        return real(name)
+
+    monkeypatch.setattr(site.store, "remote_shares", listing)
+    later(site.store)
+    assert site.request(url, "POST")[0] == 503  # the rechecks' hour spent
+    monkeypatch.setattr(server, "RECHECKS_PER_HOUR", 120)
+    unlisted.append(True)
+    later(site.store)
+    assert site.request(url, "POST") == (200, b"revoked\n")
+    assert len(site.store.recheck_times) == 1  # that recheck's: none for a listed share
 
 
 @pytest.mark.parametrize("answer", [(503, None), (401, None), TimeoutError()])
 def test_the_recheck_never_says_kept_when_github_doesnt_say(site, answer, monkeypatch):
     """The reviewer on #740: a recheck that can't decide is a 503 (try later), never "kept",
-    and so is one whose listing of the refs fails."""
+    and so is one whose listing of the refs fails. A share whose ref GitHub lists is decided
+    (#1219); one whose ref is gone is checked by its repository's ID."""
     sha = site.share("alice", {"a.txt": "shared"})
     assert site.request(f"/alice/{sha}/a.txt")[0] == 200
     url = f"/_zab/recheck/alice/{sha}"
+    git(site.remotes / "alice.git", "update-ref", "-d", "refs/zab/shares/s1")
     site.api.answers["/repositories/1"] = answer
     assert site.request(url, "POST")[0] == 503
     site.api.answers["/repositories/1"] = repo("alice", 1)
-    site.store.rechecked.clear()
+    later(site.store)
 
     def unreachable(name):
         raise server.GitError(128, b"fatal: unable to access")
@@ -340,9 +374,187 @@ def test_the_recheck_never_says_kept_when_github_doesnt_say(site, answer, monkey
     monkeypatch.setattr(site.store, "remote_shares", unreachable)
     assert site.request(url, "POST")[0] == 503
     monkeypatch.undo()
-    site.store.rechecked.clear()
+    later(site.store)
     site.api.answers["/repositories/1"] = (404, None)  # its repository gone: kept, for sure
     assert site.request(url, "POST") == (200, b"kept\n")
+
+
+def test_a_share_recheck_checks_its_own_repository_alone(site):
+    """Codex round 1 on #1280: a store under a name made again holds shares of two repositories.
+    A share's revocation checks its own repository's shares, every version at once, so another
+    repository's lookup that fails just now can't hold it up."""
+    old = site.share("alice", {"a.txt": "old"}, ref="old")
+    assert site.request(f"/alice/{old}/a.txt")[0] == 200
+    shutil.rmtree(site.remotes / "alice.git")
+    git(site.remotes, "init", "-q", "--bare", "alice.git")
+    site.api.answers[path_of("alice")] = repo("alice", 7)
+    site.api.answers["/repositories/7"] = repo("alice", 7)
+    site.api.answers["/repositories/1"] = (503, None)
+    new = site.share("alice", {"a.txt": "new"}, ref="new")
+    assert site.request(f"/alice/{new}/a.txt") == (200, b"new")
+    git(site.remotes / "alice.git", "update-ref", "-d", "refs/zab/shares/new")
+    calls = len(site.api.calls)
+    assert site.request(f"/_zab/recheck/alice/{new}", "POST") == (200, b"revoked\n")
+    assert site.api.calls[calls:] == ["/repositories/7"]
+    assert site.request(f"/alice/{old}/a.txt") == (200, b"old")
+
+
+def test_a_sweep_whose_ref_cant_be_deleted_still_stops_every_share(site, monkeypatch):
+    """Codex round 4 on #1280: a share's recheck revokes every gone share of its repository; a
+    ref that couldn't be deleted (a stale lock) stopped the sweep before the next share was even
+    recorded, which then stayed served. Each is recorded first, which alone stops it, and the
+    next check deletes the ref left."""
+    first = site.share("alice", {"a.txt": "one"}, ref="s1")
+    second = site.share("alice", {"b.txt": "two"}, ref="s2")
+    for sha, path in ((first, "a.txt"), (second, "b.txt")):
+        assert site.request(f"/alice/{sha}/{path}")[0] == 200
+    for ref in ("refs/zab/shares/s1", "refs/zab/shares/s2"):
+        git(site.remotes / "alice.git", "update-ref", "-d", ref)
+    real = site.store.git
+
+    def locked(repo, *args, **kw):  # whichever the sweep reaches first, the other too
+        if args[:2] == ("update-ref", "-d"):
+            raise server.GitError(1, b"fatal: cannot lock ref")
+        return real(repo, *args, **kw)
+
+    with monkeypatch.context() as stale:
+        stale.setattr(site.store, "git", locked)
+        assert site.request(f"/_zab/recheck/alice/{second}", "POST") == (200, b"revoked\n")
+    assert site.request(f"/alice/{first}/a.txt")[0] == 404
+    assert site.request(f"/alice/{second}/b.txt")[0] == 404
+    store = site.store.shares / "alice.git"
+    assert {first, second} <= site.store.revoked(store) <= {first, second}
+    assert set(site.store.share_refs(store)) == {first, second}  # their refs left
+    # a recheck of one so left is a 404 that spends nothing (Codex round 5 on #1280): someone
+    # asking it every 10 seconds can't spend the repository's revocations
+    spent = len(site.store.revocation_times)
+    for _ in range(3):
+        later(site.store)
+        assert site.request(f"/_zab/recheck/alice/{first}", "POST")[0] == 404
+    assert len(site.store.revocation_times) == spent
+    assert set(site.store.check_all_shares(site.api)["alice"]) == {first, second}  # deleted now
+    assert site.store.share_refs(store) == {}
+
+
+def test_a_ref_a_revocation_left_is_said_and_deleted_by_the_hourly_check(site, capsys, monkeypatch):
+    """#1287 (Codex round 5 on #1280): a deployer's `unshare` records the share revoked, which
+    stops it, but a lock left in the store kept its ref, and so its files, and the command said
+    `revoked` and exited 0. The ref is still on GitHub, so no check by ID ever finds it gone. A
+    lock older than 35 seconds, a killed process's, is swept first, as an adoption sweeps one; a
+    ref kept all the same is said, with exit 1, and the hourly check deletes it once it can."""
+    monkeypatch.setattr(server, "journal", lambda message: None)
+    one = site.share("alice", {"a.txt": "one"}, ref="one")
+    two = site.share("alice", {"b.txt": "two"}, ref="two")
+    for sha in (one, two):
+        assert site.request(f"/alice/{sha}/")[0] == 200
+    store = site.store.shares / "alice.git"
+    args = ["--cache", str(site.store.cache), "--shares", str(site.store.shares)]
+    stale = time.time() - 60
+    lock = store / "refs" / "zab" / "shares" / f"{one}.lock"
+    lock.write_text("")
+    os.utime(lock, (stale, stale))  # a killed process's
+    assert server.main([*args, "unshare", "alice", "one"]) == 0
+    assert one not in site.store.share_refs(store) and not lock.exists() and not held(store, one)
+    capsys.readouterr()
+    lock = store / "refs" / "zab" / "shares" / f"{two}.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)  # the gc packed the refs, and took the folder
+    lock.write_text("")  # a process's killed within 35 seconds
+    assert server.main([*args, "unshare", "alice", "two"]) == 1
+    out, err = capsys.readouterr()
+    assert out == f"revoked two ({two[:12]}) of alice\n" and "its ref couldn't be deleted" in err
+    assert site.request(f"/alice/{two}/b.txt")[0] == 404 and two in site.store.share_refs(store)
+    assert site.store.check_all_shares(site.api) == {}  # on GitHub still: nothing revoked
+    assert two in site.store.share_refs(store)  # the lock is still too new
+    os.utime(lock, (stale, stale))
+    site.store.check_all_shares(site.api)
+    assert site.store.share_refs(store) == {} and not held(store, two)
+
+
+def test_a_revoked_shares_url_is_a_404_without_a_fetch(site, monkeypatch):
+    """#1287, item 11 (the live checks of #1219, step 5c): a revoked share's commit is in none of
+    the store's refs, so `prepare` fetched the mirror before answering its 404, and each request
+    after the first waited out the repository's 5 seconds between fetches: `zab share --revoke`'s
+    probes of a live link's older versions took 5 seconds each. A commit recorded revoked is a
+    404 at once."""
+    sha = site.share("alice", {"a.txt": "shared"})
+    assert site.request(f"/alice/{sha}/a.txt")[0] == 200
+    git(site.remotes / "alice.git", "update-ref", "-d", "refs/zab/shares/s1")
+    assert site.request(f"/_zab/recheck/alice/{sha}", "POST") == (200, b"revoked\n")
+    real, fetched = site.store.fetch, []
+
+    def counted(*args, **kw):
+        fetched.append(args[0])
+        return real(*args, **kw)
+
+    monkeypatch.setattr(site.store, "fetch", counted)
+    for path in ("a.txt", "", "a.txt"):
+        assert site.request(f"/alice/{sha}/{path}")[0] == 404
+    assert fetched == []
+
+
+def test_a_revoked_commit_is_a_404_though_a_turn_names_it_cold_or_warm(site):
+    """Codex round 1 on #1332: a revoked share's commit pushed under `refs/zab/turns/` too was a
+    404 while the mirror was cold (the revocation read before any fetch), then served as a turn
+    once a fetch had brought that ref: `prepare` and `found` took a turn tip before reading the
+    revocations. A commit recorded revoked is a 404 whatever names it."""
+    sha = site.share("alice", {"a.txt": "shared"})
+    assert site.request(f"/alice/{sha}/a.txt")[0] == 200
+    remote = site.remotes / "alice.git"
+    git(remote, "update-ref", "-d", "refs/zab/shares/s1")
+    assert site.request(f"/_zab/recheck/alice/{sha}", "POST") == (200, b"revoked\n")
+    git(remote, "update-ref", "refs/zab/turns/s/2", sha)  # its owner, by hand
+    assert site.request(f"/alice/{sha}/a.txt")[0] == 404  # cold
+    assert site.request(f"/alice/{'b' * 40}/x")[0] == 404  # a fetch, which brings that ref
+    assert sha in git(site.store.cache / "alice.git", "for-each-ref", "refs/zab/turns/")
+    assert site.request(f"/alice/{sha}/a.txt")[0] == 404  # warm
+
+
+def test_a_commit_revoked_during_the_fetch_is_a_404_though_the_fetch_brings_its_turn(
+    site, monkeypatch
+):
+    """#1360 item 2 (#1332's review, N2): `found` reads the revocations before the turn tips
+    (Codex round 1 on #1332), which only a revocation recorded after `prepare`'s own read
+    shows: here, during the fetch of a cold mirror that brings a turn ref naming the share's
+    commit, as another process's `unshare` records one. In the order before, the request was
+    served as that turn."""
+    sha = site.share("alice", {"a.txt": "shared"})
+    git(site.remotes / "alice.git", "update-ref", "refs/zab/turns/s/2", sha)  # its owner, by hand
+    store, real = site.store.shares / "alice.git", site.store.fetch
+
+    def revoked_meanwhile(*args, **kw):
+        store.mkdir(parents=True, exist_ok=True)
+        (store / server.REVOKED).write_text(f"{sha}\n", encoding="ascii")
+        return real(*args, **kw)
+
+    monkeypatch.setattr(site.store, "fetch", revoked_meanwhile)
+    assert site.request(f"/alice/{sha}/a.txt")[0] == 404
+    assert sha in git(site.store.cache / "alice.git", "for-each-ref", "refs/zab/turns/")
+
+
+def test_a_deployers_unshare_of_a_share_lists_the_shares_once(site, monkeypatch):
+    """#1287, item 14 (Codex round 6 on #1309, the review's N3): `unshare` of a share, no live
+    link among what it names, listed the shares, two `git log` each, before and again after its
+    links' loop, which had nothing to revoke. It lists them once then."""
+    monkeypatch.setattr(server, "journal", lambda message: None)
+    sha = site.share("alice", {"a.txt": "one"}, ref="one")
+    assert site.request(f"/alice/{sha}/a.txt")[0] == 200
+    real, listed = site.store.list_shares, []
+
+    def counted(name):
+        listed.append(name)
+        return real(name)
+
+    monkeypatch.setattr(site.store, "list_shares", counted)
+    assert server.unshare_by_hand(site.store, "alice", "one") == 0
+    assert listed == ["alice"] and site.request(f"/alice/{sha}/a.txt")[0] == 404
+
+
+def held(store, sha) -> bool:
+    """Whether the store has the commit's object at all, reachable or not."""
+    found = subprocess.run(  # noqa: S603
+        ["/usr/bin/git", "-C", str(store), "cat-file", "-e", sha], capture_output=True
+    )
+    return found.returncode == 0
 
 
 def test_a_recheck_whose_revocation_waits_too_long_is_a_503(site):
@@ -360,7 +572,7 @@ def test_a_recheck_whose_revocation_waits_too_long_is_a_503(site):
         assert site.store.check_all_shares(site.api) == {}
     finally:
         gate.lock.release()
-    site.store.rechecked.clear()
+    later(site.store)
     assert site.request(f"/_zab/recheck/alice/{sha}", "POST") == (200, b"revoked\n")
 
 
@@ -445,8 +657,8 @@ def test_ids_recorded_at_once_are_all_kept(site, monkeypatch):
     store.mkdir(parents=True)
     original = site.store.recorded
 
-    def slow(share, kind):
-        found = original(share, kind)
+    def slow(share, kind, **how):
+        found = original(share, kind, **how)
         threading.Event().wait(0.01)  # a read, then the other thread's turn
         return found
 
@@ -495,7 +707,6 @@ def test_adoption_and_revocation_wait_for_the_store_lock_of_another_process(
     that can't get it answers 503 (retry), and takes nothing; once it's free, the share is
     taken. An `unshare` waits for it the same way."""
     import fcntl
-    import os
 
     first = site.share("alice", {"a.txt": "one"})
     assert site.request(f"/alice/{first}/a.txt")[0] == 200
@@ -530,3 +741,48 @@ def test_purge_leaves_the_shares(site, capsys):
     args = ["--cache", str(site.store.cache), "--shares", str(site.store.shares)]
     assert server.main([*args, "purge", "alice"]) == 0
     assert site.request(f"/alice/{sha}/a.txt") == (200, b"shared")
+
+
+def test_one_stores_failure_stops_no_other_check_and_a_record_alone_is_no_share(
+    site, caplog, monkeypatch
+):
+    """#1606 items 21 and 16: a store whose lock the service can't open (root's `unshare` could
+    leave one) ended that hour's check before every later repository's. It is logged, and bob's
+    share, its ref gone, is revoked. A store that holds a record of revocations alone isn't
+    counted among the repositories with shares."""
+    shares = {name: site.share(name, {"a.txt": name}) for name in ("alice", "bob")}
+    for name, sha in shares.items():
+        assert site.request(f"/{name}/{sha}/a.txt")[0] == 200
+        git(site.remotes / f"{name}.git", "update-ref", "-d", "refs/zab/shares/s1")
+    record = site.store.shares / "carol.git"
+    record.mkdir()
+    (record / server.REVOKED).write_text("c" * 40 + "\n")
+    real = site.store.store_lock
+
+    def refused(share):
+        if share.name == "alice.git":
+            raise PermissionError(13, "Permission denied")
+        return real(share)
+
+    monkeypatch.setattr(site.store, "store_lock", refused)
+    assert site.store.check_all_shares(site.api) == {"bob": [shares["bob"]]}
+    assert "share check failed repo=alice: PermissionError" in caplog.text
+    assert "share check: 1 repositories with shares; revoked 1" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["ab" * 16, "ab" * 20], ids=["32 digits", "40 digits"])
+def test_unshare_by_a_link_of_a_repository_named_by_hex_digits(site, capsys, monkeypatch, name):
+    """#1606 item 18: the repository's own name in the link was taken for a live link's token,
+    or for a commit, so its share's link was `no such share`."""
+    monkeypatch.setattr(server, "journal", lambda message: None)
+    remote = site.remotes / f"{name}.git"
+    git(site.tmp, "clone", "-q", "--bare", str(site.remotes / "bob.git"), str(remote))
+    site.api.answers[path_of(name)] = repo(name, 3)
+    sha = site.share(name, {"a.txt": "one"})
+    assert site.request(f"/{name}/{sha}/a.txt") == (200, b"one")
+    args = ["--cache", str(site.store.cache), "--shares", str(site.store.shares)]
+    link = f"https://files.example/{name}/{sha}/a.txt"
+    # its name in capitals, as the server serves its links too (the review of #1643, N7)
+    assert server.main([*args, "unshare", name.upper(), link]) == 0
+    assert capsys.readouterr().out == f"revoked s1 ({sha[:12]}) of {name}\n"
+    assert site.request(f"/{name}/{sha}/a.txt")[0] == 404

@@ -36,6 +36,15 @@ HANDOVER_NAMED = (
 )
 #: A topic's `!unmentioned`: the VM's setting, which a direct message changes (§4.6, #878).
 UNMENTIONED_DM = "Send !unmentioned to me in a direct message: it is for all of your agents."
+#: A topic's `!restart` or `!restart codex`: the sentinel answers them in a one-to-one DM only,
+#: also while the bridge is down (§13.5, #1061).
+RESTART = "!restart"
+RESTART_DM = (
+    "!restart and !restart codex work only in a one-to-one direct message to either of your "
+    "bots: send it there."
+)
+#: The VM's commands that a topic answers with where they work, from one bot (§4.6)
+DM_ONLY = {UNMENTIONED: UNMENTIONED_DM, RESTART: RESTART_DM}
 
 
 def actor_text(normalized: str, pattern: re.Pattern[str]) -> str:
@@ -271,7 +280,7 @@ class Router:
         if (
             unnamed
             and answerers is not None
-            and verb in (*VM_WIDE, UNMENTIONED)
+            and verb in (*VM_WIDE, *DM_ONLY)
             and topic
             and not history_only
         ):
@@ -282,9 +291,7 @@ class Router:
             if self.full_name != min(answerers, default=None):
                 return Route("ignore")
             return (
-                Route("reply", UNMENTIONED_DM)
-                if verb == UNMENTIONED
-                else Route("command", normalized)
+                Route("reply", DM_ONLY[verb]) if verb in DM_ONLY else Route("command", normalized)
             )
         if not mentioned:
             return Route("ignore")
@@ -294,8 +301,8 @@ class Router:
         lead = not quiet or self.full_name < min(peers)
         if verb in VM_WIDE and not lead:  # without `answerers`: `bridge.multi_party` off
             return Route("ignore")  # the first of the VM's bots answers it, by name
-        if verb == UNMENTIONED:
-            return Route("reply", UNMENTIONED_DM) if lead else Route("ignore")
+        if verb in DM_ONLY:
+            return Route("reply", DM_ONLY[verb]) if lead else Route("ignore")
         if verb == "!login":
             return Route("reply", "Send !login to me in a direct message.")
         if session:
@@ -415,10 +422,7 @@ class Router:
                 values["state"] = "readonly"
             elif (private or self.allow_public) and session["state"] == "readonly":
                 running = self.store.rows("turns", session_id=session["id"], state="running")
-                pending = self.store.rows("approvals", session_id=session["id"], state="pending")
-                values["state"] = (
-                    "awaiting_approval" if pending else "running" if running else "idle"
-                )
+                values["state"] = "running" if running else "idle"
             if values:
                 destination = session | values
                 occupied = any(

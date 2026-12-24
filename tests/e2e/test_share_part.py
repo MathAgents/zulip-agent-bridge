@@ -4,6 +4,7 @@ the command here, so that its code is exercised before a live run."""
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from e2e import test_scenarios_features as features
+from e2e.harness import installed
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 TOKEN = "abcdabcdabcdabcdabcdabcdabcdabcd"  # noqa: S105 - a test token, low entropy for the export scan
@@ -87,3 +89,67 @@ def test_the_live_links_are_read_from_the_same_listing(checkout):
     (tree / "dash-1.html").write_text("VERSION-1\n")
     assert features.lives_listed(Vm(), SimpleNamespace(), "dash-1.html") == {"dash": LIVE}
     assert ran(checkout) == [str(tree), "share --list"]
+
+
+BASE = "https://files.example.org"
+SNAPSHOT = f"{BASE}/zab-test/{SHA}/dash-1.html"
+
+
+def link(url: str, text: str, *, title: bool = False) -> str:
+    """A link as Zulip renders it."""
+    return f'<a href="{url}"' + (f' title="{url}"' if title else "") + f">{text}</a>"
+
+
+@pytest.mark.parametrize(
+    ("rendered", "passes"),
+    [
+        (f"<p>I made {link(LIVE, 'dash-1.html')}, a live link to dash-1.html.</p>", True),
+        (f"<p>Your live link: {link(LIVE, 'dash-1.html', title=True)}.</p>", True),
+        (f"<p>I created {link(SNAPSHOT, 'dash-1.html')} and shared it: "
+         f"{link(LIVE, 'dash-1.html')}</p>", False),
+        (f"<p>I created dash-1.html and shared it:</p>\n<p><strong>{LIVE}</strong></p>",
+         False),  # Dec 4's: no link at all
+        (f"<p><code>[dash-1.html]({LIVE})</code>, and {link(SNAPSHOT, 'dash-1.html')}</p>",
+         False),  # code isn't a link
+        (f"<p>Your live link: {link(LIVE, LIVE)} (or {link(LIVE, 'dash-1.html')})</p>",
+         False),  # linked by Zulip on its own: no markdown link
+        (f"<p>{link(LIVE, f'Dashboard →{BASE}/old copy')}</p>", True),  # a URL in its label
+        (f"<p>{link('http://example.org', f'See →{SNAPSHOT} here')} "
+         f"{link(LIVE, 'dash-1.html')}</p>", True),  # another host's link first
+        ("<p>Done.</p>", False),
+        (f"<p>{link(LIVE, ' ')}</p>", False),  # no visible label (Codex on #1253)
+        (f"<p>{link(LIVE + '?a=1&amp;b=2', 'dash-1.html')}</p>", False),  # another URL
+    ],
+)  # fmt: skip
+def test_the_live_link_must_be_the_answers_first_link_to_click(rendered, passes):
+    """#1180: scenario 9's check of the answer, on Zulip's own rendering of it (#1223): the
+    live link, with a label, is its first link to the file server."""
+    if passes:
+        features.clickable(rendered, BASE, LIVE)
+    else:
+        with pytest.raises(AssertionError):
+            features.clickable(rendered, BASE, LIVE)
+
+
+def test_the_live_links_check_runs_where_the_instructions_ask_for_it():
+    """Codex on #1192: the check runs only where the installed instructions have #1180's
+    bullet; a VM of an earlier release still runs the rest of the scenario."""
+    shipped = (Path(features.__file__).resolve().parents[2] / "workshop" / "ami" / "files"
+               / "agent-instructions.md").read_text()  # fmt: skip
+    before = re.sub(r"^- In an answer that gives a share link.*?(?=^- )", "", shipped,
+                    flags=re.S | re.M)  # fmt: skip
+    assert before != shipped and installed.SHARE_LINK_CLICKED.search(shipped)
+    assert not installed.SHARE_LINK_CLICKED.search(before)
+
+
+def test_the_narrow_parts_answer_is_the_answer_never_its_diff_message():
+    """Codex on #1604: scenario 9's narrow part takes its link, and the revocation's reply,
+    from the turn's answer, never from its diff message, which links the same files."""
+    pattern = features.answer_itself(re.escape("page-1/index.html"))
+    diff = (
+        "Changes: 1 file (+1 -0), 1 new\n````spoiler Details\n"
+        "- [`page-1/index.html`](https://files.example.org/zab-test/0/page-1/index.html) new\n````"
+    )
+    said = "Done: [page-1/index.html](https://files.example.org/zab-test/0/page-1/index.html)"
+    assert re.search(pattern, said, re.S) and not re.search(pattern, diff, re.S)
+    assert re.search(features.answer(re.escape("page-1/index.html")), diff, re.S)  # before

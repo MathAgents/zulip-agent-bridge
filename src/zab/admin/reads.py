@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from zab.admin import fileshost, fleet, monthend, setworkshop
+from zab.admin import fileshost, fleet, ghtoken, monthend, setworkshop
 from zab.admin.actions import Fleet
 from zab.admin.approvals import Approvals
 from zab.admin.audit import Head
@@ -29,18 +29,20 @@ LOG = logging.getLogger("zab.admin.reads")
 AUDIT_DEFAULT = 10
 #: Kept free in a read's answer for its audit footer (`planning.FOOTER_ROOM`'s size).
 FOOTER_ROOM = 64
-#: `!roster show`'s columns, and their headings.
+#: `!roster show`'s columns, and their headings: first what an organizer checks before a
+#: launch, where a phone shows it without scrolling the block sideways (#1081)
 COLUMNS = (
     ("slug", "slug"),
+    ("excluded", "excluded"),  # !roster remove's mark (#627)
+    ("zulip", "zulip"),
     ("name", "name"),
     ("email", "email"),
     ("github", "github"),
     ("region", "region"),
+    ("instance", "instance"),  # how the row names its VM (#917); `-`: by its `ip` (#1408)
     ("ip", "ip"),
-    ("zulip", "zulip"),
     ("repo_status", "repo"),
     ("keep_until", "kept until"),  # a kept VM's end, UTC: !keep-until's (#570)
-    ("excluded", "excluded"),  # !roster remove's mark (#627)
 )
 
 _UNSAFE_NAME = str.maketrans(dict.fromkeys("*`|[]\\@_<>\n\r\t"))
@@ -98,9 +100,10 @@ async def help_(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _: 
         return f"`!{c.topic}` is not taken here: send it to {whose}, in its channel."
     where = f"{bot.where}'s bot" if bot.workshop else "the server's bot"
     lines = "\n".join(f"- `{SPECS[v].usage}`" for v in taken)
-    # only where a listed verb takes SEL: the server's bot lists none (#435)
+    # only where a listed usage says SEL: the server's bot lists none (#435), and a verb that
+    # names its rows, never `all`, has slugs in its usage instead (`!retire`, `!roster remove`)
     sel = "\nSEL is `all` or slugs of this workshop's roster." * any(
-        SPECS[v].selection for v in taken
+        "SEL" in SPECS[v].usage for v in taken
     )
     return f"**{where}** takes:\n{lines}{sel}"
 
@@ -114,12 +117,25 @@ async def version(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _
         for ws in shown
     ]
     head = f"zab {server.release} · release `{cfg.release}` · {len(cfg.admins)} global admins"
-    if not cfg.files_host_url:
-        return "\n".join([head, *rows])
-    status = await fileshost.read(cfg.files_host_url)  # #993: the host's status, and its copy
-    if status is not None:  # None asks copy_files_host to read again (#1127's Codex, round 2)
-        await server.copy_files_host(status)
-    return "\n".join([head, fileshost.line(status, server.ledger.files_tree), *rows])
+
+    async def nothing() -> None:
+        return None
+
+    status, expiry = await asyncio.gather(  # side by side: 10 s at most, and GitHub's 4 s
+        fileshost.read(cfg.files_host_url) if cfg.files_host_url else nothing(),
+        # on the bot that warns of it, the server's: the token's expiry, as GitHub says (#1238)
+        ghtoken.read(server.paths.github_token, ghtoken.VERSION_TIMEOUT)
+        if bot is server.ghtoken.bot()
+        else nothing(),
+    )
+    lines = [head]
+    if cfg.files_host_url:  # #993: the host's status, and its copy
+        if status is not None:  # None asks copy_files_host to read again (#1127's Codex, round 2)
+            await server.copy_files_host(status)
+        lines.append(fileshost.line(status, server.ledger.files_tree))
+    if expiry is not None:
+        lines.append(ghtoken.line(expiry, server.clock()))
+    return "\n".join([*lines, *rows])
 
 
 async def plans(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _: Any) -> str:
@@ -159,7 +175,7 @@ async def audit(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _: 
     records = await asyncio.to_thread(_tail, Path(server.paths.audit), bot.where, count)
     if not records:
         return "No audit records here yet."
-    return server.scrubber.block("\n".join(_brief(r) for r in records)).inline
+    return await _fenced(server, bot, "\n".join(_brief(r) for r in records), "audit.txt")
 
 
 def _tail(path: Path, workshop: str, count: int) -> list[dict[str, Any]]:
@@ -192,7 +208,7 @@ async def roster(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _:
         if row is None:  # an import or edit between the two reads took it out (#347)
             return f"❌ `{c.slug}` is not in the roster any more: `!roster show` lists the rows."
         text = "\n".join(f"{key}: {value}" for key, value in row.items())
-        return server.scrubber.block(text).inline
+        return await _fenced(server, bot, text, f"{c.slug}.txt")
     if not rows:
         how = (
             "`!roster sync`" if bot.workshop.channel else "`!roster import`, with the CSV attached"
@@ -204,9 +220,12 @@ async def roster(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _:
     text = "\n".join(
         "  ".join(v.ljust(w) for v, w in zip(line, widths, strict=True)) for line in table
     )
-    block = server.scrubber.block(text)
-    more = f"\n{len(rows)} rows: `!roster show <slug>` shows one in full." * block.truncated
-    return block.inline + more
+    what = f"the whole table, its {len(rows)} rows and every column,"
+    # one cell can pad every row past the attachment's cap (Codex on #1202, #1218), and the
+    # cut, by bytes, can fall inside a cell: its first part, not its first rows (Codex on #1249)
+    cut = f"the table's first part, cut at 1 MB, of its {len(rows)} rows,"
+    then = "\n`!roster show <slug>` shows one row in full."
+    return await _fenced(server, bot, text, "roster.txt", what, then, cut)
 
 
 def _cell(row: dict[str, str], key: str) -> str:
@@ -245,8 +264,35 @@ async def show_workshop(server: AdminServer, bot: AdminBot, m: Incoming, c: Comm
     assert c.workshop is not None  # the grammar's
     text = setworkshop.show(server.config, c.workshop)
     if not text:
-        return f"❌ `{c.workshop}` is not a workshop of this server: `!version` lists them."
-    return f"**{c.workshop}**, as the bots loaded it:\n{server.scrubber.block(text).inline}"
+        # never the name, which could be a lowercase key pasted by mistake (#1158)
+        return "❌ no workshop of that name on this server: `!version` lists them."
+    shown = await _fenced(server, bot, text, f"{c.workshop}.txt")
+    return f"**{c.workshop}**, as the bots loaded it:\n{shown}"
+
+
+async def _fenced(
+    server: AdminServer,
+    bot: AdminBot,
+    text: str,
+    name: str,
+    what: str = "the whole of it",
+    then: str = "",
+    cut: str = "its first part, cut at 1 MB,",
+) -> str:
+    """`text` from a file, scrubbed and fenced (`Scrubber.block`); when that cuts it, at a
+    line's end, with the whole of it attached as `name`, scrubbed, a line that says so, as a
+    plan's output is (§2.7, #1081), and `then`. An attachment cut itself (`Block.cut`) is
+    called `cut`, never `what` (#1218)."""
+    block = server.scrubber.block(text)
+    if not block.truncated:
+        return block.inline
+    what = cut if block.cut else what
+    try:
+        url = await bot.client.upload(name, block.full.encode("utf-8"))
+    except Exception as exc:  # its type alone: never the text
+        LOG.warning("%s: the attachment failed (%s)", name, type(exc).__name__)
+        return f"{block.inline}\n*Cut to fit; the attachment of {what} failed.*{then}"
+    return f"{block.inline}\n*Cut to fit: {what} is [{name}]({url}).*{then}"
 
 
 async def _name(server: AdminServer, bot: AdminBot, user_id: int) -> str:

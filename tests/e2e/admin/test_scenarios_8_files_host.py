@@ -24,8 +24,9 @@ in its `finally`; the test host's `allowed_signers` too.
   from, has a tag of the server's release, naming the commit its deploy record names
   (`files_host.public_tag_commit`). A10b's good rc alone puts it there (A10 deploys from the
   private repository), so A28 runs after a passing A10b: `A10,A10b,A28` (#1132);
-- the test host runs an older files_tree than the server's release; a host that runs it
-  already (after a passing A28) is put back first.
+- the test host runs an older files_tree than the server's release. One that runs it already
+  (after a passing A28) has nothing to take at this commit: the skip says what to select
+  instead (`taken_already`, #1430).
 
 It runs before A12's secret sweep (`test_scenarios_9_checks.py`, by file name), which reads
 where its plans' outputs land: the audit chain, `runs/` and the channels' messages (#1128's
@@ -68,6 +69,22 @@ FIRST_UNIT = (
     "`python3 workshop/adminserver/files-host/first.py --unit` in its checkout, which must "
     "print zab-files-first-install"
 )
+
+
+def taken_already(release: str, tree: str) -> str:
+    """Why A28 can't run against a test host on the server's own files_tree, what a run that
+    was to have it selects instead (#1430), and how it can run (#1128's re-review, a: its step 2
+    would be `☑ nothing to change`)."""
+    return (
+        f"the test files host runs {release}'s files_tree already, {tree}, and every rc of one "
+        "commit has the same, so no selection runs A28 at this commit: run A10,A10b without "
+        "it, and say on the pull request that it didn't run (AGENTS.md §4.3, item 4). It runs, "
+        "with A10,A10b,A28, at a commit whose files-host paths differ from the host's "
+        "(tests/e2e/admin/harness/files_host.py, its module doc: A28 after it); or on a host "
+        "reset to one without the helper and first-installed on, with the bootstrap's block, an "
+        "rc of an earlier commit whose files-host paths differ and whose first install runs in "
+        f"its unit, as {FIRST_UNIT} says: check both before the reset"
+    )
 
 
 def server_release(server) -> tuple[str, str, str]:
@@ -155,16 +172,7 @@ async def test_a28_upgrade_files(scenario, tester, rigged, server, admin_rig, no
     )
     shown = host.run(["sudo", "cat", fh.STATUS])
     if fh.running_tree(shown.stdout) == tree:
-        pytest.skip(  # #1128's re-review, a: step 2 would be `☑ nothing to change`
-            f"the test files host runs {release}'s files_tree already, {tree}. Reset the host "
-            "to one without the helper and first-install on it, with the bootstrap's block, an "
-            "rc whose files_tree isn't that one: of an earlier commit whose files-host paths "
-            "differ, since every rc of one commit has the same; and whose first install runs in "
-            f"its unit, as {FIRST_UNIT} says. Check both before the reset. Then run "
-            "A10,A10b,A28; or run them at a commit whose files-host paths "
-            "differ from the host's (tests/e2e/admin/harness/files_host.py, its module doc: A28 "
-            "after it)"
-        )
+        pytest.skip(taken_already(release, tree))
     rig_toml = server.read(ETC)
     unknown = (admin_rig.keys / "unknown.pub").read_text()
     try:

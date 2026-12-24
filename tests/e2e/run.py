@@ -3,8 +3,11 @@
     uv run --with boto3 python tests/e2e/run.py [--commit REV] [--scenarios all|fast|slow|1,2,5-7]
         [--no-deploy] [--keep-running] [--merge-into REPORT.json]
 
-1. Finds the test VM by its tags (`zab-role=test`, the scope, `participant=<slug>`), takes its
-   lock (`<report dir>/<instance>.lock`: one run per VM), starts it if it is stopped
+1. Finds the test VM by its tags (`zab-role=test`, the scope, `participant=<slug>`), refuses an
+   instance that is no participant test VM (`limit.kind`: the admin rig's, say), takes its
+   lock and the rigs' (`rig_locks`: one run of either rig at a time or, through Jan 3, 2027, UTC,
+   one of each, five test instances in all: #1711), refuses to start beside test instances it
+   may not run with (`harness/limit.py`, #1444), starts it if it is stopped
    (`harness/aws.py`: test infrastructure only), waits until SSH answers steadily (#690), and
    checks that the roster's address is this VM's. The report's *Start-up* lists each step.
 2. Builds the wheel from the commit under test, in a temporary `git worktree`, and deploys it
@@ -22,25 +25,26 @@
    whose own clean-up failed is one too, and when it left the VM unfit for the scenarios after
    it (idle stop still installed), pytest stops there (`conftest`, #517).
 5. Writes `report.json`, `summary.md` and `pytest.log` (pytest's whole output, #517) under
-   `ZAB_E2E_REPORT_DIR/<time>-<sha>/`, named after the build tested (the results merged into
-   `--merge-into`, which must exist: the slow scenarios run once per batch), and prints the
-   summary.
+   `ZAB_E2E_REPORT_DIR/<time>-<sha>/`, named after the build tested, with `-2` and so on for a
+   run whose name is taken (`own_directory`, #1446) (the results merged into `--merge-into`,
+   which must exist: the slow scenarios run once per batch), and prints the summary.
+   `summary.md` goes on a pull request, so it shows no address or ID of the VM's
+   (`report.postable`, #1430); `report.json` and what the run prints have them.
 
-The exit code follows the report's verdict, a merge gate: 0 for PASS (every selected scenario
-passed); 1 for FAIL (a scenario failed, a `--require`d one did not pass, or the run had a
-problem); 3 for NO-RESULT (nothing failed, but nothing passed or a scenario was skipped); 2 when
-the run could not start. A release candidate runs with `--require rc`: every scenario must
-pass, and the scenarios get `ZAB_E2E_RC=1` (the model's own cadence is then a target). The
-rig's inputs: `harness/config.py`.
+The exit code follows the report's verdict, a merge gate as AGENTS.md §4.3 item 4 reads it:
+0 for PASS (every selected scenario passed); 1 for FAIL (a scenario failed, a `--require`d one
+did not pass, or the run had a problem); 3 for NO-RESULT (nothing failed, but nothing passed or
+a scenario was skipped); 2 when the run could not start. A release candidate runs with
+`--require rc`: every scenario must pass. The rig's inputs: `harness/config.py`.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-import csv
 import datetime as dt
 import fcntl
+import itertools
 import os
 import re
 import shutil
@@ -52,13 +56,13 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # `e2e.harness` as a script too
 
-from e2e.harness import config, report
+from e2e.harness import config, limit, report
 from e2e.harness.admin import connect_failed, failure
-from e2e.harness.cleanup import ATTEMPTS, PAUSE_S, UNBLOCK
+from e2e.harness.cleanup import ATTEMPTS, IDLE_STOP_LEFT, PAUSE_S, TAKE_OFF, UNBLOCK
 from e2e.harness.secret_files import described
 from e2e.harness.startup import DEPLOY_PAUSES_S, Timeline, steady_ssh
 from e2e.harness.vm import Result, say
@@ -74,6 +78,74 @@ EXIT = {"PASS": 0, "FAIL": 1, "NO-RESULT": 3}
 def lock_dir() -> Path:
     """Where the per-instance locks live: fixed, whatever the report directory."""
     return Path.home() / ".local" / "state" / "zab-e2e" / "locks"
+
+
+def _flock(name: str, how: int) -> IO[str] | None:
+    """The lock `name` of `lock_dir`, held until it is closed, or None when another holds it."""
+    lock_dir().mkdir(parents=True, exist_ok=True)
+    lock = open(lock_dir() / name, "a")
+    try:
+        fcntl.flock(lock, how | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return None
+    return lock
+
+
+class LockHeld(Exception):
+    """Another run holds a lock that this one needs: why this one is refused."""
+
+
+@contextlib.contextmanager
+def rig_locks(rig: str, *, files_host: bool = False) -> Iterator[None]:
+    """A run's locks, from before it reads EC2 to after it stopped what it started, whatever its
+    report directory or test VM (#1444, #1430); `LockHeld` when another run is in the way. They
+    cover this machine; `limit` reads EC2 for the rest. `rig` is `admin` or `participant`.
+
+    - `rig.lock`: one run of either rig at a time, since a scenario stops and starts its VM, so
+      two runs side by side would count each other's as stopped (#1625). While both rigs may be
+      up (`limit.both_rigs`, #1711) it is **shared**: the two runs hold it together, and a run of
+      a harness from before #1711, which takes it whole, goes beside neither.
+    - `<rig>.lock`: one run of this rig at a time.
+    - `files-host.lock`: the one run that names the test files host (`files_host`)."""
+    whole = fcntl.LOCK_SH if limit.both_rigs() else fcntl.LOCK_EX
+    wanted = [
+        ("rig.lock", whole, "another run, of either rig, is going (rig.lock): one rig at a time"
+         if whole == fcntl.LOCK_EX else
+         "a run of a harness from before #1711 is going (rig.lock), which goes beside no other"),
+        (f"{rig}.lock", fcntl.LOCK_EX,
+         f"another run of the {rig} rig is going ({rig}.lock): one of each rig at a time"),
+    ]  # fmt: skip
+    if files_host:
+        wanted.append(("files-host.lock", fcntl.LOCK_EX,
+                       "another run has the test files host (files-host.lock)"))  # fmt: skip
+    with contextlib.ExitStack() as held:
+        for name, how, why in wanted:
+            if (lock := _flock(name, how)) is None:
+                raise LockHeld(why)
+            held.enter_context(lock)
+        yield
+
+
+def files_host_taken() -> bool:
+    """Whether a run holds `files-host.lock`: read by a participant run that doesn't, so it is
+    an admin run's. The shared try is let go of at once."""
+    lock = _flock("files-host.lock", fcntl.LOCK_SH)
+    if lock is not None:
+        lock.close()
+    return lock is None
+
+
+def own_directory(path: Path) -> Path:
+    """`path`, made by this call, or `path-2`, `path-3`… when it is there: a report directory
+    is named to the second, and two runs never write into one (#1446)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for n in itertools.count(1):
+        own = path if n == 1 else path.with_name(f"{path.name}-{n}")
+        with contextlib.suppress(FileExistsError):
+            own.mkdir()
+            return own
+    raise AssertionError("unreachable")
 
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
@@ -188,9 +260,6 @@ class Run:
     clock: Callable[[], float] = time.monotonic
     wall: Callable[[], float] = time.time  # the timeline's UTC times
     log: Callable[[str], None] = say
-    #: A release candidate's run (`--require rc`): the scenarios get `ZAB_E2E_RC=1`, which
-    #: makes the model's own cadence a target, never a failure (scenario 17's part 7, #668)
-    rc: bool = False
     #: The start-up's timeline (`note`), for the report
     start_up: Timeline = field(init=False, repr=False)
 
@@ -309,31 +378,32 @@ class Run:
             str(base / "push_config.py"),
             *("--roster", str(self.cfg.roster), "--only", self.cfg.slug),
             *("--out-dir", str(self.cfg.out_dir), "--known-hosts", str(self.cfg.known_hosts)),
+            *self.cfg.lookup_flags(base),  # #917: by its instance, for a build that reads it
             *extra,
         ]
         env = {**os.environ, "ZAB_SSH_IDENTITY": str(self.cfg.ssh_key)}
         return self.run(push, cwd=tree or config.CHECKOUT, env=env, timeout=1800)
 
-    def roster_ip(self) -> str:
-        """The address the roster gives the rig's participant: push_config deploys there."""
-        with open(self.cfg.roster, newline="", encoding="utf-8-sig") as f:
-            for row in csv.DictReader(f):
-                clean = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k}
-                if (clean.get("slug") or clean.get("github", "").lower()) == self.cfg.slug:
-                    return clean.get("ip", "")
-        return ""
+    def roster_vm(self) -> tuple[str, str]:
+        """How the roster names the rig participant's VM, where push_config deploys: its
+        `instance` (#917), and its `ip`, an Elastic IP or the address it had."""
+        row = self.cfg.roster_row()
+        return (row.get("instance") or "").strip(), (row.get("ip") or "").strip()
 
     def cleanup(self, instance_id: str, selected: list[int], tree: Path | None) -> list[str]:
         """Undo what an interrupted scenario may have left (`harness/cleanup.py`): the Zulip
         block (4), a frozen bridge (3), idle stop (11). Best effort: what failed is returned,
-        for the report. A stopped VM keeps nothing of 3 and 4, so it is only started for 11."""
+        for the report. A stopped VM keeps nothing of 3 and 4, so it is only started for 11.
+        push_config is run only where it would reach this VM at its address now
+        (`RigConfig.elsewhere`)."""
         problems: list[str] = []
         try:
             if self.ec2.state(instance_id) != "running":
                 if 11 not in selected:
                     return problems
                 self.ensure_running(instance_id)
-            vm = self.vm(self.ec2.public_ip(instance_id))
+            ip = self.ec2.public_ip(instance_id)
+            vm = self.vm(ip)
         except Exception as exc:
             return [f"cleanup: no VM to clean: {type(exc).__name__}: {exc}"]
 
@@ -343,6 +413,10 @@ class Run:
                 vm.signal(int(pid), "CONT")
 
         def idle_stop_off() -> None:  # tried as scenario 11's clean-up is (#517)
+            admin = (tree or config.CHECKOUT) / "workshop" / "admin"
+            if why := self.cfg.elsewhere(admin, ip):
+                raise RuntimeError(f"push_config --idle-stop 0 not run: {why}; {IDLE_STOP_LEFT}, "
+                                   f"unless scenario 11 took it off: {TAKE_OFF}")  # fmt: skip
             for attempt in range(1, ATTEMPTS + 1):
                 done = self.push_config(tree, "--idle-stop", "0")
                 if done.ok:
@@ -371,9 +445,6 @@ class Run:
         whole output goes to `log`."""
         env = {**os.environ, "ZAB_LIVE": "e2e", "ZAB_E2E_SCENARIOS": spec}
         env["ZAB_E2E_REPORT_JSON"] = str(json_path)
-        env.pop("ZAB_E2E_RC", None)  # only a release candidate's run sets it (#922, N7)
-        if self.rc:
-            env["ZAB_E2E_RC"] = "1"
         # pytest runs in the checkout and loads the rig again: give it this run's absolute
         # paths, not relative ones from where run.py started (codex on #283)
         cfg = self.cfg
@@ -452,50 +523,92 @@ def main(
         print(f"e2e: --merge-into {args.merge_into}: no such report", file=sys.stderr)
         return 2
     runner = make(cfg) if make else _default_run(cfg)
-    runner.rc = args.require.strip() == "rc"
     try:
         sha = runner.git("rev-parse", "--verify", f"{args.commit or 'HEAD'}^{{commit}}")
-        instance_id = str(runner.ec2.find({"participant": cfg.slug})["InstanceId"])
+        instance = runner.ec2.find({"participant": cfg.slug})
     except (RuntimeError, LookupError) as exc:
         print(f"e2e: {exc}", file=sys.stderr)
         return 2
+    # the run starts, changes and stops it: never an instance of an admin run going beside this
+    # one, whatever the configuration selects (Codex round 2 on #1715)
+    if limit.kind(instance) != limit.TEST_VM:
+        print(f"e2e: refused: ZAB_E2E_SCOPE and ZAB_E2E_SLUG select {limit.shown([instance])}, "
+              f"not a {limit.TEST_VM}", file=sys.stderr)  # fmt: skip
+        return 2
+    instance_id = str(instance["InstanceId"])
+    # a run whose links aren't production's uses the test files host (scenario 9)
+    own_host = cfg.files_url != config.FILES_URL
+    try:
+        with rig_locks("participant", files_host=own_host):
+            done = _locked(runner, args, sha, instance_id, own_host)
+    except LockHeld as exc:
+        print(f"e2e: refused: {exc}", file=sys.stderr)
+        return 2
+    return done if isinstance(done, int) else _written(cfg, args, sha, *done)
+
+
+def _locked(
+    runner: Run, args: argparse.Namespace, sha: str, instance_id: str, own_host: bool
+) -> int | tuple[report.Report, dt.datetime, Path]:
+    """The run, its rig's locks held: its report, start and log, or the exit code of a refusal."""
+    cfg = runner.cfg
     # one run per VM at a time: another's deploy or stop would land in this one's scenarios. The
     # lock's place doesn't depend on the report directory (reviewer on #283)
-    locks = lock_dir()
-    locks.mkdir(parents=True, exist_ok=True)
-    lock = open(locks / f"{instance_id}.lock", "w")
+    lock = open(lock_dir() / f"{instance_id}.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         print(f"e2e: another run is using {instance_id} ({lock.name})", file=sys.stderr)
         return 2
+    try:  # before anything starts; a listing that fails refuses too
+        up = runner.ec2.test_instances(limit.COUNTED)
+        admin_host = not own_host and files_host_taken()
+        refused = limit.participant_refusal(up, instance_id, admin_host=admin_host)
+    except Exception as exc:
+        refused = f"the test instances up could not be listed: {described(exc)}"
+    if refused:
+        print(f"e2e: refused: {refused}", file=sys.stderr)
+        return 2
     signals = (signal.SIGTERM, signal.SIGHUP)
     previous = {s: signal.signal(s, _interrupt) for s in signals}
     started = dt.datetime.now(dt.UTC)
-    # pytest's output, kept until the report's directory (named after the build) is known
-    log = cfg.report_dir / f".{started:%Y%m%dT%H%M%SZ}-{instance_id}-pytest.log"
+    # pytest's output, kept until the report's directory (named after the build) is known; the
+    # PID, since the VM's lock is released before the log is moved there (#1446)
+    log = cfg.report_dir / f".{started:%Y%m%dT%H%M%SZ}-{instance_id}-{os.getpid()}-pytest.log"
     try:
         result = _run(runner, args, sha, instance_id, started, log)
     finally:
         for s, handler in previous.items():
             signal.signal(s, handler)
         lock.close()
+    return result, started, log
+
+
+def _written(
+    cfg: config.RigConfig,
+    args: argparse.Namespace,
+    sha: str,
+    result: report.Report,
+    started: dt.datetime,
+    log: Path,
+) -> int:
+    """The report written and printed, the locks let go of: the exit code of its verdict."""
     if args.merge_into:
-        merged = report.Report.read(args.merge_into)
-        try:
+        try:  # one a newer harness wrote is refused too (#1594): this run's report stays apart
+            merged = report.Report.read(args.merge_into)
             merged.merge(result)  # the same build only (another build's results stay apart)
-        except ValueError as exc:
+        except Exception as exc:  # any read that fails, too: never this run's report lost
             print(f"e2e: not merged into {args.merge_into}: {exc}", file=sys.stderr)
         else:
             merged.finished, merged.deploy = result.finished, result.deploy or merged.deploy
             merged.vm = result.vm or merged.vm
             result = merged
     # named after the build the report is about (with --no-deploy, the installed one)
-    out = cfg.report_dir / f"{started:%Y%m%dT%H%M%SZ}-{(result.commit or sha)[:8]}"
-    out.mkdir(parents=True, exist_ok=True)
+    build = (result.commit or sha)[:8]
+    out = own_directory(cfg.report_dir / f"{started:%Y%m%dT%H%M%SZ}-{build}")
     result.write(out / "report.json")
     summary = result.markdown()
-    (out / "summary.md").write_text(summary, encoding="utf-8")
+    (out / "summary.md").write_text(report.postable(summary), encoding="utf-8")
     if log.exists():
         log.replace(out / "pytest.log")
     print(summary)
@@ -503,6 +616,13 @@ def main(
     if (out / "pytest.log").exists():
         print(f"pytest's output: {out / 'pytest.log'}")
     return EXIT[result.verdict]
+
+
+def reads_instances(tree: Path | None) -> bool:
+    """Whether the build checked out at `tree` reaches a row named by its `instance` where EC2
+    says (#917's connections, `admin_common.add_lookup`). An older build connects to the row's
+    `ip`, whatever its `instance`; an unknown one (None) is taken for one."""
+    return config.reads_instances(tree / "workshop" / "admin" if tree else None)
 
 
 def _run(
@@ -524,9 +644,11 @@ def _run(
         try:
             ip = runner.ensure_running(instance_id)
             result.vm = {"instance": instance_id, "ip": ip, "region": cfg.region}
-            listed = runner.roster_ip()
-            if listed != ip:  # push_config deploys to the roster's address: it must be this VM
-                raise RuntimeError(f"the roster says {listed or 'no ip'}, the test VM is {ip}")
+            named, listed = runner.roster_vm()
+            # push_config deploys to the roster's VM: by its instance (#917), else at its `ip`
+            if (named or listed) not in (instance_id, ip):
+                raise RuntimeError(f"the roster says {named or listed or 'no ip'}, the test VM "
+                                   f"is {instance_id} at {ip}")  # fmt: skip
             if args.no_deploy:
                 # the results belong to the build the VM has, as the last deploy recorded it
                 installed = runner.installed_build(ip)
@@ -541,6 +663,11 @@ def _run(
             work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="zab-e2e-")))
             if result.commit:
                 tree = stack.enter_context(runner.tree(result.commit, work))
+            if named and listed != ip and not reads_instances(tree):  # Codex round 3 on #1322
+                raise RuntimeError(
+                    f"the roster names the test VM {named}, but the build connects to its `ip`, "
+                    f"{listed or 'none'}, not the test VM's address {ip}: an older build"
+                )
             if not args.no_deploy:
                 result.wheel, result.deploy = runner.build_and_deploy(sha, tree, ip)
             admin = tree / "workshop" / "admin" if tree else None
@@ -581,7 +708,12 @@ def _default_run(cfg: config.RigConfig) -> Run:
     return Run(
         cfg,
         TestEc2(cfg.region, dict(cfg.scope)),
-        vm_factory=lambda ip: Vm(ip, key=cfg.ssh_key, known_hosts=cfg.known_hosts),
+        vm_factory=lambda ip: Vm(
+            ip,
+            key=cfg.ssh_key,
+            known_hosts=cfg.known_hosts,
+            alias=cfg.roster_row().get("instance", ""),  # #917: its key pinned under it
+        ),
     )
 
 

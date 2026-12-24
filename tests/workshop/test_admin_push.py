@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import pathlib
 import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
+import threading
+import time
 import tomllib
 from collections.abc import Mapping
 
@@ -19,6 +24,9 @@ import pytest
 import status as st
 import tools_list as tm
 
+from admin.botkit import record_wheel
+
+from .test_roster_import import beside, unreadable
 from .test_sage_wrapper import Vm
 
 STAGING = "/tmp/zab-push.AbC123"  # noqa: S108 - the fake VM's mktemp answer
@@ -107,7 +115,7 @@ class FakeRunner:
             return ac.RunResult(0, owner_stdout(login), "")
         if argv[0] == "ssh" and remote == pc.MKTEMP_CMD:
             return ac.RunResult(0, STAGING + "\n", "")
-        if argv[0] == "ssh" and remote == pc.SERVICE_INSTALL_CMD:
+        if argv[0] == "ssh" and remote in (pc.SERVICE_INSTALL_CMD, pc.SERVICE_INSTALL_IDLE_CMD):
             return ac.RunResult(
                 0,
                 'Installed zab.service\n[{"name": "config", "ok": true}, '
@@ -287,8 +295,8 @@ def test_rollout_vm_sequence_and_quoting(out_dir, monkeypatch):
     assert "XDG_RUNTIME_DIR=/run/user/$uid" in remotes[4]
     # the upgraded binary must be the one running before doctor reports (codex round 2)
     assert remotes[4].endswith(
-        f"'cd / && {{ {pc.SENTINEL_OFF}; zab service install && systemctl --user restart "
-        "zab.service || echo ---ZAB-SERVICE-FAILED; }; zab doctor --service-env --json'"
+        "systemctl --user restart zab.service; } || echo ---ZAB-SERVICE-FAILED; }; "
+        "zab doctor --service-env --json'"
     )
     assert scps[-4][-2] == str(pc.SAGE_WRAPPER) and pc.SAGE_WRAPPER.is_file()
     assert scps[-3][-2] == str(pc.APT_SCRIPT) and pc.APT_SCRIPT.is_file()
@@ -623,43 +631,120 @@ def test_uninstall_runs_the_service_command_and_removes_the_warm_up(out_dir):
     runner = FakeRunner()
     row = {"github": "alice", "repo": "x", "zulip_user_id": "101", "ip": ALICE}
     result = pc.rollout_vm(row, pc.Options(out_dir=out_dir, uninstall=True), runner)
-    assert result.ok
+    assert result.ok and not result.notes
     assert runner.remotes(ALICE) == [pc.SERVICE_UNINSTALL_CMD, pc.WARM_OFF_CMD]
-    assert pc.SERVICE_UNINSTALL_CMD.endswith(
-        f"'cd / && {{ {pc.SENTINEL_OFF}; zab service uninstall; }}'"
-    )
+    assert f"'cd / && {{ {pc.SENTINEL_OFF}; zab service uninstall && " in pc.SERVICE_UNINSTALL_CMD
+    # what stands under the sentinel's name and was left is named in the row (#1648)
+    runner = FakeRunner(answers={"zab service uninstall": f"{pc.SENTINEL_LEFT_MARK}\n"})
+    result = pc.rollout_vm(row, pc.Options(out_dir=out_dir, uninstall=True), runner)
+    assert result.ok and result.notes == [pc.SENTINEL_LEFT]
 
 
-@pytest.mark.parametrize("first_line", ["# Managed by zab service install", "# mine"])
-def test_sentinel_off_removes_only_the_unit_zab_wrote(tmp_path, first_line):
-    """Before the installed release's `zab service install` or `uninstall` (#204): a release
-    without the sentinel, or its uninstall, must not leave one answering DMs. Run as the VM
-    would, with `systemctl` a stub on PATH that records its arguments."""
+SENTINEL_PLANTS = ["marked", "unmarked", "link to a marked", "link to an unmarked", "hard link",
+                   "link to nothing", "fifo", "directory", "none"]  # fmt: skip
+
+
+@pytest.mark.parametrize("kind", SENTINEL_PLANTS)
+def test_the_uninstall_removes_only_the_sentinel_unit_zab_wrote(tmp_path, kind):
+    """Before the installed release's `zab service uninstall` (#204), which must leave no sentinel
+    answering DMs. Only zab's own file is read (#1648): a FIFO held the uninstall until its 180 s
+    were out, and a link to a marked file was taken for zab's and removed. What is left is said on
+    stdout, after a `zab service uninstall` that succeeded, and never changes the exit status. The
+    step's whole script as the VM runs it, with `zab` and `systemctl` stubs on PATH that record
+    their arguments."""
+    bin_dir, units = tmp_path / "bin", tmp_path / "home/.config/systemd/user"
+    bin_dir.mkdir()
+    units.mkdir(parents=True)
+    log, unit, decoy = tmp_path / "log", units / "zab-sentinel.service", tmp_path / "decoy"
+    for name in ("zab", "systemctl"):
+        (bin_dir / name).write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n')
+        (bin_dir / name).chmod(0o755)
+    marked = "# Managed by zab service install\n[Unit]\n"
+    decoy.write_text("# mine\n" if kind == "link to an unmarked" else marked)
+    if kind.startswith("link"):
+        unit.symlink_to(tmp_path / "missing" if kind == "link to nothing" else decoy)
+    elif kind == "hard link":
+        unit.hardlink_to(decoy)
+    elif kind == "fifo":
+        os.mkfifo(unit)
+    elif kind == "directory":
+        unit.mkdir()
+    elif kind != "none":
+        unit.write_text(marked if kind == "marked" else "# mine\n" + marked)
+    other = units / "zab.service"
+    other.write_text(marked)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home")}
+    (script,) = shlex.split(pc.SERVICE_UNINSTALL_CMD.removeprefix(pc._SERVICE_ENV))
+    argv = ["bash", "-c", script]  # it ends at once: only one that opens the FIFO meets the bound
+    done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)  # noqa: S603
+    left = kind not in ("marked", "none")
+    said = f"{pc.SENTINEL_LEFT_MARK}\n" if left else ""
+    assert (done.returncode, done.stdout, done.stderr) == (0, said, "")
+    assert os.path.lexists(unit) is left
+    assert other.exists() and decoy.exists()
+    off = ["disable --now zab-sentinel.service", "daemon-reload"] if kind == "marked" else []
+    assert log.read_text().splitlines() == [
+        *(f"systemctl --user {args}" for args in off), "zab service uninstall"]  # fmt: skip
+    (bin_dir / "zab").write_text("#!/bin/sh\necho refused >&2\nexit 1\n")
+    failed = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)  # noqa: S603
+    assert (failed.returncode, failed.stdout, failed.stderr) == (1, "", "refused\n")
+
+
+@pytest.mark.parametrize("idle", [False, True], ids=["plain", "if-idle"])
+@pytest.mark.parametrize("install", ["writes it", "writes none", "fails"])
+def test_the_sentinel_goes_only_after_an_install_that_wrote_none(tmp_path, install, idle):
+    """#1435 item 1: the service step stopped and removed the sentinel before the install, so a
+    failed install left none, and `systemctl`'s `Removed "…"` was the row's failure text. Now
+    the step runs the install first: the sentinel stays where the install wrote its unit (which
+    restarts it) or failed, and goes where the release has none. `systemctl`'s line of it isn't
+    on stderr, whose first line is the bridge's own failure. The step's script as the VM runs
+    it, with `zab` and `systemctl` stubs on PATH."""
     import subprocess
 
     bin_dir, units = tmp_path / "bin", tmp_path / "home/.config/systemd/user"
     bin_dir.mkdir()
     units.mkdir(parents=True)
-    log = tmp_path / "systemctl.log"
-    stub = bin_dir / "systemctl"
-    stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\n')
-    stub.chmod(0o755)
-    unit = units / "zab-sentinel.service"
-    unit.write_text(first_line + "\n[Unit]\n")
-    other = units / "zab.service"
-    other.write_text("# Managed by zab service install\n")
+    log, unit = tmp_path / "log", units / "zab-sentinel.service"
+    unit.write_text("# Managed by zab service install\n")
+    body = {
+        "writes it": f'cp "{unit}" "{unit}.tmp" && mv "{unit}.tmp" "{unit}"',
+        "writes none": ":",
+        "fails": "echo 'zab service failed: no' >&2; exit 1",
+    }[install]
+    stubs = {
+        "zab": f'echo "zab $*" >> {log}\n[ "$1" = doctor ] && echo "[]" && exit\n{body}\n',
+        "systemctl": f'echo "$*" >> {log}\ncase "$*" in *disable*) echo \'Removed "x".\' >&2;;\n'
+        "  *zab.service) echo 'Job for zab.service failed.' >&2; exit 1;; esac\n",
+    }
+    for name, text in stubs.items():
+        (bin_dir / name).write_text("#!/bin/sh\n" + text)
+        (bin_dir / name).chmod(0o755)
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(tmp_path / "home")}
-    argv = ["bash", "-c", pc.SENTINEL_OFF]
+    command = pc.SERVICE_INSTALL_IDLE_CMD if idle else pc.SERVICE_INSTALL_CMD
+    (script,) = shlex.split(command.removeprefix(pc._SERVICE_ENV))
+    argv = ["bash", "-c", script]
     done = subprocess.run(argv, env=env, capture_output=True, text=True)  # noqa: S603
-    assert done.returncode == 0, done.stderr
-    managed = first_line.startswith("# Managed")
-    assert unit.exists() is not managed and other.exists()
-    calls = log.read_text().splitlines() if log.exists() else []
-    expected = ["--user disable --now zab-sentinel.service", "--user daemon-reload"]
-    assert calls == (expected if managed else [])
-    unit.unlink(missing_ok=True)
-    again = subprocess.run(argv, env=env, capture_output=True, text=True)  # noqa: S603
-    assert again.returncode == 0 and not again.stderr  # no unit: nothing to do, quietly
+    assert unit.exists() is (install != "writes none")
+    off = ["--user disable --now zab-sentinel.service", "--user daemon-reload"]
+    bridge = f"--user {'start' if idle else 'restart'} zab.service"
+    assert log.read_text().splitlines() == [
+        "zab service install" + " --keep-codex" * idle,
+        *(off if install == "writes none" else []),
+        *([] if install == "fails" else [bridge]),
+        "zab doctor --service-env --json",
+    ]
+    assert pc.SERVICE_FAILED_MARK in done.stdout.splitlines()
+    assert done.stderr == ("zab service failed: no\n" if install == "fails"
+                           else "Job for zab.service failed.\n")  # fmt: skip
+
+
+def test_a_failed_service_steps_row_shows_the_installs_own_error():
+    """#1435's comment: what a login shell or systemd printed first never hides it."""
+    noise = 'Removed "/home/agent/.config/systemd/user/zab-sentinel.service".\n'
+    refused = "zab service failed: refusing to overwrite unmanaged unit: /x"
+    assert pc.service_error(f"{noise}{refused}\nmore\n") == refused
+    assert pc.service_error("Job for zab.service failed.\nSee x\n") == "Job for zab.service failed."
+    assert pc.service_error("\n") == "failed"
 
 
 # ---------------------------------------------------------------------------------- CLI
@@ -683,6 +768,37 @@ def test_main_isolates_failures_and_exits_nonzero(roster, out_dir, monkeypatch, 
     assert "K" * 32 not in out.out + out.err
     assert runner.remotes(ALICE)[-1].startswith("rm -rf")  # alice completed
     assert all(f'UserKnownHostsFile="{KH}"' in c for c in runner.calls)
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        (f"key={'K' * 32}\n", "MissingSectionHeaderError"),
+        ("[api]\nemail=claude-alice-bot@org\nkey=\nsite=https://org\n",
+         "the key in [api] is blank, or holds a space"),
+    ],
+    ids=["cut", "blank"],
+)  # fmt: skip
+def test_main_refuses_a_row_with_a_damaged_key_file_before_its_vm(
+    roster, out_dir, monkeypatch, capsys, text, why, dry
+):
+    """#1489: the row failed only at its doctor, once both of the VM's working key files were
+    replaced and its bridge restarted: the first kind took both bots down, the second one. The
+    other row goes on, with a key file that is a link too, as before."""
+    runner, path = FakeRunner(), out_dir / "alice" / "claude.zuliprc"
+    link = out_dir / "bob" / "codex.zuliprc"
+    link.symlink_to(link.rename(out_dir / "moved.zuliprc"))
+    monkeypatch.setattr(pc, "subprocess_runner", runner)
+    path.write_text(text)
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4"]
+    assert pc.main([*args, *["--dry-run"] * dry]) == 1
+    out, err = capsys.readouterr()
+    lines = [line for line in out.splitlines() if line.startswith(("alice ", "bob "))]
+    assert "FAIL" in lines[0] and f"{path}: {why}" in lines[0] and " ok " in lines[1]
+    assert "1 VM(s) failed" in err and "K" * 32 not in out + err
+    assert not runner.remotes(ALICE, holds=True) and bool(runner.remotes(BOB)) is not dry
+    assert not any(ALICE in word for call in runner.calls for word in call)
 
 
 def test_main_refuses_duplicate_rows_before_contacting_anything(
@@ -738,6 +854,8 @@ def test_main_dry_run_contacts_nothing(roster, out_dir, monkeypatch, capsys):
     "flags",
     [
         ["--tag", "v0.1.0rc4", "--restart-codex", "--lean-shared", "--lean-reclaim", "apply"],
+        # #996; the default Codex binary, named, is taken (#1203)
+        ["--tag", "v0.1.0rc4", "--if-idle", "10", "--codex-binary", pc.CODEX_BINARY],
         ["--tag", "v0.1.0rc4", "--idle-stop", "15", "--adopt-spare", "alice"],
         # #704: the defaults' probes and steps
         "--tag v0.1.0rc4 --lean-shared-default --idle-stop-default 60 --has-waker alice".split(),
@@ -755,6 +873,21 @@ def test_every_command_a_dry_run_sends_has_a_name(roster, out_dir, monkeypatch, 
     lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("dry-run")]
     assert [ln.split(" (")[0] for ln in lines] == ["dry-run alice", "dry-run bob"]
     assert not any("; ssh " in ln or ": ssh " in ln or "local:" in ln for ln in lines), lines
+
+
+def test_a_restart_codex_dry_run_says_what_the_apply_would_do(roster, out_dir, monkeypatch,
+                                                             capsys):  # fmt: skip
+    """#1051: the dry run's `zab status` answers as an idle VM's, so its note says what the
+    apply does there, `would restart`, never `zab status unreadable`; the restart is named
+    among its steps, after the bridge's stop."""
+    monkeypatch.setattr(pc, "subprocess_runner", FakeRunner())
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4"]
+    assert pc.main([*args, "--restart-codex", "--dry-run", "--only", "alice"]) == 0
+    out = capsys.readouterr().out
+    assert f"note: {pc.CODEX_WOULD_RESTART}" in out and "unreadable" not in out
+    assert pc.CODEX_WOULD_RESTART == "codex daemon: would restart (if no Codex turn runs)"
+    (line,) = [ln for ln in out.splitlines() if ln.startswith("dry-run alice")]
+    assert "; bridge stop; zab status; codex daemon restart; " in line
 
 
 def test_each_remote_command_is_named():
@@ -826,8 +959,9 @@ def test_select_rows_and_host_of():
 def test_ssh_identity_from_the_environment(monkeypatch):
     """The test VM's own key pair (issue #263): `ZAB_SSH_IDENTITY` for every ssh and scp."""
     monkeypatch.setenv("ZAB_SSH_IDENTITY", "/k/zab-test-vm.pem")
-    assert ac.ssh_options("/p/kh")[:4] == ["-i", "/k/zab-test-vm.pem", "-o", "IdentitiesOnly=yes"]
-    assert ac.scp_argv("a", "1.2.3.4", "/home/agent/a")[1:3] == ["-i", "/k/zab-test-vm.pem"]
+    key = ["-i", "/k/zab-test-vm.pem", "-o", "IdentitiesOnly=yes"]
+    assert ac.ssh_options("/p/kh")[:6] == ["-F", "/dev/null", *key]
+    assert ac.scp_argv("a", "1.2.3.4", "/home/agent/a")[3:5] == ["-i", "/k/zab-test-vm.pem"]
     monkeypatch.setenv("ZAB_SSH_IDENTITY", '/k/"x"')
     with pytest.raises(ValueError):
         ac.ssh_options("/p/kh")
@@ -837,6 +971,8 @@ def test_ssh_options_pin_the_host_key_and_forward_nothing(monkeypatch):
     monkeypatch.delenv("ZAB_SSH_IDENTITY", raising=False)
     opts = ac.ssh_options("/p/known_hosts")
     assert opts == [
+        "-F",
+        "/dev/null",  # no ssh config file is read (#1445)
         "-o",
         "BatchMode=yes",
         "-o",
@@ -848,17 +984,43 @@ def test_ssh_options_pin_the_host_key_and_forward_nothing(monkeypatch):
         "-o",
         "GlobalKnownHostsFile=/dev/null",
         "-o",
+        "CheckHostIP=no",
+        "-o",
+        "UpdateHostKeys=no",  # the review of #1322 (N2): no key of the VM's choice recorded
+        "-o",
         "ForwardAgent=no",
         "-o",
         "ForwardX11=no",
         "-o",
         "ClearAllForwardings=yes",
+        "-o",
+        "ServerAliveInterval=30",  # a silent command keeps its session (#1445)
+        "-o",
+        "ServerAliveCountMax=10",
     ]
     assert ac.ssh_argv("1.2.3.4", "x")[-3:] == ["ubuntu@1.2.3.4", "--", "x"]
     assert f'UserKnownHostsFile="{ac.DEFAULT_KNOWN_HOSTS}"' in ac.ssh_argv("1.2.3.4", "x")
     assert ac.DEFAULT_KNOWN_HOSTS.parent.name == "out"  # git-ignored, next to the zuliprcs
     with pytest.raises(ValueError):
         ac.ssh_options('/p/"quoted"')
+
+
+def test_a_vm_named_by_its_instance_has_its_key_pinned_under_it(monkeypatch):
+    """#917: a `Host` from the roster's `instance` pins its key under the instance, whatever the
+    address it answers at now; one by its Elastic IP is pinned there, as before. An alias that
+    isn't an instance ID never reaches ssh's options."""
+    monkeypatch.delenv("ZAB_SSH_IDENTITY", raising=False)
+    host = ac.Host("198.51.100.7", alias="i-0123456789abcdef0")
+    for argv in (ac.ssh_argv(host, "x"), ac.scp_argv("a", host, "/b")):
+        opts = argv[1 : argv.index("--") if argv[0] == "scp" else -3]
+        assert opts == ac.ssh_options(ac.DEFAULT_KNOWN_HOSTS, alias=host.alias)
+        assert opts[12:14] == ["-o", "HostKeyAlias=i-0123456789abcdef0"]
+        assert "CheckHostIP=no" in opts
+    assert ac.ssh_argv(host, "x")[-3] == "ubuntu@198.51.100.7"
+    assert not any("HostKeyAlias" in part for part in ac.ssh_argv("198.51.100.7", "x"))
+    for bad in ("i-12", "i-0123456789abcdef0 StrictHostKeyChecking=no", "ws-alice"):
+        with pytest.raises(ValueError, match="not an instance ID"):
+            ac.ssh_options("/p/kh", alias=bad)
 
 
 def test_check_duplicates():
@@ -873,10 +1035,24 @@ def test_check_duplicates():
         ("email", "a@X"),
         ("host", "WS-A"),
         ("ip", "1.1.1.1"),
+        ("instance", "i-1"),  # #917
         ("zulip_user_id", "1"),
     ):
+        named = [{**rows[0], "instance": "i-1"}, *rows[1:]] if column == "instance" else rows
         with pytest.raises(ValueError, match=f"duplicate {column}"):
-            ac.check_duplicates([*rows, {**rows[2], "github": "d", column: value}])
+            ac.check_duplicates([*named, {**rows[2], "github": "d", column: value}])
+    # a row named by its instance is reached where EC2 says (`host_of`): its `ip` is only the
+    # address its VM had, which AWS may give another, and rows that all have one may share it
+    # (#917); a row without one is reached at its `ip`, where another's VM may answer, its key
+    # pinned there too, before or after it in the roster (Codex round 2 on #1322)
+    named = [{**rows[0], "instance": "i-1"}, {**rows[1], "ip": "1.1.1.1", "instance": "i-2"}]
+    ac.check_duplicates([*named, {**rows[2], "github": "d", "ip": "1.1.1.1", "instance": "i-3"}])
+    legacy = {**rows[2], "github": "d", "ip": "1.1.1.1"}
+    for order in ([*named, legacy], [legacy, *named]):
+        with pytest.raises(ValueError, match=r"duplicate ip '1\.1\.1\.1'"):
+            ac.check_duplicates(order)
+    with pytest.raises(ValueError, match="duplicate ip"):  # among the rows without one, still
+        ac.check_duplicates([*rows, {**rows[2], "github": "d", "ip": "1.1.1.2"}])
 
 
 def test_redact_covers_zulip_keys_and_tokens():
@@ -944,8 +1120,9 @@ def test_load_zuliprc_requires_https(tmp_path):
 
 
 def test_format_table_aligns():
-    text = ac.format_table(["a", "bb"], [["1", "2"], ["333", "4"]])
-    assert text.splitlines()[0] == "a    bb" and text.splitlines()[2] == "1    2 "
+    """No line ends in blanks (#1648), the header's and a row's with an empty last cell included."""
+    text = ac.format_table(["a", "bb"], [["1", "2"], ["333", "4 long"], ["5", ""]])
+    assert text.splitlines() == ["a    bb", "---  ------", "1    2", "333  4 long", "5"]
     assert isinstance(pathlib.Path(pc.OUT_DIR), pathlib.Path)
 
 
@@ -963,27 +1140,52 @@ def test_fake_runner_interface_matches_protocol():
 
 def test_render_config_allows_the_roster_email_and_names_everything_after_the_slug(tmp_path):
     """A's settled key `[[bots]] allow_emails`: the roster e-mail alone admits the participant,
-    so one who joins Zulip after the push needs no second push; the id is added once known."""
+    so one who joins Zulip after the push needs no second push; once the ID is recorded, the ID
+    alone (#1459)."""
     row = {"slug": "ada-l", "github": "", "email": "ada@example.org", "zulip_user_id": ""}
     data = tomllib.loads(pc.render_config_toml(row))
     assert data["bridge"]["machine"] == "ada-l"
     assert data["bridge"]["default_project"] == "~/work/ada-l"
     for bot in data["bots"]:
         assert bot["allow_emails"] == ["ada@example.org"] and "allow_user_ids" not in bot
-    both = tomllib.loads(pc.render_config_toml({**row, "zulip_user_id": "101"}))
-    assert all(b["allow_user_ids"] == [101] for b in both["bots"])
-    assert all(b["allow_emails"] == ["ada@example.org"] for b in both["bots"])
+    bound = tomllib.loads(pc.render_config_toml({**row, "zulip_user_id": "101"}))
+    assert all(b["allow_user_ids"] == [101] and "allow_emails" not in b for b in bound["bots"])
+    no_email = tomllib.loads(pc.render_config_toml({**row, "email": "", "zulip_user_id": "101"}))
+    assert no_email["bots"] == bound["bots"]
     with pytest.raises(ValueError, match="no e-mail"):
         pc.render_config_toml({**row, "email": ""})
     # the bridge's own loader accepts both forms (codex round 1 on #97: needs #92's key)
     from zab.config import load_config
 
-    for variant in (row, {**row, "zulip_user_id": "101"}):
+    for variant, emails, ids in (
+        (row, ["ada@example.org"], []),
+        ({**row, "zulip_user_id": "101"}, [], [101]),
+    ):
         path = tmp_path / f"config-{variant['zulip_user_id'] or 'email'}.toml"
         path.write_text(pc.render_config_toml(variant))
         cfg = load_config(path)
-        assert all(b.allow_emails == ["ada@example.org"] for b in cfg.bots)
+        assert all((b.allow_emails, b.allow_user_ids) == (emails, ids) for b in cfg.bots)
         assert cfg.bridge.machine == "ada-l"
+
+
+def test_a_bound_rows_config_admits_its_id_alone_not_who_holds_its_address_now(tmp_path):
+    """#1459: a row with a recorded Zulip ID is admitted by that ID alone. Another member who
+    has come to hold the roster's address since is not in the bridge's `allowed_users`, while
+    the participant, whose own address changed, still is. Before #1459 the config held the
+    e-mail beside the ID, and admitted both. A row with no ID yet keeps its e-mail (#401): the
+    member who holds it then is admitted, as before."""
+    from zab.config import allowed_users, load_config
+
+    row = {"slug": "alice", "github": "", "email": "alice@example.org", "zulip_user_id": "101"}
+    members = [
+        {"user_id": 101, "email": "alice@new.example.org", "is_bot": False, "is_active": True},
+        {"user_id": 202, "email": "Alice@Example.org", "is_bot": False, "is_active": True},
+    ]
+    for uid, admitted in (("101", {101}), ("", {202})):
+        path = tmp_path / f"config-{uid or 'unbound'}.toml"
+        path.write_text(pc.render_config_toml({**row, "zulip_user_id": uid}))
+        for bot in load_config(path).bots:
+            assert allowed_users(bot, 7, members) == admitted, (uid, bot.name)
 
 
 def test_legacy_owner_records_name_the_login():
@@ -1053,7 +1255,7 @@ class DaemonLate(FakeRunner):
 
 def test_rollout_waits_for_the_codex_daemon(out_dir, monkeypatch):
     slept = []
-    monkeypatch.setattr(pc.time, "sleep", slept.append)
+    monkeypatch.setattr(pc.TERMINATED, "wait", slept.append)  # the daemon's poll (N2)
     runner = DaemonLate(ready_after=3)
     row = {"github": "alice", "repo": "x", "zulip_user_id": "101", "ip": ALICE}
     result = pc.rollout_vm(row, pc.Options(out_dir=out_dir), runner)
@@ -1062,10 +1264,23 @@ def test_rollout_waits_for_the_codex_daemon(out_dir, monkeypatch):
     assert sum(1 for c in runner.calls if c[-1] == pc.DOCTOR_CMD) == 2
 
 
+def test_sigterm_ends_the_wait_for_the_codex_daemon(out_dir, monkeypatch):
+    """Codex round 3 on #1059: after SIGTERM the doctor isn't waited for again: the 30 s before
+    SIGKILL go to the row's `finally`."""
+    monkeypatch.setattr(pc.time, "sleep", lambda s: pytest.fail("slept after SIGTERM"))
+    pc.TERMINATED.set()
+    try:
+        runner = DaemonLate(ready_after=3)
+        pc.rollout_vm(ALICE_ROW, pc.Options(out_dir=out_dir), runner)
+        assert runner.doctors == 1  # the service step's, and no retry
+    finally:
+        pc.TERMINATED.clear()
+
+
 def test_rollout_reports_a_daemon_that_never_comes_up(out_dir, monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(pc.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(pc.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(pc.TERMINATED, "wait", lambda s: clock.__setitem__(0, clock[0] + s))
     runner = DaemonLate(ready_after=99)
     row = {"github": "alice", "repo": "x", "zulip_user_id": "101", "ip": ALICE}
     result = pc.rollout_vm(row, pc.Options(out_dir=out_dir), runner)
@@ -1100,7 +1315,7 @@ def test_a_limit_that_waits_for_the_next_start_is_a_note(out_dir):
 
 
 def test_rollout_does_not_wait_on_other_failures(out_dir, monkeypatch):
-    monkeypatch.setattr(pc.time, "sleep", lambda s: pytest.fail("no retry for a sign-in"))
+    monkeypatch.setattr(pc.TERMINATED, "wait", lambda s: pytest.fail("no retry for a sign-in"))
 
     class SignedOut(FakeRunner):
         def __call__(self, argv, **kw):
@@ -1118,7 +1333,7 @@ def test_rollout_does_not_wait_on_other_failures(out_dir, monkeypatch):
 
 def test_a_failing_row_is_not_marked_sign_in_pending(out_dir, monkeypatch):
     """PM on #36 (Mon 13:45): `sign_in_pending` is set for an otherwise passing doctor only."""
-    monkeypatch.setattr(pc.time, "sleep", lambda s: None)
+    monkeypatch.setattr(pc.TERMINATED, "wait", lambda s: None)
 
     class Mixed(FakeRunner):
         def __call__(self, argv, **kw):
@@ -1176,6 +1391,18 @@ def test_keys_dir(tmp_path, folders, row, expect):
         (tmp_path / name).mkdir()
     path, note = ac.keys_dir(tmp_path, row)
     assert (path.name, bool(note)) == expect
+
+
+def test_keys_dir_is_strict_only_when_asked(tmp_path):
+    """#1587 item 9: the default, which every caller but the records' reading takes, reads a
+    path it can't as missing, and so finds the legacy directory; `strict` raises there."""
+    beside(tmp_path, "Alice")
+    row = {"github": "Alice", "slug": "alice"}
+    with unreadable(tmp_path / "alice", "a loop"):
+        path, note = ac.keys_dir(tmp_path, row)
+        assert (path.name, bool(note)) == ("Alice", True)
+        with pytest.raises(OSError, match="alice"):
+            ac.keys_dir(tmp_path, row, strict=True)
 
 
 def test_the_config_names_the_central_file_server(tmp_path):
@@ -1749,6 +1976,9 @@ def test_claude_operational_failures_are_not_sign_in_pending():
 #: The real release probe; an autouse fixture below stubs it for every other test, so that no
 #: test depends on a locally fetched tag (codex on #167: CI's shallow checkout has none).
 REAL_ARTIFACT_CONFIG = pc.artifact_config
+REAL_RELEASE_PINS, REAL_RELEASE_MODELS = pc.release_pins, pc.release_models
+REAL_RELEASE_REVISION = pc.release_revision
+REAL_RELEASE_KEEPS_CODEX = pc.release_keeps_codex
 CHECKOUT_CONFIG = (pc.CHECKOUT / "src" / "zab" / "config.py").read_text(encoding="utf-8")
 
 
@@ -1760,6 +1990,10 @@ def _release_is_this_checkout(monkeypatch):
     monkeypatch.setattr(pc, "release_pins", lambda wheel, tag, runner=None: None)
     # nor default models (#1074): the tests of `release_models` give it this checkout's
     monkeypatch.setattr(pc, "release_models", lambda wheel, tag, runner=None: {})
+    # nor a daemon revision (#996): its own tests give one
+    monkeypatch.setattr(pc, "release_revision", lambda *a, **k: None)
+    # and a service install that keeps the Codex daemon (#1350): its own tests take it away
+    monkeypatch.setattr(pc, "release_keeps_codex", lambda *a, **k: True)
 
 
 CONFIG_WITH = "class BridgeConfig:\n    machine: str = ''\n    multi_party: bool = True\n"
@@ -1849,6 +2083,272 @@ def test_a_release_that_cannot_be_inspected_stops_the_rollout(tmp_path, monkeypa
     monkeypatch.setattr(pc, "artifact_config", lambda wheel, tag: None)
     assert pc.main(["--roster", "r.csv", "--tag", "v9.9.9", "--dry-run"]) == 2
     assert "git fetch --tags" in capsys.readouterr().err
+
+
+WHEEL = "zulip_agent_bridge-0.2.27-py3-none-any.whl"
+
+
+def copy_of(wheel: str) -> str:
+    """A damaged copy's remedy, in push_config's refusals of a wheel's member that a hand run
+    passed (#1273, Codex round 1 on #1279)."""
+    return (
+        f"replace {wheel} with another copy of the release's wheel, such as one built again "
+        "with uv build from its tag"
+    )
+
+
+def wheel_of(tmp_path, method: int, members: dict[str, str]) -> str:
+    """A wheel in its own directory whose `members` are written with `method`."""
+    import zipfile
+
+    where = tmp_path / f"m{method}-{len(list(tmp_path.iterdir()))}"
+    where.mkdir()
+    with zipfile.ZipFile(where / WHEEL, "w", method) as whl:
+        for name, text in members.items():
+            whl.writestr(name, text)
+    return str(where / WHEEL)
+
+
+def on_server(said: str, wheels: pathlib.Path) -> str:
+    """What push_config said of a wheel in `wheels`, the test's `SERVER_WHEELS`, as it says it of
+    one in the server's own directory, which the bot's words name."""
+    said = said.replace(str(wheels), "/var/lib/zab-admin/releases/wheels")
+    return said.replace(f" -t {wheels.parent} ", " -t /var/lib/zab-admin/releases ")
+
+
+def over_cap(wheel: str, member: str, size: int, cap: int = 64) -> str:
+    return (
+        f"{WHEEL} lists its {member} at {size} bytes, over the {cap} push_config reads of it. "
+        f"If the release's own src/{member} is that long, give the fleet a release whose "
+        f"{member} fits; if not, this copy is damaged: {copy_of(wheel)}"
+    )
+
+
+#: How `damage` damages a member, and the name of what zipfile's read of it then raises.
+DAMAGE = {"encrypted": "RuntimeError", "deflate": "error", "crc": "BadZipFile",  # zlib.error
+          "utf8-name": "UnicodeDecodeError"}  # fmt: skip
+
+
+def damage(wheel: str, member: str, how: str) -> None:
+    """Damages `wheel`'s `member` in place, as no release's build makes it (#1286): `encrypted`
+    sets the encryption flag its central directory lists, and zipfile then refuses to read it
+    without a password; `deflate` makes its deflate stream's first block the reserved type; `crc`
+    changes the CRC its central directory lists, which the read's end checks (#1299);
+    `utf8-name` sets its local header's UTF-8 flag and makes a byte of the name there 0xFF,
+    which zipfile decodes as it opens the member (#1335)."""
+    import struct
+    import zipfile
+
+    data = bytearray(pathlib.Path(wheel).read_bytes())
+    with zipfile.ZipFile(wheel) as whl:
+        info, at = whl.getinfo(member), whl.start_dir
+    while True:  # the member's entry in the central directory
+        n, m, k = struct.unpack("<HHH", data[at + 28 : at + 34])
+        if data[at + 46 : at + 46 + n] == member.encode():
+            break
+        at += 46 + n + m + k
+    if how == "encrypted":
+        data[at + 8] |= 0x01  # its general purpose flags
+    elif how == "crc":
+        data[at + 16] ^= 0xFF  # its CRC-32's first byte
+    elif how == "utf8-name":
+        data[info.header_offset + 7] |= 0x08  # its local header's flags, bit 11
+        data[info.header_offset + 30 + 4] = 0xFF  # its name's fifth byte, the one after `zab/`
+    else:
+        assert info.compress_type == zipfile.ZIP_DEFLATED
+        n, m = struct.unpack("<HH", data[info.header_offset + 26 : info.header_offset + 30])
+        data[info.header_offset + 30 + n + m] = 0xFF  # BFINAL 1, BTYPE 11
+    pathlib.Path(wheel).write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("member", ["config.py", "pins.py"])
+@pytest.mark.parametrize("method", [0, 8, 12, 14], ids=["stored", "deflated", "bzip2", "lzma"])
+def test_a_wheels_member_is_checked_before_it_is_opened(tmp_path, monkeypatch, member, method):
+    """#1273 (the review of #1262, N2): `artifact_file` reads a wheel's `zab/config.py` and
+    `zab/pins.py` with the bot's bounds (`kept._member`, #1258): a stored or deflated member
+    listed over `WHEEL_MEMBER_MAX` bytes is refused by that listed size, and a member in any
+    other method for its method, both before it is opened, since zipfile would decompress an
+    LZMA or bzip2 chunk whole. Each refusal names its remedy. One at the cap is read; a header
+    that understates the size is read only to the size it lists, whose CRC then fails: a
+    damaged wheel, refused with its remedy (#1299; it was read as unknown, None). Its 1,000
+    bytes compress to far less than the cap, except stored."""
+    import zipfile
+
+    monkeypatch.setattr(pc, "WHEEL_MEMBER_MAX", 64)
+    name = f"zab/{member}"
+    big = wheel_of(tmp_path, method, {name: "#" * 999 + "\n"})
+    with monkeypatch.context() as m:
+        m.setattr(zipfile.ZipFile, "open", lambda *a, **k: pytest.fail("opened"))
+        with pytest.raises(ValueError) as refused:
+            pc.artifact_file(big, "", member)
+    if method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        assert str(refused.value) == over_cap(big, name, 1000)
+    else:
+        kind = zipfile.compressor_names[method]
+        assert str(refused.value) == (
+            f"{WHEEL} is damaged (its {name} is compressed with {kind}, which no release's build "
+            f"uses): {copy_of(big)}"
+        )
+    if method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        return
+    assert pc.artifact_file(wheel_of(tmp_path, method, {name: "#" * 63 + "\n"}), "", member) == (
+        b"#" * 63 + b"\n"  # its bytes, which push_config parses as Python compiles them (#1364)
+    )
+    data = bytearray(pathlib.Path(big).read_bytes())
+    central = data.index(b"PK\x01\x02")
+    data[central + 24 : central + 28] = (10).to_bytes(4, "little")  # its listed size
+    pathlib.Path(big).write_bytes(bytes(data))
+    with pytest.raises(pc.WheelRefused) as refused:  # read to 10 bytes: a bad CRC (#1299)
+        pc.artifact_file(big, "", member)
+    said = f"{WHEEL} is damaged (BadZipFile reading its {name}): {copy_of(big)}"
+    assert str(refused.value) == said
+
+
+@pytest.mark.parametrize("member", ["config.py", "pins.py"])
+def test_a_rollout_refuses_a_wheel_whose_member_is_unbounded(tmp_path, monkeypatch, capsys, member):
+    """#1273: a `--wheel` whose `zab/config.py` or `zab/pins.py` the bounds refuse stops
+    push_config before any VM, with the refusal and its remedy; for `zab/pins.py`, which a
+    `!rollout` reads first here (`lacking` reads `zab/config.py` in the bot), not as the
+    release's own file. An oversized one, then an LZMA one."""
+    import zipfile
+
+    monkeypatch.setattr(pc, "artifact_config", REAL_ARTIFACT_CONFIG)
+    monkeypatch.setattr(pc, "release_pins", REAL_RELEASE_PINS)
+    monkeypatch.setattr(pc, "release_models", REAL_RELEASE_MODELS)
+    monkeypatch.setattr(pc, "load_roster", lambda path: [])
+    monkeypatch.setattr(pc, "WHEEL_MEMBER_MAX", 200)  # CONFIG_WITH's 70 bytes fit
+    rolled = []
+    monkeypatch.setattr(pc, "run_parallel", lambda *a, **k: rolled.append(1) or [])
+    others = {"zab/config.py": CONFIG_WITH, "zab/pins.py": ""}
+    name = f"zab/{member}"
+    big = wheel_of(tmp_path, zipfile.ZIP_DEFLATED, others | {name: "#" * 999 + "\n"})
+    assert pc.main(["--roster", "r.csv", "--wheel", big, "--dry-run"]) == 2
+    assert capsys.readouterr().err == f"refusing: {over_cap(big, name, 1000, 200)}\n"
+    members = others | {name: "#\n"}
+    packed = wheel_of(tmp_path, zipfile.ZIP_STORED, {k: v for k, v in members.items() if k != name})
+    with zipfile.ZipFile(packed, "a", zipfile.ZIP_LZMA) as whl:
+        whl.writestr(name, members[name])
+    assert pc.main(["--roster", "r.csv", "--wheel", packed, "--dry-run"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"refusing: {WHEEL} is damaged (its {name} is compressed with lzma")
+    assert err.endswith(f"{copy_of(packed)}\n") and not rolled
+
+
+@pytest.mark.parametrize("member", ["config.py", "pins.py"])
+@pytest.mark.parametrize("how", list(DAMAGE))
+def test_a_rollout_refuses_a_wheel_whose_member_is_damaged(
+    tmp_path, monkeypatch, capsys, member, how
+):
+    """#1286 (the review of #1279, N1): a `--wheel` whose `zab/config.py` or `zab/pins.py`
+    doesn't read back, encrypted, with a deflate stream that doesn't inflate, with a bad CRC
+    (#1299) or a local header's name that claims UTF-8 and isn't (#1335; both read as none
+    before, so a release without pins), stops push_config before any VM,
+    with exit 2 and the remedy, as a member its bounds refuse does: not a traceback, and for
+    `zab/pins.py` never a release without pins."""
+    import zipfile
+
+    monkeypatch.setattr(pc, "artifact_config", REAL_ARTIFACT_CONFIG)
+    monkeypatch.setattr(pc, "release_pins", REAL_RELEASE_PINS)
+    monkeypatch.setattr(pc, "release_models", REAL_RELEASE_MODELS)
+    monkeypatch.setattr(pc, "load_roster", lambda path: [])
+    rolled = []
+    monkeypatch.setattr(pc, "run_parallel", lambda *a, **k: rolled.append(1) or [])
+    name = f"zab/{member}"
+    members = {"zab/config.py": CONFIG_WITH, "zab/pins.py": ""}  # a release without pins
+    wheel = wheel_of(tmp_path, zipfile.ZIP_DEFLATED, members)
+    assert pc.main(["--roster", "r.csv", "--wheel", wheel, "--dry-run"]) == 0  # undamaged
+    capsys.readouterr()
+    rolled.clear()
+    damage(wheel, name, how)
+    words = f"{WHEEL} is damaged ({DAMAGE[how]} reading its {name}): {copy_of(wheel)}"
+    with pytest.raises(pc.WheelRefused) as refused:
+        pc.artifact_file(wheel, "", member)
+    assert str(refused.value) == words
+    assert pc.main(["--roster", "r.csv", "--wheel", wheel, "--dry-run"]) == 2
+    assert capsys.readouterr().err == f"refusing: {words}\n" and not rolled
+
+
+def test_push_config_starts_without_zlib_or_lzma():
+    """Codex round 1 on #1288: catching zlib's error (`DAMAGED_READS`) doesn't make zlib, or
+    lzma, needed to run push_config, as zipfile needs neither: a Python without them still
+    prints the usage."""
+    import sys
+
+    code = (
+        "import runpy, sys; sys.modules['zlib'] = sys.modules['_lzma'] = None; "
+        "sys.argv = ['push_config.py', '--help']; "
+        f"runpy.run_path({pc.__file__!r}, run_name='__main__')"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)  # noqa: S603
+    assert res.returncode == 0 and res.stdout.startswith("usage: push_config.py"), res.stderr
+
+
+def test_a_python_without_zlib_is_refused_not_the_wheel(tmp_path, monkeypatch):
+    """Codex round 2 on #1288: without zlib, zipfile refuses to read a deflated member with a
+    `RuntimeError`, which `DAMAGED_READS` holds, and any copy of the wheel fails the same way.
+    So such a member is refused for the Python, before it is opened; a stored one reads. One
+    listed over the cap keeps the size's refusal, which another Python wouldn't change (round
+    3)."""
+    import zipfile
+
+    deflated = wheel_of(tmp_path, zipfile.ZIP_DEFLATED, {"zab/pins.py": "#\n"})
+    stored = wheel_of(tmp_path, zipfile.ZIP_STORED, {"zab/pins.py": "#\n"})
+    big = wheel_of(tmp_path, zipfile.ZIP_DEFLATED, {"zab/pins.py": "#" * 999 + "\n"})
+    monkeypatch.setattr(pc, "zlib", None)
+    with monkeypatch.context() as m:
+        m.setattr(zipfile.ZipFile, "open", lambda *a, **k: pytest.fail("opened"))
+        with pytest.raises(pc.WheelRefused) as refused:
+            pc.artifact_file(deflated, "", "pins.py")
+        m.setattr(pc, "WHEEL_MEMBER_MAX", 64)
+        with pytest.raises(pc.WheelRefused) as over:
+            pc.artifact_file(big, "", "pins.py")
+    assert str(refused.value) == (
+        f"this Python has no zlib, which reading {WHEEL}'s zab/pins.py, deflated, needs: run "
+        "push_config with a Python that has it"
+    )
+    assert str(over.value) == over_cap(big, "zab/pins.py", 1000)
+    assert pc.artifact_file(stored, "", "pins.py") == b"#\n"
+
+
+def test_a_damaged_copy_on_the_server_has_the_servers_remedy(tmp_path, monkeypatch):
+    """Codex round 1 on #1279: a damaged copy of a wheel the bot passed, from the admin server's
+    wheels (`SERVER_WHEELS`), has the bot's own remedy (`zab.admin.kept`); one a hand run passed
+    from anywhere else, such as `dist/`, has its own path replaced, so that the server's
+    healthy copy is never moved aside for it."""
+    import zipfile
+
+    from zab.admin import kept
+
+    packed = wheel_of(tmp_path, zipfile.ZIP_LZMA, {"zab/pins.py": "#\n"})
+    record_wheel(pathlib.Path(packed))
+    server = pathlib.Path(packed).parent
+    with monkeypatch.context() as m:
+        m.setattr(pc, "SERVER_WHEELS", server)
+        with pytest.raises(pc.WheelRefused) as refused:
+            pc.artifact_file(packed, "", "pins.py")
+        assert on_server(str(refused.value), server).endswith(f": {kept._again(WHEEL)}")
+        assert pc.another_copy(str(server / "sub" / WHEEL)) == copy_of(str(server / "sub" / WHEEL))
+    # #1286 (the review of #1279, N2): the server's directory is compared resolved too (Codex
+    # round 2), so that a link on its path still gives the server's remedy, by either path
+    (tmp_path / "var").symlink_to(server)
+    with monkeypatch.context() as m:
+        m.setattr(pc, "SERVER_WHEELS", tmp_path / "var")
+        for wheel in (packed, str(tmp_path / "var" / WHEEL)):
+            assert on_server(pc.another_copy(wheel), tmp_path / "var") == kept._again(WHEEL)
+        # a name deploy.sh gives no wheel: no command names it (#1462)
+        odd = pc.another_copy(str(tmp_path / "var" / "a;b.whl"))
+        assert on_server(odd, tmp_path / "var") == kept._again("a;b.whl")
+        assert odd.endswith(f" out of {tmp_path}/var/: deploy.sh places no wheel of that name")
+    assert pc.another_copy(WHEEL) == copy_of(str(pathlib.Path.cwd().resolve() / WHEEL))
+    # Codex round 2: a link before `..` is followed as the open follows it, not collapsed first
+    (tmp_path / "releases" / "v1").mkdir(parents=True)
+    (tmp_path / "releases" / "dist").mkdir()
+    (tmp_path / "current").symlink_to(tmp_path / "releases" / "v1")
+    through = str(tmp_path / "current" / ".." / "dist" / WHEEL)
+    dist = (tmp_path / "releases" / "dist").resolve()
+    assert pc.another_copy(through) == copy_of(str(dist / WHEEL))
+    ours = pc.another_copy(f"/var/lib/zab-admin/releases/wheels/{WHEEL}")
+    assert kept._too_long(WHEEL, "zab/pins.py", 1, "pins").endswith(f": {ours}")
 
 
 def test_the_rendered_config_loads_where_the_release_has_the_key(tmp_path):
@@ -2000,6 +2500,9 @@ def test_a_failed_instructions_step_is_reported_and_holds_nothing_up(out_dir):
         ("tools: /etc/zab/tools.json unchanged: 22 of 22 tools are on this VM\n", False),
         ("tools: replaced /etc/zab/tools.json for nt-agents-2026-v3: 22 of 22 tools are on "
          "this VM\n", False),
+        # an image that writes its own list and lost it (#1539): no list, and no failure
+        ("tools: left alone: this image writes its own list "
+         "(/usr/local/share/workshop/tools.toml)\n", False),
     ],
 )  # fmt: skip
 def test_the_tools_list_is_installed_before_the_instructions(out_dir, answer, note):
@@ -2583,6 +3086,31 @@ def test_a_failed_restart_still_runs_the_doctor_and_says_why(out_dir):
     assert "doctor: service:zab: failed" in result.failures
 
 
+def test_a_refused_install_row_says_the_doctor_read_no_unit(out_dir):
+    """#1648: where the install refuses a linked `zab.service`, the doctor after it takes no
+    environment from it, and the row says both, neither cut."""
+    from zab.commands import service
+
+    unit = "/home/agent/.config/systemd/user/zab.service"
+    refused = f"zab service failed: refusing to overwrite unmanaged unit: {unit}"
+
+    class Refused(FakeRunner):
+        def __call__(self, argv, **kw):
+            if argv[0] == "ssh" and argv[-1] == pc.SERVICE_INSTALL_CMD:
+                doctor = [{"name": "config", "ok": False, "detail": service.UNIT_NOT_READ}]
+                out = f"{pc.SERVICE_FAILED_MARK}\n{json.dumps(doctor)}\n"
+                return ac.RunResult(1, out, f"{refused}\n")
+            return super().__call__(argv, **kw)
+
+    opts = pc.Options(tag="v0.2.0", out_dir=out_dir, known_hosts=KH)
+    row = {"github": "alice", "repo": "alice/thesis", "zulip_user_id": "101", "ip": ALICE}
+    result = pc.rollout_vm(row, opts, Refused())
+    assert not result.ok and result.failures[:2] == [
+        f"service install / restart: {refused}",
+        f"doctor: config: {service.UNIT_NOT_READ}",
+    ]
+
+
 # ------------------------------------------------------- --restart-codex (issue #214 migration)
 
 
@@ -2727,7 +3255,1384 @@ def test_a_rollout_holds_idle_stop_off_from_its_first_change_to_its_end(out_dir)
     assert remotes.count(pc.IDLE_HOLD_ON_CMD) == 1 and remotes[-1] == pc.IDLE_HOLD_OFF_CMD
 
 
-class OldRelease(FakeRunner):
+# ------------------------------------------------------------------------- --if-idle (#996)
+
+
+def use(**changes) -> str:
+    """`idle_stop.py --in-use`'s answer: a VM idle for 60 minutes, but for `changes`."""
+    facts = {"now": 1e9, "uptime": 7200.0, "turns": 0, "activity": 1e9 - 3600, "jobs": 0,
+             "logins": [], "load": 0.05, "hold": None}  # fmt: skip
+    return json.dumps({**facts, **changes}) + "\n"
+
+
+def gate(**changes) -> str:
+    """`zab gate close`'s answer (SPEC §7.4.1): the gate closed on an idle VM, but for `changes`."""
+    answer = {"gate": "closed", "now": 1e9, "turns": 0, "activity": 1e9 - 3600, "jobs": 0,
+              "sign_in": False}  # fmt: skip
+    return json.dumps({k: v for k, v in {**answer, **changes}.items() if v is not ...}) + "\n"
+
+
+#: `zab gate close` on a release without it (zab's argparse)
+NO_GATE = ac.RunResult(2, "", "zab: error: argument command: invalid choice: 'gate'\n")
+GATE_TIMED_OUT = '({"error": "TimeoutError"})'  # its answer behind an admission that held the lock
+#: The VM's Codex, where agent_clis.py links it, and its daemon's environment as `zab service
+#: install` writes it for push_config's config (`unit_text`); a release's pins that keep it
+LINK = "/home/agent/.local/lib/codex-0.169.1/bin/codex"
+UNIT_ENV = {"PATH": "/home/agent/venv/bin:/home/agent/.elan/bin:/home/agent/.local/bin:"
+                    "/usr/local/bin:/usr/bin:/bin",
+            "VIRTUAL_ENV": "/home/agent/venv", "CODEX_HOME": "/home/agent/.codex"}  # fmt: skip
+PINS = pc.agent_clis.Pins("0.169.1", "a" * 64, "2.1.311", "b" * 64)
+#: The run's read of the daemon (`daemon_read_cmd`), the same for every config push_config renders
+#: (their paths are its own); where agent's login shell finds `PATH_NAMES`, as on the image; and
+#: the config's paths, which no link moves there
+READ = pc.daemon_read_cmd(pc.render_config_toml(ALICE_ROW))
+FOUND = ("/home/agent/.local/bin/codex", "/home/agent/.local/bin/claude",
+         "/home/agent/.local/bin/uv", "/usr/bin/git", "/usr/bin/gp")  # fmt: skip
+PATHS = ("/home/agent/venv/bin", "/home/agent/.elan/bin", "/home/agent/venv")
+
+
+def unit_text(exe: str = LINK, *, listen: str = "unix://", **env: str | None) -> str:
+    """A Codex daemon's unit as `zab service install` writes it (`zab.commands.service.units`)
+    for push_config's config, with `env` changed (None: left out): PATH, then `service_env`'s,
+    then CODEX_HOME."""
+    q, both = json.dumps, {**UNIT_ENV, **env}
+    keys = ["PATH", *(k for k in both if k not in ("PATH", "CODEX_HOME")), "CODEX_HOME"]
+    lines = [f"Environment={q(f'{k}={both[k]}')}\n" for k in keys if both.get(k) is not None]
+    return (
+        "# Managed by zab service install\n[Unit]\nDescription=Codex app-server daemon for zab\n"
+        f"[Service]\nExecStart={q(exe)} {q('app-server')} {q('--listen')} {q(listen)}\n"
+        + lines[0]
+        + "UnsetEnvironment=OPENAI_API_KEY\n"
+        + "".join(lines[1:])
+        + "OOMPolicy=continue\nLimitNOFILE=65536\nRestart=on-failure\nRestartSec=5\n"
+        "[Install]\nWantedBy=default.target\n"
+    )
+
+
+#: agent's login PATH on the image: `~/.elan/bin` first (its ~/.profile), then the rest
+LOGIN_PATH = "/home/agent/.elan/bin:/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin"
+
+
+def daemon_read(link: str = LINK, unit: str | None = None, version: str = "0.2.27", *,
+                found: tuple[str, ...] = FOUND, paths: tuple[str, ...] = PATHS,
+                home: str = "unset\n", config: str = "unset\n",
+                login: str = LOGIN_PATH) -> str:  # fmt: skip
+    """`READ`'s answer: the link's target, the unit (by default one that runs it, unchanged by
+    the config), `zab --version`, where the programs are found, the login shell's CODEX_HOME,
+    ZAB_CONFIG and PATH, the config's paths resolved."""
+    m, unit = pc.DAEMON_MARK, unit_text(link) if unit is None else unit
+    which, real = "".join(f"{f}\n" for f in found), "".join(f"{p}\n" for p in paths)
+    return (f"{m}LINK\n{link}\n{m}UNIT\n{unit}{m}VERSION\n{version}\n{m}WHICH\n{which}"
+            f"{m}CODEX_HOME\n{home}{m}ZAB_CONFIG\n{config}{m}LOGIN_PATH\n{login}\n"
+            f"{m}PATHS\n{real}{m}END\n")  # fmt: skip
+
+
+class Checks(FakeRunner):
+    """`--if-idle`'s first checks and gates, answered in turn per VM from `checks` and `gates`,
+    idle once they run out; a VM in `old` has no `zab gate`, nor its release once installed
+    with `rolled_back`; one in `unmarked` runs a bridge older than its zab, which holds no mark
+    of the gate (#1060); an `scp` raises with `raises`, or sends this process SIGTERM with
+    `term`."""
+
+    def __init__(self, checks=None, gates=None, *, old=(), raises=False, term=False,
+                 rolled_back=False, starting=(), unmarked=(), **kw):  # fmt: skip
+        answers = {READ: daemon_read(), **(kw.pop("answers", None) or {})}
+        super().__init__(answers=answers, **kw)
+        self.checks, self.gates, self.old = checks or {}, gates or {}, set(old)
+        self.unmarked = set(unmarked)
+        self.raises, self.term, self.rolled_back = raises, term, rolled_back
+        self.starting = set(starting)  # its bridge `activating` (review of #1059, N1)
+
+    def __call__(self, argv, *, timeout_s=120.0, env=None, stdin=None):
+        if argv[0] == "scp" and self.raises:
+            raise RuntimeError("lost")
+        if argv[0] == "scp" and self.term:
+            os.kill(os.getpid(), signal.SIGTERM)  # the admin bot's deadline
+            return ac.RunResult(255, "", "Killed by signal 15.")
+        failing = any(needle in argv[-1] for needle in self.fail)
+        if argv[0] == "ssh" and argv[-1] == pc.BRIDGE_STATE_CMD and not failing:
+            self.calls.append(list(argv))
+            return ac.RunResult(
+                0, "activating\n" if argv[-3][7:] in self.starting else "active\n", ""
+            )
+        if argv[0] == "ssh" and argv[-1] == pc.GATE_OPEN_CMD and self.rolled_back:
+            self.calls.append(list(argv))
+            return NO_GATE
+        if argv[0] == "ssh" and argv[-1] in (ac.IN_USE_CMD, pc.GATE_CLOSE_CMD):
+            self.calls.append(list(argv))
+            self.stdins.append(stdin)
+            host = argv[-3][7:]
+            if argv[-1] == pc.GATE_CLOSE_CMD and host in self.old:
+                return NO_GATE
+            if argv[-1] == pc.GATE_CLOSE_CMD and host in self.unmarked:
+                return ac.RunResult(1, '{"error": "NoGatedBridge"}\n', "")
+            first = argv[-1] == ac.IN_USE_CMD
+            queue = (self.checks if first else self.gates).get(host) or [use() if first else gate()]
+            return ac.RunResult(0, queue.pop(0), "")
+        return super().__call__(argv, timeout_s=timeout_s, env=env, stdin=stdin)
+
+
+def if_idle(out_dir, runner, **kw) -> pc.VmResult:
+    opts = pc.Options(tag="v0.2.27", out_dir=out_dir, known_hosts=KH, if_idle=10)
+    return pc.rollout_vm(ALICE_ROW, dataclasses.replace(opts, **kw), runner)
+
+
+def test_if_idle_closes_the_gate_and_stops_the_bridge_before_anything_is_installed(out_dir):
+    runner = Checks(gates={ALICE: [gate()]})
+    assert if_idle(out_dir, runner).ok
+    remotes = runner.remotes(ALICE, holds=True)
+    assert remotes[:9] == [
+        pc.OWNER_CMD, ac.IN_USE_CMD, pc.MKTEMP_CMD, pc.IDLE_HOLD_ON_CMD, READ,
+        pc.BRIDGE_STATE_CMD, pc.GATE_CLOSE_CMD, pc.HEAL_ON_CMD, pc.BRIDGE_STOP_CMD,
+    ]  # fmt: skip
+    stop = next(i for i, c in enumerate(runner.calls) if c[-1] == pc.BRIDGE_STOP_CMD)
+    assert min(i for i, c in enumerate(runner.calls) if c[0] == "scp") > stop  # no upload before
+    assert runner.stdins[1] == ac.IDLE_STOP_SCRIPT.read_text()  # for the system python3
+    # opened and started once each, after the service step, whose start of the bridge this run
+    # stopped is no restart (Codex round 4): a turn its catch-up began would end with one
+    service = remotes.index(pc.SERVICE_INSTALL_IDLE_CMD)
+    assert remotes[service + 1 : service + 3] == [pc.GATE_OPEN_CMD, pc.BRIDGE_START_CMD]
+    assert remotes.count(pc.GATE_OPEN_CMD) == 1 and pc.BRIDGE_START_NB_CMD not in remotes
+    assert pc.SERVICE_INSTALL_CMD not in remotes
+    assert "systemctl --user restart zab.service" in pc.SERVICE_INSTALL_CMD
+    assert pc.SERVICE_INSTALL_IDLE_CMD == pc.SERVICE_INSTALL_CMD.replace(
+        "zab service install && ", "zab service install --keep-codex && "
+    ).replace(
+        "systemctl --user restart zab.service", "systemctl --user start zab.service"
+    )  # its own `--keep-codex` too (#1350)
+
+
+@pytest.mark.parametrize(
+    ("changes", "why"),
+    [
+        ({"turns": 1}, "1 turn(s) running"),
+        ({"jobs": 2}, "2 background job(s) running"),
+        ({"logins": ["ubuntu@pts/0"]}, "logged in: ubuntu@pts/0"),
+        ({"activity": 1e9 - 300}, "zab active 5 min ago"),
+        ({"load": 0.75}, "load 0.75"),
+        ({"hold": 1e9 + 600}, "held by a rollout or a final sync"),
+        ({"turns": "x"}, "turns unknown"),
+    ],
+)
+def test_if_idle_skips_a_vm_in_use_and_changes_nothing(out_dir, changes, why):
+    runner = Checks({ALICE: [use(**changes)]})
+    result = if_idle(out_dir, runner)
+    assert result.skipped == f"not idle ({why})" and not result.failures and not result.ok
+    assert runner.remotes(ALICE, holds=True) == [pc.OWNER_CMD, ac.IN_USE_CMD]
+    assert not [c for c in runner.calls if c[0] == "scp"]
+    row = pc.render([result]).splitlines()[-1]
+    assert row.split()[2:5] == ["skipped", "-", "skipped:"] and f"not idle ({why})" in row
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        (gate(turns=1), "1 turn(s) running"),  # admitted before the gate closed
+        (gate(activity=1e9 - 30), "zab active 0 min ago"),  # a turn admitted and ended since
+        # absent: a time the store holds that no number reads (Codex round 1 on #1354)
+        (gate(activity=...), "zab's activity unknown"),
+        (gate(jobs=None), "background jobs unknown"),
+        (gate(sign_in=True), "a !login sign-in under way"),  # #1196: the stop would cut it
+        (gate(sign_in="yes"), "sign-ins unknown"),
+        # #1223 (Codex on #1214): a gate before #1196 says nothing of a sign-in, whose bridge
+        # may wait for a code: unknown, never none
+        (gate(sign_in=...), "sign-ins unknown"),
+        ('{"error": "TimeoutError"}\n', "the admission gate didn't close " + GATE_TIMED_OUT),
+    ],
+)
+def test_a_turn_admitted_before_the_gate_closed_stops_nothing(out_dir, answer, why):
+    """Codex on #1059 (SPEC §7.4.1): what the gate's read shows skips the row with nothing
+    stopped, uploaded or installed, and the gate opened again."""
+    runner = Checks(gates={ALICE: [answer]})
+    result = if_idle(out_dir, runner)
+    assert result.skipped == f"not idle once the gate closed ({why})" and not result.failures
+    assert runner.remotes(ALICE, holds=True)[4:] == [
+        READ, pc.BRIDGE_STATE_CMD, pc.GATE_CLOSE_CMD, pc.GATE_OPEN_CMD,
+        f"rm -rf -- {STAGING}", pc.IDLE_HOLD_OFF_CMD,
+    ]  # fmt: skip
+
+
+def test_a_starting_bridge_is_skipped_its_gate_never_closed(out_dir):
+    """Review of #1059, N1: a bridge not yet `active` (the waker's boot, or `--start-stopped`'s)
+    may not hold the gate's mark yet, so whether it honors the gate isn't sure: the row is
+    skipped, nothing closed, opened or stopped."""
+    runner = Checks(starting={ALICE})
+    result = if_idle(out_dir, runner)
+    assert result.skipped == "not idle (its bridge is activating, not active)"
+    assert not result.failures and not result.ok
+    assert runner.remotes(ALICE, holds=True)[4:] == [
+        READ, pc.BRIDGE_STATE_CMD, f"rm -rf -- {STAGING}", pc.IDLE_HOLD_OFF_CMD,
+    ]  # fmt: skip
+    assert not [c for c in runner.calls if c[0] == "scp"]
+
+
+def test_a_release_without_the_gate_is_skipped_never_raced(out_dir):
+    runner = Checks(old={ALICE})
+    result = if_idle(out_dir, runner)
+    assert result.skipped == pc.NO_GATE
+    assert pc.NO_GATE == "no admission gate (zab < 0.2.27): use !rollout without if-idle"
+    remotes = runner.remotes(ALICE)
+    assert pc.BRIDGE_STOP_CMD not in remotes and pc.GATE_OPEN_CMD not in remotes
+    assert not result.failures and f"skipped: {pc.NO_GATE}" in pc.render([result])
+
+
+def test_a_bridge_older_than_its_zab_is_skipped_never_raced(out_dir):
+    """Codex round 4: a VM whose zab has the gate while its running bridge, of an older release
+    (a rollout that installed the release, not its config), ignores it. `zab gate close` fails,
+    the gate opened again (`NoGatedBridge`, #1060), and the row is skipped, nothing stopped."""
+    runner = Checks(unmarked={ALICE})
+    result = if_idle(out_dir, runner)
+    assert result.skipped == pc.NO_GATED_BRIDGE and not result.failures
+    remotes = runner.remotes(ALICE)
+    assert pc.BRIDGE_STOP_CMD not in remotes and not [c for c in runner.calls if c[0] == "scp"]
+    assert remotes.count(pc.GATE_OPEN_CMD) == 1  # once more, after `zab gate close`'s own
+    assert f"skipped: {pc.NO_GATED_BRIDGE}" in pc.render([result])
+
+
+@pytest.mark.parametrize(
+    ("fail", "failures"),
+    [
+        ({"user stop zab.service": "no bus"}, ["bridge stop: no bus"]),
+        ({"/config.toml": "lost"}, ["scp config.toml: lost"]),
+        ({"tool install": "no space"}, ["uv tool install: no space"]),
+    ],
+)
+def test_the_gate_is_opened_and_the_bridge_started_again(out_dir, fail, failures):
+    """Each path opens the gate, then starts the bridge with a checked, blocking start: one that
+    doesn't come back is reported (review of #1059, N2). `--no-block` is SIGTERM's alone."""
+    runner = Checks(fail=fail)
+    result = if_idle(out_dir, runner)
+    assert result.failures == failures and not result.installed
+    remotes = runner.remotes(ALICE)
+    after = remotes[remotes.index(pc.BRIDGE_STOP_CMD) + 1 :]
+    assert after.count(pc.GATE_OPEN_CMD) == 1 and after.count(pc.BRIDGE_START_CMD) == 1
+    assert after.index(pc.GATE_OPEN_CMD) < after.index(pc.BRIDGE_START_CMD)
+    assert pc.BRIDGE_START_NB_CMD not in remotes
+    runner = Checks(raises=True)  # an exception too, in `finally`
+    with pytest.raises(RuntimeError):
+        if_idle(out_dir, runner)
+    assert runner.remotes(ALICE)[-4:] == [
+        pc.GATE_OPEN_CMD, pc.BRIDGE_START_CMD, pc.HEAL_OFF_CMD, f"rm -rf -- {STAGING}",
+    ]  # fmt: skip
+
+
+def test_a_rollback_to_a_release_without_the_gate_succeeds(out_dir):
+    """Review of #1059, B2: a rollout under `--if-idle` to a release without `zab gate`, as a
+    rollback would be. The gate closes under the running release; then the one installed has no
+    `zab gate open` (zab's usage error): no failure, and the gate file goes, so that a later
+    release's bridge never finds it. No release so far reaches this: each one before 0.2.27
+    lacks `--keep-codex` too, and is refused before any row (`KEEP_NEEDED`, #1350; Codex round 1
+    on #1571). So the release here is synthetic: it keeps the daemon and has no gate
+    once installed (`rolled_back`)."""
+    runner = Checks(rolled_back=True)
+    result = if_idle(out_dir, runner)
+    assert result.ok and not result.failures and result.installed
+    remotes = runner.remotes(ALICE)
+    opened = remotes.index(pc.GATE_OPEN_CMD)
+    assert remotes[opened + 1 : opened + 3] == [pc.GATE_RM_CMD, pc.BRIDGE_START_CMD]
+    assert pc.GATE_RM_CMD == (
+        "sudo rm -f -- /home/agent/.local/state/zab/admission.gate"
+    )  # the bridge's default state directory, which the config never moves
+
+
+def test_a_failed_reopen_is_always_reported(out_dir):
+    """The review of #1059 (item 1): a failed open or start is the row's failure, or a note
+    when it has one already: both failing at once after a failed upload."""
+    fail = {"/config.toml": "lost", "zab gate open": "no lock", pc.BRIDGE_START_CMD: "masked"}
+    runner = Checks(fail=fail)
+    result = if_idle(out_dir, runner)
+    assert result.failures == ["scp config.toml: lost"]
+    assert "admission gate NOT opened again: no lock" in result.notes
+    assert "bridge NOT started again: masked" in result.notes
+    # a bridge not started again keeps its restart timer, which tries within the hour
+    assert pc.HEAL_ON_CMD in runner.remotes(ALICE) and pc.HEAL_OFF_CMD not in runner.remotes(ALICE)
+    result = if_idle(out_dir, Checks(gates={ALICE: [gate(turns=1)]}, fail={"gate open": "x"}))
+    assert result.failures == ["admission gate open: x"]  # a skip whose gate stayed closed
+
+
+def test_a_restart_timer_not_removed_is_a_note_on_the_row(out_dir):
+    """#1203: the bridge started again, a timer whose removal fails would start it within the
+    hour, after a maintenance stop made meanwhile: the row says so, rolled out all the same."""
+    runner = Checks(fail={pc.HEAL_OFF_CMD: "Failed to stop zab-rollout-heal.timer: no bus"})
+    result = if_idle(out_dir, runner)
+    assert result.ok and result.installed and not result.failures
+    assert result.notes == [f"{pc.HEAL_LEFT} (Failed to stop zab-rollout-heal.timer: no bus)"]
+    assert pc.HEAL_LEFT == (
+        "restart timer NOT removed: zab-rollout-heal.timer may start the bridge within the "
+        "hour, after a stop made meanwhile"
+    )
+    assert f"note: {pc.HEAL_LEFT}" in pc.render([result])
+    assert not if_idle(out_dir, Checks()).notes  # removed: nothing to say
+
+
+def test_the_bridges_restart_timer_is_a_fixed_literal_and_a_missing_one_fails_the_row(out_dir):
+    """Review of #1059 (an apply killed outright, as #1186's restart of the bots did): before
+    its stop, the run arms a timer of agent's user manager that starts the bridge in an hour,
+    and removes it once it has started the bridge. One that fails to arm fails the row before
+    the stop, the gate opened again (Codex round 7)."""
+    assert pc.HEAL_ON_CMD.endswith(
+        "'systemctl --user stop zab-rollout-heal.timer 2>/dev/null; systemd-run --user --quiet "
+        "--collect --unit=zab-rollout-heal --on-active=60min /usr/bin/systemctl --user start "
+        "zab.service'"
+    )
+    assert pc.HEAL_OFF_CMD.endswith("'systemctl --user stop zab-rollout-heal.timer'")
+    runner = Checks(fail={"systemd-run": "no user manager"})
+    result = if_idle(out_dir, runner)
+    assert result.failures == ["restart timer: no user manager"] and not result.installed
+    remotes = runner.remotes(ALICE)
+    assert pc.BRIDGE_STOP_CMD not in remotes and pc.BRIDGE_START_CMD not in remotes
+    assert remotes[remotes.index(pc.HEAL_ON_CMD) + 1] == pc.GATE_OPEN_CMD
+
+
+def test_an_unheld_vm_is_failed_before_its_gate(out_dir):
+    """Codex round 6: under `--if-idle`, a hold that wasn't set leaves idle stop free to power
+    the VM off: the row fails before its gate closes or its bridge stops, and cleans up."""
+    runner = Checks(fail={pc.IDLE_HOLD_ON_CMD: "connection reset"})
+    result = if_idle(out_dir, runner)
+    assert result.failures == ["idle-stop hold: connection reset"]
+    remotes = runner.remotes(ALICE, holds=True)
+    assert pc.GATE_CLOSE_CMD not in remotes and pc.BRIDGE_STOP_CMD not in remotes
+    assert remotes[-2:] == [f"rm -rf -- {STAGING}", pc.IDLE_HOLD_OFF_CMD]
+
+
+@pytest.mark.parametrize(
+    ("linked", "why"),
+    [
+        ("/home/agent/.local/lib/codex-0.168.0/bin/codex", "Codex 0.168.0"),
+        ("", "its Codex unread"),
+    ],
+)
+def test_a_vm_whose_codex_would_move_is_skipped_before_its_gate(out_dir, linked, why):
+    """Codex round 7: a release whose pins move the VM's Codex restarts its daemon at the service
+    install, which would end a sub-agent no check reads (SPEC §8.4): the row is skipped before
+    its gate closes, as is one whose Codex can't be read. The release's own Codex passes."""
+    pins = pc.agent_clis.Pins("0.169.1", "a" * 64, "2.1.311", "b" * 64)
+    runner = Checks(answers={READ: daemon_read(linked)} if linked else {},
+                    fail={} if linked else {READ: "no such file"})  # fmt: skip
+    result = if_idle(out_dir, runner, agent_pins=pins)
+    assert result.skipped == (
+        f"{why}, and this release's 0.169.1 would restart its daemon: use !rollout without if-idle"
+    )
+    assert result.kind == ("codex-restart" if linked else "unread")
+    remotes = runner.remotes(ALICE)
+    assert pc.GATE_CLOSE_CMD not in remotes and pc.BRIDGE_STOP_CMD not in remotes
+    assert not if_idle(out_dir, Checks(), agent_pins=pins).skipped  # its own Codex: no move
+
+
+@pytest.mark.parametrize("pins", [None, PINS])
+def test_a_daemon_behind_its_link_is_skipped_before_its_gate(out_dir, pins):
+    """#996: a rollout that moved the link, then failed before its service step, leaves the
+    daemon's unit on the old package. The config resolves the link, so the next service install
+    renders the new one, and restarts the daemon: the row is skipped before its gate, whether
+    this release has pins or not (`DAEMON_RESTARTS`)."""
+    old = LINK.replace("0.169.1", "0.157.1")
+    runner = Checks(answers={READ: daemon_read(LINK, unit_text(old))})
+    result = if_idle(out_dir, runner, agent_pins=pins)
+    assert result.skipped == (
+        "its Codex daemon runs Codex 0.157.1, its link Codex 0.169.1: the service install would "
+        "restart it: use !rollout without if-idle"
+    )
+    assert result.kind == "codex-restart" and not result.failures and not result.installed
+    remotes = runner.remotes(ALICE)
+    assert pc.GATE_CLOSE_CMD not in remotes and pc.BRIDGE_STOP_CMD not in remotes
+
+
+@pytest.mark.parametrize(
+    ("raw_log", "unit", "changed"),
+    [
+        ("meta", unit_text(), "ZAB_CLAUDE_RAW_LOG"),  # A30's part 3: raw-log=meta named
+        ("off", unit_text(ZAB_CLAUDE_RAW_LOG="meta"), "ZAB_CLAUDE_RAW_LOG"),  # and back
+        ("off", unit_text(listen="unix:///run/codex.sock"), "socket"),
+        ("off", unit_text(PATH="/home/agent/.elan/bin:/usr/bin"), "PATH"),
+        ("off", unit_text(VIRTUAL_ENV="/opt/venv", CODEX_HOME=None), "CODEX_HOME, VIRTUAL_ENV"),
+        ("off", unit_text(**{"A B": "x"}), "an Environment= line"),  # the VM's text: unnamed
+        ("off", unit_text(**{f"K{n}": "x" for n in range(6)}), "K0, K1, K2, K3, …"),
+    ],
+)
+def test_a_change_to_the_daemons_inputs_is_skipped_before_its_gate(out_dir, raw_log, unit,
+                                                                    changed):  # fmt: skip
+    """#996: the config this run installs changes what the daemon's unit takes from it (its
+    socket, PATH's first entries, `service_env`, CODEX_HOME), which the service install would
+    rewrite, restarting the daemon: the row is skipped before its gate, naming what changes."""
+    runner = Checks(answers={READ: daemon_read(unit=unit)})
+    result = if_idle(out_dir, runner, claude_raw_log=raw_log)
+    assert result.skipped == (
+        f"its Codex daemon's unit would change ({changed}): the service install would restart "
+        "it: use !rollout without if-idle"
+    )
+    assert result.kind == "codex-restart" and not result.failures
+    assert pc.GATE_CLOSE_CMD not in runner.remotes(ALICE)
+    meta = daemon_read(unit=unit_text(ZAB_CLAUDE_RAW_LOG="meta"))
+    assert if_idle(out_dir, Checks(answers={READ: meta}), claude_raw_log="meta").ok
+
+
+@pytest.mark.parametrize(
+    ("answer", "what"),
+    [
+        (daemon_read(unit=""), "Codex daemon's unit"),  # no unit, or `sudo cat` failed
+        (daemon_read(unit='ExecStart="/x\n'), "Codex daemon's unit"),  # doesn't split
+        (daemon_read(unit="[Service]\nRestart=no\n"), "Codex daemon's unit"),  # no ExecStart
+        (daemon_read(link=""), "Codex"),
+    ],
+)
+def test_an_unread_daemon_is_skipped_as_unread(out_dir, answer, what):
+    runner = Checks(answers={READ: answer})
+    result = if_idle(out_dir, runner)
+    assert result.skipped == (
+        f"its {what} unread, so the service install may restart it: use !rollout without if-idle"
+    )
+    assert result.kind == "unread" and pc.GATE_CLOSE_CMD not in runner.remotes(ALICE)
+
+
+def test_the_daemon_read_is_one_command_of_argument_lists_whose_sections_never_shift():
+    """#996: the link, the unit (a regular file, to 64 KiB and a byte), the zab, where agent's
+    login shell finds the programs, its CODEX_HOME, ZAB_CONFIG and PATH, and the config's paths
+    resolved, all as agent, who installs the units (Codex round 2 on #1312), the login shell's
+    as the install starts it (`_SERVICE_ENV`, round 5), its lookups by `shutil.which` (round 5),
+    with markers, so a section missing or a login shell's noise shifts none; `--version` as
+    `status.py` takes it."""
+    agent, login = "sudo -u agent -H", pc._SERVICE_ENV
+
+    def shell(script: str) -> str:
+        return login + shlex.quote(f"cd / && {script}")
+
+    which = ('/usr/bin/python3 -I -c \'import shutil; print(*(shutil.which(n) or "" for n in '
+             '("codex", "claude", "uv", "git", "gp",)), sep=chr(10))\'')  # fmt: skip
+    # the unit in the same login shell (Codex round 3), its marker after the shell's profile
+    # has run (round 4), read by `UNIT_READ` alone (round 8; `test_the_unit_read_…`)
+    unit = "echo ---ZAB-DAEMON-UNIT && " + shlex.join(
+        ["/usr/bin/python3", "-I", "-c", pc.UNIT_READ]
+    )
+    env = "printenv {0} && echo set || echo unset"
+    assert READ == (
+        f"echo ---ZAB-DAEMON-LINK; {agent} readlink -f -- /home/agent/.local/bin/codex; "
+        f"{shell(unit)}; echo ---ZAB-DAEMON-VERSION; {shell('zab --version')}; "
+        f"echo ---ZAB-DAEMON-WHICH; {shell(which)}; "
+        f"echo ---ZAB-DAEMON-CODEX_HOME; {shell(env.format('CODEX_HOME'))}; "
+        f"echo ---ZAB-DAEMON-ZAB_CONFIG; {shell(env.format('ZAB_CONFIG'))}; "
+        f"echo ---ZAB-DAEMON-LOGIN_PATH; {shell('printenv PATH')}; echo ---ZAB-DAEMON-PATHS; "
+        f"{agent} realpath -m -- /home/agent/venv/bin /home/agent/.elan/bin /home/agent/venv; "
+        "echo ---ZAB-DAEMON-END"
+    )
+    assert pc._SERVICE_ENV in pc.SERVICE_INSTALL_IDLE_CMD  # the install's own start
+    import sys
+
+    code = shlex.split(which)[-1]  # the lookup's own code, run here as the VM's Python runs it
+    run = [sys.executable, "-I", "-c", code]
+    done = subprocess.run(run, capture_output=True, text=True, timeout=60, check=True)  # noqa: S603
+    assert len(done.stdout.split("\n")) == len(pc.PATH_NAMES) + 1
+    m = pc.DAEMON_MARK  # a greeting from the unit's login shell comes after the link's line
+    greeted = daemon_read().replace(f"{LINK}\n{m}UNIT", f"{LINK}\nWelcome!\n{m}UNIT")
+    assert pc.parse_daemon_read(greeted) == pc.parse_daemon_read(daemon_read())
+    m = pc.DAEMON_MARK
+    read = pc.parse_daemon_read(f"{m}LINK\n{m}UNIT\n{m}VERSION\nnoise\n0.2.27rc1\n{m}END\n")
+    assert read == pc.DaemonRead(version="0.2.27rc1")
+    assert pc.parse_daemon_read(daemon_read(version="zab 9")).version is None
+    assert pc.parse_daemon_read(daemon_read()).found == FOUND
+    assert pc.parse_daemon_read("") == pc.DaemonRead()
+    config = pc.render_config_toml(ALICE_ROW)  # the login shell's noise first: its last lines
+    noisy = pc.DaemonRead(found=("noise", *FOUND), home=("unset",), resolved=PATHS)
+    assert pc.daemon_inputs(config, noisy) == pc.daemon_inputs(
+        config, pc.DaemonRead(found=FOUND, home=("unset",), resolved=PATHS)
+    )
+    assert (
+        pc.daemon_inputs(config, pc.DaemonRead(found=FOUND[1:], home=("unset",), resolved=PATHS))
+        is None
+    )
+    assert (
+        pc.daemon_inputs(config, pc.DaemonRead(found=FOUND, home=("unset",), resolved=PATHS[1:]))
+        is None
+    )
+    cut = pc.parse_daemon_read(daemon_read(unit="ExecStart=x"))  # no last newline: cut at 64 KiB
+    assert (cut.unit, cut.version, cut.found, cut.resolved) == (
+        "ExecStart=x",
+        "0.2.27",
+        FOUND,
+        PATHS,
+    )
+
+
+def test_the_config_paths_are_those_zabs_loader_resolves():
+    """#996: absolute in agent's home, `~` or relative to the config's directory, in order,
+    once each: the unit takes them resolved (Codex round 1 on #1312)."""
+    config = (
+        '[bridge]\nservice_path_prepend = ["~/venv/bin", "bin", "~/venv/bin"]\n'
+        'service_env = { VIRTUAL_ENV = "~/venv", X = "~/x" }\n'
+        '[backends.codex]\nkind = "codex"\ncodex_home = "~/c"\nsocket = "../s.sock"\n'
+    )
+    assert pc.config_paths(config) == [
+        "/home/agent/venv/bin", "/home/agent/.config/zab/bin", "/home/agent/venv",
+        "/home/agent/c", "/home/agent/.config/s.sock",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("raw_log", ["off", "meta"])
+def test_the_daemon_checks_read_what_zab_service_writes(tmp_path, monkeypatch, raw_log):
+    """#996: `unit_values` and `daemon_inputs` against `zab service install`'s own rendering
+    (`units`) of push_config's config, loaded as the VM's zab loads it in agent's home, with
+    each of `PATH_NAMES` found outside the directories PATH always ends with: no change for
+    that config, the raw log's for the other. `service_path` looks up `PATH_NAMES` alone, and
+    ends with `PATH_STANDARD`."""
+    from zab.commands import service
+    from zab.config import load_config
+
+    home = agent_home(monkeypatch, tmp_path)
+    found = {n: f"/opt/{n}/bin/{n}" for n in ("zab", *pc.PATH_NAMES)}
+    looked: list[str] = []
+    monkeypatch.setattr(
+        service.shutil, "which", lambda n, *a, **k: looked.append(n) or found.get(n, "/" in n and n)
+    )
+    row = {"github": "alice", "repo": "alice/thesis", "zulip_user_id": "101"}
+    config = pc.render_config_toml(row, claude_raw_log=raw_log)
+    path = tmp_path / "config.toml"
+    # its binaries under the temporary home too, never this host's (Codex round 1 on #1414)
+    tilde = {pc.CODEX_BINARY: "~/.local/bin/codex", pc.CLAUDE_BINARY: "~/.local/bin/claude"}
+    path.write_text(config.replace(*[f'"{p}"' for p in tilde.popitem()]).replace(
+        *[f'"{p}"' for p in tilde.popitem()]))  # fmt: skip
+    unit = home(service.units(load_config(path))["codex-app-server.service"])
+    assert [n for n in looked if "/" not in n and n != "zab"] == list(pc.PATH_NAMES)
+    argv, env = pc.unit_values(unit)
+    assert argv[0] == pc.CODEX_BINARY  # resolved where the link exists: the package (`named`)
+    assert dict(env)["PATH"].endswith(":" + ":".join(pc.PATH_STANDARD))
+    found = tuple(found[n] for n in pc.PATH_NAMES)
+    read = pc.DaemonRead(found=found, home=("unset",), resolved=PATHS)
+    assert pc.daemon_changes(argv, env, pc.daemon_inputs(config, read)) == []
+    assert pc.respelled(unit, argv[0], pc.daemon_inputs(config, read)) == []  # its own spelling
+    other = pc.render_config_toml(row, claude_raw_log="off" if raw_log == "meta" else "meta")
+    assert pc.daemon_changes(argv, env, pc.daemon_inputs(other, read)) == ["ZAB_CLAUDE_RAW_LOG"]
+
+
+@pytest.mark.parametrize(
+    ("unit", "found", "paths", "changed"),
+    [
+        # an earlier config's directory, gone from this one's (Codex round 1 on #1312)
+        (unit_text(PATH="/home/agent/venv/bin:/home/agent/.elan/bin:/opt/old/bin:"
+                        "/home/agent/.local/bin:/usr/local/bin:/usr/bin:/bin"),
+         FOUND, PATHS, "PATH"),
+        # a program now found outside PATH's last directories
+        (unit_text(), (*FOUND[:4], "/opt/pari/bin/gp"), PATHS, "PATH"),
+        # the venv a link now, which zab's loader resolves (Codex round 1 on #1312)
+        (unit_text(), FOUND, ("/opt/venv/bin", "/home/agent/.elan/bin", "/opt/venv"),
+         "PATH, VIRTUAL_ENV"),
+    ],
+)  # fmt: skip
+def test_the_vms_own_paths_count_too(out_dir, unit, found, paths, changed):
+    """#996: the daemon's PATH whole, as the VM's install would make it, and the config's paths
+    as its loader resolves them on the VM."""
+    runner = Checks(answers={READ: daemon_read(unit=unit, found=found, paths=paths)})
+    result = if_idle(out_dir, runner)
+    assert result.skipped == (
+        f"its Codex daemon's unit would change ({changed}): the service install would restart "
+        "it: use !rollout without if-idle"
+    )
+    assert result.kind == "codex-restart"
+    same = daemon_read(unit=unit_text(PATH=f"/opt/venv/bin:{UNIT_ENV['PATH'].split(':', 1)[1]}",
+                                      VIRTUAL_ENV="/opt/venv"),
+                       paths=("/opt/venv/bin", "/home/agent/.elan/bin", "/opt/venv"))  # fmt: skip
+    assert if_idle(out_dir, Checks(answers={READ: same})).ok  # the link already in the unit
+
+
+#: A workshop VM's config, of push_config's shape, for the daemon unit's two digests (#996)
+FIXTURE = """
+[bridge]
+service_path_prepend = ["~/venv/bin", "~/.elan/bin"]
+service_env = { VIRTUAL_ENV = "~/venv", ZAB_CLAUDE_RAW_LOG = "meta" }
+
+[backends.codex]
+kind = "codex"
+binary = "~/.local/lib/codex-1.0.0/bin/codex"
+"""
+
+
+def agent_home(monkeypatch, tmp_path):
+    """A temporary agent home for a rendering (#1350 item 5; Codex rounds 7 and 9 on #1312):
+    never this host's own `/home/agent`, whose links (a `~/venv`, a `~/.local/bin/codex`) would
+    move what the loader resolves. Returns the mapping of a rendered unit back to
+    `/home/agent`, made before any comparison or digest."""
+    home = tmp_path / "agent-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    # as written, and as the renderer quotes it (`service.quote`, both ways: `%` doubled, `$` too
+    # in a command, then JSON's escapes; Codex rounds 3 and 4 on #1414: a basetemp with any)
+    raw = {str(home.resolve()), str(home)}
+    from zab.commands import service
+
+    quoted = {service.quote(p, command=c)[1:-1] for p in raw for c in (False, True)}
+    there = sorted(raw | quoted, key=len, reverse=True)
+
+    def back(unit: str) -> str:
+        for path in there:
+            unit = unit.replace(path, pc.AGENT_HOME)
+        return unit
+
+    return back
+
+
+def fixed_unit(monkeypatch, tmp_path) -> str:
+    """The Codex daemon's unit as this checkout's `zab service install` renders it for
+    `FIXTURE`, loaded as the VM's zab loads it in agent's home, every program the PATH looks for
+    found outside its standard directories, so that a change to the names it looks for, or to
+    the directories it ends with, shows too."""
+    from zab.commands import service
+    from zab.config import load_config
+
+    home = agent_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(service.shutil, "which", lambda n: n if "/" in n else f"/opt/{n}/bin/{n}")
+    path = tmp_path / "config.toml"
+    path.write_text(FIXTURE)
+    units = service.units(load_config(path), nofile=service.CODEX_NOFILE)
+    return home(units["codex-app-server.service"])
+
+
+def test_a_temporary_home_with_quoted_characters_maps_back(monkeypatch, tmp_path):
+    """Codex round 3 on #1414: a temporary directory whose name has `%` or `$` (pytest's
+    `--basetemp`), which the renderer writes as `%%` and, in a command, `$$`: the rendered unit
+    is mapped back whole, and its digests are the shipped ones."""
+    from zab import pins
+
+    odd = tmp_path / 'pytest%run$x"q\\b'
+    odd.mkdir()
+    unit = fixed_unit(monkeypatch, odd)
+    assert "pytest%" not in unit and str(tmp_path) not in unit, unit
+    assert (pc.unit_revision(unit), pc.unit_rendering(unit)) == (
+        pins.CODEX_DAEMON_REVISION, pins.CODEX_DAEMON_RENDERING,
+    )  # fmt: skip
+
+
+def test_the_codex_daemons_revision_is_its_units_rendering(monkeypatch, tmp_path):
+    """#996: `zab.pins.CODEX_DAEMON_REVISION` is `unit_revision` of the daemon's unit as this
+    release renders it, and `CODEX_DAEMON_RENDERING` its `unit_rendering`, the whole unit, PATH
+    included. A change to the unit's rendering fails this test, with the values to set. The
+    revision lets `--if-idle` skip a VM whose unit another release wrote (Codex round 2 on
+    #1312). The rendering is push_config's own too (`RENDERING`), which its prediction of the
+    units is held to (`test_the_daemon_checks_read_what_zab_service_writes`): a release that
+    renders them otherwise is skipped on every row by an older push_config (Codex round 5)."""
+    from zab import pins
+
+    unit = fixed_unit(monkeypatch, tmp_path)
+    revision, rendering = pc.unit_revision(unit), pc.unit_rendering(unit)
+    assert (pins.CODEX_DAEMON_REVISION, pins.CODEX_DAEMON_RENDERING, pc.RENDERING) == (
+        revision, rendering, rendering,
+    ), (
+        f"the Codex daemon's unit changed: set zab/pins.py's CODEX_DAEMON_REVISION = {revision!r} "
+        f"and CODEX_DAEMON_RENDERING = {rendering!r}, and push_config.py's RENDERING = "
+        f"{rendering!r} once its prediction (daemon_inputs, PATH_NAMES) renders it so"
+    )  # fmt: skip
+    assert pc.REVISION.fullmatch(revision) and pc.REVISION.fullmatch(rendering)
+    # PATH's making moves the rendering, not the revision (Codex round 5): what the first
+    # can see and the second can't
+    fewer = unit.replace("/opt/gp/bin:", "")
+    assert pc.unit_revision(fewer) == revision and pc.unit_rendering(fewer) != rendering
+    lifted = unit.replace("LimitNOFILE=65536", "LimitNOFILE=4096")  # a reload takes it
+    assert pc.unit_rendering(lifted) == rendering
+
+
+def test_a_units_revision_is_what_its_code_writes(monkeypatch, tmp_path):
+    """#996, Codex round 2 on #1312: what a config gives the unit (the values of `ExecStart=`
+    and `Environment=`, how many `service_env` lines) and the lines a reload takes leave its
+    revision alone; whatever else `zab service install` would rewrite moves it: a last newline,
+    a comment, a line moved, an argument not quoted."""
+    from zab.commands import service
+
+    unit = fixed_unit(monkeypatch, tmp_path)
+    revision = pc.unit_revision(unit)
+    assert '"app-server" "--listen" "unix://…"' in pc._masked(
+        '"/x" "app-server" "--listen" "unix:///s"'
+    )
+    same = [
+        unit.replace("codex-1.0.0", "codex-2.0.0").replace("/opt/gp/bin:", ""),
+        unit.replace('Environment="ZAB_CLAUDE_RAW_LOG=meta"\n', ""),
+        unit.replace("LimitNOFILE=65536", "LimitNOFILE=4096").replace("OOMPolicy=continue\n", ""),
+        unit.replace('"unix://"', '"unix:///run/x.sock"'),
+    ]
+    for other in same:
+        assert pc.unit_revision(other) == revision
+    moved = unit.replace('Environment="CODEX_HOME=/home/agent/.codex"\n', "").replace(
+        "UnsetEnvironment=", 'Environment="CODEX_HOME=/home/agent/.codex"\nUnsetEnvironment='
+    )
+    for other in (
+        unit.rstrip("\n"),
+        "# hand-edited\n" + unit,
+        moved,
+        unit.replace('"app-server"', "app-server"),
+        unit + "Nice=5\n",
+        unit.replace('"--listen"', '"--socket"'),
+        unit.replace('Environment="ZAB', 'Environment="EXAMPLE=1"\nEnvironment="ZAB'),
+    ):
+        assert pc.unit_revision(other) != revision and not service.reload_only(unit, other)
+    # the lines a reload takes, by the installer's own pattern, newline and all (round 8)
+    assert (pc._RELOADED.pattern, pc._RELOADED.flags) == (
+        service._RELOADED_LINE.pattern, service._RELOADED_LINE.flags,
+    )  # fmt: skip
+    cut = unit + "\nLimitNOFILE=65536"  # no last newline: the installer rewrites it
+    assert not service.reload_only(unit, cut)
+    assert pc.unit_revision(cut) != revision and pc.unit_rendering(cut) != pc.unit_rendering(unit)
+    # a config's own lines are those push_config writes, whatever the settings (Codex round 4)
+    meta = tomllib.loads(pc.render_config_toml(ALICE_ROW, claude_raw_log="meta"))
+    assert set(meta["bridge"]["service_env"]) == set(pc.CONFIG_ENV)
+
+
+@pytest.mark.parametrize("given", [None, "this", "0123456789abcdef"])
+def test_a_unit_of_another_revision_is_skipped(out_dir, given):
+    """Codex round 2 on #1312: the release's `CODEX_DAEMON_REVISION` against the VM's unit
+    (`unit_revision`): another skips the row, before the values are compared; a release that
+    names none is taken as writing the VM's."""
+    revision = pc.unit_revision(unit_text())
+    result = if_idle(out_dir, Checks(), daemon_revision=revision if given == "this" else given)
+    if given == "0123456789abcdef":
+        assert result.skipped == (
+            f"its Codex daemon's unit is of revision {revision}, this release's "
+            "0123456789abcdef: the service install would restart it: use !rollout without if-idle"
+        )
+        assert result.kind == "codex-restart" and not result.installed
+    else:
+        assert result.ok
+
+
+@pytest.mark.parametrize(
+    ("home", "changed"),
+    [
+        ("/srv/codex\nset\n", "CODEX_HOME"),  # set in agent's login shell since the install
+        ("~/.codex\nset\n", ""),  # as the units expand it, in agent's home
+        ("~agent/.codex\nset\n", ""),  # `Path.expanduser`'s too (#1350 item 4)
+        ("~agent\nset\n", "CODEX_HOME"),  # agent's home itself, not its ~/.codex
+        ("/home/agent/.codex/\nset\n", ""),  # as `Path` writes it (Codex round 3)
+        ("noise\nunset\n", ""),
+        ("", "unread"),  # the shell didn't answer: unknown
+        ("set\n", "unread"),
+    ],
+)
+def test_codex_home_is_the_installs_own(out_dir, home, changed):
+    """Codex round 2 on #1312: a config that names no `codex_home` gives the units the
+    `CODEX_HOME` of the login shell that installs them, else agent's `~/.codex`."""
+    result = if_idle(out_dir, Checks(answers={READ: daemon_read(home=home)}))
+    if not changed:
+        assert result.ok
+    elif changed == "unread":
+        assert result.kind == "unread" and "unread" in result.skipped
+    else:
+        assert f"unit would change ({changed})" in result.skipped
+
+
+def test_the_dry_runs_unit_outside_a_dry_run_reads_unread(out_dir):
+    """#1350 item 9 (the review of #1312, N6 b): `DRY_UNIT`, the dry run's own answer, from a VM
+    in a real run is no unit of zab's: unread, a skip. In a dry run it stands for every VM's."""
+    dry = daemon_read(unit=pc.DRY_UNIT + "\n")
+    result = if_idle(out_dir, Checks(answers={READ: dry}))
+    assert result.kind == "unread" and "unit unread" in result.skipped, result
+    assert if_idle(out_dir, Checks(answers={READ: dry}), dry_run=True).ok
+
+
+def test_a_skip_names_what_didnt_read_and_stays_short_in_the_table(out_dir):
+    """#1350 item 10 (the review of #1312, N7 a and b): a login shell that answered none of
+    the programs' lookups is said so, not "unit unread"; and a skip quoting what the VM sent (a
+    Codex version of 5,000 characters in its link) is cut in the table."""
+    lost = daemon_read(found=())
+    result = if_idle(out_dir, Checks(answers={READ: lost}))
+    assert result.kind == "unread" and "its login shell's answers" in result.skipped, result
+    long = LINK.replace("0.169.1", "0." + "1" * 5000)
+    result = if_idle(out_dir, Checks(answers={READ: daemon_read(link=long)}), agent_pins=PINS)
+    assert result.kind == "codex-restart" and len(result.skipped) > 5000, result.kind
+    row = next(x for x in pc.render([result]).splitlines() if x.startswith("alice"))
+    assert len(row) < pc.SKIP_SHOWN + 200 and row.rstrip().endswith("…"), len(row)
+
+
+@pytest.mark.parametrize("marker", ["END", "VERSION"])
+def test_a_section_marker_inside_the_unit_reads_unread(out_dir, marker):
+    """#1350 item 2 (Codex round 9 on #1312, its re-review 7472255974): a unit file that holds a
+    section's marker, at its end or mid-way, would be split at it, and the parsed unit could
+    equal the original while the file differs. A marker that repeats makes the whole answer
+    unread: the row is skipped, nothing installed."""
+    unit = unit_text() + f"{pc.DAEMON_MARK}{marker}\n"
+    assert pc.parse_daemon_read(daemon_read(unit=unit)) == pc.DaemonRead()
+    result = if_idle(out_dir, Checks(answers={READ: daemon_read(unit=unit)}))
+    assert result.kind == "unread" and not result.installed, result
+
+
+def test_a_cli_the_release_links_may_shadow_skips_the_row(out_dir):
+    """Codex round 3 on #1312: a release with pins links Codex and Claude in `~/.local/bin`
+    before the service install, which may then find one there instead of where agent's login
+    shell finds it now, outside the standard directories, and change the daemon's PATH: the row
+    is skipped. Without pins, nothing is linked: that PATH is the unit's, and nothing changes."""
+    found = (FOUND[0], "/opt/claude/bin/claude", *FOUND[2:])
+    path = UNIT_ENV["PATH"].replace(
+        "/home/agent/.elan/bin:", "/home/agent/.elan/bin:/opt/claude/bin:"
+    )
+    answer = daemon_read(unit=unit_text(PATH=path), found=found)
+    result = if_idle(out_dir, Checks(answers={READ: answer}), agent_pins=PINS)
+    assert result.skipped == (
+        "its login shell finds claude outside /home/agent/.local/bin, where this release's agent "
+        "CLIs link it, which would change its Codex daemon's PATH: the service install would "
+        "restart it: use !rollout without if-idle"
+    )
+    assert result.kind == "codex-restart"
+    assert if_idle(out_dir, Checks(answers={READ: answer})).ok
+    # its directory before ~/.local/bin on the login PATH: the link shadows nothing (round 4)
+    first = daemon_read(
+        unit=unit_text(PATH=path), found=found, login=f"/opt/claude/bin:{LOGIN_PATH}"
+    )
+    assert if_idle(out_dir, Checks(answers={READ: first}), agent_pins=PINS).ok
+    later = daemon_read(
+        unit=unit_text(PATH=path), found=found, login=f"{LOGIN_PATH}:/opt/claude/bin"
+    )
+    assert if_idle(out_dir, Checks(answers={READ: later}), agent_pins=PINS).kind == "codex-restart"
+    # Codex round 5: shadowed in a directory the config puts on PATH anyway, the link changes
+    # nothing there: the row goes on
+    venv = (FOUND[0], "/home/agent/venv/bin/claude", *FOUND[2:])
+    here = daemon_read(
+        found=venv, login=f"/home/agent/.local/bin:/home/agent/venv/bin:{LOGIN_PATH}"
+    )
+    assert if_idle(out_dir, Checks(answers={READ: here}), agent_pins=PINS).ok
+
+
+def test_the_renderers_quoting_is_pinned():
+    """The review of #1414, N3: `service.quote` against literals, in both modes. A change to it
+    fails here first: then widen `FIXTURE` with the character and move `CODEX_DAEMON_RENDERING`
+    and `RENDERING` in the same release (#1350 item 6)."""
+    from zab.commands import service
+
+    value = 'a%b$c"d\\e'
+    widen = "widen FIXTURE with this character and move CODEX_DAEMON_RENDERING and RENDERING"
+    assert service.quote(value) == '"a%%b$c\\"d\\\\e"', widen
+    assert service.quote(value, command=True) == '"a%%b$$c\\"d\\\\e"', widen
+
+
+#: A decoy credential, made at run time in a temporary HOME: never a real one (AGENTS.md §5.2)
+DECOY = b'{"tokens": {"access_token": "decoy-not-a-real-credential-0123456789"}}\n'
+
+
+def unit_read(home: pathlib.Path, **env: str) -> bytes:
+    """`UNIT_READ` as the VM runs it, here, with `home` for agent's: the bytes it sends."""
+    run = [sys.executable, "-I", "-c", pc.UNIT_READ]
+    environ = {"HOME": str(home), "PATH": "/usr/bin:/bin", **env}
+    done = subprocess.run(run, capture_output=True, timeout=60, env=environ, cwd="/")  # noqa: S603
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "link",
+        "fifo",
+        "directory",
+        "unmarked",
+        "over",
+        "hardlink",
+        "parent link",
+        "none",
+        "link, marked",
+        "hardlink, marked",
+    ],
+)
+def test_the_unit_read_sends_only_zabs_unit(tmp_path, kind):
+    """Codex round 8 on #1312: zab never reads, sends or keeps an agent's credential file
+    (AGENTS.md §5.2, SPEC §12), and the unit's path is the VM user's to plant. `UNIT_READ`
+    sends a regular file, with one link, of at most `UNIT_READ_MAX` bytes, that begins with
+    zab's marker, and nothing else: a link to a decoy `auth.json` (`O_NOFOLLOW`), a FIFO (which
+    must not hang it), a directory, a file without the marker, one over the bound, a hard link to
+    the decoy. A parent that links elsewhere is followed, as the install follows it: the marker is
+    what holds there, and the decoy has none."""
+    from zab.commands import service
+
+    assert pc.UNIT_MARKER == service.MARKER
+    home = tmp_path / "home"
+    auth = home / ".codex" / "auth.json"
+    auth.parent.mkdir(parents=True)
+    auth.write_bytes(DECOY)
+    units = home / ".config" / "systemd" / "user"
+    units.mkdir(parents=True)
+    unit = units / "codex-app-server.service"
+    good = unit_text().encode()
+    assert good.startswith(pc.UNIT_MARKER.encode())
+    if kind == "link":
+        unit.symlink_to(auth)
+    elif kind == "fifo":
+        os.mkfifo(unit)
+    elif kind == "directory":
+        unit.mkdir()
+    elif kind == "unmarked":
+        unit.write_bytes(DECOY)
+    elif kind == "over":
+        unit.write_bytes(good + b"#" * pc.UNIT_READ_MAX)
+    elif kind == "hardlink":
+        os.link(auth, unit)
+    elif kind in ("link, marked", "hardlink, marked"):  # each check alone: a file with the
+        marked = home / "marked"  # marker, which `O_NOFOLLOW` or the link count refuses
+        marked.write_bytes(good)
+        unit.symlink_to(marked) if kind == "link, marked" else os.link(marked, unit)
+    elif kind == "parent link":  # ~/.config/systemd/user, a link to the decoy's directory,
+        units.rmdir()  # with a copy of the decoy under the unit's name: the marker refuses it
+        units.symlink_to(auth.parent)
+        (auth.parent / "codex-app-server.service").write_bytes(DECOY)
+    sent = unit_read(home)
+    assert DECOY not in sent and b"decoy" not in sent and sent == b""
+    if kind in ("none", "parent link"):  # zab's own unit, whole, as it is, where the
+        unit.write_bytes(good)  # install wrote it, through a parent link as the install goes
+        assert unit_read(home) == good
+        assert unit_read(home, XDG_CONFIG_HOME=str(home / "elsewhere")) == b""
+    sections = daemon_read(unit=sent.decode())
+    assert pc.parse_daemon_read(sections).unit == ""  # read as `unread`: a skip
+
+
+def test_a_reload_line_without_its_last_newline_is_another_revision(out_dir):
+    """Codex round 8 on #1312: the installer strips a `LimitNOFILE=` line with its newline, so it
+    rewrites a unit that ends in one without it, restarting the daemon; the revision strips as
+    it does, and such a hand-edited unit is skipped. zab's own passes."""
+    revision = pc.unit_revision(unit_text())
+    cut = unit_text() + "\nLimitNOFILE=65536"
+    result = if_idle(out_dir, Checks(answers={READ: daemon_read(unit=cut)}),
+                     daemon_revision=revision)  # fmt: skip
+    assert result.skipped.startswith("its Codex daemon's unit is of revision ")
+    assert if_idle(out_dir, Checks(), daemon_revision=revision).ok
+
+
+def test_a_zab_config_at_the_default_and_a_daemon_behind_its_link(out_dir):
+    """Codex round 6 on #1312: a login shell that sets `ZAB_CONFIG` to the default path, on a
+    VM whose daemon trails its link, is skipped for the daemon, as without `ZAB_CONFIG`; round
+    5's variable rebound the formatter the skip's words use, and raised `TypeError`."""
+    old = LINK.replace("0.169.1", "0.157.1")
+    answer = daemon_read(LINK, unit_text(old), config="~/.config/zab/config.toml\nset\n")
+    result = if_idle(out_dir, Checks(answers={READ: answer}))
+    assert result.skipped.startswith("its Codex daemon runs Codex 0.157.1, its link Codex 0.169.1")
+    assert result.kind == "codex-restart" and not result.failures
+
+
+def test_a_value_spelled_otherwise_than_zab_writes_it_skips_the_row(out_dir):
+    """Codex round 6 on #1312: `/srv/%u` and `/srv/%%u` read alike, but `zab service install`
+    writes only the second (`quote`), and rewrites the first, restarting the daemon. push_config
+    spells the values as zab does (`_quote`, held to `quote` here)."""
+    from zab.commands import service
+
+    for value in ("/srv/%u", "a$b", 'q"uote', "\\back", "é"):
+        assert pc._quote(value) == service.quote(value)
+        assert pc._quote(value, command=True) == service.quote(value, command=True)
+    home = "/srv/%u\nset\n"  # agent's login shell sets CODEX_HOME so
+    lone = unit_text().replace("CODEX_HOME=/home/agent/.codex", "CODEX_HOME=/srv/%u")
+    result = if_idle(out_dir, Checks(answers={READ: daemon_read(unit=lone, home=home)}))
+    assert result.skipped == (
+        "its Codex daemon's unit would change (the spelling of its values): the service install "
+        "would restart it: use !rollout without if-idle"
+    )
+    doubled = lone.replace("/srv/%u", "/srv/%%u")  # as zab writes it: nothing changes
+    assert if_idle(out_dir, Checks(answers={READ: daemon_read(unit=doubled, home=home)})).ok
+
+
+@pytest.mark.parametrize(
+    ("config", "said"),
+    [
+        ("/home/agent/.config/zab/config.toml\nset\n", ""),
+        ("~/.config/zab/config.toml\nset\n", ""),
+        ("/home/agent/other.toml\nset\n", "codex-restart"),
+        ("config.toml\nset\n", "codex-restart"),  # from the install's `cd /`: /config.toml
+        # a `..` resolve() takes after a link, never normalized away (Codex round 5)
+        ("~/.config/zab/link/../config.toml\nset\n", "codex-restart"),
+        ("", "unread"),
+    ],
+)
+def test_a_config_the_install_would_read_instead_skips_the_row(out_dir, config, said):
+    """Codex round 4 on #1312: `zab service install` runs without `--config`, so it reads
+    `ZAB_CONFIG` where agent's login shell sets it: another config than this run's skips the
+    row, and an unread answer is unread."""
+    result = if_idle(out_dir, Checks(answers={READ: daemon_read(config=config)}))
+    assert result.kind == said and (result.ok if not said else not result.installed)
+    if said == "codex-restart":
+        assert result.skipped.startswith("its login shell sets ZAB_CONFIG, so the service install")
+
+
+def test_the_order_of_the_environment_lines_counts(out_dir):
+    """Codex round 2 on #1312: the install rewrites a unit whose `service_env` lines it would
+    write in another order, the same values all the same."""
+    unit = unit_text(ZAB_CLAUDE_RAW_LOG="meta").replace(
+        'Environment="VIRTUAL_ENV=/home/agent/venv"\nEnvironment="ZAB_CLAUDE_RAW_LOG=meta"',
+        'Environment="ZAB_CLAUDE_RAW_LOG=meta"\nEnvironment="VIRTUAL_ENV=/home/agent/venv"',
+    )
+    result = if_idle(out_dir, Checks(answers={READ: daemon_read(unit=unit)}), claude_raw_log="meta")
+    assert "unit would change (the order of its Environment= lines)" in result.skipped
+
+
+def test_a_unit_past_the_read_is_unread(out_dir):
+    """Codex round 2 on #1312: a unit longer than `UNIT_READ_MAX` was cut: unread."""
+    big = unit_text() + "#" * pc.UNIT_READ_MAX + "\n"
+    result = if_idle(out_dir, Checks(answers={READ: daemon_read(unit=big)}))
+    assert result.kind == "unread" and "unit unread" in result.skipped
+
+
+def test_the_release_revision_is_read_from_its_pins(tmp_path, monkeypatch, roster, out_dir):
+    """#996: `CODEX_DAEMON_REVISION` from the wheel's `zab/pins.py`, by `ast`; `invalid` where it
+    isn't one, which no unit's is; None for a release without it. Read only under `--if-idle`.
+    A file that doesn't parse is refused, as `release_pins` refuses it (#1364)."""
+    import zipfile
+
+    def wheel(pins: str | None) -> str:
+        path = tmp_path / f"w{len(list(tmp_path.glob('*.whl')))}.whl"
+        with zipfile.ZipFile(path, "w") as whl:
+            if pins is not None:
+                whl.writestr("zab/pins.py", pins)
+        return str(path)
+
+    read = REAL_RELEASE_REVISION
+    assert read(wheel('CODEX_DAEMON_REVISION = "0123456789abcdef"\n'), "") == "0123456789abcdef"
+    for bad in ('CODEX_DAEMON_REVISION = "XYZ"\n', "CODEX_DAEMON_REVISION = 3\n"):
+        assert read(wheel(bad), "") == "invalid"
+    # read as `release_pins` reads it, which refuses first (#1364; the re-review of #1343, N1)
+    with pytest.raises(pc.ReleaseRefused, match=r"^the release's zab/pins\.py: doesn't parse: "):
+        read(wheel("def ("), "")
+    assert read(wheel('CODEX_VERSION = "1"\n'), "") is None and read(wheel(None), "") is None
+    both = wheel('CODEX_DAEMON_REVISION = "0123456789abcdef"\nCODEX_DAEMON_RENDERING = "f" * 16\n')
+    assert read(both, "", name="CODEX_DAEMON_RENDERING") == "invalid"  # a literal, or nothing
+    this = wheel((pc.CHECKOUT / "src" / "zab" / "pins.py").read_text(encoding="utf-8"))
+    assert read(this, "", name="CODEX_DAEMON_RENDERING") == pc.RENDERING
+    seen = []
+    monkeypatch.setattr(pc, "release_revision", lambda w, t, r=None, name="": seen.append(t))
+    monkeypatch.setattr(pc, "subprocess_runner", Checks())
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4",
+            "--known-hosts", KH, "--only", "alice"]  # fmt: skip
+    pc.main(args)
+    assert seen == []
+    assert pc.main([*args, "--if-idle", "10"]) == 0 and seen == ["v0.1.0rc4"] * 2
+
+
+def auto(result: pc.VmResult) -> dict:
+    line = pc.auto_line(result)
+    assert line.startswith("auto result: ") and "\n" not in line
+    return json.loads(line.removeprefix("auto result: "))
+
+
+class StateLost(Checks):
+    """A VM whose bridge state reads before the gate, and not at the run's end (a timeout)."""
+
+    def __call__(self, argv, **kw):
+        states = [c for c in self.calls if c[-1] == pc.BRIDGE_STATE_CMD]
+        if argv[0] == "ssh" and argv[-1] == pc.BRIDGE_STATE_CMD and states:
+            self.calls.append(list(argv))
+            return ac.RunResult(-1, "", "timed out after 60 s: ssh")
+        return super().__call__(argv, **kw)
+
+
+class Doctor(Checks):
+    """A VM whose doctor fails `codex:login` (pending) and `config`, after the service step."""
+
+    def __call__(self, argv, **kw):
+        if argv[0] == "ssh" and argv[-1] == pc.SERVICE_INSTALL_IDLE_CMD:
+            self.calls.append(list(argv))
+            checks = [{"name": "codex:login", "ok": False}, {"name": "config", "ok": False}]
+            return ac.RunResult(0, json.dumps(checks) + "\n", "")
+        return super().__call__(argv, **kw)
+
+
+class Kept(Checks):
+    """A VM whose service install prints `line`, by default the one of `zab service install
+    --keep-codex` keeping the Codex daemon's unit (#1350), after a profile's greeting; its doctor
+    passing, or failing `config` with `failing`; the service step failing after the line with
+    `failed` (the bridge's start, say); the `ssh` cut after the line with `cut`."""
+
+    def __init__(self, *, failing=False, failed=False, cut=False, line=pc.CODEX_KEPT, **kw):
+        super().__init__(**kw)
+        self.failing, self.failed, self.cut, self.line = failing, failed, cut, line
+
+    def __call__(self, argv, **kw):
+        if argv[0] == "ssh" and argv[-1] in (pc.SERVICE_INSTALL_IDLE_CMD, pc.SERVICE_INSTALL_CMD):
+            self.calls.append(list(argv))
+            if self.cut:
+                return ac.RunResult(255, f"{self.line}\n", "Connection to 203.0.113.1 closed.\n")
+            checks = json.dumps([{"name": "config", "ok": not self.failing}])
+            mark = f"{pc.SERVICE_FAILED_MARK}\n" if self.failed else "Installed user services\n"
+            err = "Job for zab.service failed.\n" if self.failed else ""
+            return ac.RunResult(0, f"Welcome!\n{self.line}\n{mark}{checks}\n", err)
+        return super().__call__(argv, **kw)
+
+
+@pytest.mark.parametrize(
+    ("runner", "pins", "expect"),
+    [
+        (Checks(), None, {"outcome": "updated", "kind": "", "installed": True, "active": True}),
+        (Checks({ALICE: [use(turns=1)]}), None,
+         {"outcome": "skipped", "kind": "in-use", "before": None, "active": None}),
+        (Checks(gates={ALICE: [gate(turns=1)]}), None, {"outcome": "skipped", "kind": "in-use"}),
+        (Checks(gates={ALICE: [gate(sign_in=...)]}), None,
+         {"outcome": "refused", "kind": "sign-ins-unknown"}),
+        (Checks(old={ALICE}), None, {"outcome": "refused", "kind": "no-gate"}),
+        (Checks(unmarked={ALICE}), None, {"outcome": "refused", "kind": "no-gated-bridge"}),
+        (Checks(answers={READ: daemon_read(unit=unit_text(X="1"))}), None,
+         {"outcome": "refused", "kind": "codex-restart", "before": "0.2.27"}),
+        (Checks(answers={READ: daemon_read(unit="")}), None,
+         {"outcome": "skipped", "kind": "unread"}),
+        (Checks(fail={"/config.toml": "lost"}), None,
+         {"outcome": "failed", "kind": "before-release", "reason": "scp config.toml: lost",
+          "installed": False, "active": True}),
+        (Checks(fail={"tool install": "no space"}), None,
+         {"outcome": "failed", "kind": "release", "installed": False}),
+        # the release in, not its config: `installed` all the same (Codex round 1 on #1312)
+        (Checks(fail={"0600 /tmp/zab-push.AbC123/config.toml": "full"}), None,
+         {"outcome": "failed", "kind": "config", "reason": "install config: full",
+          "installed": True}),
+        (Checks({ALICE: ["not JSON\n"]}), None,  # an answer unread: no use seen (round 1)
+         {"outcome": "skipped", "kind": "unread"}),
+        (Checks({ALICE: [use(turns=None)]}), None,  # a fact unread (round 2)
+         {"outcome": "skipped", "kind": "unread"}),
+        (Checks({ALICE: [use(turns=1, load=None)]}), None,  # one unread, a use seen
+         {"outcome": "skipped", "kind": "in-use"}),
+        (Checks(gates={ALICE: ['{"error": "TimeoutError"}\n']}), None,
+         {"outcome": "skipped", "kind": "unread"}),
+        (Checks(gates={ALICE: [gate(jobs=None)]}), None, {"outcome": "skipped", "kind": "unread"}),
+        (Checks(fail={pc.BRIDGE_STATE_CMD: "timed out"}), None,
+         {"outcome": "skipped", "kind": "unread"}),
+        (Checks(starting={ALICE}), None, {"outcome": "skipped", "kind": "in-use"}),
+        (StateLost(), None, {"outcome": "updated", "active": None}),  # unknown (round 1)
+        (Checks(fail={"agent_clis.py install": "agent CLIs: download failed; nothing changed"}),
+         PINS, {"outcome": "failed", "kind": "agent-clis", "installed": True}),
+        # the real failure, not the pending sign-in before it (#1350 item 10: N7 d)
+        (Doctor(), None, {"outcome": "failed", "kind": "doctor", "reason": "doctor: config:",
+                          "doctor": ["codex:login", "config"]}),
+        (Checks(fail={"tools_list.py install": "denied"}), None,
+         {"outcome": "updated", "kind": "", "later": ["tools list: denied"]}),
+        # installed but for its Codex daemon's unit (#1350): not updated, nor tried again
+        (Kept(), None, {"outcome": "refused", "kind": "codex-kept", "installed": True,
+                        "active": True, "reason": pc.DAEMON_KEPT}),
+        (Kept(failing=True), None, {"outcome": "failed", "kind": "doctor", "installed": True}),
+        (Kept(failed=True), None, {"outcome": "failed", "kind": "service", "installed": True}),
+        (Kept(fail={"tools_list.py install": "denied"}), None,
+         {"outcome": "refused", "kind": "codex-kept", "later": ["tools list: denied"]}),
+        (Checks(fail={pc.BRIDGE_START_CMD: "masked"}), None,  # once installed: counted
+         {"outcome": "failed", "kind": "reopen", "reason": "bridge start: masked"}),
+    ],
+)  # fmt: skip
+def test_auto_result_says_each_rows_outcome(out_dir, runner, pins, expect):
+    """#996: `--auto-result`'s line, whose outcome and kind the automatic update acts on: what
+    counts toward its breaker is the release step's failures alone, a later step's said apart;
+    `active` only for a run that stopped the bridge; `before`, the zab read before the gate."""
+    got = auto(if_idle(out_dir, runner, agent_pins=pins, auto_result=True))
+    assert got["slug"] == "alice"
+    assert {k: got[k] for k in expect} == expect, got
+    if got["outcome"] == "updated":
+        assert got["before"] == "0.2.27" and got["reason"] == "" and got["doctor"] == []
+
+
+# ------------------------------------ the release's own install keeps the Codex daemon (#1350)
+
+
+def test_the_idle_install_is_the_releases_keep_codex_and_the_plain_one_as_before():
+    """#1350 (the verdict on #1414, 7538783823): under `--if-idle` the guarantee that no Codex
+    daemon is restarted is the release's own `zab service install --keep-codex`, never a plain
+    install; a rollout without `--if-idle` is as before. The line it prints when it keeps the
+    daemon is the one push_config reads."""
+    from zab.commands import service
+
+    assert "; zab service install --keep-codex && { " in pc.SERVICE_INSTALL_IDLE_CMD
+    assert "; systemctl --user start zab.service; } || " in pc.SERVICE_INSTALL_IDLE_CMD
+    assert "--keep-codex" not in pc.SERVICE_INSTALL_CMD
+    assert pc.CODEX_KEPT == service.CODEX_KEPT
+    assert pc.dry_name(pc.SERVICE_INSTALL_IDLE_CMD).startswith("service install --keep-codex")
+
+
+def test_a_release_keeps_codex_by_its_own_service_install(tmp_path):
+    """#1350: `release_keeps_codex` reads the release's `zab/commands/service.py`, from its wheel
+    or its tag, as Python compiles it: this checkout's registers `--keep-codex`, and so does a
+    call spelled with single quotes; a release's without it, one that names it in a comment or
+    a string alone, one with none, and a tag that doesn't read don't (Codex round 2). One that
+    doesn't compile is refused, as the release's other files are."""
+    import zipfile
+
+    def wheel(source: str | bytes | None) -> str:
+        path = tmp_path / f"w{len(list(tmp_path.glob('*.whl')))}.whl"
+        with zipfile.ZipFile(path, "w") as whl:
+            if source is not None:
+                whl.writestr("zab/commands/service.py", source)
+        return str(path)
+
+    read = REAL_RELEASE_KEEPS_CODEX
+    this = (pc.CHECKOUT / "src" / "zab" / "commands" / "service.py").read_text(encoding="utf-8")
+    assert read(wheel(this), "")
+    before = this.replace('"--keep-codex"', '"--other"')  # as 0.2.26's, which has no such flag
+    named = before + '# "--keep-codex"\nHELP = "use --keep-codex"\nX = ["--keep-codex"]\n'
+    for other in (before, named, None):
+        assert not read(wheel(other), ""), other and other[:20]
+    assert read(wheel("parser.add_argument('--keep-codex', action='store_true')\n"), "")
+    for broken in (b"\xff" + this.encode(), this + "\ndef (\n"):
+        with pytest.raises(pc.ReleaseRefused, match=r"zab/commands/service\.py: doesn't parse"):
+            read(wheel(broken), "")
+    assert read(None, "v0.2.27", lambda argv, timeout_s: ac.RunResult(0, this, ""))
+    assert not read(None, "v0.2.27", lambda argv, timeout_s: ac.RunResult(128, "", "fatal"))
+    damaged = tmp_path / "damaged.whl"  # the bot's refusal, as for its other files (Codex round 1)
+    damaged.write_bytes(b"not a zip archive")
+    with pytest.raises(pc.WheelRefused):
+        read(str(damaged), "")
+
+
+OTHER = "0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    ("keeps", "rendering", "why"),
+    [
+        (False, None, pc.KEEP_NEEDED),  # every release before 0.2.27
+        (False, OTHER, pc.KEEP_NEEDED),
+        (True, OTHER, f"as rendering {OTHER}, this push_config predicts {pc.RENDERING}, so"),
+        (True, pc.RENDERING, ""),
+        (True, None, ""),  # a release without one is taken as this one's
+    ],
+)
+def test_a_release_no_vm_can_take_under_if_idle_is_refused_before_any_is_started(
+    roster, out_dir, monkeypatch, capsys, keeps, rendering, why
+):
+    """#1435 items 2 and 5: under `--if-idle` a release whose service install can't keep the Codex
+    daemon (#1350), or that renders its unit otherwise than this push_config predicts (Codex
+    round 5 on #1312), can go to no VM. Each was a row's skip, read after `--start-stopped` had
+    started its stopped VM, the second after the idle check too, so that a busy row read as one
+    to try again. Now the run is refused, its dry run too: exit 2, no `ssh`, and no
+    `power.StartStop` made, the only thing that starts a VM. Without `--if-idle` neither is
+    read."""
+    asked, windows, runner = [], [], Checks({ALICE: [use(turns=1)]})
+    monkeypatch.setattr(pc, "release_keeps_codex", lambda w, t, r=None: asked.append(t) or keeps)
+    monkeypatch.setattr(pc, "release_revision", lambda w, t, r=None, name="CODEX_DAEMON_REVISION": (
+        rendering if name == "CODEX_DAEMON_RENDERING" else None))  # fmt: skip
+    monkeypatch.setattr(pc, "subprocess_runner", runner)
+    monkeypatch.setattr(pc, "start_stop", lambda *a, **k: windows.append(Window()) or windows[-1])
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.2.26",
+            "--known-hosts", KH, "--start-stopped", "8", "--region", "us-east-1",
+            "--scope-tag", "workshop=w"]  # fmt: skip
+    idle = ["--if-idle", "10"]
+    code = pc.main([*args, *idle, "--auto-result"])
+    out = capsys.readouterr()
+    if why:
+        assert (code, out.out, windows, runner.calls) == (2, "", [], [])
+        assert out.err.startswith("refusing: this release") and why in out.err
+        assert out.err.endswith(": use !rollout without if-idle\n")
+        assert pc.main([*args, *idle, "--dry-run"]) == 2 and not windows
+    else:
+        assert code == 0 and [slug for slug, _ in windows[0].seen] == ["alice", "bob"]
+    asked.clear()
+    assert pc.main(args) == 0 and asked == []
+
+
+def test_a_kept_daemon_is_said_in_its_row_and_counted_apart(roster, out_dir, monkeypatch, capsys):
+    """#1350: the release's install kept the Codex daemon's unit (`CODEX_KEPT`, a whole line of
+    its output). The row is installed and `ok`, with the note that says what it is left with:
+    the bridge on the new release, its Codex daemon on its old unit, and the remedy. A line under
+    the table counts it, apart from the rows skipped. The line inside another, or from a
+    rollout without `--if-idle`, which never passes the flag, counts for nothing."""
+    result = if_idle(out_dir, Kept())
+    assert result.ok and result.daemon_kept and not result.skipped, result
+    assert pc.DAEMON_KEPT in result.notes and "without if-idle at a break" in pc.DAEMON_KEPT
+    row = next(x for x in pc.render([result]).splitlines() if x.startswith("alice"))
+    assert row.split()[2:4] == ["ok", "ok"] and f"note: {pc.DAEMON_KEPT}" in row, row
+    for kept, kw in ((Kept(line="echo " + pc.CODEX_KEPT), {}), (Kept(), {"if_idle": None})):
+        other = if_idle(out_dir, kept, **kw)
+        assert other.ok and not other.daemon_kept and pc.DAEMON_KEPT not in other.notes
+    # the service step failed after keeping it (Codex round 2), or its `ssh` was cut before the
+    # doctor answered (#1435): said, the bridge not claimed, not counted as updated
+    failed, cut = if_idle(out_dir, Kept(failed=True)), if_idle(out_dir, Kept(cut=True))
+    for row in (failed, cut):
+        assert not row.ok and not row.daemon_kept and pc.DAEMON_KEPT not in row.notes
+        assert pc.DAEMON_KEPT_FAILED in row.notes and "bridge" not in pc.DAEMON_KEPT_FAILED
+    assert cut.failures == ["service install / doctor: Connection to 203.0.113.1 closed."]
+    assert failed.failures == ["service install / restart: Job for zab.service failed."]
+    monkeypatch.setattr(pc, "subprocess_runner", Kept(checks={BOB: [use(turns=1)]}))
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.2.27",
+            "--known-hosts", KH, "--if-idle", "10"]  # fmt: skip
+    assert pc.main(args) == 0
+    out = capsys.readouterr().out
+    assert f"\n\n1 {pc.KEPT_LINE}\n" in out, out[-600:]
+    assert "\n1 VM(s) skipped: nothing was installed there;" in out
+
+
+def test_under_if_idle_the_install_says_what_became_of_a_daemon_left_behind(out_dir):
+    """Codex round 2 on #1414: the link moved after the read (a race the pre-filter can't see),
+    so the agent CLIs' step replaces Codex under a daemon still on the old version. A plain
+    rollout says the service install restarts it (test_agent_clis.py); under `--if-idle` the
+    install keeps it, and the row says that alone, never a restart that doesn't happen."""
+    moved = f"agent CLIs: codex 0.168.0 → {PINS.codex}\n{pc.agent_clis.DAEMON_MARK}0.168.0\n"
+    result = if_idle(out_dir, Kept(answers={"agent_clis.py install ": moved}), agent_pins=PINS)
+    assert result.ok and result.daemon_kept, result
+    assert pc.DAEMON_KEPT in result.notes and not [n for n in result.notes if "onto it" in n]
+
+
+def test_auto_result_is_bounded_and_redacted():
+    """ADMIN §1.4 item 4: what a VM prints is data. The reason, the later steps and the doctor's
+    names are cut and redacted (`first_line`), a version only one that reads as such."""
+    token = "ghp_" + "a" * 36
+    result = pc.VmResult(
+        slug="alice", host=ALICE, installed=True,
+        failures=["doctor: x: " + "y" * 900, f"tools list: {token}\x1b[2J"] + ["apt source: z"] * 9,
+        doctor=[{"name": "n" * 500, "ok": False}, "not a check", {"name": "ok", "ok": True}],
+    )  # fmt: skip
+    got = auto(result)
+    assert len(got["reason"]) == 300 and got["reason"].endswith("…")
+    assert len(got["later"]) == 5 and token not in json.dumps(got) and "\x1b" not in got["later"][0]
+    assert got["doctor"] == ["n" * 79 + "…"] and got["before"] is None
+
+
+def test_auto_result_needs_if_idle_and_comes_last(roster, out_dir, monkeypatch, capsys):
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4",
+            "--known-hosts", KH, "--auto-result"]  # fmt: skip
+    with pytest.raises(SystemExit):
+        pc.main(args)
+    assert "--auto-result needs --if-idle" in capsys.readouterr().err
+    monkeypatch.setattr(pc, "subprocess_runner", Checks({BOB: [use(turns=1)]}))
+    assert pc.main([*args, "--if-idle", "10"]) == 0
+    lines = capsys.readouterr().out.rstrip("\n").splitlines()
+    assert [json.loads(x.removeprefix(pc.AUTO))["outcome"] for x in lines[-2:]] == [
+        "updated", "skipped",
+    ]  # fmt: skip
+    assert all(x.startswith(pc.AUTO) for x in lines[-2:]) and pc.AUTO not in "".join(lines[:-2])
+
+
+class CutOnce:
+    """Each remote command's first attempt cut by SIGTERM (exit -15, the signal set as it
+    lands), the next one answered: `reopen`'s own `ssh` in the admin bot's process group."""
+
+    def __init__(self):
+        self.remotes: list[str] = []
+
+    def __call__(self, argv, **kw):
+        self.remotes.append(argv[-1])
+        if self.remotes.count(argv[-1]) == 1:
+            pc.TERMINATED.set()
+            return ac.RunResult(-15, "", "")
+        return ac.RunResult(0, "", "")
+
+
+def test_a_cleanup_sigterm_cut_is_sent_once_more(monkeypatch):
+    """Codex round 6: the admin bot's SIGTERM reaches the `ssh` of `reopen`'s own gate open: it
+    is sent once more, and the start, chosen as it is sent, is `--no-block`, its cut attempt sent
+    once more too, and so is the restart timer's removal, whose result is checked (#1203).
+    Nothing is recorded as failed, and no note."""
+    monkeypatch.setattr(pc, "TERMINATED", threading.Event())
+    runner, result = CutOnce(), pc.VmResult(slug="alice", host=ALICE)
+    pc.reopen(result, runner, lambda remote: ["ssh", remote], True, True)
+    assert runner.remotes == [
+        pc.GATE_OPEN_CMD, pc.GATE_OPEN_CMD, pc.BRIDGE_START_NB_CMD, pc.BRIDGE_START_NB_CMD,
+        pc.HEAL_OFF_CMD, pc.HEAL_OFF_CMD,
+    ]  # fmt: skip
+    assert not result.failures and not result.notes
+
+
+class CutThenGone(CutOnce):
+    """As `CutOnce`, but the timer's removal, done before the signal cut its `ssh`, finds
+    it unloaded when sent once more, as systemd unloads a transient timer it stopped."""
+
+    def __call__(self, argv, **kw):
+        res = super().__call__(argv, **kw)
+        if argv[-1] == pc.HEAL_OFF_CMD and res.ok:
+            return ac.RunResult(5, "", "Failed to stop zab-rollout-heal.timer: Unit "
+                                "zab-rollout-heal.timer not loaded.\n")  # fmt: skip
+        return res
+
+
+def test_a_timer_found_unloaded_once_more_is_removed(monkeypatch):
+    """Codex on #1207: the removal done, then its `ssh` cut by SIGTERM, the one sent once
+    more finds the timer unloaded (exit 5, `not loaded`): it is gone, and can't fire, so
+    the row has no note."""
+    monkeypatch.setattr(pc, "TERMINATED", threading.Event())
+    runner, result = CutThenGone(), pc.VmResult(slug="alice", host=ALICE)
+    pc.reopen(result, runner, lambda remote: ["ssh", remote], True, True)
+    assert runner.remotes.count(pc.HEAL_OFF_CMD) == 2
+    assert not result.failures and not result.notes
+
+
+class OldRelease(Checks):
     """A VM whose release lacks `bridge.worktree_post_create`, which zab would refuse (#996):
     `config` is the config.toml installed, `knows` whether the release installed has the key."""
 
@@ -2749,23 +4654,26 @@ class OldRelease(FakeRunner):
         return self.knows or "worktree_post_create" not in tomllib.loads(self.config)["bridge"]
 
 
-def test_a_failed_release_install_leaves_the_config_its_bridge_starts_on(out_dir):
+@pytest.mark.parametrize("minutes", [None, 10])
+def test_a_failed_release_install_leaves_the_config_its_bridge_starts_on(out_dir, minutes):
     """Design §6 of #996: the config is written for the release being installed, and zab refuses
     keys it doesn't know. Before #996 config.toml went in first, so a failed `uv tool install`
-    left a bridge that refused it at its next start. Now the keys and config follow the release,
-    once it is installed."""
-    opts = pc.Options(tag="v9.9.9", out_dir=out_dir, known_hosts=KH, worktree_hook=True)
+    left a bridge that refused it at its next start, at once under `--if-idle`, whose `finally`
+    starts it. Now the config follows the release, once it is installed."""
     vm = OldRelease(fail={"tool install": "error: No space left on device"})
-    result = pc.rollout_vm(ALICE_ROW, opts, vm)
+    result = if_idle(out_dir, vm, worktree_hook=True, if_idle=minutes)
     assert "worktree_post_create" in tomllib.loads(vm.staged)["bridge"]
     assert result.failures == ["uv tool install: error: No space left on device"]
     assert vm.bridge_starts and not vm.knows and not result.installed
     # the bots' keys went in all the same: new ones (`--regenerate-keys`, ADMIN §1.7) reach
-    # the VM for its bridge's next start (review of #1057, N2)
-    keys = [r for r in vm.remotes(ALICE) if f"{pc.ZAB_CONFIG_DIR}/codex.zuliprc" in r]
-    assert len(keys) == 1 and "config.toml" not in keys[0]
+    # the VM for its bridge's next start, which `--if-idle` makes at once (review of #1057, N2)
+    remotes = vm.remotes(ALICE)
+    keys = [i for i, r in enumerate(remotes) if f"{pc.ZAB_CONFIG_DIR}/codex.zuliprc" in r]
+    assert len(keys) == 1 and "config.toml" not in remotes[keys[0]]
+    assert (pc.BRIDGE_START_CMD in remotes) is (minutes is not None)
+    assert minutes is None or keys[0] < remotes.index(pc.BRIDGE_START_CMD)
     vm = OldRelease()
-    assert pc.rollout_vm(ALICE_ROW, opts, vm).ok and vm.bridge_starts
+    assert if_idle(out_dir, vm, worktree_hook=True, if_idle=minutes).ok and vm.bridge_starts
     assert vm.config == vm.staged
 
 
@@ -2776,11 +4684,170 @@ def test_a_config_that_fails_after_its_release_says_the_release_is_in(out_dir):
     result = pc.rollout_vm(ALICE_ROW, pc.Options(tag="v9.9.9", out_dir=out_dir), runner)
     assert result.failures == ["install config: No space left on device"]
     assert pc.CONFIG_NOT_INSTALLED in result.notes and not result.installed
+    # #1528: true of a fresh VM too, where no bridge runs and no config was: it claims neither
+    assert "the old bridge still runs" not in pc.CONFIG_NOT_INSTALLED
+    assert ": a bridge already running there runs on, and its next start" in pc.CONFIG_NOT_INSTALLED
     remotes = runner.remotes(ALICE)
     assert pc.SERVICE_INSTALL_CMD not in remotes and remotes[-2] == pc.warm_on_cmd(STAGING)
     assert "FAIL" in pc.render([result]) and "the new release is installed, but not" in (
         pc.render([result])
     )
+    # under `--if-idle` the bridge is started again on it: the note says so (review N1)
+    runner = Checks(fail={"0600 /tmp/zab-push.AbC123/config.toml": "No space left on device"})
+    result = if_idle(out_dir, runner)
+    assert pc.CONFIG_NOT_INSTALLED_IDLE in result.notes
+    assert pc.CONFIG_NOT_INSTALLED not in result.notes
+
+
+def test_without_if_idle_nothing_is_checked_gated_or_stopped(out_dir):
+    runner = Checks()
+    assert if_idle(out_dir, runner, if_idle=None).ok
+    gate_and_bridge = {ac.IN_USE_CMD, pc.GATE_CLOSE_CMD, pc.GATE_OPEN_CMD, pc.BRIDGE_STOP_CMD}
+    assert not (gate_and_bridge | {pc.BRIDGE_START_CMD}) & set(runner.remotes(ALICE))
+
+
+def test_sigterm_fails_the_rows_fast_and_reopens_what_they_closed(roster, out_dir, monkeypatch):
+    """The review of #1059 (item 2): at the admin bot's deadline, SIGTERM, then SIGKILL 30 s
+    later. The run catches it: a row under way skips to its `finally`, which opens the gate,
+    starts the bridge without waiting and lifts the hold; a row not started yet does nothing."""
+    runner = Checks(term=True)
+    monkeypatch.setattr(pc, "subprocess_runner", runner)
+    monkeypatch.setattr(pc, "TERMINATED", threading.Event())  # set here alone (Codex round 4)
+    previous = signal.getsignal(signal.SIGTERM)
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4",
+            "--known-hosts", KH, "--if-idle", "10", "--parallel", "1"]  # fmt: skip
+    assert pc.main(args) == 1 and pc.TERMINATED.is_set()
+    alice = runner.remotes(ALICE, holds=True)
+    # through `run_runner`, the timer's removal a cleanup too, refused by none (Codex round 7)
+    assert alice[alice.index(pc.BRIDGE_STOP_CMD) + 1 :] == [
+        pc.GATE_OPEN_CMD, pc.BRIDGE_START_NB_CMD, pc.HEAL_OFF_CMD, f"rm -rf -- {STAGING}",
+        pc.IDLE_HOLD_OFF_CMD,
+    ]  # fmt: skip
+    assert runner.remotes(BOB) == [] and signal.getsignal(signal.SIGTERM) is previous
+
+
+def test_sigterm_during_a_connect_retry_stops_at_once(monkeypatch):
+    """Codex round 2 on #1059: SIGTERM while a connect retry waits ends the wait at once, and
+    no attempt follows, but a cleanup: no install begins after the deadline."""
+    monkeypatch.setattr(ac, "CONNECT_RETRY_WAITS_S", (30.0, 30.0))
+    sent: list[str] = []
+
+    def base(argv, **kwargs):
+        sent.append(argv[-1])
+        if len(sent) == 1:  # the VM answers, then its connects fail
+            return ac.RunResult(0, "", "")
+        return ac.RunResult(255, "", f"ssh: connect to host {ALICE} port 22: Connection timed out")
+
+    pc.TERMINATED.clear()
+    previous = signal.signal(signal.SIGTERM, lambda *_: pc.TERMINATED.set())
+    try:
+        runner = pc.run_runner(base)
+        assert runner(ac.ssh_argv(ALICE, pc.OWNER_CMD, known_hosts=KH)).ok
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+        started = time.monotonic()
+        install = runner(ac.ssh_argv(ALICE, "uv tool install …", known_hosts=KH))
+        assert time.monotonic() - started < 10 and not install.ok
+        assert sent == [pc.OWNER_CMD, "uv tool install …"]  # no attempt after SIGTERM
+        assert runner(ac.ssh_argv(ALICE, pc.IDLE_HOLD_OFF_CMD, known_hosts=KH)).exit_code == 255
+        assert sent[-1] == pc.IDLE_HOLD_OFF_CMD  # a cleanup still goes, without waits
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        pc.TERMINATED.clear()
+
+
+class Window:
+    """`power.StartStop` as the run sees it, recording each row it gets to and whether SIGTERM
+    had come by then."""
+
+    off = halted = ""
+    tripped = False
+
+    def __init__(self):
+        self.cells: dict[str, str] = {}
+        self.seen: list[tuple[str, bool]] = []
+
+    def around(self, row, work, refused):
+        self.seen.append((row["github"], pc.TERMINATED.is_set()))
+        return work()
+
+    def summary(self):
+        return ""
+
+
+class CutAtTheProbe(Checks):
+    """SIGTERM during the idle probe, which the signal cuts (its exit 143)."""
+
+    def __call__(self, argv, **kw):
+        if argv[0] == "ssh" and argv[-1] == ac.IN_USE_CMD:
+            os.kill(os.getpid(), signal.SIGTERM)  # the admin bot's deadline
+            return ac.RunResult(143, "", "Killed by signal 15.")
+        return super().__call__(argv, **kw)
+
+
+def test_a_run_cut_short_by_sigterm_never_exits_0(roster, out_dir, monkeypatch, capsys):
+    """Codex round 5: SIGTERM right after the owner check cuts the idle probe, which reads as a
+    use unread and skips the row, a skip being no failure. The run exits 1 all the same, and
+    says why: nothing was installed because it was cut short."""
+    monkeypatch.setattr(pc, "subprocess_runner", CutAtTheProbe())
+    monkeypatch.setattr(pc, "TERMINATED", threading.Event())  # set here alone
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4",
+            "--known-hosts", KH, "--if-idle", "10", "--only", "alice"]  # fmt: skip
+    assert pc.main(args) == 1
+    out = capsys.readouterr()
+    assert "skipped: not idle (" in out.out and "push_config.py got SIGTERM" in out.err
+
+
+def test_sigterm_starts_no_stopped_vm(roster, out_dir, monkeypatch):
+    """Review of #1059, B1: after SIGTERM, a row not begun yet never reaches the start of its
+    stopped VM (`StartStop.around`), which nothing would stop again before SIGKILL."""
+    window = Window()
+    monkeypatch.setattr(pc, "subprocess_runner", Checks(term=True))
+    monkeypatch.setattr(pc, "start_stop", lambda *a, **k: window)
+    monkeypatch.setattr(pc, "TERMINATED", threading.Event())  # set here alone (Codex round 4)
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4",
+            "--known-hosts", KH, "--parallel", "1", "--start-stopped", "8", "--region",
+            "us-east-1", "--scope-tag", "workshop=w"]  # fmt: skip
+    assert pc.main(args) == 1
+    assert window.seen == [("alice", False)]  # bob's row: refused before any start
+
+
+def test_main_skips_are_not_failures(roster, out_dir, monkeypatch, capsys):
+    """Rows ok or skipped exit 0, the skipped counted under the table; a failed row fails the
+    run. The flag needs a release, and no spare's adoption; its dry run answers as idle."""
+    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4",
+            "--known-hosts", KH, "--if-idle", "10"]  # fmt: skip
+    monkeypatch.setattr(pc, "subprocess_runner", Checks({BOB: [use(turns=1)]}, old={ALICE}))
+    assert pc.main(args) == 0
+    assert "\n2 VM(s) skipped: nothing was installed there;" in capsys.readouterr().out
+    monkeypatch.setattr(pc, "subprocess_runner", Checks({BOB: [use(turns=1)]}, bad_hosts={ALICE}))
+    assert pc.main(args) == 1
+    assert pc.main([*args, "--only", "alice", "--dry-run"]) == 0
+    (line,) = [ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("dry-run")]
+    head = f"dry-run alice ({ALICE}): owner check; idle check; staging dir; idle-stop hold; "
+    assert line.startswith(
+        head + "codex daemon read; bridge state; gate closed; restart timer set; bridge stop; "
+        "scp config.toml "
+    )
+    started = (
+        "; config installed; service install --keep-codex + start + doctor; gate opened; "
+        "bridge start; "
+        "restart timer removed; "
+    )
+    assert started in line
+    for extra, error in (
+        (["--uninstall"], "--if-idle needs a release"),
+        (["--tag", "v1", "--if-idle", "0"], "--if-idle takes 1 to 1440 minutes"),
+        (["--tag", "v1", "--adopt-spare", "alice"], "--if-idle can't be combined with --adopt"),
+        # its own check and stop of the bridge come after the gate's reopen (Codex round 5)
+        (["--tag", "v1", "--lean-reclaim", "apply"], "can't be combined with --lean-reclaim"),
+        # a Codex sub-agent no idle check reads would end with the daemon (Codex round 7)
+        (["--tag", "v1", "--restart-codex"], "can't be combined with --restart-codex"),
+        # its Codex check reads the default path alone: another's daemon would restart (#1203)
+        (["--tag", "v1", "--codex-binary", "/opt/codex"], "can't be combined with --codex-bin"),
+    ):
+        with pytest.raises(SystemExit):
+            pc.main(["--roster", str(roster), "--if-idle", "10", *extra])
+        assert error in capsys.readouterr().err
 
 
 def test_the_idle_stop_service_is_bounded():

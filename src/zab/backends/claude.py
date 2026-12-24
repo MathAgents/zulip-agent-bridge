@@ -31,14 +31,16 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from zab import pins
-from zab.core.presentation import bridge_note
+from zab.backends.claude_shells import NOTE_SUBTYPES, Shells, start_time
+from zab.core.presentation import bridge_note, side_failure
 from zab.core.reason import doctor_reason
+from zab.core.settings import reset_fields, with_resets
 from zab.core.types import (
-    ApprovalDecision,
     BackendEvent,
     BackendKind,
     BackendStatus,
@@ -111,6 +113,13 @@ GIT_IDENTITY_ENV = (
 #: failed, so waiting longer would gain nothing.
 MCP_STARTUP_WAIT_ENV = "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
 MCP_STARTUP_WAIT_MS = 30_000
+#: Offers the task tools (`TaskCreate`, `TaskUpdate`, `TaskList`, `TaskGet`), whose calls are the
+#: status message's plan (`PlanUpdated`, §9.4), with `[backends.claude] task_tools` (#1065).
+#: Claude Code 2.1.311 no longer offers them in `-p` for current models (66 tools against
+#: 2.1.283's 70). In 2.1.332's bundle (read, not run: a lead for the pin) they are offered for
+#: such a model only with this variable set to a true value ("1", "true", "yes", "on"), unless
+#: `CLAUDE_CODE_ENABLE_TASKS` is false, which offers the older `TodoWrite` instead.
+TODO_TOOLS_ENV = "CLAUDE_CODE_ENABLE_TODO_TOOLS"
 #: With a `git_identity` the author already says it was Claude, so Claude Code's own commit
 #: attribution (a `Co-Authored-By: Claude … <noreply@anthropic.com>` trailer, which GitHub shows
 #: as a second author) is turned off for the turn. The object form, which every version since
@@ -220,6 +229,10 @@ class ClaudeConfig:
     # turns unless this is set: unattended `bypassPermissions` agents must not reach a
     # participant's mail (PM on issue #36; DECISIONS). User-scope MCP servers are unaffected.
     claudeai_connectors: bool = False
+    # The task tools, whose calls are the status message's plan, which Claude Code 2.1.311 no
+    # longer offers in `-p` for current models; off until a live check shows the variable at
+    # work on the pin (`TODO_TOOLS_ENV`, #1065)
+    task_tools: bool = False
     # Mid-turn steering (PM on issue #36, Fri Oct 9): the prompt goes in as stream-json, stdin
     # stays open, and a message sent during a turn is written to it (`StreamInput`); off, a
     # turn runs exactly as before. The table turns it on when the key is absent (Drew, Oct 15,
@@ -244,6 +257,7 @@ class ClaudeConfig:
             allowed_tools=list(data.get("allowed_tools") or []),
             disallowed_tools=list(data.get("disallowed_tools") or []),
             claudeai_connectors=bool(data.get("claudeai_connectors", False)),
+            task_tools=bool(data.get("task_tools", False)),
             steer=bool(data.get("steer", True)),  # on unless `steer = false` (#310)
         )
 
@@ -259,12 +273,14 @@ class ClaudeConfig:
 
 
 def effective_settings(config: ClaudeConfig, settings: SessionSettings) -> SessionSettings:
-    """Backend defaults overlaid by the session's settings (§7.2 precedence, backend part)."""
+    """Backend defaults overlaid by the session's settings (§7.2 precedence, backend part). Not
+    for the approval mode (#1704): the core has applied the precedence, the configured mode
+    included, so one left empty was cleared and means Claude Code's own (§5.2)."""
     d = config.defaults
     return SessionSettings(
         model=settings.model or d.model,
         effort=settings.effort or d.effort,
-        approval=settings.approval or d.approval,
+        approval=settings.approval or None,
         sandbox=None,
         account=settings.account or config.default_account,
         extra=dict(settings.extra),
@@ -285,6 +301,13 @@ def check_model_name(model: str) -> None:
     if model.lower() in MODEL_ALIASES or _FULL_MODEL.fullmatch(model):
         return
     raise InvalidSetting("model", model, [*MODEL_ALIASES, FULL_NAME_CHOICE])
+
+
+def model_flag(settings: SessionSettings) -> str | None:
+    """What a process of the session gets as `--model` (§7.9); None: no flag. A model reset by
+    `!model ""` is asked for by name, `default`, until a turn has completed on it: without a flag,
+    `--resume` runs on the model the transcript was saved with (#1588)."""
+    return settings.model or ("default" if "model" in reset_fields(settings) else None)
 
 
 def check_effort(effort: str) -> str:
@@ -400,8 +423,8 @@ def _request_flags(
     argv: list[str] = []
     if settings.approval:
         argv += ["--permission-mode", settings.approval]
-    if settings.model:
-        argv += ["--model", settings.model]
+    if model := model_flag(settings):
+        argv += ["--model", model]
     if settings.effort:
         argv += ["--effort", settings.effort]
     if config.allowed_tools:
@@ -507,6 +530,7 @@ def turn_env(
     bot: str = "",
     session: str = "",
     mcp_wait: bool = True,
+    task_tools: bool = False,
 ) -> dict[str, str]:
     """The environment of a turn: credential and provider variables removed (§9.1), the
     nested-session markers removed (`nested_ok` is kept for callers and has no effect: the
@@ -534,6 +558,10 @@ def turn_env(
     sends a turn's request, MCP state included, so that its prefix is read from the prompt cache
     (#1096). Only the model check doesn't: it starts a conversation that isn't kept, so the
     wait would only slow it. `claude auth` never reads the variable.
+
+    With `task_tools`, `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` offers the task tools, the plan's source
+    (`TODO_TOOLS_ENV`, #1065); without it an inherited value is removed, so the CLI's own choice
+    applies. A turn and `!btw` pass the same, as a side question needs a turn's tools (#1096).
     """
     del nested_ok
     env = dict(os.environ if base is None else base)
@@ -544,10 +572,13 @@ def turn_env(
         "CLAUDE_CONFIG_DIR",
         *ZAB_ENV,
         MCP_STARTUP_WAIT_ENV,
+        TODO_TOOLS_ENV,
     ):
         env.pop(name, None)
     if mcp_wait:
         env[MCP_STARTUP_WAIT_ENV] = str(MCP_STARTUP_WAIT_MS)
+    if task_tools:
+        env[TODO_TOOLS_ENV] = "1"
     if git_identity is not None:
         env["GIT_AUTHOR_NAME"] = env["GIT_COMMITTER_NAME"] = git_identity.name
         env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = git_identity.email
@@ -571,7 +602,9 @@ def new_session_id() -> str:
 #: issue #36, Wed 14:45, "(no final message)"): `ZAB_CLAUDE_RAW_LOG=1` in the bridge's environment
 #: (`push_config.py --claude-raw-log`) writes one JSON line per stdout or stderr line to
 #: `RAW_LOG_DIR/<turn id>.jsonl`: its type, subtype, content block kinds and lengths, never the
-#: content; `=content` adds the line itself. Off by default.
+#: content; `=content` adds the line itself, but for stderr's, a line that isn't a JSON object,
+#: an API-error message and a failed result, which can carry what a sign-in gives (#1439).
+#: Off by default.
 RAW_LOG_ENV = "ZAB_CLAUDE_RAW_LOG"
 RAW_LOG_DIR = "~/.local/state/zab/raw"
 
@@ -608,6 +641,14 @@ def describe_raw_line(stream: str, line: str) -> dict[str, Any]:
     for key in ("subtype", "num_turns", "is_error", "stop_reason", "status", "task_id"):
         if key in obj and isinstance(obj[key], str | int | bool | type(None)):
             record[key] = obj[key]
+    subtype = obj.get("subtype")
+    if (
+        obj.get("error")
+        or obj.get("is_api_error_message")
+        or obj.get("is_error")
+        or (isinstance(subtype, str) and subtype.startswith("error"))
+    ):
+        record["error"] = True  # an API-error message or a failed result: `RawLog` keeps no text
     if obj.get("parent_tool_use_id"):
         record["subagent"] = True
     message = obj.get("message")
@@ -654,7 +695,9 @@ class RawLog:
 
     def __call__(self, stream: str, line: str, t: float) -> None:
         record = {"t": round(t, 3), **describe_raw_line(stream, line)}
-        if self.mode == "content":
+        # `content`: the line of a stdout object, never an error's or stderr's, whose text can
+        # carry a sign-in failure's account e-mail or login URL code (#1439)
+        if self.mode == "content" and "type" in record and not record.get("error"):
             record["line"] = line
         self.write(record)
 
@@ -838,42 +881,116 @@ def _inside_projects(projects: str, path: str) -> bool:
 
 _LINE_LIMIT = 64 * 1024 * 1024  # a single stream-json line can exceed 200 KB
 _STDERR_TAIL = 100
+#: A warning that the CLI prints as it starts, on a model newer than itself among others. The tail
+#: leaves it out: a turn killed on a model that works gave it as the reason (#1565)
+_MODEL_WARNING = "[claude-code:unrecognized_model]"
 
 #: How long stdin stays open after a `result` that left a written line unechoed, if no further
 #: loop starts; then it is closed, and the CLI still runs whatever it has read (`StreamInput`).
 STEER_IDLE_CLOSE_S = 30.0
 
-#: How long stdin stays open after a `result` while only a background sub-agent keeps the turn
-#: going (#660). Then it is closed, and the CLI's own wait applies: in 2.1.283's bundle, `-p`
-#: waits for a background sub-agent once stdin is closed, at most 10 minutes of idle time
-#: (`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, default 600000), and then stops it. So a sub-agent
-#: that never ends holds the turn about 20 minutes at most, or until `!stop`.
+#: How long stdin stays open after a `result` while only a background sub-agent or workflow
+#: keeps the turn going (#660). That much is the bridge's. Then it is closed, and the CLI's own
+#: wait applies, which depends on its version and settings: in 2.1.283's bundle, `-p` waits for
+#: such a task at most `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` of idle time (default 600000, `0`
+#: for ever), and then stops it. `!stop` ends it at any time.
 SUBAGENT_IDLE_CLOSE_S = 600.0
+
+#: How long stdin stays open after a `result` while a background command of the main thread runs
+#: (#1065). Claude Code 2.1.311 holds the turn for such a command until it ends or reaches its
+#: background time limit, then reports it and runs a loop of its own, whatever the bridge does
+#: with stdin; the CLI's idle ceiling never stops one (DECISIONS, the 2026-12-05 rows: L3, L3b).
+#: Closing stdin sooner would only hold the participant's messages for the rest of the wait, as
+#: L3b's 600-s close held one for 15 minutes. So stdin stays open until the CLI reports the
+#: command's end, and this is only a backstop for a CLI that never does. It covers any command's
+#: own limit: 30 minutes by default in stream-json input (R4b, measured with stdin open), or the
+#: `timeout` the agent gives it, at most 2 hours as the CLI's Bash tool states (R4's agent
+#: raised the default to 41 minutes unprompted). A command starts before its loop's `result`, so
+#: it is stopped within 2 hours of the last `result`; 10 minutes more is the margin for the
+#: CLI's report and loop. A constant, not each command's own deadline read from its `tool_use`:
+#: that would follow the tool's input shape, which the CLI may change, to gain an earlier close
+#: only for a CLI that never reports.
+COMMAND_IDLE_CLOSE_S = 7800.0
 
 #: The background task types the CLI waits for at the end of a `-p` run instead of stopping
 #: them: a sub-agent of the Agent tool with `run_in_background` (seen live, DECISIONS, the
-#: 2026-10-25 row of #653's VERIFY a), and a workflow, which 2.1.283's print loop waits for
-#: alike (DECISIONS, 2026-11-05). A background `local_bash` command is stopped about 5 s after
-#: stdin closes, so it keeps nothing open.
-WAITED_TASK_TYPES = frozenset({"local_agent", "local_workflow"})
+#: 2026-10-25 row of #653's VERIFY a), a workflow, which 2.1.283's print loop waits for alike
+#: (DECISIONS, 2026-11-05), and a command of the Bash tool with `run_in_background`, which
+#: 2.1.311 waits for and 2.1.283 stopped about 5 s after stdin closed (#1065). Of the commands,
+#: only the main thread's: a sub-agent's own is stopped (`BackgroundTasks`).
+WAITED_TASK_TYPES = frozenset({"local_agent", "local_workflow", "local_bash"})
 
 
-def waited_tasks(obj: Mapping[str, Any]) -> set[str]:
-    """The ids of the background sub-agents a `background_tasks_changed` lists as running.
+class BackgroundTasks:
+    """The CLI's background tasks, as its main thread's `system` events tell of them (§9.7).
 
-    The object lists every live background task after the change (REPLACE semantics: its
+    `background_tasks_changed` lists every live task after each change (REPLACE semantics: its
     schema in 2.1.283's bundle), each with a `task_type`; a task marked `ambient` is no
     activity. Should a later version list ended tasks with a status, only running ones count.
+    A command a sub-agent started is no main-thread command: 2.1.283's `task_started` for it says
+    `owned_by_subagent` (`subagent_background_quick`), just after the list that adds it, and
+    2.1.311 says so there and with a `parent_task_id` in the list as well (the 2.1.311 recording).
     """
-    tasks = obj.get("tasks")
-    return {
-        str(task.get("task_id"))
-        for task in (tasks if isinstance(tasks, list) else [])
-        if isinstance(task, Mapping)
-        and task.get("task_type") in WAITED_TASK_TYPES
-        and not task.get("ambient")
-        and task.get("status") in (None, "running", "pending")
-    }
+
+    def __init__(self) -> None:
+        self.listed: list[Any] = []  # the last list's entries
+        self.owned: set[str] = set()  # the ids of the commands sub-agents started
+
+    def observe(self, obj: Mapping[str, Any]) -> bool:
+        """Note one stdout object; whether it may change what runs or is waited for."""
+        if obj.get("type") != "system" or obj.get("parent_tool_use_id"):
+            return False
+        if obj.get("subtype") == "background_tasks_changed":
+            tasks = obj.get("tasks")
+            self.listed = list(tasks) if isinstance(tasks, list) else []
+            return True
+        if obj.get("subtype") == "task_started" and obj.get("owned_by_subagent") is True:
+            self.owned.add(str(obj.get("task_id")))
+            return True
+        return False
+
+    def _held(self, task: Mapping[str, Any]) -> bool:
+        """Whether the CLI waits for a task of this type and thread, once stdin is closed. A
+        `task_type` that is no string is no type it waits for, never an error: the list is read
+        at each `result`, which must not fail on it (Codex round 1 on #1266)."""
+        kind = task.get("task_type")
+        if not isinstance(kind, str):
+            return False
+        if kind == "local_bash" and (
+            task.get("parent_task_id") or str(task.get("task_id")) in self.owned
+        ):
+            return False
+        return kind in WAITED_TASK_TYPES
+
+    def waited(self) -> set[str]:
+        """The ids of the running tasks the CLI waits for: each outlives a `result`."""
+        return {
+            str(task.get("task_id"))
+            for task in self.listed
+            if isinstance(task, Mapping)
+            and self._held(task)
+            and not task.get("ambient")
+            and task.get("status") in (None, "running", "pending")
+        }
+
+    def commands(self) -> set[str]:
+        """The ids of the waited tasks that are commands of the main thread's (`local_bash`): the
+        CLI holds the turn for each until it ends or reaches its time limit
+        (`COMMAND_IDLE_CLOSE_S`). A Monitor's task is one too: the list doesn't give a `kind`."""
+        return {
+            str(task.get("task_id"))
+            for task in self.listed
+            if isinstance(task, Mapping) and task.get("task_type") == "local_bash"
+        } & self.waited()
+
+    def stopped(self) -> int:
+        """How many running tasks the CLI stops at the end of the run instead."""
+        return sum(
+            1
+            for task in self.listed
+            if not isinstance(task, Mapping)
+            or (task.get("status") in (None, "running", "pending") and not self._held(task))
+        )
 
 
 def user_line(text: str, uid: str) -> bytes:
@@ -899,21 +1016,25 @@ class StreamInput:
     further loop that ends with its own `result` (DECISIONS, the `steer_*` fixtures).
 
     So at each `result`, stdin is closed once every line written has been echoed (or is listed in
-    the result's `user_message_uuids`) and no background sub-agent runs: no further loop is
+    the result's `user_message_uuids`) and no waited background task runs: no further loop is
     coming and the CLI exits as it does without steering. Otherwise stdin stays open for the
     next `result`. If no further loop starts within `idle_close_s` of a `result` that left a
     line unechoed, stdin is closed anyway; the CLI still runs what it has read, then exits.
     After the close, `send` raises `SteerRejected` and the core holds the message for the next
     turn (§7.3).
 
-    A background sub-agent (`waited_tasks`) outlives the `result` of the loop that started it:
-    the CLI waits for it, and its notification starts a further loop with its own `result`
-    (#660; DECISIONS, #653's VERIFY a). Until then stdin stays open, so that a message is taken
-    in by a loop of its own instead of being held until the sub-agent ends. When the CLI no
-    longer lists one after a `result`, its notification's loop is due, within `idle_close_s`.
-    While only a sub-agent keeps stdin open, it closes `subagent_idle_close_s` after the last
-    `result`, whatever other task-list updates come meanwhile, and the CLI's own wait for the
-    sub-agent applies (`SUBAGENT_IDLE_CLOSE_S`).
+    A waited background task (`BackgroundTasks.waited`: a sub-agent, a workflow, or a command of
+    the main thread's) outlives the `result` of the loop that started it: the CLI waits for it,
+    and its notification starts a further loop with its own `result` (#660; DECISIONS, #653's
+    VERIFY a; for a command, #1065). Until then stdin stays open, so that a message is taken in
+    by a loop of its own instead of being held until the task ends. When the CLI no longer
+    lists one after a `result`, its notification's loop is due, within `idle_close_s`. While
+    only such tasks keep stdin open, it closes, whatever other task-list updates come meanwhile:
+    `command_idle_close_s` after the last `result` while a command runs, a backstop only, since
+    the CLI holds the turn for the command anyway (`COMMAND_IDLE_CLOSE_S`); otherwise
+    `subagent_idle_close_s` after it, and then the CLI's own wait for the sub-agent applies
+    (`SUBAGENT_IDLE_CLOSE_S`). The last command's end with a sub-agent still running brings the
+    close no later than `subagent_idle_close_s` from then.
     """
 
     def __init__(
@@ -922,6 +1043,7 @@ class StreamInput:
         *,
         idle_close_s: float | None = None,
         subagent_idle_close_s: float | None = None,
+        command_idle_close_s: float | None = None,
     ) -> None:
         self.prompt = prompt
         self.prompt_uuid = str(uuid.uuid4())
@@ -929,11 +1051,16 @@ class StreamInput:
         self.subagent_idle_close_s = (
             SUBAGENT_IDLE_CLOSE_S if subagent_idle_close_s is None else subagent_idle_close_s
         )
+        self.command_idle_close_s = (
+            COMMAND_IDLE_CLOSE_S if command_idle_close_s is None else command_idle_close_s
+        )
         self.pending: set[str] = {self.prompt_uuid}  # written, not echoed yet
         self.steers: list[str] = []  # the steers written, in order
         # each steer's uuid -> the core's client_id: the parser reports its echo (#654)
         self.client_ids: dict[str, str] = {}
-        self.agents: set[str] = set()  # the background sub-agents running (`waited_tasks`)
+        self.tasks = BackgroundTasks()
+        self.waited: set[str] = set()  # the waited background tasks running (`tasks.waited`)
+        self.commands: set[str] = set()  # those of them that are commands (`tasks.commands`)
         self.closed = False
         self._after_result = False  # a `result` came, and no further loop has started since
         self._writer: asyncio.StreamWriter | None = None
@@ -989,25 +1116,31 @@ class StreamInput:
         elif kind == "system" and obj.get("subtype") == "init":
             self._after_result = False
             self._disarm()  # a further loop has started
-        elif (
-            kind == "system"
-            and obj.get("subtype") == "background_tasks_changed"
-            and not obj.get("parent_tool_use_id")  # as `StreamParser` reads it
-        ):
-            ran, self.agents = self.agents, waited_tasks(obj)
-            if self._after_result and ran and not self.agents:
-                # the last sub-agent ended while the model was idle: its notification's loop is
-                # due, so the wait shortens to `idle_close_s` (never lengthens: Codex on #814)
+        elif self.tasks.observe(obj):  # as `StreamParser` reads it
+            ran, self.waited = self.waited, self.tasks.waited()
+            had, self.commands = self.commands, self.tasks.commands()
+            if self._after_result and ran and not self.waited:
+                # the last waited task ended while the model was idle: its notification's loop
+                # is due, so the wait shortens to `idle_close_s` (never lengthens: Codex on #814)
                 self._arm(self.idle_close_s, shorten_only=True)
+            elif self._after_result and had and not self.commands:
+                # the last command ended and a sub-agent runs on: a sub-agent's wait from here
+                self._arm(self.subagent_idle_close_s, shorten_only=True)
         elif kind == "result":
             listed = obj.get("user_message_uuids")
             for uid in listed if isinstance(listed, list) else []:
                 self.pending.discard(str(uid))
             self._after_result = True
-            if not self.pending and not self.agents:
+            if not self.pending and not self.waited:
                 self.close()
             else:
-                self._arm(self.subagent_idle_close_s if self.agents else self.idle_close_s)
+                self._arm(self._wait())
+
+    def _wait(self) -> float:
+        """How long stdin stays open after a `result` that leaves something to wait for."""
+        if self.commands:
+            return self.command_idle_close_s
+        return self.subagent_idle_close_s if self.waited else self.idle_close_s
 
     def _arm(self, delay: float, *, shorten_only: bool = False) -> None:
         """Close stdin `delay` seconds from now, unless a further loop starts first. The deadline
@@ -1024,7 +1157,13 @@ class StreamInput:
 
     def _idle(self) -> None:
         self._timer = None
-        if self.agents:
+        if self.commands:
+            log.warning(
+                "claude: a background command is still listed %.0f s after a result, with no "
+                "further loop; closing stdin",
+                self.command_idle_close_s,
+            )
+        elif self.waited:
             log.warning(
                 "claude: a background sub-agent still runs %.0f s after a result, with no "
                 "further loop; closing stdin",
@@ -1086,6 +1225,16 @@ class ClaudeTurn:
         self.started_at: float | None = None
         self._stderr: deque[str] = deque(maxlen=_STDERR_TAIL)
         self._stderr_task: asyncio.Task[None] | None = None
+        #: what the CLI started outside its group, ended if a signal kills it (#1276, §9.6)
+        self.shells = Shells()
+        #: one reading or ending of `shells` at a time: a stop's scan may still run in its
+        #: thread when the turn reaches `end_shells` (Codex round 2 on #1315)
+        self._shells_lock = asyncio.Lock()
+        self._cli_start: str | None = None  # the CLI's start time, read at spawn (`Shells.note`)
+        self._reused = False  # the group's id was seen to name another process (`_id_reused`)
+        self._scans: set[asyncio.Future[None]] = set()  # the scans still running (`_scan`)
+        self._periodic: asyncio.Future[None] | None = None  # `_scan_periodically`
+        self._frozen = False  # SIGSTOPped, at a cancel during the prompt's write (`_drained`)
 
     @property
     def stderr_tail(self) -> str:
@@ -1107,6 +1256,10 @@ class ClaudeTurn:
             self.pgid = os.getpgid(self.proc.pid)
         except ProcessLookupError:  # already gone; the group id equals the pid anyway
             self.pgid = self.proc.pid
+        # read while the CLI is our unreaped child, so that its pid names it (#1276)
+        self._cli_start = start_time(self.proc.pid)
+        if self._cli_start is not None:  # from the spawn, the prompt's write included (#1340)
+            self._periodic = asyncio.ensure_future(self._scan_periodically())
         if self.on_spawn is not None:
             # Before the prompt is written: a stop must be able to signal a child that has
             # not started reading stdin yet, while drain() below is blocked.
@@ -1116,20 +1269,68 @@ class ClaudeTurn:
         assert self.proc.stdin is not None
         self._stderr_task = asyncio.create_task(self._read_stderr())
         stream = self.stream_input
+        # drain() only once the whole prompt is in the pipe, not merely under the transport's
+        # high-water mark, so that no cancel after `start()` finds part of it still to be
+        # written (Codex at f33fd386 on #1367); the defaults again on every way out, for the
+        # steers (on a transport already closed, a no-op). A prompt the pipe takes at once is
+        # written as before, with no wait
+        transport = self.proc.stdin.transport
+        transport.set_write_buffer_limits(high=0)
         try:
             self.proc.stdin.write(
                 self.prompt.encode("utf-8") if stream is None else stream.first_line()
             )
-            await self.proc.stdin.drain()  # may block on a long prompt: cancellable
+            # may block on a long prompt, and be cancelled there (`_drained`)
+            if not await self._drained() and stream is not None:
+                stream.close()  # the CLI is gone: no steer will be read
         except (BrokenPipeError, ConnectionResetError):
             pass  # the process died early; the exit code tells the story
-        except BaseException:  # cancelled while writing: never leave the process behind
-            self._signal_group(signal.SIGKILL)
-            raise
+        finally:
+            transport.set_write_buffer_limits()
         if stream is None:
             self.proc.stdin.close()
         else:
             stream.attach(self.proc.stdin)
+
+    async def _drained(self) -> bool:
+        """The prompt's `drain()`, or False once the CLI has exited with the prompt still being
+        written: then what isn't written is dropped (the transport aborted), since a descendant
+        holding the CLI's stdin open would keep it, and the turn with it, waiting for good,
+        short of the cleanup that ends that descendant (Codex round 3 on #1367).
+
+        A cancel here while the prompt isn't all in the pipe (the transport still holds some
+        of it) first freezes the CLI's group (SIGSTOP), and the rest is dropped then too: a
+        stopped CLI reads no more of its prompt, neither the whole of a cancelled turn's nor a
+        part and an end of input. `run_turn`, the only caller, closes the turn as after any
+        cancel, its read before the signal seeing a group that holds still (what is in other
+        sessions runs on), then SIGKILLs it (`interrupt`), so that what the CLI started outside
+        its group before reading its prompt is ended, once a read has recorded it (#1389, which
+        took this in place of #1367's held descriptor; #1340). A cancel once all of it is in
+        the pipe, as at the yield of a prompt the pipe took at once, freezes nothing: the turn
+        is stopped from SIGINT, as any started turn (Codex round 1 on #1437). Nor does one that
+        finds the CLI already reaped: what is left of its group is stopped by the whole ladder,
+        from SIGINT, and the rest of the prompt is dropped all the same (review of #1437, N3)."""
+        assert self.proc is not None and self.proc.stdin is not None
+        transport = self.proc.stdin.transport
+        drain = asyncio.ensure_future(self.proc.stdin.drain())
+        drain.add_done_callback(_retrieved)
+        exited = asyncio.ensure_future(self._exited())
+        try:
+            await asyncio.wait({drain, exited}, return_when=asyncio.FIRST_COMPLETED)
+            written = drain.done()
+        except asyncio.CancelledError:
+            # not once the CLI has been reaped, its pid no longer held by it (#1389)
+            if self.proc.returncode is None and transport.get_write_buffer_size():
+                self._frozen = self._signal_group(signal.SIGSTOP)
+            raise
+        finally:
+            exited.cancel()
+            drain.cancel()  # a no-op once done
+            if transport.get_write_buffer_size():  # never on a transport lost: it holds nothing
+                transport.abort()
+        if written:
+            drain.result()  # its BrokenPipeError or ConnectionResetError, as before
+        return written
 
     async def _read_stderr(self) -> None:
         assert self.proc is not None and self.proc.stderr is not None
@@ -1141,7 +1342,8 @@ class ClaudeTurn:
             if not raw:
                 return
             line = raw.decode("utf-8", errors="replace").rstrip("\n")
-            self._stderr.append(line)
+            if not line.startswith(_MODEL_WARNING):
+                self._stderr.append(line)
             if self.on_raw:
                 self.on_raw("stderr", line, self._elapsed())
 
@@ -1210,6 +1412,11 @@ class ClaudeTurn:
                 if isinstance(obj, dict):
                     if self.stream_input is not None:
                         self.stream_input.observe(obj)
+                    subtype = obj.get("subtype")
+                    # a subtype of another type is no reason to fail the turn (Codex on #1315)
+                    if obj.get("type") == "system" and isinstance(subtype, str):
+                        if subtype in NOTE_SUBTYPES:
+                            await self._scan_bounded()  # a background command may have started
                     yield obj
         finally:
             if self.stream_input is not None:
@@ -1287,8 +1494,20 @@ class ClaudeTurn:
         if transport is not None:
             transport.close()  # drops the pipe ends we hold; the lingering holder is gone
 
+    def _id_reused(self) -> bool:
+        """Whether the group's id, the CLI's pid, names another process now: the kernel gives a
+        pid out again only once no process of its group or session is left, so none of the
+        turn's group is, and a signal to that id would reach a stranger's (#1389). Once seen, it
+        holds for the turn: that process may exit, its children left in its group (Codex round 2
+        on #1652)."""
+        if self.pgid is None or self._cli_start is None:  # no start time to compare: not known
+            return False
+        if not self._reused:
+            self._reused = start_time(self.pgid) not in (None, self._cli_start)
+        return self._reused
+
     def _signal_group(self, sig: signal.Signals) -> bool:
-        if self.pgid is None:
+        if self.pgid is None or self._id_reused():
             return False
         try:
             os.killpg(self.pgid, sig)
@@ -1298,7 +1517,7 @@ class ClaudeTurn:
 
     def group_alive(self) -> bool:
         """True while any process of the turn's group exists (§9.6)."""
-        if self.pgid is None:
+        if self.pgid is None or self._id_reused():
             return False
         try:
             os.killpg(self.pgid, 0)
@@ -1324,18 +1543,109 @@ class ClaudeTurn:
         Each signal goes to the whole process group, and the escalation continues until no
         member of the group is left, not merely until `claude` itself has exited: a tool
         process that ignores SIGINT must not outlive a stop (§9.9 "kill process groups"). A
-        steerable turn's stdin is closed first, so no steer is accepted after a stop.
+        steerable turn's stdin is closed first, so no steer is accepted after a stop. A group
+        frozen at a cancel (`_drained`), which can act on neither SIGINT nor SIGTERM, gets the
+        SIGKILL alone, after its read, with no grace (#1389).
         """
         if self.stream_input is not None:
             self.stream_input.close()
         if not self.group_alive():
             return
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+        ladder = (signal.SIGINT, signal.SIGTERM, signal.SIGKILL)
+        for sig in ladder[2:] if self._frozen else ladder:
+            await self._scan_bounded()  # what the signal may leave, if it kills the CLI
             if not self._signal_group(sig):
                 return
             if await self._wait_group(grace_s):
                 return
         log.warning("claude: process group %s still alive after SIGKILL", self.pgid)
+
+    async def _scan_bounded(self) -> None:
+        """`_note_shells` at the stream's `init`, `task_started` and `background_tasks_changed`
+        and before a stop's signal (#1276), waited for at most `STOP_SCAN_WAIT_S` and never
+        cancelled: a scan still queued behind others on `_PROC_READS`, or running, finishes in
+        the background, kept in `_scans`, holding the lock, so that `end_shells` still comes
+        after it, and neither the stream nor a stop nor a cancellation waits on it (review of
+        #1315, B1 and B3)."""
+        await asyncio.wait({self._scan()}, timeout=STOP_SCAN_WAIT_S)
+
+    async def _scan_periodically(self) -> None:
+        """A scan (`_scan`, not waited for, and only when none is pending) every `SCAN_EVERY_S`
+        from the spawn until the CLI exits, whatever the stream says or doesn't: Claude Code runs
+        a foreground command in a session of its own too, and tells of it only seconds later, or
+        never, and the CLI may start something before it reads its prompt (#1340; Codex rounds 1
+        and 2 on #1367). `run_turn` stops it at its cleanup (`stop_periodic_scans`); otherwise
+        it ends at the first tick after the CLI's exit, with no poller of its own (round 4)."""
+        while True:
+            await asyncio.sleep(SCAN_EVERY_S)
+            if self.proc is None or self.proc.returncode is not None:
+                return
+            if not self._scans:
+                self._scan()
+
+    def stop_periodic_scans(self) -> None:
+        """No periodic scan more: the CLI has gone, or is beyond stopping (`close()` is done)."""
+        if self._periodic is not None:
+            self._periodic.cancel()
+
+    def _scan(self) -> asyncio.Future[None]:
+        """`_note_shells` as a task, kept in `_scans` until it ends, never cancelled."""
+        scan = asyncio.ensure_future(self._note_shells())
+        self._scans.add(scan)
+        scan.add_done_callback(self._scans.discard)
+        scan.add_done_callback(_retrieved)
+        return scan
+
+    async def _note_shells(self) -> None:
+        """Record what the CLI, while it runs, has started outside its group (`Shells.note`), on
+        the reads' own threads (`_PROC_READS`). Without the CLI's start time, as without
+        `/proc` (macOS), `note` records nothing, so this returns at once, taking neither the
+        lock nor a thread (#1340, Codex at 7d50cf6f on #1315)."""
+        proc = self.proc
+        if proc is None or proc.returncode is not None or self.pgid is None:
+            return
+        if self._cli_start is None:  # no `/proc`: nothing to record
+            return
+        async with self._shells_lock:
+            try:
+                await _to_its_end(
+                    asyncio.get_running_loop().run_in_executor(
+                        _PROC_READS, self.shells.note, proc.pid, self.pgid, self._cli_start
+                    )
+                )
+            except Exception as exc:  # reading /proc must never end the turn
+                log.warning("claude: background processes not read (%s)", type(exc).__name__)
+
+    async def end_shells(self) -> None:
+        """Once the CLI has gone: if a signal killed it, so that its own cleanup never ran, end
+        what it started outside its group and still runs (`Shells.end`; #1276, §9.6). A CLI
+        that exited by itself, on SIGINT too, stopped its background commands itself. A
+        cancellation, as at shutdown, waits for it to its end, a wait for a scan's lock included
+        (Codex round 4 on #1315)."""
+        await _to_its_end(self._end_shells())
+
+    async def _end_shells(self) -> None:
+        proc = self.proc
+        if proc is None or proc.returncode is None or proc.returncode >= 0:
+            return
+        async with self._shells_lock:  # after a scan still running, which may add to it
+            if not self.shells.sessions:
+                return
+            try:
+                count, sessions, left = await _to_its_end(asyncio.to_thread(self.shells.end))
+            except Exception as exc:
+                log.warning("claude: background processes not ended (%s)", type(exc).__name__)
+                return
+        if count or left:
+            log.warning(
+                "claude: pid %s was killed by signal %d; ended what it had started outside its"
+                " group: %d process(es) in %d session(s), %d still running",
+                proc.pid,
+                -proc.returncode,
+                count,
+                sessions,
+                left,
+            )
 
     async def terminate(self) -> None:
         """Shutdown path: the same sequence, used for every running turn (§9.6)."""
@@ -1357,6 +1667,92 @@ class ClaudeTurn:
                 await self._stderr_task
 
 
+#: The most `run_turn` waits, through cancellations, for the cleanup of what a CLI killed by a
+#: signal left outside its group (`end_shells`, about 3 s), with room. `close()` before it is
+#: always waited for to its end, bounded by its graces and `STOP_SCAN_WAIT_S` (about 11 s), so
+#: that the session is released only once the CLI is gone (review of #1315, B2). Past the limit
+#: `run_turn` stops waiting, and the shells' cleanup runs on in the background to its end, never
+#: cancelled (Codex at 24f3137c), kept in `_DETACHED` meanwhile; `ClaudeBackend.close` waits for
+#: those once more, at most this long again, and logs any still running.
+CLEANUP_LIMIT_S = 15.0
+#: The most a stop's signal waits for the `/proc` scan before it (review of #1315, B1), and the
+#: stream for the scan at its `init`, `task_started` or `background_tasks_changed` (B3): the
+#: scans of every turn share two threads (`_PROC_READS`), and neither a stop nor the stream nor
+#: a cancellation must wait on a scan held up there. Past it the signal goes out, or the stream
+#: goes on, and the scan finishes in the background.
+STOP_SCAN_WAIT_S = 1.0
+#: The `/proc` scans' own threads (`Shells.note`), so that none queues behind other blocking
+#: work of the bridge in asyncio's default executor: one still queued when a signal kills the CLI
+#: records nothing (#1389; Codex at 6932d33d on #1367, whose reviewer's probe held the default
+#: executor through a stop and left the command running). Two: a turn scans one at a time (its
+#: lock), and a scan takes milliseconds. `Shells.end`, which sleeps through its grace, stays off.
+_PROC_READS = ThreadPoolExecutor(2, thread_name_prefix="zab-proc")
+#: A turn's periodic scan, every this many seconds from the CLI's spawn until it exits (#1340;
+#: Codex on #1367): a foreground command runs in a session of its own too, and Claude Code
+#: 2.1.337 tells of it only about 3 s after its start (a `task_started`; 2.1.311 3.08 s after the
+#: `tool_use`, in one live run), so that one running longer than this is recorded whatever the
+#: stream says, unless the scan is held up behind others. A scan took 5 ms with 750 processes
+#: and 41 ms with 3,500 (review of #1315), so about 2% of a core for that measured workload of
+#: 3,500 processes; its reads again of a deep chain of descendants are linear since #1389,
+#: where every check of an ancestor passes (`Shells._chain_holds`).
+SCAN_EVERY_S = 2.0
+#: The cleanups `_to_its_end` stopped waiting for, until they end.
+_DETACHED: set[asyncio.Future[Any]] = set()
+
+
+async def _to_its_end(awaitable: Awaitable[Any], *, limit_s: float | None = None) -> Any:
+    """`awaitable`, run as a task and awaited to its end even when the caller is cancelled
+    meanwhile, the cancellation then raised. A thread runs on regardless, and a lock held around
+    one must not be released before it is done (Codex rounds 3 and 4 on #1315). With `limit_s`,
+    once that long has passed the task is no longer waited for, and None is returned, or the
+    caller's cancellation raised (round 5). It is never cancelled: it runs on to its end in the
+    background, kept in `_DETACHED` (Codex at 24f3137c). `run_turn` gives a limit to the shells'
+    cleanup alone, never to `close()` (review, B2)."""
+    work = asyncio.ensure_future(awaitable)
+    loop = asyncio.get_running_loop()
+    deadline = None if limit_s is None else loop.time() + limit_s
+    cancelled: asyncio.CancelledError | None = None
+    while not work.done():
+        left = None if deadline is None else deadline - loop.time()
+        if left is not None and left <= 0:
+            log.warning(
+                "claude: a turn's cleanup still ran after %.1f s; no longer waited for", limit_s
+            )
+            _DETACHED.add(work)
+            work.add_done_callback(_DETACHED.discard)
+            work.add_done_callback(_retrieved)
+            if cancelled is not None:
+                raise cancelled
+            return None
+        try:
+            await asyncio.wait({work}, timeout=left)  # a cancelled wait leaves `work` running
+        except asyncio.CancelledError as exc:
+            cancelled = cancelled or exc
+    if cancelled is not None:
+        _retrieved(work)  # the cancellation is what the caller gets
+        raise cancelled
+    return work.result()
+
+
+def _retrieved(work: asyncio.Future[Any]) -> None:
+    """Mark a finished task's outcome as seen, its exception included."""
+    if not work.cancelled():
+        work.exception()
+
+
+async def _close_and_end(turn: ClaudeTurn, closing: bool) -> None:
+    """`run_turn`'s cleanup: `close()` after an abnormal end, then `end_shells`, which runs
+    even if the close fails. One task, awaited through a second cancellation, so that one that
+    comes during `close()`'s graces skips neither (Codex round 5 on #1315). The close is waited
+    for to its end, the shells' cleanup at most `CLEANUP_LIMIT_S` (review, B2)."""
+    try:
+        if closing:
+            await turn.close()
+    finally:
+        turn.stop_periodic_scans()
+        await _to_its_end(turn.end_shells(), limit_s=CLEANUP_LIMIT_S)
+
+
 async def run_turn(
     argv: list[str],
     *,
@@ -1375,10 +1771,12 @@ async def run_turn(
     `on_start` (plain or coroutine function) is called with the `ClaudeTurn` as soon as the
     process exists (its `pgid` is then known, §9.6), before the prompt is written, and
     `turn_holder`, if given, receives it at the same moment, so the caller can interrupt it even
-    while the stdin write is blocked. If the
-    caller is cancelled or a callback raises, the process group is killed before the exception
-    propagates. The stream-json → event mapping lives in `claude_stream.py`. `stream_input`
-    makes the turn steerable (`StreamInput`; the argv needs `--input-format stream-json`).
+    while the stdin write is blocked. If the caller is cancelled or a callback raises, the
+    process group is stopped (`ClaudeTurn.close`) before the exception propagates, during the
+    stdin write too (#1340). Once the CLI has gone, if a signal killed it, what it started
+    outside its group and still runs is ended too (`ClaudeTurn.end_shells`, #1276). The
+    stream-json → event mapping lives in `claude_stream.py`. `stream_input` makes the turn
+    steerable (`StreamInput`; the argv needs `--input-format stream-json`).
     """
 
     async def spawned(t: ClaudeTurn) -> None:
@@ -1410,8 +1808,9 @@ async def run_turn(
         finished = True
         return code, turn.stderr_tail
     finally:
-        if not finished:  # cancelled, or a callback raised: never leave the group running
-            await turn.close()
+        # cancelled, or a callback raised: never leave the group running; and in any case, what
+        # a CLI killed by a signal left outside its group (#1276)
+        await _to_its_end(_close_and_end(turn, not finished))
 
 
 # ------------------------------------------------------------------------------- backend (§9)
@@ -1441,7 +1840,10 @@ class _AuthState:
 class _Session:
     native_id: str
     cwd: str
-    settings: SessionSettings  # effective settings (backend defaults overlaid)
+    # what the turns run on: at creation the backend defaults overlaid with the spec's
+    # (`effective_settings`; a fork's: its parent's), then what `update_settings` last accepted;
+    # after a reopen the model, the effort and the approval mode the core stored
+    settings: SessionSettings
     context_prompt: str
     config_dir: str
     git_identity: GitIdentity | None = None  # the agent's commits (issue #214), from the spec
@@ -1457,6 +1859,8 @@ class _Session:
     # made by `create_session` and its settings not yet accepted: the model it was made with, a
     # configured default above all, hasn't been tried (#1074, `update_settings`)
     unchecked: bool = False
+    # a completed turn has cleared a reset's mark, reported by `SessionChanged` (#1588)
+    announced: bool = False
     turn: Any = None  # the running ClaudeTurn, once its process exists
     turn_id: str | None = None
     busy: bool = False  # a turn was started and has not completed (§7.10 per-session lock)
@@ -1496,8 +1900,76 @@ def transcript_path(config_dir: str, cwd: str, session_id: str) -> str:
     return os.path.join(config_dir, "projects", encode_project_dir(cwd), f"{session_id}.jsonl")
 
 
+#: A block that Claude Code writes itself in a `user` record, to its first closing tag: a
+#: notification, a reminder, and the command, caveat and output of `/compact` and its like, or of a
+#: terminal's `!` command.
+_OWN_BLOCK = re.compile(
+    r"\s*<(task-notification|system-reminder|command-(?:name|message|args)|local-command-\w+"
+    r"|bash-(?:input|stdout|stderr))>.*?</\1>\s*",
+    re.DOTALL,
+)
+
+#: What Claude Code writes for a slash command that starts a loop (`/review main.tex`, a skill): its
+#: message, then its name and what was typed after it. One it runs itself, as `/compact`, has its
+#: name first.
+_SLASH_COMMAND = re.compile(
+    r"\s*<command-message>[^<]*</command-message>\s*<command-name>(/[^<]*)</command-name>"
+    r"(?:\s*<command-args>(.*)</command-args>)?\s*",
+    re.DOTALL,
+)
+
+
+def _own_blocks(text: str) -> bool:
+    """Whether a text is Claude Code's own blocks, one after another, and no other word."""
+    at = 0
+    while at < len(text):
+        block = _OWN_BLOCK.match(text, at)
+        if block is None:
+            return False
+        at = block.end()
+    return True
+
+
+def _said(rec: dict[str, Any]) -> str | None:
+    """What a person said in a transcript's record; None for any other record (§9.8, #1772).
+
+    That is a prompt, or a message taken in between two loops (`user`, a string), or one taken in
+    during a tool call (an `attachment`, `queued_command`). Claude Code writes records of its own
+    in both shapes, and their fields tell (2.1.283 and 2.1.311; DECISIONS, 2026-12-23): a
+    notification has `promptSource` "system", or a `commandMode` other than "prompt"; a reminder,
+    or another agent's message, has `isMeta`; a compaction's summary has `isCompactSummary`. A
+    person's has another `promptSource` ("sdk" in a zab session), or `origin` "human", and may
+    hold anything. A `user` record with neither, as `/compact`'s are, goes by its form
+    (`_own_blocks`). A slash command that starts a loop is a person's prompt, in blocks
+    (`_SLASH_COMMAND`): it is given as it was typed."""
+    own, content = rec, None
+    if rec.get("type") == "user" and isinstance(rec.get("message"), dict):
+        content = rec["message"].get("content")
+    elif rec.get("type") == "attachment" and isinstance(rec.get("attachment"), dict):
+        own = rec["attachment"]
+        if own.get("type") == "queued_command" and own.get("commandMode") == "prompt":
+            content = own.get("prompt")
+    origin = own.get("origin")
+    by = origin.get("kind") if isinstance(origin, dict) else None
+    if isinstance(content, list) and by == "human":  # typed with a picture: its words
+        texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        content = "\n".join(t for t in texts if isinstance(t, str))
+    if not isinstance(content, str) or not content.strip():
+        return None
+    if rec.get("isSidechain") or own.get("isMeta") or own.get("isCompactSummary"):
+        return None  # a sub-agent's task, a reminder, a summary
+    if own.get("promptSource") == "system":
+        return None
+    if own is not rec or own.get("promptSource"):
+        return content
+    if slash := _SLASH_COMMAND.fullmatch(content):
+        return f"{slash[1]} {slash[2] or ''}".strip()
+    return None if by != "human" and _own_blocks(content) else content
+
+
 def read_transcript_head(path: str) -> dict[str, Any]:
-    """The recorded cwd and first user prompt of a transcript, reading as little as possible."""
+    """The recorded cwd and a person's first message (`_said`) of a transcript, reading as little
+    as possible."""
     first_user = cwd = None
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -1510,15 +1982,8 @@ def read_transcript_head(path: str) -> dict[str, Any]:
                     continue
                 if cwd is None and isinstance(rec.get("cwd"), str) and rec["cwd"]:
                     cwd = rec["cwd"]
-                msg = rec.get("message")
-                if (
-                    first_user is None
-                    and rec.get("type") == "user"
-                    and isinstance(msg, dict)
-                    and isinstance(msg.get("content"), str)
-                    and msg["content"].strip()
-                ):
-                    first_user = msg["content"]
+                if first_user is None:
+                    first_user = _said(rec)
                 if cwd is not None and first_user is not None:
                     break
     except OSError:
@@ -1527,14 +1992,16 @@ def read_transcript_head(path: str) -> dict[str, Any]:
 
 
 def read_transcript_summary(path: str) -> dict[str, Any]:
-    """First and last user prompts, the last assistant text and the cwd of a transcript (§9.8).
+    """A person's first and last messages, the last assistant text and the cwd of a transcript
+    (§9.8).
 
-    Only `user` records whose content is a string (a prompt, not a tool result) and
-    `assistant` records with text blocks are considered; everything else in the file
-    (attachments, queue operations, cost state, and any valid but unexpected shape: a bare
-    list or string, a string `message`, a non-object block) is skipped, so `open_session`
-    never fails on a transcript it can read (PM review on PR #44). The whole file is streamed
-    line by line, in a worker thread, so a transcript of any size yields its latest exchange.
+    Only the records in which a person said something (`_said`: no tool result, and nothing that
+    Claude Code wrote itself) and `assistant` records with text blocks are considered; everything
+    else in the file (other attachments, queue operations, cost state, and any valid but
+    unexpected shape: a bare list or string, a string `message`, a non-object block) is skipped,
+    so `open_session` never fails on a transcript it can read (PM review on PR #44). The whole
+    file is streamed line by line, in a worker thread, so a transcript of any size yields its
+    latest exchange.
     """
     first_user = last_user = last_assistant = cwd = None
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -1547,14 +2014,13 @@ def read_transcript_summary(path: str) -> dict[str, Any]:
                 continue  # a bare list, string or number is valid JSON the CLI may write
             if cwd is None and isinstance(rec.get("cwd"), str) and rec["cwd"]:
                 cwd = rec["cwd"]
-            kind = rec.get("type")
             msg = rec.get("message")
             content = msg.get("content") if isinstance(msg, dict) else None
-            if kind == "user" and isinstance(content, str) and content.strip():
+            if (said := _said(rec)) is not None:
                 if first_user is None:
-                    first_user = content
-                last_user = content
-            elif kind == "assistant" and isinstance(content, list):
+                    first_user = said
+                last_user = said
+            elif rec.get("type") == "assistant" and isinstance(content, list):
                 texts = [
                     b.get("text")
                     for b in content
@@ -1576,7 +2042,6 @@ class ClaudeBackend:
     kind: BackendKind = "claude"
     capabilities = Capabilities(
         steer=False,
-        approvals=False,
         live_attach=False,
         rename=False,
         fork=True,
@@ -1668,6 +2133,10 @@ class ClaudeBackend:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        if _DETACHED:  # cleanups past their limit (`CLEANUP_LIMIT_S`): a last bounded wait
+            _done, left = await asyncio.wait(set(_DETACHED), timeout=CLEANUP_LIMIT_S)
+            if left:
+                log.warning("claude: %d turn cleanup(s) still running at close", len(left))
         await probes
         await self._events.put(None)  # ends events()
 
@@ -1939,6 +2408,8 @@ class ClaudeBackend:
             account=given.account or base.account or self.config.default_account,
             extra=dict(given.extra),
         )
+        if model_flag(settings) is None:  # a reset the copied transcript hasn't run on (#1588)
+            settings = with_resets(settings, reset_fields(base))
         config_dir = self.config.config_dir(settings.account)
         child_id = new_session_id()
         dest = fork_copy_path(config_dir, child_id)
@@ -1991,12 +2462,15 @@ class ClaudeBackend:
         """
         self._require_up()
         native_id = self._resolve(native_id)
-        # The model the core stored, into which it folded the backend default at creation
-        # (§7.2 step 2), never that default again (#1074): None there is the agent's own
-        # default (`!model ""`, a configured model creation fell back from, or a session from
-        # before the default was configured), and it stays so across restarts
+        # The model (#1074) and the effort (#1588) the core stored, into which it folded the
+        # backend defaults at creation (§7.2 step 2), never those defaults again: None there is
+        # the agent's own default (`!model ""`, a configured model creation fell back from, or a
+        # session from before the default was configured), and it stays so across restarts. The
+        # approval mode likewise (#1704): `effective_settings` adds none
         settings = replace(
-            effective_settings(self.config, spec.settings), model=spec.settings.model or None
+            effective_settings(self.config, spec.settings),
+            model=spec.settings.model or None,
+            effort=spec.settings.effort or None,
         )
         config_dir = self.config.config_dir(settings.account)
         session = self._sessions.get(native_id)
@@ -2103,7 +2577,7 @@ class ClaudeBackend:
             plan=session.plan,
             effort=settings.effort,
             model=model,
-            multi_result=stream_input is not None,
+            multi_result=True,  # steering on or off (#1271)
             steers=stream_input.client_ids if stream_input is not None else None,
         )
         holder: list[ClaudeTurn] = []
@@ -2120,23 +2594,14 @@ class ClaudeBackend:
                 self._usage.rename(ev.session_id, ev.new_session_id)
             if isinstance(ev, TurnCompleted):
                 if session.interrupting:
-                    ev = TurnCompleted(
-                        session_id=ev.session_id,
-                        turn_id=ev.turn_id,
-                        status=TurnStatus.INTERRUPTED,
-                        final_text=ev.final_text,
-                        error=None,
-                        usage=ev.usage,
-                    )
-                if stream_input is not None:
-                    # A steered turn can end in several `result`s; each TurnCompleted covers all
-                    # of them so far (`StreamParser(multi_result=True)`), so the last one stands.
-                    completion[:] = [ev]
-                    return
-                session.usage_total = _add_usage(session.usage_total, ev.usage)
-                # Held back until the process is gone and the session can take the next turn
-                # (§7.4 step 6 starts held messages on completion).
-                completion.append(ev)
+                    ev = _interrupted(ev)
+                # A turn can end in several `result`s: a steer's loop, or the loop of a
+                # background task's notification, which comes with steering off too (#1271).
+                # Each TurnCompleted covers all of them so far (`StreamParser(multi_result=
+                # True)`), so the last one stands. Held back until the process is gone and the
+                # session can take the next turn (§7.4 step 5 starts held messages on
+                # completion).
+                completion[:] = [ev]
                 return
             await self._events.put(ev)
 
@@ -2184,6 +2649,7 @@ class ClaudeBackend:
                 env = turn_env(
                     session.config_dir,
                     connectors=self.config.claudeai_connectors,
+                    task_tools=self.config.task_tools,
                     git_identity=session.git_identity,
                     bot=session.bot,
                     session=session.session,
@@ -2252,7 +2718,7 @@ class ClaudeBackend:
                     plan=parser.plan,
                     effort=settings.effort,
                     model=model,
-                    multi_result=stream_input is not None,
+                    multi_result=True,
                     steers=stream_input.client_ids if stream_input is not None else None,
                 )
                 transcript = await asyncio.to_thread(
@@ -2272,11 +2738,11 @@ class ClaudeBackend:
                 stream_input.close()
                 lost = lost_before + len(stream_input.undelivered)
                 completion[:] = [_with_undelivered_note(ev, lost) for ev in completion]
-                if session.interrupting:
-                    completion[:] = [_stopped_after_result(ev) for ev in completion]
-                for ev in completion:
-                    if isinstance(ev, TurnCompleted):
-                        session.usage_total = _add_usage(session.usage_total, ev.usage)
+            if session.interrupting:
+                completion[:] = [_stopped_after_result(ev) for ev in completion]
+            for ev in completion:
+                if isinstance(ev, TurnCompleted):
+                    session.usage_total = _add_usage(session.usage_total, ev.usage)
             if raw_log is not None:
                 # what the core is about to get: one line per TurnCompleted, with its text length
                 for ev in completion:
@@ -2295,12 +2761,24 @@ class ClaudeBackend:
             if (
                 parser.info.model
                 and not parser.info.model_unavailable
-                and session.settings.model == settings.model  # no `!model` during the turn
+                # no `!model` during the turn
+                and model_flag(session.settings) == model_flag(settings)
             ):
                 session.resolved_model = parser.info.model
                 session.effort_supported = parser.info.effort_supported
                 if auth.logins == logins:  # resolved under the account's current sign-in
                     session.turn_model = parser.info.model
+            if (
+                reset_fields(settings)
+                and reset_fields(session.settings)
+                and any(
+                    isinstance(ev, TurnCompleted) and ev.status is TurnStatus.COMPLETED
+                    for ev in completion
+                )
+            ):  # the transcript now names the model of the reset, which later turns resume on
+                session.settings = with_resets(session.settings, {})
+                session.announced = True
+                self._announce(session)
             await self._record_usage(session, parser.info)
             if session.stop_task is not None:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -2323,6 +2801,12 @@ class ClaudeBackend:
             await self._events.put(
                 UsageUpdated(session_id=session.native_id, usage=session.usage_total)
             )
+
+    def _announce(self, session: _Session) -> None:
+        """Have the core store the session's settings (#1588)."""
+        self._events.put_nowait(
+            SessionChanged(session_id=session.native_id, settings=session.settings)
+        )
 
     def _own_processes(self, auth: _AuthState) -> dict[int, str]:
         """This bridge's `claude` processes by pid, for `refresh_lock_state`: the account's
@@ -2408,9 +2892,6 @@ class ClaudeBackend:
             await session.turn.interrupt()
         # else: the turn is still starting; on_start stops it as soon as the process exists
 
-    async def respond(self, request_id: str, decision: ApprovalDecision) -> None:
-        raise RuntimeError("Claude Code has no approvals in Phase 1 (§9.5)")
-
     async def update_settings(self, session_id: str, settings: SessionSettings) -> SessionSettings:
         """Validate, then apply to the next turn's argv (§7.9); the account cannot change (§9.2).
 
@@ -2431,10 +2912,14 @@ class ClaudeBackend:
           is made once per account and model in this process (`_first_check`). There an effort
           the model doesn't take is refused, not cleared: the core clears a configured one and
           refuses `!new --effort` (§7.9);
-        - a new effort on a model known not to take one (haiku) is refused.
+        - a new effort on a model known not to take one is refused: one whose last check or turn
+          reported `per_turn_effort_active` false. No list of models decides it: `haiku` took
+          none on 2.1.283 (`claude-haiku-4-5-20251001`) and takes one on 2.1.311
+          (`claude-haiku-5-5`, #1065).
 
         Returns the accepted overrides, which the next turn runs on as they are: `None` omits
-        the flag (the agent's own default, PM review on PR #49). The backend's defaults were
+        the flag (the agent's own default, PM review on PR #49), but for a model marked as reset
+        (`model_flag`), which is checked and run as `default`. The backend's defaults were
         folded in by the core when the session was created (§7.2 step 2), never again here.
         """
         session = self._sessions.get(self._resolve(session_id))
@@ -2450,15 +2935,20 @@ class ClaudeBackend:
             account=session.settings.account,
             extra=dict(settings.extra),
         )
+        # no mark for the effort: a turn without `--effort` runs on the agent's own
+        reset = "model" in reset_fields(accepted)
+        accepted = with_resets(accepted, {"model": None} if reset else {})
+        flag, known = model_flag(accepted), model_flag(session.settings)
         resolved, supported = session.resolved_model, session.effort_supported
         check = None
-        if session.unchecked:  # just created (#1074): its own default needs no check
+        if session.unchecked and (accepted.model or flag is None):
+            # just created (#1074): its own default needs no check
             if accepted.model and accepted.model == session.settings.model:
                 check = await self._first_check(session, accepted.model)  # what it was made with
             elif accepted.model:
                 check = await self.check_model(session, accepted.model)
-        elif accepted.model != session.settings.model:
-            check = await self.check_model(session, accepted.model)
+        elif flag != known:
+            check = await self.check_model(session, flag)
         if check is not None:
             if check.unavailable:
                 raise InvalidSetting(
@@ -2490,11 +2980,13 @@ class ClaudeBackend:
                     f"{resolved or accepted.model or 'This model'} takes no effort level. Switch "
                     "to a model that does first, for example !model opus.",
                 )
-        if accepted.model != session.settings.model:
+        if flag != known:
             session.turn_model = None  # the last turn ran another model (#1085)
         session.settings = accepted
         session.resolved_model, session.effort_supported = resolved, supported
         session.unchecked = False
+        if session.announced:  # after an announcement still queued, with older settings
+            self._announce(session)
         return accepted
 
     async def _first_check(self, session: _Session, model: str) -> ModelCheck:
@@ -2620,16 +3112,23 @@ class ClaudeBackend:
             memory=self._memory_dir(session),
         )
         results: list[Mapping[str, Any]] = []
+        code: str | None = None  # the API error the CLI reported, as a turn's parser keeps it
+        said: str | None = None
+        held: tuple[str | None, str | None] = None, None  # the same when the last result came
         auth = self._auth.setdefault(session.config_dir, _AuthState())
         release = _no_op
         holder: list[ClaudeTurn] = []
         task: asyncio.Task[tuple[int, str]] | None = None
 
         def on_object(obj: dict[str, Any]) -> None:
-            from zab.backends.claude_stream import model_answered
+            from zab.backends.claude_stream import api_error, model_answered
 
+            nonlocal code, said, held
             if obj.get("type") == "result":
                 results.append(obj)
+                held = code, said
+            elif obj.get("type") == "assistant":
+                code, said = api_error(obj, code, said)
             if model_answered(obj):
                 release()
 
@@ -2644,7 +3143,9 @@ class ClaudeBackend:
                         # a turn's env: its connectors, so its tools, and the MCP startup
                         # wait (#1095), so its MCP state; no identity (#1096)
                         env=turn_env(
-                            session.config_dir, connectors=self.config.claudeai_connectors
+                            session.config_dir,
+                            connectors=self.config.claudeai_connectors,
+                            task_tools=self.config.task_tools,  # its tools are a turn's
                         ),
                         cwd=session.cwd,
                         prompt=SIDE_QUESTION_FRAME + question,
@@ -2671,10 +3172,14 @@ class ClaudeBackend:
         answer = next((a for a in reversed(answers) if isinstance(a, str) and a.strip()), "")
         if answer or (results and not results[-1].get("is_error")):
             return answer
-        from zab.backends.claude_stream import classify_error
+        from zab.backends.claude_stream import result_error
 
         last = results[-1] if results else {}
-        error = classify_error(None, str(last.get("result") or ""), stderr)
+        # The model answered after the last result: that one still failed on the error it came
+        # with, as a turn's parser reads it (#1565)
+        if code is None and said is None:
+            code, said = held
+        error = result_error(last, code, said, stderr=stderr)  # as a turn's, and stderr (§9.10)
         if error.kind == ErrorKind.AUTH:
             raise ValueError(
                 "This agent isn't connected to your Claude subscription yet: send me !login in "
@@ -2683,7 +3188,7 @@ class ClaudeBackend:
         if error.kind == ErrorKind.BACKEND_UNAVAILABLE:
             raise ValueError(error.message)  # the lost refresh race: try again in a minute
         line = error.message.splitlines()[0][:300]
-        raise ValueError(f"Claude couldn't answer ({error.kind.value}): {line}")
+        raise ValueError(side_failure("claude", error.kind, line))
 
     async def _record_usage(self, session: _Session, info: Any) -> None:
         """Keep what a finished turn reported for `!usage` (`claude_usage`); never raises."""
@@ -2754,13 +3259,27 @@ def _with_undelivered_note(ev: BackendEvent, lost: int) -> BackendEvent:
 
 
 def _stopped_after_result(ev: BackendEvent) -> BackendEvent:
-    """A steered turn stopped after one of its `result`s, while its process ran on (a background
-    sub-agent, or a steer's loop, still to come): the turn did not end by itself, so it is
-    `INTERRUPTED`, as a stop before any `result` is (#660). A completion that came after the stop
-    was already made so as it arrived."""
+    """A turn stopped after one of its `result`s, while its process ran on (a background task,
+    or a steer's loop, still to come): the turn did not end by itself, so it is `INTERRUPTED`,
+    as a stop before any `result` is (#660), with steering on or off (#1271). A completion that
+    came after the stop was already made so as it arrived."""
     if not isinstance(ev, TurnCompleted) or ev.status is not TurnStatus.COMPLETED:
         return ev
-    return replace(ev, status=TurnStatus.INTERRUPTED, error=None)
+    return _interrupted(ev)
+
+
+def _interrupted(ev: TurnCompleted) -> TurnCompleted:
+    """A completion of a stopped turn: `INTERRUPTED`, with no error, and without the note that
+    the CLI stopped a background job at the turn's end. The stop stopped it, as the status says:
+    under `!stop`, Claude Code 2.1.311 reports its background command `stopped`, which the parser
+    takes for a late stop (#1065's live check L7; the review's N2). Only the bridge's own note
+    goes (`claude_stream.ends_with_note`): an answer whose last paragraph quotes it, as a `> `
+    line, keeps it (Codex on #1266)."""
+    from zab.backends.claude_stream import without_note
+
+    return replace(
+        ev, status=TurnStatus.INTERRUPTED, error=None, final_text=without_note(ev.final_text)
+    )
 
 
 def _add_usage(total: TokenUsage, turn: TokenUsage | None) -> TokenUsage:
@@ -2884,7 +3403,10 @@ def _scan_sessions(config: ClaudeConfig, cwd: str | None, limit: int) -> list[Se
                     )
                 )
     found.sort(key=lambda item: -item[0])
-    return [info for _m, info in found[:limit]]
+    newest: dict[str, SessionInfo] = {}  # one a session: two accounts may each have a copy (#1777)
+    for _m, info in found:
+        newest.setdefault(info.native_id, info)
+    return list(newest.values())[:limit]
 
 
 async def _run_capture(

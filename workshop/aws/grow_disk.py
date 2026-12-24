@@ -9,10 +9,11 @@ Backs the admin bot's `!grow-disk SLUG NGB`; a deployer may run it by hand (ORGA
 
 **What it checks,** at the dry run and again at the apply, before anything changes. Any failed
 check is one `refusing: …` line and exit 1:
-- the row is the roster's, not a spare, with an `ip`;
+- the row is the roster's, not a spare, with an `instance` or an `ip`;
 - EC2 has exactly one live instance with every scope tag and `participant=SLUG`, and no
   `zab-admin` tag (`has_participant`, docs/ADMIN.md §3.2); it is `running` or `stopped`, and
-  the row's `ip` is one of its addresses, so that SSH reaches this VM and no other;
+  it is the row's `instance`, or for a row without one (#917) the row's `ip` is one of its
+  addresses, so that SSH reaches this VM and no other, at the address EC2 shows for it;
 - its root device is an EBS volume attached to it, which carries every scope tag: the admin
   server's role may modify only such a volume (ADMIN §5, the `Volume` statement);
 - the new size is larger than the volume's (EBS volumes only grow), and at most `MAX_GB`; or
@@ -62,9 +63,13 @@ own size: the file system alone, which finishes a growth whose SSH step failed. 
 above holds, and a VM that isn't running is never grown. Its last line is `AUTO` and the
 outcome as JSON (`auto_line`), which the bot's alert reads: `grown` (exit 0); `failed` (exit
 1); or, exit `NOTHING`, with nothing changed, `stopped`, `capped` (the volume is at the cap
-already), `wait` (within EBS's 6 hours, the file system filling the volume already), or
+already), `wait` (within EBS's 6 hours, the file system filling the volume already),
 `replaced`: with `--expect-instance ID`, the VM whose disk was read, the row's VM is another
-instance now (a spare handed over), whose disk nobody read (Codex round 3 on #1003).
+instance now (a spare handed over), whose disk nobody read (Codex round 3 on #1003); or
+`freed`: with `--auto-threshold PCT`, the `df` read just before `ModifyVolume` finds the root
+file system below PCT% used, its participant having freed space since the collector's read
+(#1005). A `df` it can't read leaves that read to decide. Within EBS's 6 hours, growing the
+file system alone, which finishes an earlier growth at no cost, goes on whatever the `df`.
 """
 
 from __future__ import annotations
@@ -79,23 +84,28 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "admin"))
 
-from admin_common import DEFAULT_KNOWN_HOSTS, Runner, RunResult, ssh_argv
+from admin_common import DEFAULT_KNOWN_HOSTS, Host, Runner, RunResult, ssh_argv
 from aws_common import (
     Ec2,
     Scope,
+    Vms,
     add_tag_argument,
+    claims,
     error_code,
     error_line,
     has_participant,
     has_tags,
     instance_ips,
+    instance_of,
     is_spare_name,
+    named_vms,
     parse_tags,
+    reachable_at,
     read_roster,
     scope_tags,
     scope_text,
@@ -275,8 +285,8 @@ def find(
     row = next((r for r in rows if slug_of(r) == slug), None)
     if row is None:
         raise GrowError(f"no row {slug} in the roster")
-    ip = (row.get("ip") or "").strip()
-    if not ip:
+    ip, instance = (row.get("ip") or "").strip(), instance_of(row)
+    if not ip and not instance:
         raise GrowError(f"{slug} has no ip in the roster: it has no VM")
     if not 1 <= (size if cap is None else cap) <= MAX_GB:
         raise GrowError(f"{size if cap is None else cap} GB is outside 1 to {MAX_GB} GB")
@@ -299,8 +309,19 @@ def find(
         raise GrowError(
             f"{slug}'s VM {iid} is {state}: request again once it is running or stopped"
         )
-    if ip not in instance_ips(inst):
+    if instance and instance != iid:  # #917: the roster's instance is the row's VM
+        raise GrowError(f"the roster's instance for {slug}, {instance}, is not its VM {iid}")
+    if not instance and ip not in instance_ips(inst):
         raise GrowError(f"the roster's ip for {slug}, {ip}, is not its VM {iid}'s address")
+    # a VM another row names too, by its instance or at an address EC2 shows on it, grows for
+    # neither (README.md §4, "One VM, one row"; Codex round 8 on #1322)
+    if others := [s for s in claims(Vms([inst]), named_vms(rows)).get(iid, []) if s != slug]:
+        raise GrowError(f"{slug}'s VM {iid} is also {', '.join(others)}'s in the roster: fix it")
+    # where SSH reaches it now, its key pinned under its instance (#917): its roster address
+    # while EC2 lists it on it, on any interface (a VM rekeyed at its Elastic IP), else AWS's
+    # (Codex round 3 on #1322)
+    if instance:
+        ip = Host(reachable_at(inst, ip), alias=iid)
     root = inst.get("RootDeviceName")
     mapping = next(
         (m for m in inst.get("BlockDeviceMappings") or [] if m.get("DeviceName") == root), None
@@ -424,14 +445,14 @@ def gib(kib: str) -> str:
     return f"{int(kib) / 2**20:.0f}G"
 
 
-def read_df(t: Target, runner: Runner, known_hosts: str) -> str:
-    """The root file system's use now, or why it wasn't read."""
+def read_df(t: Target, runner: Runner, known_hosts: str) -> tuple[str, int | None]:
+    """The root file system's use now, or why it wasn't read; and its percentage, if read."""
     res = runner(ssh_argv(t.ip, DF, known_hosts=known_hosts), timeout_s=READ_S)
     lines = [line for line in res.stdout.splitlines() if line.strip()]
     if not res.ok or not lines:
         why = (res.stderr.strip().splitlines() or [f"exit {res.exit_code}"])[-1][:200]
-        return f"not read over SSH ({why})"
-    return df_line(lines[-1])
+        return f"not read over SSH ({why})", None
+    return df_line(lines[-1]), df_percent(lines[-1])
 
 
 def wait_modified(
@@ -477,6 +498,8 @@ class Grew:
 
 def grow_fs(t: Target, runner: Runner, known_hosts: str, log: Callable[[str], None]) -> Grew:
     """`GROW` on the VM; `ok` when its root file system grew to fill the volume."""
+    if not t.ip:  # #917: running, as EC2 read it, with no address yet
+        return Grew(False, why="its file system was not grown (EC2 shows no address for it)")
     remote = shlex.join(["bash", "-c", GROW, "bash", str(t.new)])
     res = runner(ssh_argv(t.ip, remote, known_hosts=known_hosts), timeout_s=GROW_S)
     resized, used = False, None
@@ -538,9 +561,10 @@ def run(
     now: Callable[[], dt.datetime] | None = None,
     cap: int | None = None,
     expect: str | None = None,
+    threshold: int | None = None,
 ) -> int:
     """`cap`: `--auto-cap` (module doc), whose last line is `auto_line`'s; `expect`:
-    `--expect-instance`."""
+    `--expect-instance`; `threshold`: `--auto-threshold`."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
     now = now or (lambda: dt.datetime.now(dt.UTC))
     when = now()
@@ -564,7 +588,12 @@ def run(
         return done(1, "failed", reason=f"the EC2 lookup failed: {error_line(exc)}")
     log(volume_line(t))
     if t.state == "running":
-        log(f"{t.slug}: root file system now: {read_df(t, runner, known_hosts)}")
+        now_df, used = read_df(t, runner, known_hosts)
+        log(f"{t.slug}: root file system now: {now_df}")
+        if threshold is not None and used is not None and used < threshold and not t.fs_only:
+            why = f"{t.slug}'s root file system is {used}% used now, below {threshold}%"
+            log(f"nothing grows now: {why}")  # freed since the collector's read (#1005)
+            return done(NOTHING, "freed", t, to=t.size, used=used, reason=why)
         after = "then growpart and resize2fs over SSH, online"
     else:
         after = "its file system grows at its next boot (cloud-init)"
@@ -615,6 +644,9 @@ def run(
             f"(!stop {t.slug}, then !start {t.slug})")  # fmt: skip
         why = f"the VM is {state} now: its file system grows at its next boot"
         return done(1, "failed", t, again=again, fs="not grown", reason=why)
+    # where it answers now: started, or stopped and started, during the wait, a VM without an
+    # Elastic IP has another address (#917; Codex on #1311)
+    t = replace(t, ip=Host(reachable_at(found[0], t.ip), alias=getattr(t.ip, "alias", "")))
     grew = grow_fs(t, runner, known_hosts, log)
     if grew.ok:
         return done(0, "grown", t, again=again, fs="grown", used=grew.used)
@@ -636,6 +668,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--expect-instance", metavar="ID", help="--auto-cap: the VM whose disk was read (#998)"
     )
+    parser.add_argument(
+        "--auto-threshold", type=int, metavar="PCT",
+        help="--auto-cap: request no ModifyVolume if df, read just before it, finds the root file "
+        "system below PCT%% used (a file system finishing an earlier growth still grows); a df "
+        "that can't be read leaves the collector's read to decide (#1005)",
+    )  # fmt: skip
     parser.add_argument("--region", required=True, help="the workshop's region")
     parser.add_argument("--known-hosts", default=str(DEFAULT_KNOWN_HOSTS))
     add_tag_argument(parser)
@@ -643,6 +681,8 @@ def main(argv: list[str] | None = None) -> int:
     opts = parser.parse_args(argv)
     if opts.expect_instance is not None and opts.auto_cap is None:
         parser.error("--expect-instance goes with --auto-cap")
+    if opts.auto_threshold is not None and opts.auto_cap is None:
+        parser.error("--auto-threshold goes with --auto-cap")
     try:
         scope = parse_tags(opts.tag)
         rows = read_roster(opts.roster)
@@ -660,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
         known_hosts=opts.known_hosts,
         cap=opts.auto_cap,
         expect=opts.expect_instance,
+        threshold=opts.auto_threshold,
     )
 
 

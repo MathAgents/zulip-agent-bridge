@@ -124,7 +124,8 @@ def stat() -> vmstat.VmStat:
 
 @pytest.fixture
 def make(tmp_path):
-    def build(*, events=None, systemd=None, units=("codex-app-server.service",), bot=None):
+    def build(*, events=None, systemd=None, units=("codex-app-server.service",), bot=None,
+              unread=False):  # fmt: skip
         config = Config(
             path=tmp_path / "config.toml",
             bridge=BridgeConfig(state_dir=str(tmp_path / "state"), default_project="/work"),
@@ -151,7 +152,7 @@ def make(tmp_path):
             collect=collect,
             now=clock.now,
             sleep=clock.sleep,
-            units=lambda: list(units),
+            units=lambda: (list(units), unread),
             hold=str(tmp_path / "hold"),  # none: the tests that want one write it
         )
         s.clock, s.collected = clock, collected
@@ -411,7 +412,8 @@ async def test_one_restart_a_minute_across_bots(make):
 async def test_restart_codex_without_a_daemon(make):
     s = await ready(make(units=()))
     await s.handle(dm("!restart codex"))
-    assert s.client.sent() == ["This VM has no Codex daemon to restart."] and not s.run.calls
+    said = "Nothing was restarted: this VM has no Codex daemon that zab manages."
+    assert s.client.sent() == [said] and not s.run.calls
 
 
 async def test_a_codex_daemon_that_stays_down_is_reported(make):
@@ -661,14 +663,15 @@ async def test_every_command_the_bridge_left_gets_an_answer(make, tmp_path):
     )
 
 
-@pytest.mark.parametrize("hold", ["future", "garbage"])
+@pytest.mark.parametrize("hold", [f"{NOW + 600:.0f}".encode(), b"?", b"\xff", b"nan", b"inf"])
 async def test_the_organizers_hold_refuses_restarts(make, tmp_path, hold):
     """Review on #573: a rollout's `--lean-reclaim` or `--restart-codex` stops the bridge on
     purpose, under idle stop's hold; `!restart` must not start it again meanwhile. An unreadable
-    hold counts for an hour from its mtime, as for idle stop."""
+    hold counts for an hour from its mtime, as for idle stop; so does one that isn't text or a
+    finite number (#1387). `test_admin_idle_stop.py` runs both readers over the same files."""
     s = await ready(make(systemd=Systemd(active="inactive")))
     path = tmp_path / "hold"
-    path.write_text(str(int(NOW + 600)) if hold == "future" else "?")
+    path.write_bytes(hold)
     os.utime(path, (NOW, NOW))
     for command in ("!restart", "!restart codex"):
         await s.handle(dm(command))
@@ -725,7 +728,52 @@ def test_codex_units_are_the_installed_managed_ones(tmp_path):
         ("codex-app-server-2.service", "[Unit]\n"),  # not written by zab
     ):
         (tmp_path / name).write_text(text)
-    assert sn.codex_units(tmp_path) == ["codex-app-server-1.service", "codex-app-server.service"]
+    units = ["codex-app-server-1.service", "codex-app-server.service"]
+    assert sn.read_codex_units(tmp_path) == (units, False)
+
+
+def test_an_unreadable_unit_hides_no_codex_daemon(tmp_path, monkeypatch):
+    """#1648 (N2 of the review of #1680): one unit that can't be read made the list empty, and
+    `!restart codex` said that the VM has no daemon zab manages, beside a good one."""
+    from zab.commands import service
+
+    for name in ("codex-app-server.service", "codex-app-server-9.service", "zab.service"):
+        (tmp_path / name).write_text(service.MARKER)
+    read = service.unit_text
+
+    def unit_text(path):  # raised, not a mode of 0, which root reads
+        if path.name != "codex-app-server.service":
+            raise PermissionError(13, "Permission denied", str(path))
+        return read(path)
+
+    monkeypatch.setattr(service, "unit_text", unit_text)
+    assert sn.read_codex_units(tmp_path) == (["codex-app-server.service"], True)
+    (tmp_path / "codex-app-server-9.service").unlink()  # the bridge's, unread, is none of Codex's
+    assert sn.read_codex_units(tmp_path) == (["codex-app-server.service"], False)
+    assert sn.read_codex_units(tmp_path / "none") == ([], False)
+
+    def denied(path):  # as a directory this user may not list (Codex round 2 on #1687)
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(sn.os, "listdir", denied)
+    assert sn.read_codex_units(tmp_path) == ([], True)
+
+
+async def test_restart_codex_says_that_a_unit_was_not_read(make):
+    """#1648 (Codex rounds 1 and 3 on #1687): the daemon of a unit that can't be read isn't
+    restarted, so the reply says so, whether the others came back or not, and never that all came
+    back, nor that the VM has none."""
+    s = await ready(make(unread=True))
+    await s.handle(dm("!restart codex"))
+    rest = f"\n⚠️ {sn.CODEX_UNREAD}: a daemon of that unit was not restarted."
+    assert s.client.sent()[-1] == sn.CODEX_BACK + rest
+    s = await ready(make(unread=True, systemd=Systemd(restart_code=1, active="failed")))
+    await s.handle(dm("!restart codex"))
+    failed = "⚠️ Codex did not come back (exit 1; failed). Ask in your workshop's channel."
+    assert s.client.sent()[-1] == failed + rest
+    s = await ready(make(units=(), unread=True))
+    await s.handle(dm("!restart codex"))
+    assert s.client.sent()[-1] == f"Nothing was restarted: {sn.CODEX_UNREAD}."
 
 
 def test_main_refuses_a_bad_config(tmp_path, capsys):

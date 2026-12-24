@@ -63,9 +63,9 @@ async def test_a25_a_rollout_starts_a_stopped_vm_and_stops_it_again(
     assert f"\nstopped VMs: each started for its row, at most {AT_ONCE} at a time," in plan.text
     assert "**Stopped VMs**" in plan.text, "the plan's note (#995)"
     # #1147: a stopped VM's settings are its record's, kept as the running one's are: no change
-    # once A6 has rolled both out in this run. Without A6, the server's records of earlier runs
-    # may say anything (a teardown unconfirms, a relaunch keeps the row's record): the settings
-    # line alone (Codex round 1, review of #1153)
+    # once A6 has rolled both out in this run. Without A6, the rows have no record of this run,
+    # and those of earlier runs are set aside (#1685): the settings line alone (Codex round 1,
+    # review of #1153)
     notes = settings_notes(plan.text)
     head = "no change on any row from the record." if DONE.get("rolled_out") else ""
     assert notes and notes[0].startswith(f"{SETTINGS}{head}"), notes

@@ -9,7 +9,8 @@ import os
 
 import pytest
 
-from backends.claude_backend_helpers import FIXTURES, calls, drain, make_backend
+from backends.claude_backend_helpers import calls, drain, make_backend
+from claude_recordings import recording
 from zab.backends import claude as cb
 from zab.core.types import SessionSpec, TurnStarted, UserInput
 
@@ -44,8 +45,9 @@ async def started(home):
     return backend
 
 
-async def parent_with_one_turn(backend, cwd):
-    info = await backend.create_session(SessionSpec(cwd=cwd, name="topic"))
+async def parent_with_one_turn(backend, cwd, **settings):
+    spec = SessionSpec(cwd=cwd, name="topic", settings=cb.SessionSettings(**settings))
+    info = await backend.create_session(spec)
     await backend.start_turn(info.native_id, UserInput(text=f"read {cwd}/notes.txt", client_id="1"))
     await drain(backend)
     return info.native_id
@@ -99,7 +101,7 @@ async def test_a_fork_during_a_running_turn_stops_at_the_last_completed_one(home
     parent = await parent_with_one_turn(backend, parent_cwd)
     parent_file = cb.find_transcript(str(home["account"]), parent, parent_cwd)
     completed = read(parent_file).count(b"\n")
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")
     await backend.start_turn(parent, UserInput(text="long job", client_id="4"))
     await drain(backend, until=TurnStarted)
@@ -314,9 +316,9 @@ async def test_a_fork_given_only_overrides_keeps_the_parents_defaults(home):
     """The live check on #227: the core persists explicit overrides only (types.py), so a
     fork's spec may name no approval at all. The child must still run as the parent does,
     `bypassPermissions` included, or its edits are refused; an explicit value still wins."""
-    backend = await started(home)  # defaults: haiku, bypassPermissions
+    backend = await started(home)  # default: haiku
     parent_cwd, child_cwd = worktrees(home)
-    parent = await parent_with_one_turn(backend, parent_cwd)
+    parent = await parent_with_one_turn(backend, parent_cwd, approval="bypassPermissions")
     child = await backend.fork_session(parent, SessionSpec(cwd=child_cwd, name="f"))
     await backend.start_turn(child.native_id, UserInput(text="side task", client_id="7"))
     await drain(backend)

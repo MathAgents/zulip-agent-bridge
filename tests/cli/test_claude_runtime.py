@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_recordings import recording
 from zab.commands.run import Runtime
 from zab.config import BackendConfig, BotConfig, BridgeConfig, Config, RenderConfig
 from zab.core.session import Delivery
@@ -20,7 +21,7 @@ pytestmark = pytest.mark.integration
 async def test_real_claude_adapter_posts_and_drains_held_inputs(tmp_path, monkeypatch):
     root = ROOT
     fake_binary = root / "src/zab/testing/fake_claude.py"
-    fixture = root / "tests/fixtures/claude/2.1.283/simple.jsonl"
+    fixture = recording("simple")
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(fixture))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_LINGER", "0.2")
     log = tmp_path / "claude-log.jsonl"

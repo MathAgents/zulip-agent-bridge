@@ -1,0 +1,42 @@
+# docs/ADMIN.md §1.9 (#1186): the bots' restart of the units that hold no plan, for a library
+# update, at their quiet moment; started by zab-admin-restart.path. One fixed command, which reads
+# nothing of the bot's: `systemctl try-restart`, which restarts each of them that runs and leaves
+# one that doesn't (the starter's service, socket-activated, starts afresh at its next request).
+# The bot restarts itself; it reads each unit's InvocationID before and after, to say which
+# restarted. Root with no capability: systemctl reaches PID 1 through its private socket as uid 0,
+# which needs none. No network: AF_UNIX alone, for that socket, which is this unit's purpose and
+# which PrivateNetwork leaves reachable (tests/workshop/test_adminserver_units.py, ROOT_UNIX).
+[Unit]
+Description=zab admin: restart the units that hold no plan, for a library update
+# needrestart.conf's condition: none after a downgrade to a release without the bots' round
+ConditionPathExists=/opt/zab-admin/current/src/zab/admin/librestart.py
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl try-restart zab-admin-collector.service zab-console.service zab-waker.service zab-admin-starter.service
+TimeoutStartSec=600
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+IPAddressDeny=any
+ProtectSystem=strict
+ProtectHome=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@aio:EPERM
+SystemCallFilter=~socketpair:EPERM
+CapabilityBoundingSet=

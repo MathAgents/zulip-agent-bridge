@@ -32,7 +32,7 @@ import signal
 import subprocess
 import tempfile
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -176,15 +176,37 @@ def name(x: int, y: int, z: int, rc: int | None) -> str:
     return f"v{x}.{y}.{z}" + (f"rc{rc}" if rc is not None else "")
 
 
-def next_version(base: str, running: str | None) -> str:
+def next_version(base: str, running: str | None, taken: Iterable[str] = ()) -> str:
     """The next test release: an rc after the commit's own version `base` (`0.2.3` → `v0.2.4rc1`,
-    `0.3.0rc2` → `v0.3.0rc3`), and after the release the server runs."""
+    `0.3.0rc2` → `v0.3.0rc3`), after the release the server runs, and after every name of
+    `taken`, the server's `releases/`. deploy.sh never builds a release again, and refuses one
+    version at another commit (#1464), which each of the harness's releases is (`Releases.release`
+    makes a new commit at every call): a release a refused or cut deploy left there is never
+    deployed again."""
+    after = [v for v in (running, *taken) if v and _VERSION.match(v)]
     x, y, z, final, rc = key("v" + base.removeprefix("v"))
     candidate = name(x, y, z + 1, 1) if final else name(x, y, z, rc + 1)
-    if running and key(running) >= key(candidate):
-        x, y, z, final, rc = key(running)
-        candidate = name(x, y, z + 1, 1) if final else name(x, y, z, rc + 1)
+    for last in sorted(after, key=key):
+        if key(last) >= key(candidate):
+            x, y, z, final, rc = key(last)
+            candidate = name(x, y, z + 1, 1) if final else name(x, y, z, rc + 1)
     return candidate
+
+
+#: Where the server keeps each release it built (deploy.sh's `build`), which it never builds again,
+#: and each one's marker, which deploy.sh refuses a build beside, a lone one too (#1464)
+RELEASES, BUILT = "/opt/zab-admin/releases", "/opt/zab-admin/built"
+#: The names under both, a fixed script: `built/` exists only on a server a deploy.sh of 0.2.27
+#: or later deployed to
+KEPT_NAMES = f"ls -1 -- {RELEASES} && {{ [ ! -d {BUILT} ] || ls -1 -- {BUILT}; }}"
+
+
+def kept_releases(server: Any) -> list[str]:
+    """The names under the server's `releases/` and `built/`, for `next_version`'s `taken`
+    (#1464): deploy.sh refuses a version whose tree or marker is there at another commit, a
+    marker without its tree included. A failed read stops the run: a name taken for free would
+    be refused at its deploy."""
+    return server.run(["bash", "-c", KEPT_NAMES]).stdout.split()
 
 
 def older_version(running: str) -> str:
@@ -236,7 +258,8 @@ def write_ssh(rig: AdminRig, ip: str) -> None:
     rig.ssh_config.write_text(
         f'Host {HOST_ALIAS}\n  HostName {ip}\n  User ubuntu\n  IdentityFile "{rig.ssh_key}"\n'
         f'  IdentitiesOnly yes\n  UserKnownHostsFile "{rig.known_hosts}"\n'
-        "  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  BatchMode yes\n"
+        "  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n"
+        "  BatchMode yes\n"
         "  ForwardAgent no\n  ForwardX11 no\n  ClearAllForwardings yes\n  ConnectTimeout 15\n"
         "  ServerAliveInterval 30\n",
         encoding="utf-8",

@@ -158,7 +158,8 @@ class FakeEc2:
 
     def describe_addresses(self, **p):
         self._log("describe_addresses", p)
-        return {"Addresses": [a for a in self.addresses if _matches(a, p.get("Filters"), {})]}
+        fields = {"instance-id": lambda a: a.get("InstanceId")}
+        return {"Addresses": [a for a in self.addresses if _matches(a, p.get("Filters"), fields)]}
 
     def describe_volumes(self, **p):
         self._log("describe_volumes", p)
@@ -249,6 +250,8 @@ class FakeEc2:
         inst = {"InstanceId": iid, "Tags": tags, "State": {"Name": "running"},
                 "PublicIpAddress": "198.51.100.10"}  # fmt: skip
         self.instances.append(inst)
+        if p.get("DisableApiTermination"):  # the server's (`launch_server`)
+            self.protected.add(iid)
         return {"Instances": [copy.deepcopy(inst)]}
 
     def add_instance(self, iid: str, tags: dict[str, str], state: str = "running") -> None:
@@ -283,6 +286,8 @@ class FakeEc2:
         self._log("modify_instance_attribute", p)
         if p.get("DisableApiTermination", {}).get("Value") is False:
             self.protected.discard(p["InstanceId"])
+        elif p.get("DisableApiTermination", {}).get("Value") is True:
+            self.protected.add(p["InstanceId"])
 
     def release_address(self, **p):
         self._log("release_address", p)

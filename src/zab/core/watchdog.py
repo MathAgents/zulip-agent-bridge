@@ -39,6 +39,22 @@ class Heartbeat:
         await asyncio.to_thread(self.path.touch)
 
 
+async def end_task(task: asyncio.Task) -> None:
+    """Cancel a task and wait for its end, when what owns it is closed: at the bridge's stop, but
+    for a session that an `!attach` takes over. An error that it ended with, before or as it was
+    cancelled, is logged by its type and goes no further: the rest is closed all the same."""
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        name = getattr(task.get_coro(), "__qualname__", "?")  # as `BotBridge.listen`
+        logging.getLogger("zab.runtime").warning(
+            "A task had failed before the stop (%s: %s)", name, type(exc).__name__
+        )
+
+
 async def waiting(operation: Awaitable[T]) -> T:
     """Known queue/rate-limit waits are healthy; arbitrary handler awaits are not.
 

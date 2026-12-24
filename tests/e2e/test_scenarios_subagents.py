@@ -11,19 +11,21 @@
 3. **Codex: a turn that ends with a sub-agent running** (#822). Its answer carries the
    bridge's ⚠️ note. The next turn, which waits for the sub-agent, carries none.
 4. **Codex: `!stop` with a sub-agent running** (#825). 45 s in, the turn ends ⏹, and the
-   sub-agent's rollout shows its turn aborted. The scenario records whether the command it
-   started survives, and expects it to: Codex keeps a turn's exec sessions past an interrupt
+   sub-agent's rollout shows its turn aborted after the `!stop`, within 30 s of it by their
+   timestamps (`turn_aborted`, #1524). The scenario records whether the command it started
+   survives, and expects it to: Codex keeps a turn's exec sessions past an interrupt
    (DECISIONS, 2026-11-05). The scenario's clean-up then ends that command.
 5. **Codex: `!stop` with no turn running** (#847). A turn ends with its sub-agent still
    running, as in part 3. `!stop` then, with no turn running, stops it: the bot says it
    stopped 1 sub-agent, and the sub-agent's rollout shows its turn aborted, as in part 4.
 6. **Codex: `!stop` after a bridge restart** (#858). As in part 5, but the bridge restarts
    while the sub-agent runs, so no event tells it of the sub-agent: `!stop` with no turn finds
-   it among the daemon's loaded threads (`thread/list` lists none live) and stops it.
+   it among the daemon's loaded threads (`thread/list` lists none live) and stops it, its
+   turn aborted as in part 4, within 60 s.
 7. **Claude: notes while a background sub-agent works** (#668), in
    `test_scenarios_subagents_notes.py`: in three topics at once, the gaps between Claude's
-   notes, from the sub-agent's launch to its notification, are at most 65 s (a target in a
-   release candidate's run).
+   notes, from the sub-agent's launch to its notification, against 65 s: a target, reported
+   and never a failure, since the model's cadence varies with the run's load (#1389).
 
 Each part skips when the installed zab lacks its fix (`harness/installed.py`), so that one
 wheel with some of them runs the rest. The prompts ask the agents to keep or end their loops
@@ -54,6 +56,8 @@ import pytest
 from e2e.harness import installed
 from e2e.harness.cleanup import undo
 from e2e.harness.flows import Chat, answer, topic_name
+from e2e.harness.rig_failure import SKEW_S, RigTimeout
+from e2e.harness.vm import RemoteError
 from e2e.test_scenarios_features import BRIDGE_LOG, as_agent
 
 pytestmark = pytest.mark.e2e
@@ -77,6 +81,16 @@ IDLE_STOP = r"^(?:No turn is running|A turn started outside Zulip)"
 #: (#858), where `!stop` finds the sub-agents no event told of
 LOADED_EVENT = "subagent_loaded"
 
+#: How long after a `!stop` the sub-agent's turn may be aborted. From the bridge's handling of it,
+#: 0.07 to 0.34 s in 26 stops, and 12 to 24 s in 13 just after a bridge restart (#1524)
+ABORT_S = 30.0
+#: The same after a bridge restart (part 6): the bound of the answer to that `!stop`, which comes
+#: after the abort. In the 51 runs kept by Dec 24 that answer took 6 to 25 s
+RESTART_ABORT_S = 60.0
+#: How long the harness's own reads of the rollout may take, a bound apart from the abort's: on
+#: Dec 12 they came back 52 and 67 s after two stops whose aborts had taken 0.07 s (#1524)
+READ_S = 300.0
+
 #: The parent session's transcript holding `$1`: depth 2 of the account's projects (a
 #: sub-agent's own transcript lies deeper), the newest such.
 CLAUDE_TRANSCRIPT = r"""f=$(find /home/agent/.claude/projects -mindepth 2 -maxdepth 2 \
@@ -84,11 +98,14 @@ CLAUDE_TRANSCRIPT = r"""f=$(find /home/agent/.claude/projects -mindepth 2 -maxde
 if [ -n "$f" ]; then cat -- "$f"; fi
 true
 """
-#: The rollout of the sub-agent thread (source `thread_spawn`, on its first line) of the
+#: The VM's clock on a line of its own (Python's: `date`'s `%N` is GNU's), read before the files
+#: are, so that what follows is no older;
+#: then the rollout of the sub-agent thread (source `thread_spawn`, on its first line) of the
 #: thread whose prompt holds `$1`: the one that holds `$1` itself (its `exec_command` call, if
 #: not its task, which v2 may pass encrypted), else the one whose first line names the
 #: parent's id (`parent_thread_id`; the parent's is its first line's first `"id"`).
-CODEX_CHILD_ROLLOUT = r"""files=$(find /home/agent/.codex/sessions -name 'rollout-*.jsonl' \
+CODEX_CHILD_ROLLOUT = r"""python3 -I -c 'import time; print(time.time())' || exit
+files=$(find /home/agent/.codex/sessions -name 'rollout-*.jsonl' \
   -mmin -60 2>/dev/null)
 parent=""
 for f in $files; do
@@ -126,6 +143,9 @@ class Entry:
     #: a task notification's `<tool-use-id>` (the call whose task ended), "" for one without
     #: it; None for any other record
     notified: str | None = None
+    #: a queued record's own stamp, when the message was queued (`at` is when it was taken in);
+    #: None for any other record
+    queued: float | None = None
 
 
 def _seconds(stamp: object) -> float:
@@ -160,7 +180,7 @@ def transcript(text: str) -> list[Entry]:
     time it was taken in: the later of its stamp and the record before it, the call's result.
     A message that arrives while Claude is idle is a `user` record, as before."""
     entries: list[Entry] = []
-    for line in text.splitlines():
+    for line in text.split("\n"):  # not `splitlines`: a text may hold a raw U+2028
         with contextlib.suppress(ValueError):
             record = json.loads(line)
             if not isinstance(record, dict) or record.get("isSidechain"):
@@ -171,7 +191,9 @@ def transcript(text: str) -> list[Entry]:
                     prompt = str(queued.get("prompt") or "")
                     at = _seconds(record.get("timestamp"))
                     taken = max(at, entries[-1].at) if entries else at
-                    entries.append(Entry("user", taken, prompt, notified=_notified(prompt)))
+                    entries.append(
+                        Entry("user", taken, prompt, notified=_notified(prompt), queued=at)
+                    )
                 continue
             if record.get("type") not in ("user", "assistant"):
                 continue
@@ -227,6 +249,50 @@ def first_loop_end(entries: list[Entry]) -> int | None:
         elif entry.kind == "assistant" and entry.text.strip():
             end = i
     return end
+
+
+def ends(entry: Entry, call: str) -> bool:
+    """Whether `entry` notifies the end of the task that call `call` started: a notification
+    naming that call, or one of them that names none. A notification is a user record, or a
+    queued one (`Entry.notified`), never a text of the model's, which may hold such a block of
+    its own writing: on Dec 7, Claude's first reply in part 1 did (#1389)."""
+    return entry.notified is not None and (not call or not entry.notified or entry.notified == call)
+
+
+def notification(entries: list[Entry]) -> int | None:
+    """The index of the notification of the end of the parent's first background sub-agent
+    (`ends`), after its launch; None without a launch or a notification."""
+    launched = next((i for i, e in enumerate(entries) if e.background_agent), None)
+    if launched is None:
+        return None
+    call = entries[launched].agent_id
+    return next((i for i in range(launched + 1, len(entries)) if ends(entries[i], call)), None)
+
+
+def steer_order(entries: list[Entry], status: str) -> tuple[int, int] | str:
+    """Part 1's transcript: the indices of the steer (the message holding `status`) and of its
+    answer, or what is wrong. The steer must come after the first loop's end, its answer after
+    it and before the sub-agent's notification (`notification`), which the transcript must
+    hold: without it nothing shows the sub-agent still ran (#1389, Codex round 2 on #1438).
+    Before it in the transcript, and before it was queued too: one that came while Claude was
+    busy is written once taken in, after the answer, but stamped when it came (round 3)."""
+    first, steer = first_loop_end(entries), message_index(entries, status)
+    answered = next(
+        (i for i, e in enumerate(entries) if e.kind == "assistant" and status in e.text), None
+    )
+    notified = notification(entries)
+    if first is None or steer is None or answered is None:
+        return f"no first loop's end, steer or answer to it in the transcript: {entries}"
+    if first > steer:
+        return "the steer came before the first loop ended"
+    if steer > answered:
+        return "the transcript has no answer to the steer after it"
+    if notified is None:
+        return "the transcript has no notification of the sub-agent's end"
+    queued = entries[notified].queued
+    if answered > notified or (queued is not None and entries[answered].at > queued):
+        return "the steer was answered after the end"
+    return steer, answered
 
 
 def message_index(entries: list[Entry], marker: str) -> int | None:
@@ -306,16 +372,27 @@ def idle_stop_count(content: str) -> int | None:
     return 0 if re.fullmatch(r"No turn is running(?:, and no sub-agent was)?\.", content) else None
 
 
-def loaded_cost(vm, event: str = LOADED_EVENT) -> str | None:
-    """The bridge log's newest `subagent_loaded` line (`CodexBackend._loaded_subagents`): how
-    many loaded threads `!stop` read, how many were sub-agents, and in how many seconds."""
-    found = None
-    for line in vm.run(as_agent("tail", "-n", "2000", BRIDGE_LOG), check=False).stdout.splitlines():
+def loaded_lines(vm) -> list[str]:
+    """The `subagent_loaded` lines (`CodexBackend._loaded_subagents`) near the end of the
+    bridge's log, whole, each with its time (`ts`), oldest first. A log that can't be read is an
+    error, not one without such lines: before a `!stop`, an older line would then pass for its
+    own (Codex round 1 on #1783)."""
+    found = []
+    for line in vm.run(as_agent("tail", "-n", "2000", BRIDGE_LOG)).stdout.splitlines():
         with contextlib.suppress(ValueError):
             record = json.loads(line)
-            if isinstance(record, dict) and record.get("event") == event:
-                found = str(record.get("msg", ""))[:200]
+            if isinstance(record, dict) and record.get("event") == LOADED_EVENT:
+                found.append(line)
     return found
+
+
+def loaded_cost(vm, before: list[str]) -> str | None:
+    """What a `!stop` read of the loaded threads: how many, how many were sub-agents, and in how
+    many seconds, from the newest `subagent_loaded` line that isn't among `before`, those there
+    when it was sent. An earlier `!stop` logs the same line, part 5's just before part 6's: the
+    newest of all would show a read that this one never made (#1524)."""
+    new = [line for line in loaded_lines(vm) if line not in before]
+    return str(json.loads(new[-1]).get("msg", ""))[:200] if new else None
 
 
 def loaded_counts(line: str) -> tuple[int, int] | None:
@@ -325,21 +402,83 @@ def loaded_counts(line: str) -> tuple[int, int] | None:
     return (int(found[1]), int(found[2])) if found else None
 
 
-async def turn_aborted(vm, scenario, marker: str, sent: float, who: str) -> None:
-    """After a stop sent at `sent` (monotonic): the sub-agent's rollout is found, then its
-    `turn_aborted`, each within 30 s; then whether the command it started survives is noted,
-    not asserted: Codex keeps a turn's exec sessions past an interrupt (parts 4 and 5)."""
+def child_rollout(vm, marker: str, timeout: float = 120) -> tuple[float, str]:
+    """The VM's clock, then the sub-agent's rollout as read after it; "" without one."""
+    argv = as_agent("bash", "-c", CODEX_CHILD_ROLLOUT, "bash", marker)
+    clock, _, rollout = vm.run(argv, timeout=timeout).stdout.partition("\n")
+    return float(clock), rollout
+
+
+def aborts(rollout: str) -> list[float]:
+    """The timestamp of each `turn_aborted` event of a Codex rollout (JSON lines), in the file's
+    order. A line still half written is no record yet, and the word in another record (a
+    message, a command's output) no event."""
+    found = []
+    for line in rollout.split("\n"):  # as `transcript`
+        with contextlib.suppress(ValueError):
+            record = json.loads(line)
+            payload = record.get("payload") if isinstance(record, dict) else None
+            if isinstance(payload, dict) and payload.get("type") == "turn_aborted":
+                found.append(_seconds(record.get("timestamp")))
+    return found
+
+
+async def aborts_before(vm, marker: str) -> int:
+    """Just before a `!stop`, the sub-agent's command running: how many `turn_aborted` events its
+    rollout holds already. Codex begins it with a copy of one, stamped at the spawn, 4 to 57 s
+    before the `!stop` in 39 of 39 rollouts (#1524)."""
 
     def rollout() -> str:
-        return vm.run(as_agent("bash", "-c", CODEX_CHILD_ROLLOUT, "bash", marker)).stdout
+        return child_rollout(vm, marker)[1]
 
-    await poll(rollout, within=30, what="sub-agent rollout (its first line `thread_spawn`)")
-    await poll(
-        lambda: "turn_aborted" in rollout(),
-        within=30,
-        what="`turn_aborted` in the sub-agent's rollout, which was found",
+    what = "sub-agent rollout (its first line `thread_spawn`)"
+    return len(aborts(await poll(rollout, within=30, what=what)))
+
+
+async def abort_delay(vm, marker: str, before: int, stop: float, within: float = ABORT_S) -> float:
+    """The seconds from a `!stop`, Zulip's time of the message, to the abort it made of the
+    sub-agent's turn, the rollout's own timestamp: never the harness's reading time (#1524).
+
+    The abort is an event past the `before` ones that the rollout held when the `!stop` was sent:
+    the file only grows, so its place in it tells a copied one from the stop's whatever the
+    clocks say. It is also stamped after the `!stop`, which leaves out an abort made between that
+    read and the stop, with SKEW_S to spare, as Zulip's clock and the VM's, both kept by NTP, may
+    differ, and a true one can come 0.07 s after the stop.
+
+    An AssertionError once a read begun `within` (and SKEW_S) after the stop, by the VM's clock,
+    finds none. A RigTimeout if no such read came back in READ_S: the harness couldn't look."""
+    deadline = time.monotonic() + READ_S
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            clock, rollout = await asyncio.to_thread(child_rollout, vm, marker, left)
+        except RemoteError as exc:
+            if exc.result.returncode != 124:  # any but `subprocess_runner`'s own timeout
+                raise
+            break
+        found = aborts(rollout)
+        if at := next((at for at in found[before:] if at >= stop - SKEW_S), None):
+            return max(0.0, at - stop)
+        assert clock - stop <= within + SKEW_S, (
+            f"the !stop aborted no turn of the sub-agent's: {clock - stop:.0f} s after it, its "
+            f"rollout holds {len(found)} `turn_aborted`, all from before the !stop"
+        )
+        await asyncio.sleep(2)
+    raise RigTimeout(
+        f"the harness's reads of the sub-agent's rollout were slow: in {READ_S:.0f} s none came "
+        f"back from {within:.0f} s after the !stop, and none showed an abort: not known if it came"
     )
-    scenario.timing(f"{who}: the sub-agent's turn aborted", time.monotonic() - sent, high=30)
+
+
+async def turn_aborted(
+    chat: Chat, vm, scenario, marker: str, *, stop: int, before: int, who: str,
+    within: float = ABORT_S,
+) -> None:  # fmt: skip
+    """After the `!stop` sent as message `stop`: it aborted the sub-agent's turn, `within` seconds
+    (`abort_delay`; `before`: `aborts_before`'s); then whether the command it started survives is
+    noted, not asserted: Codex keeps a turn's exec sessions past an interrupt (parts 4 to 6)."""
+    sent = float((await chat.user.message(stop))["timestamp"])
+    delay = await abort_delay(vm, marker, before, sent, within)
+    scenario.timing(f"{who}: the sub-agent's turn aborted", delay, high=within)
     survives = bool(marked(vm, marker))
     scenario.notes.append(
         f"{who}: the sub-agent's command "
@@ -430,16 +569,10 @@ async def test_claude_steer_while_a_subagent_works(chat: Chat, vm, scenario, non
         assert sub in content, f"the answer lacks the sub-agent's word: {content[:300]}"
         assert status in content.split(done)[0], f"the steer's answer is not first: {content}"
         entries = await asyncio.to_thread(claude_entries, vm, marker)
-        first, steer = first_loop_end(entries), message_index(entries, status)
-        notified = next((i for i, e in enumerate(entries) if "<task-notification>" in e.text), None)
-        answered = next(
-            (i for i, e in enumerate(entries) if e.kind == "assistant" and status in e.text), None
-        )
+        found = steer_order(entries, status)
         over = True  # the turn has answered: nothing to stop
-        assert first is not None and steer is not None and answered is not None, entries
-        assert first < steer, "the steer came before the first loop ended"
-        assert steer < answered, "the transcript has no answer to the steer after it"
-        assert notified is None or answered < notified, "the steer was answered after the end"
+        assert not isinstance(found, str), found
+        steer, answered = found
         scenario.timing(
             "claude: steer answered", entries[answered].at - entries[steer].at, high=15,
             target=True,
@@ -523,9 +656,9 @@ async def test_codex_turn_ends_with_a_subagent_running(chat: Chat, vm, scenario,
 @pytest.mark.scenario(17)
 async def test_codex_stop_with_a_subagent_running(chat: Chat, vm, scenario, nonce):
     """Part 4 (#825): `!stop` about 45 s in, while the parent waits for its sub-agent, ends
-    the turn ⏹ and aborts the sub-agent's turn (its rollout's `turn_aborted`). Whether the
-    command it started survives is recorded, not asserted: Codex keeps a turn's exec
-    sessions past an interrupt."""
+    the turn ⏹ and aborts the sub-agent's turn (a `turn_aborted` in its rollout from after the
+    `!stop`). Whether the command it started survives is recorded, not asserted: Codex keeps a
+    turn's exec sessions past an interrupt."""
     if not installed.has(vm, installed.CODEX_SUBAGENT_STOP):
         pytest.skip("the installed zab's !stop leaves a Codex sub-agent running (#825)")
     marker, topic = f"S17D-{nonce}", topic_name(17, nonce, "codex-stop")
@@ -542,13 +675,14 @@ async def test_codex_stop_with_a_subagent_running(chat: Chat, vm, scenario, nonc
     try:
         await poll(lambda: marked(vm, marker), within=COMMAND_S, what="sub-agent's command")
         await asyncio.sleep(max(0.0, 45 - (time.monotonic() - turn.sent_at)))
+        before = await aborts_before(vm, marker)
         sent = time.monotonic()
-        await chat.user.send(chat.stream, topic, "!stop")
+        stop = await chat.user.send(chat.stream, topic, "!stop")
         await chat.reply(turn, STOPPED, within=60)
         over = True
         scenario.timing("codex: ⏹ after !stop", time.monotonic() - sent, high=30,
                         outage=chat.user.blind(sent))  # fmt: skip
-        await turn_aborted(vm, scenario, marker, sent, "codex")
+        await turn_aborted(chat, vm, scenario, marker, stop=stop, before=before, who="codex")
     finally:
         await clean_up(chat, vm, topic, marker, running=not over)
 
@@ -579,13 +713,16 @@ async def test_codex_stop_with_no_turn_running(chat: Chat, vm, scenario, nonce):
             pytest.fail(f"Codex didn't comply: {complied}, against the prompt", pytrace=False)
         assert re.search(CODEX_NOTE, reply["content"]), f"no note: {reply['content'][:400]}"
         await poll(lambda: marked(vm, marker), within=COMMAND_S, what="sub-agent's command")
+        logged = loaded_lines(vm)
+        before = await aborts_before(vm, marker)
         stop = await chat.say("codex", topic, "!stop")
         found, took = await chat.reply(stop, IDLE_STOP, within=60)
         scenario.timing("codex, no turn: the answer to !stop", took, high=30)
         stopped = idle_stop_count(found["content"]) == 1
-        scenario.notes.append(f"codex, no turn: {loaded_cost(vm) or 'not logged'}")
+        scenario.notes.append(f"codex, no turn: {loaded_cost(vm, logged) or 'not logged'}")
         assert stopped, f"the answer to !stop: {found['content'][:300]}"
-        await turn_aborted(vm, scenario, marker, stop.sent_at, "codex, no turn")
+        await turn_aborted(chat, vm, scenario, marker, stop=stop.message_id, before=before,
+                           who="codex, no turn")  # fmt: skip
     finally:
         await clean_up(chat, vm, topic, marker, running=not stopped)
 
@@ -616,19 +753,24 @@ async def test_codex_stop_after_a_bridge_restart(chat: Chat, vm, scenario, nonce
         if complied is not True:
             pytest.fail(f"Codex didn't comply: {complied}, against the prompt", pytrace=False)
         await poll(lambda: marked(vm, marker), within=COMMAND_S, what="sub-agent's command")
+        logged = loaded_lines(vm)
         restarted = time.monotonic()
         await asyncio.to_thread(vm.unit_action, "restart")
         scenario.timing("codex, restart: the bridge restarted", time.monotonic() - restarted)
+        before = await aborts_before(vm, marker)  # an abort by the restart is not the stop's
         stop = await chat.say("codex", topic, "!stop")
         found, took = await chat.reply(stop, IDLE_STOP, within=180)
         scenario.timing("codex, restart: the answer to !stop", took, high=60)
         stopped = idle_stop_count(found["content"]) == 1
-        line = loaded_cost(vm) or ""
+        line = loaded_cost(vm, logged) or ""
         scenario.notes.append(f"codex, restart: {line or 'the loaded threads: not logged'}")
         assert stopped, f"the answer to !stop: {found['content'][:300]}"
-        # after the restart no event tells of the sub-agent: only the loaded threads can
+        # after the restart no event tells of the sub-agent: only the loaded threads can. The line
+        # counts those of the parts before too, still loaded: this `!stop` read them. That it
+        # found this part's is the answer's `stopped 1`, above, and the abort, below
         counts = loaded_counts(line)
         assert counts and counts[1] >= 1, f"no sub-agent among the loaded threads: {line!r}"
-        await turn_aborted(vm, scenario, marker, stop.sent_at, "codex, restart")
+        await turn_aborted(chat, vm, scenario, marker, stop=stop.message_id, before=before,
+                           who="codex, restart", within=RESTART_ABORT_S)  # fmt: skip
     finally:
         await clean_up(chat, vm, topic, marker, running=not stopped)

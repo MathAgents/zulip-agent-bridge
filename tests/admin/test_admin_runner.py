@@ -5,6 +5,7 @@ mid-apply; the environment; process groups and the timeout (shortened); and a se
 every cut the output goes through, progress edits included."""
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
@@ -57,6 +58,7 @@ from .botkit import (
     ZULIP_ITALIC,
     _write,
     audit_text,
+    fake_wheel,
     incoming,
     make_site,
     until,
@@ -448,7 +450,9 @@ class Ec2:
 
     def find_instances(self, wanted, states, **bound):
         state = {"Name": SPARE["state"]}
-        return self.found(wanted, {"InstanceId": "i-0spare1", "State": state, "Tags": TAGS})
+        nics = [{"Association": {"PublicIp": "198.51.100.9"}}]  # its Elastic IP, as EC2 lists it
+        inst = {"InstanceId": "i-0spare1", "State": state, "Tags": TAGS, "NetworkInterfaces": nics}
+        return self.found(wanted, inst)
 
     def find_addresses(self, wanted):
         eip = {"AllocationId": "eipalloc-1", "PublicIp": "198.51.100.9", "InstanceId": "i-0spare1"}
@@ -474,7 +478,7 @@ def adopt_spare(site, srv) -> Path:
     wheel = Path(site.paths.layout.wheels) / "zulip_agent_bridge-0.2.5-py3-none-any.whl"
     if not wheel.exists():
         wheel.parent.mkdir(exist_ok=True)
-        wheel.write_bytes(b"wheel")
+        fake_wheel(wheel)  # one adoption reads (#1166)
     entry = {"name": "zab-spare-1", "instance_id": "i-0spare1", "ip": "198.51.100.9"}
     spares = {"harvard-2026/us-west-2/zab-spare-1": {**entry, "host_keys": "SHA256:s1"}}
     (site.tmp / "ws" / "harvard-2026" / "out" / "spares.json").write_text(json.dumps(spares))
@@ -796,6 +800,160 @@ async def test_the_secrets_are_reloaded_before_apply_end(site, monkeypatch):
         await srv.close()
     saved = (Path(site.paths.layout.runs) / plan.name / "apply.txt").read_text()
     assert "made [redacted secret]" in saved and ZULIPRC_KEY not in everything(site)
+
+
+# A secret replaced while a step runs (#1300, Codex on #1294): every decoy is made up here.
+
+
+def _replace(path, text, mode=0o640):
+    """`path`'s new content in one rename, as BOOTSTRAP §16 installs a secret."""
+    new = Path(f"{path}.new")
+    new.write_text(text)
+    new.chmod(mode)
+    os.replace(new, path)
+
+
+def _basic(user, secret):
+    """An HTTP Basic value for `user:secret` (git's `x-access-token:…`, a Zulip client's
+    `email:key`), the characters of it that encode `user:` alone, which stay shown, and those
+    that encode the secret alone, which must not."""
+    raw = f"{user}:{secret}".encode()
+    value, prefix = base64.b64encode(raw).decode(), len(user) + 1
+    return value, value[: 8 * prefix // 6], value[-(-8 * prefix // 6) : 8 * len(raw) // 6]
+
+
+def _key_of(path):
+    return Path(path).read_text().split("key=")[1].strip()
+
+
+def _prints_when_told(gate, lines):
+    """A step that says it started, waits until the test has replaced the secrets, prints
+    `lines` (built in the step from what it holds), then runs until the test has seen a
+    progress edit of its last line (30 s at most)."""
+    return f"""\
+        import base64
+        print("would" if DRY else "doing", flush=True)
+        if not DRY:
+            g = pathlib.Path({str(gate)!r})
+            (g / "started").touch()
+            while not (g / "go").exists():
+                time.sleep(0.005)
+            for line in {lines}:
+                print(line, flush=True)
+            for _ in range(3000):
+                if (g / "edited").exists():
+                    break
+                time.sleep(0.01)
+    """
+
+
+async def _apply_across_a_replacement(site, server, command, replace, last):
+    """`command`'s plan, approved; once its step has started, `replace()`, then the step
+    prints, and ends once a progress edit shows its last line, which starts with `last`.
+    The plan, its saved output and its result post."""
+    gate = site.tmp / "gate"
+    plan = await request(server, command)
+    await approve(server, plan)
+    await until(lambda: (gate / "started").exists())
+    replace()
+    (gate / "go").touch()
+    await until(lambda: any(f"last line: `{last}" in e[2] for e in site.realm.edits))
+    (gate / "edited").touch()
+    await settle(server)
+    assert server.store.get(plan.id).state == DONE, plan.note
+    saved = (Path(site.paths.layout.runs) / plan.name / "apply.txt").read_text()
+    result = next(p for p in posts(site) if p.startswith(f"✅ **{plan.name}**"))
+    return plan, saved, result
+
+
+async def test_the_token_a_step_was_given_stays_scrubbed_after_its_replacement(site, server):
+    """#1300's case: `!provision repos` is given the GitHub token, BOOTSTRAP §16 installs a
+    new one while it runs (the old one works until §16 step 5), and the step then prints the
+    old one bare and in git's Basic header (`provision_repos.git_env`). The reloads before the
+    progress edits and the result read the new file; the old value stays registered, so the
+    edits, the result, `apply.txt` and the audit log hold neither form."""
+    gate = site.tmp / "gate"
+    gate.mkdir()
+    lines = (
+        '["token " + os.environ["GH_TOKEN"], "AUTHORIZATION: basic " + '
+        'base64.b64encode(("x-access-token:" + os.environ["GH_TOKEN"]).encode()).decode()]'
+    )
+    fake(site, "admin/provision_repos.py", _prints_when_told(gate, lines))
+    token = Path(site.paths.github_token)
+    new = "github_pat_" + "N" * 40
+
+    def replace():
+        _replace(token, new + "\n")
+
+    command, last = "!provision repos alice", "AUTHORIZATION: basic "
+    _, saved, result = await _apply_across_a_replacement(site, server, command, replace, last)
+    _, shown, core = _basic("x-access-token", TOKEN)
+    for text in (saved, result):
+        assert "token [redacted secret]" in text, text
+        assert f"AUTHORIZATION: basic {shown}[redacted secret]" in text, text
+    assert any(f"basic {shown}[redacted secret]" in e[2] for e in site.realm.edits)
+    assert TOKEN not in everything(site) and core not in everything(site)
+    assert server.scrub(new) == "[redacted secret]"  # and the new one, from the reload
+
+
+async def test_every_secret_replaced_while_a_step_runs_stays_scrubbed(site, server):
+    """#1300, each kind of file the registry reads (§2.7): the GitHub token (printed by a step
+    that wasn't given it: what was read at start), the provisioner's key, an admin bot's key,
+    a participant bot's key in `out/`, and the lines of the fleet's SSH key. All are replaced
+    while a step runs, which then prints each old value bare and, for a token or a key, in a
+    Basic header. Neither form reaches the edits, the result, `apply.txt` or the audit log."""
+    gate, etc = site.tmp / "gate", site.tmp / "etc" / "secrets"
+    gate.mkdir()
+    participant = site.tmp / "ws" / "harvard-2026" / "out" / "alice" / "alice-claude.zuliprc"
+    participant.parent.mkdir()
+    _replace(participant, f"[api]\nemail=alice-claude@example.com\nkey={'Pq' * 16}\n", 0o600)
+    ssh = Path(site.paths.ssh_key)
+    ssh.parent.mkdir(mode=0o700)
+    old_ssh = ("Sa" + "x" * 30, "Sb" + "y" * 30)
+    _replace(ssh, "\n".join([BEGIN, *old_ssh, END, ""]), 0o600)
+    await server.watch_secrets()  # the bots' loop's look, before the step: both registered
+    zuliprcs = (etc / "provisioner.zuliprc", etc / "global.zuliprc", participant)
+    printed = [("token", "x-access-token", TOKEN)]
+    printed += [(p.name, "bot@example.com", _key_of(p)) for p in zuliprcs]
+    printed += [("ssh", None, line) for line in old_ssh]
+    lines = [f"{name} {old}" for name, _, old in printed]
+    lines += [f"{name} basic {_basic(user, old)[0]}" for name, user, old in printed if user]
+
+    def replace():
+        _replace(Path(site.paths.github_token), "github_pat_" + "M" * 40 + "\n")
+        for n, path in enumerate(zuliprcs):
+            _replace(path, f"[api]\nsite=https://x\nemail=bot@example.com\nkey={'Rs' * 15}{n:02}\n")
+        _replace(ssh, "\n".join([BEGIN, "Sc" + "u" * 30, "Sd" + "v" * 30, END, ""]), 0o600)
+
+    fake(site, "aws/power.py", _prints_when_told(gate, repr(lines)))
+    last = f"{participant.name} basic "
+    _, saved, result = await _apply_across_a_replacement(site, server, "!stop alice", replace, last)
+    out = everything(site)
+    for name, user, old in printed:
+        assert old not in out, name
+        for text in (saved, result):
+            assert f"{name} [redacted secret]" in text, (name, text)
+        if user:
+            _, shown, core = _basic(user, old)
+            assert core not in out, name
+            assert f"{name} basic {shown}" in saved, name  # printed, and cut where the key starts
+    edit = next(e[2] for e in site.realm.edits if f"last line: `{participant.name} " in e[2])
+    assert "[redacted secret]" in edit, edit
+
+
+async def test_the_token_given_to_a_step_is_registered_as_read(site, server):
+    """#1300: a token on disk only between two reloads (replaced twice in a few seconds) is
+    still the one a step was given: the runner registers it as it reads it."""
+    token = Path(site.paths.github_token)
+    given = "github_pat_" + "G" * 40
+    _replace(token, given + "\n")  # no reload has read it
+    env = server.planner.runner.environment(str(site.tmp), ("GH_TOKEN",))
+    assert env["GH_TOKEN"] == given
+    _replace(token, "github_pat_" + "H" * 40 + "\n")
+    server.reload_secrets()
+    value, shown, core = _basic("x-access-token", given)
+    out = server.scrub(f"basic {value}")
+    assert out.startswith(f"basic {shown}[redacted secret]") and core not in out
 
 
 async def test_busy_reads_the_plans_applying_in_state_db(site, server):
@@ -1416,6 +1574,76 @@ def test_a_targets_vms_are_found_by_tag_and_by_address(site):
     assert found(swapped) == {"alice": "i-new"}  # another VM at alice's address
 
 
+def test_the_vms_a_launch_finds_are_those_launch_py_does(site):
+    """#1559: by the row's tag, in `launch.py`'s own states, so never one shutting down. The
+    tag is the slug exactly, or the login as written for a row with no slug of its own (Codex
+    round 2 on #1637): `launch.py` launches beside one tagged `Bob` for an explicit `bob`."""
+    from zab.admin import fleet as fleetmod
+
+    source = (Path(__file__).parents[2] / "workshop/aws/launch.py").read_text()
+    assert f"LIVE_STATES = {json.dumps(provider.LAUNCH_STATES)}".replace("[", "(").replace(
+        "]", ")"
+    ) in source  # fmt: skip
+    srv = site.server()
+    ws = srv.config.workshop("harvard-2026")
+    Path(ws.roster).write_text("slug,github,ip\nalice,x,198.51.100.1\nbob,Bob,\n,Carol,\n")
+    current = fleetmod.read_fleet(srv.config, ws)
+    scope = {"workshop": "harvard-2026", "zab-scope": "mathagents"}
+
+    def found(*tags):
+        vms = [_vm(f"i-{tag}", scope | {"participant": tag}, ip="198.51.100.1") for tag in tags]
+        client = FakeEc2Client(vms)
+        return client, provider.reused(current, ("alice", "bob", "carol"), starter.Ec2(client))
+
+    assert found("zab-spare-1", "Bob", "CAROL")[1] == {}  # the first at alice's address
+    client, got = found("bob", "Carol")
+    assert got == {"bob": "i-bob", "carol": "i-Carol"}
+    assert found("carol")[1] == {"carol": "i-carol"}
+    states = {f["Name"]: f["Values"] for f in client.filters[0]}["instance-state-name"]
+    assert states == list(provider.LAUNCH_STATES) and "shutting-down" in provider.STATES
+
+
+def test_an_elastic_ip_on_a_secondary_private_address_is_the_vms():
+    """Codex round 6 on #1311: as `aws_common.instance_ips`, so that a plan names the VM a row
+    reaches at an Elastic IP associated with a secondary private address."""
+    nic = {"PrivateIpAddresses": [{}, {"Association": {"PublicIp": "203.0.113.30"}}]}
+    vm = {"InstanceId": "i-1", "NetworkInterfaces": [nic]}
+    assert provider.at(vm, ("", "203.0.113.30")) and not provider.at(vm, ("", "203.0.113.31"))
+
+
+def test_a_targets_vm_is_its_instance_and_never_at_its_former_address(site):
+    """#917: a row with an `instance`, or a spare with an `instance_id`, names its VM by it: the
+    `ip` it kept is only the address that VM had, which AWS may have given another since."""
+    import dataclasses
+
+    from zab.admin import fleet as fleetmod
+
+    srv = site.server()
+    ws = srv.config.workshop("harvard-2026")
+    (Path(ws.out_dir) / "spares.json").write_text(json.dumps({
+        "harvard-2026/us-west-2/zab-spare-2": {
+            "name": "zab-spare-2", "ip": "198.51.100.9", "instance_id": "i-s2",
+        },
+    }))  # fmt: skip
+    current = fleetmod.read_fleet(srv.config, ws)
+    alice = dataclasses.replace(current.rows[0], instance="i-a")
+    current = dataclasses.replace(current, rows=(alice, *current.rows[1:]))
+    scope = {"workshop": "harvard-2026", "zab-scope": "mathagents"}
+    vms = [
+        _vm("i-a", scope | {"participant": "zab-spare-1"}),  # handed over by hand, stopped
+        _vm("i-other", scope | {"participant": "zab-spare-3"}, ip=alice.ip),  # her former address
+        _vm("i-s2", scope | {"participant": "zab-spare-2"}, ip="198.51.100.77"),
+        _vm("i-x", scope | {"participant": "zab-spare-4"}, ip="198.51.100.9"),
+    ]
+    names = ("alice", "zab-spare-2")
+    assert provider.targets(current, names, starter.Ec2(FakeEc2Client(list(vms)))) == {
+        "alice": "i-a", "zab-spare-2": "i-s2",
+    }  # fmt: skip
+    assert provider.addressed(current, names, starter.Ec2(FakeEc2Client(list(vms)))) == {
+        "alice": "i-a"
+    }
+
+
 def test_main_hosts_the_runner_with_the_ec2_lookup(site, monkeypatch):
     server, seen = site.server(), []
 
@@ -1436,6 +1664,7 @@ def test_main_hosts_the_runner_with_the_ec2_lookup(site, monkeypatch):
     assert isinstance(planner.runner, Runner) and planner.runner.vms is provider.targets
     assert planner.runner.tagged is provider.tagged  # !retire's exact-tag lookup (#559)
     assert planner.runner.addressed is provider.addressed
+    assert planner.runner.reused is provider.reused  # !launch's (#1559)
 
 
 # ------------------------------------------------------------------------- the processes

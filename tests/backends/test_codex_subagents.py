@@ -48,7 +48,11 @@ async def until(backend, cls, sid):
 
 
 async def started(fake, backend, tmp_path):
-    sid = (await backend.create_session(t.SessionSpec(cwd=str(tmp_path), name="n"))).native_id
+    sid = (
+        await backend.create_session(
+            t.SessionSpec(cwd=str(tmp_path), name="n", settings=t.SessionSettings(approval="never"))
+        )
+    ).native_id
     tid = await backend.start_turn(sid, t.UserInput(text="check it", client_id="c1"))
     await until(backend, t.TurnStarted, sid)
     return sid, tid
@@ -145,7 +149,7 @@ async def test_a_daemon_restart_ends_the_note(tmp_path):
     fake.hold = True
     path = str(tmp_path / "s.sock")
     backend = CodexBackend("c", BackendConfig(kind="codex", codex_home=str(tmp_path), socket=path))
-    spec = t.SessionSpec(cwd=str(tmp_path), name="n")
+    spec = t.SessionSpec(cwd=str(tmp_path), name="n", settings=t.SessionSettings(approval="never"))
     try:
         async with fake.serve(path):
             await backend.start()
@@ -334,7 +338,10 @@ async def test_a_stop_spares_another_topics_session_on_a_subagent_thread(codex, 
     await fake.finish(child, "done")
     await until(backend, t.TurnCompleted, child)
     # the other topic's session, reopened: what the bridge's load applied in this run (#830)
-    other = remember_identity(t.SessionSpec(cwd=str(tmp_path), name="b"), backend.instance)
+    other = remember_identity(
+        t.SessionSpec(cwd=str(tmp_path), name="b", settings=t.SessionSettings(approval="never")),
+        backend.instance,
+    )
     await backend.open_session(child, other)
     theirs = await backend.start_turn(child, t.UserInput(text="hi", client_id="b1"))
     await until(backend, t.TurnStarted, child)

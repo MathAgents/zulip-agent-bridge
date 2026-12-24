@@ -6,6 +6,7 @@ stand for)."""
 
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -132,25 +133,36 @@ def test_a_refused_request_is_recorded_and_said_in_fixed_words(host):
 
 def test_a_switch_cut_between_its_renames_is_undone(host):
     """`.old` and `.new`, no /opt/zab-files: the unit wasn't changed yet, so `.old` goes back,
-    with or without a request."""
+    with or without a request; its service started and asked to answer, under the switch's own
+    marker, which goes once it has (#1376)."""
     host.running.rename(host.root / "opt/zab-files.old")
     host.staged.mkdir()
     assert upd.recover(host.paths, host.system) == "a switch cut between its renames was undone"
-    assert names(host.running) == ["src"] and host.system.units == [("start", "zab-files")]
+    assert names(host.running) == ["src"]
+    assert host.system.units == [("start", "zab-files"), ("is-active", "zab-files")]
+    assert not (host.root / "var/lib/zab-files-update/switch-pending").exists()
     assert upd.recover(host.paths, host.system) == ""
 
 
-def test_a_rollback_cut_between_its_renames_is_finished(host):
-    """`.failed` and `.old`, no /opt/zab-files: from the second rename on."""
+@pytest.mark.parametrize("staged_too", [False, True], ids=["alone", "beside a staged release"])
+def test_a_rollback_cut_between_its_renames_is_finished(host, staged_too):
+    """`.failed` and `.old`, no /opt/zab-files: from the second rename on, as a rollback with
+    its marker, `cut`, and its checks (#1376). With `.new` there too (a release staged beside a
+    rollback by hand), the switch's branch would match as well: the rollback's is asked first,
+    since `.failed` is a rollback's alone, and only it puts the saved unit back (#1441 item 5)."""
     old = host.root / "opt/zab-files.old"
     host.running.rename(old)
     (old / "zab-files.service.installed").write_text(OLD_UNIT)
     (host.root / "opt/zab-files.failed").mkdir()
+    if staged_too:
+        host.staged.mkdir()
     (host.root / "etc/systemd/system/zab-files.service").write_text("[Service]\nnew one\n")
     said = upd.recover(host.paths, host.system)
     assert said == "a rollback cut between its renames was finished"
-    assert unit(host) == OLD_UNIT and host.system.units == [("daemon-reload",),
-                                                            ("restart", "zab-files")]  # fmt: skip
+    assert unit(host) == OLD_UNIT and host.system.units == [
+        ("daemon-reload",), ("restart", "zab-files"), ("is-active", "zab-files")]  # fmt: skip
+    assert not (host.root / "var/lib/zab-files-update/rollback-pending").exists()
+    assert status(host)["phase"] == "rolled back: cut"
 
 
 def test_a_missing_release_nothing_explains_is_broken_and_a_request_waits(host):
@@ -586,6 +598,247 @@ def test_an_undone_cut_switch_whose_service_wont_start_is_broken(host):
     assert status(host)["phase"] == "broken" and names(host.running) == ["src"]
 
 
+def test_a_cut_switch_put_back_unsynced_with_its_service_down_is_serving_after_the_next_run(
+    host, monkeypatch
+):
+    """#1336 (#1305's review, N2): a switch cut between its renames, its put-back's rename
+    moved, then /opt's sync failed, so that run is `broken`; and `zab-files` down and not
+    retrying (an exit 78, or a stop: a boot that found no release alone, the unit's
+    `Restart=on-failure` retries every 5 s, #1363's review, N1). The next finds the release in
+    place with the marker, as a switch cut before its renames, and starts zab-files, as the
+    recovery's other branches do: no run after it would, at `rolled back: cut`."""
+    host.running.rename(host.root / "opt/zab-files.old")
+    host.staged.mkdir()
+    (host.root / "var/lib/zab-files-update/switch-pending").write_text('{"version": 1}')
+    host.system.active["zab-files"] = False
+    real = switch._sync
+
+    def sync(directory):
+        if directory == str(host.root / "opt"):
+            raise OSError(5, "Input/output error")
+        real(directory)
+
+    monkeypatch.setattr(switch, "_sync", sync)
+    with pytest.raises(switch.Broken, match="Input/output error"):
+        upd.recover(host.paths, host.system)
+    assert status(host)["phase"] == "broken" and not host.system.active["zab-files"]
+    monkeypatch.undo()
+    said = upd.recover(host.paths, host.system)
+    assert said == "a switch cut before its renames changed nothing"
+    assert status(host)["phase"] == "rolled back: cut" and host.system.active["zab-files"]
+    assert host.system.units == [("start", "zab-files"), ("is-active", "zab-files")]  # answers
+    assert upd.recover(host.paths, host.system) == ""
+
+
+def test_a_cut_switch_whose_service_exits_once_started_keeps_its_marker_until_it_answers(host):
+    """Codex rounds 1 and 2 on #1363: `systemctl start` of zab-files, `Type=simple`, succeeds
+    before the server can exit (78 for a missing organization, which systemd doesn't retry).
+    Taken for started, the run said `rolled back: cut`, which no later run checks; the service
+    is asked to answer first, so the run is `broken`. The marker stays until it answers: a run
+    cut in that wait, at `switching` (round 2's), would otherwise leave the next one to say
+    `interrupted`, checking nothing. Each run starts and asks it again, until it answers."""
+    marker = host.root / "var/lib/zab-files-update/switch-pending"
+    marker.write_text('{"version": 1}')
+    host.staged.mkdir()  # the marker, /opt/zab-files and .new: a switch cut before its renames
+    switch.status(host.paths, {}, "P-9", "switching", "2026-11-22T20:00:00Z")
+    host.system.active["zab-files"] = False
+    real = host.system.systemctl
+
+    def cut(*a):
+        if a == ("is-active", "zab-files"):
+            raise SystemExit("cut in the wait")
+        return real(*a)
+
+    host.system.systemctl = cut
+    with pytest.raises(SystemExit):
+        upd.recover(host.paths, host.system)
+    assert marker.exists() and status(host)["phase"] == "switching"
+    host.system.active["zab-files"] = False  # it exited
+    host.system.systemctl = lambda *a: True if a == ("start", "zab-files") else real(*a)
+    with pytest.raises(switch.Broken, match="the unit: not active"):
+        upd.recover(host.paths, host.system)
+    assert marker.exists() and status(host)["phase"] == "broken"
+    host.system.systemctl = real  # its cause put right
+    assert upd.recover(host.paths, host.system) == "a switch cut before its renames changed nothing"
+    assert status(host)["phase"] == "rolled back: cut" and host.system.active["zab-files"]
+    assert not marker.exists()
+
+
+def test_a_host_stopped_by_hand_is_started_only_beside_a_cut_switchs_marker(host):
+    """#1336: the start is a cut switch's alone, keyed on its marker, never on a phase. With no
+    marker, a run leaves a zab-files stopped by hand as it is, on a host whose helper never said
+    anything yet (as before a bootstrap's first run) as at `rolled back: cut`, with a `.new`
+    left too: that part passes before #1336 as well, and pins what must not change (#1363's
+    review, N6). With the marker beside `/opt/zab-files` and that `.new`, the next run starts
+    it, by design, the new lines. (At `broken`, #1124's M1 starts it too; with the timer off,
+    nothing but a run by hand runs the helper at all.) #1376: the same beside a `.failed` too,
+    as its branches with no marker leave one, at each other phase the recovery acts on."""
+    host.system.active["zab-files"] = False
+    host.staged.mkdir()
+    (host.root / "opt/zab-files.failed").mkdir()
+    assert upd.recover(host.paths, host.system) == ""
+    for phase in ("rolled back: cut", switch.CHECKED, "switching"):  # said: done, interrupted
+        switch.status(host.paths, {}, "P-9", phase, "2026-11-22T20:00:00Z")
+        upd.recover(host.paths, host.system)
+    assert not host.system.active["zab-files"] and host.system.units == []
+    (host.root / "var/lib/zab-files-update/switch-pending").write_text('{"version": 1}')
+    assert upd.recover(host.paths, host.system) == "a switch cut before its renames changed nothing"
+    assert host.system.active["zab-files"] and host.system.units[0] == ("start", "zab-files")
+
+
+def _start_refused(host, monkeypatch) -> str:
+    host.system.active["zab-files"] = False
+    host.system.fail.add("start")
+    return "doesn't start"
+
+
+def _no_css(host, monkeypatch) -> str:
+    monkeypatch.setattr(host.system, "http", lambda url, **kw: (0, b""))
+    return "files.css: no answer"
+
+
+def _cut_in_the_http_wait(host, monkeypatch) -> str:
+    def cut(url, **kw):
+        raise SystemExit("cut in the HTTP wait")
+
+    host.system.active["zab-files"] = False
+    monkeypatch.setattr(host.system, "http", cut)
+    return ""
+
+
+def _unmark_refused(host, monkeypatch) -> str:
+    real = switch.os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if str(path).endswith("switch-pending"):
+            raise OSError(30, "Read-only file system", str(path))
+        real(path, *args, **kwargs)
+
+    host.system.active["zab-files"] = False
+    monkeypatch.setattr(switch.os, "unlink", unlink)
+    return "Read-only file system"
+
+
+def _exits_at_once(host, monkeypatch) -> str:
+    """`Type=simple`: `start` and `restart` succeed before the server can exit (78 for a
+    missing organization, which the unit doesn't restart)."""
+    real = host.system.systemctl
+
+    def systemctl(*args):
+        done = real(*args)
+        if args in (("start", "zab-files"), ("restart", "zab-files")):
+            host.system.active["zab-files"] = False
+        return done
+
+    monkeypatch.setattr(host.system, "systemctl", systemctl)
+    return "the unit: not active"
+
+
+def _stop_id(value) -> str:
+    return value.__name__.strip("_").replace("_", " ") if callable(value) else value
+
+
+@pytest.mark.parametrize(
+    ("layout", "stop"),
+    [(layout, stop) for layout in ("before its renames", "between them")
+     for stop in (_start_refused, _no_css, _cut_in_the_http_wait, _unmark_refused)]
+    + [("between them", _exits_at_once)],  # before them: the test of Codex's rounds above
+    ids=_stop_id,
+)  # fmt: skip
+def test_the_cut_switchs_branches_keep_their_marker_whatever_stops_them(
+    host, monkeypatch, layout, stop
+):
+    """#1363's review, N6: the branch of a switch cut before its renames, stopped at each of its
+    other points: a start systemd refuses; a unit active whose `files.css` doesn't answer (never
+    a restart nor a stop: `start` alone, a no-op on a running unit); a cut in the HTTP wait; the
+    marker's removal refused once the service answered. Each leaves the marker, with the phase
+    `broken` (said once) or, cut, as it was; the next run, the cause gone, finishes the branch.
+    #1376: so does the branch of a switch cut between its renames, which puts `.old` back first
+    and then is that branch's state, its marker kept (#1363's re-review: unmarked before the
+    wait, a cut there left the next run to say `interrupted`, checking nothing), a service that
+    exits at once included."""
+    marker = host.root / "var/lib/zab-files-update/switch-pending"
+    marker.write_text('{"version": 1}')
+    if layout == "between them":  # .old and .new, no /opt/zab-files
+        host.running.rename(host.root / "opt/zab-files.old")
+    host.staged.mkdir()  # before them: the marker, /opt/zab-files and .new
+    switch.status(host.paths, {}, "P-9", "switching", "2026-11-22T20:00:00Z")
+    said = stop(host, monkeypatch)
+    for _ in range(2):
+        if said:
+            with pytest.raises(switch.Broken, match=said):
+                upd.recover(host.paths, host.system)
+        else:
+            with pytest.raises(SystemExit):
+                upd.recover(host.paths, host.system)
+        assert marker.exists() and host.system.units[0] == ("start", "zab-files")
+        assert host.running.is_dir() and host.staged.is_dir()
+        assert not os.path.lexists(host.root / "opt/zab-files.old")
+        assert status(host)["phase"] == ("broken" if said else "switching")
+    assert len(records(host)) == (1 if said else 0)
+    assert not any(u[0] in ("restart", "stop") for u in host.system.units)
+    monkeypatch.undo()
+    host.system.fail.discard("start")
+    assert upd.recover(host.paths, host.system) == "a switch cut before its renames changed nothing"
+    assert status(host)["phase"] == "rolled back: cut" and host.system.active["zab-files"]
+    assert not marker.exists()
+    assert (host.running / "src/zab/__init__.py").read_text() == '__version__ = "0.3.0"\n'
+
+
+#: A cut found with no marker: the marker the recovery writes, as its own would have, and what
+#: the run after it says once the service answers.
+NO_MARKER = {
+    "a rollback's": ("rollback-pending", "a rollback cut before it was done was finished"),
+    "a switch's": ("switch-pending", "a switch cut before its renames changed nothing"),
+}
+
+
+@pytest.mark.parametrize("stop", [_exits_at_once, _no_css, _cut_in_the_http_wait], ids=_stop_id)
+@pytest.mark.parametrize("layout", list(NO_MARKER))
+def test_a_cut_found_with_no_marker_is_marked_and_kept_so_until_its_service_answers(
+    host, monkeypatch, layout, stop
+):
+    """#1376: the two branches that find a cut with no marker (a switch's or a rollback's renames
+    cut by hand, or by a helper from before #1121; the helper's own write theirs first) put
+    `.old` back and started or restarted its service, then said `rolled back: cut` whether it
+    answered or not. A service that exits at once, or whose `files.css` doesn't answer, is
+    `broken` now, said once. Codex round 1 on #1436: each writes the marker its own would have
+    first, the switch's then taking the marked branch's steps (the start, `answering`, then the
+    marker's removal) and the rollback's `finish_rollback`, so that a run cut in that wait,
+    whose phase stays as it was, is finished by the next too, which would otherwise find
+    `/opt/zab-files` whole and check nothing. The rollback's restart is its own, one a try, as
+    any rollback's; the switch's branch never restarts nor stops."""
+    old = host.root / "opt/zab-files.old"
+    host.running.rename(old)
+    if layout == "a rollback's":  # .failed and .old, no /opt/zab-files
+        (old / "zab-files.service.installed").write_text(OLD_UNIT)
+        (host.root / "opt/zab-files.failed").mkdir()
+        (host.root / "etc/systemd/system/zab-files.service").write_text("[Service]\nnew one\n")
+    else:  # .old and .new, no /opt/zab-files
+        host.staged.mkdir()
+    switch.status(host.paths, {}, "P-9", "done", "2026-11-22T20:00:00Z")
+    name, finished = NO_MARKER[layout]
+    marker = host.root / "var/lib/zab-files-update" / name
+    said = stop(host, monkeypatch)
+    for _ in range(2):
+        with pytest.raises(switch.Broken if said else SystemExit, match=said or None):
+            upd.recover(host.paths, host.system)
+        assert marker.exists() and host.running.is_dir() and not old.exists()
+        assert status(host)["phase"] == ("broken" if said else "done")
+        assert unit(host) == OLD_UNIT  # the saved one, installed again; or the unit unchanged
+    assert len(records(host)) == (1 if said else 0)
+    content = {"version": 1, "check": "cut", "attempts": 2}  # a try a run
+    assert json.loads(marker.read_text()) == (
+        content if layout == "a rollback's" else {"version": 1, "step": "renames"})  # fmt: skip
+    changed = [u for u in host.system.units if u[0] in ("restart", "stop")]
+    assert changed == ([("restart", "zab-files")] * 2 if layout == "a rollback's" else [])
+    monkeypatch.undo()
+    assert upd.recover(host.paths, host.system) == finished
+    assert status(host)["phase"] == "rolled back: cut" and host.system.active["zab-files"]
+    assert not marker.exists()
+    assert upd.recover(host.paths, host.system) == ""
+
+
 def test_a_rollback_that_cant_mark_itself_is_broken_not_refused(host, monkeypatch):
     """#1121's review, E1: after the renames, a rollback whose marker can't be written is
     `broken`: the new release runs, and the run said nothing changed."""
@@ -698,3 +951,255 @@ def test_a_broken_host_whose_service_fails_its_checks_stays_broken(host):
     with pytest.raises(switch.Broken, match="doesn't say it serves"):
         upd.recover(host.paths, host.system)
     assert status(host)["phase"] == "broken"
+
+
+def _counted(host, monkeypatch) -> None:
+    """A rollback whose restart failed, its first try counted, and whose next fails the same."""
+    host.system.fail |= {"selftest-new", "rollback"}
+    assert host.run()["phase"] == "broken"
+
+
+def _unit_refused(host, monkeypatch) -> None:
+    """The same, and then the unit's own disk, `/etc/systemd/system`, full: the count is
+    written on /var first (#1295, P2b)."""
+    _counted(host, monkeypatch)
+    host.system.fail.discard("rollback")
+    real = switch._install
+
+    def install(source, target):
+        if target.endswith("/etc/systemd/system/zab-files.service"):
+            raise OSError(28, "No space left on device", f"{target}.new")
+        real(source, target)
+
+    monkeypatch.setattr(switch, "_install", install)
+
+
+def _count_refused(host, monkeypatch) -> None:
+    """The same, and then /var full: the count can't be written, before anything moves."""
+    _counted(host, monkeypatch)
+    host.system.fail.discard("rollback")
+    real = switch._mark
+
+    def mark(path, data):
+        if path.endswith("rollback-pending"):
+            raise OSError(28, "No space left on device", f"{path}.new")
+        real(path, data)
+
+    monkeypatch.setattr(switch, "_mark", mark)
+
+
+def _put_back_refused(host, monkeypatch) -> None:
+    """A switch cut between its renames, and /opt read-only: its rename back is refused, with no
+    rollback begun, so no count (#1305's Codex, P2a)."""
+    host.running.rename(host.root / "opt/zab-files.old")
+    host.staged.mkdir()
+    (host.root / "var/lib/zab-files-update/switch-pending").write_text('{"version": 1}')
+    real = switch.os.rename
+
+    def rename(source, target):
+        if str(target).endswith("/opt/zab-files"):
+            raise OSError(30, "Read-only file system", str(source), None, str(target))
+        real(source, target)
+
+    monkeypatch.setattr(switch.os, "rename", rename)
+
+
+def _other_version(host, monkeypatch) -> None:
+    _counted(host, monkeypatch)
+    marker = host.root / "var/lib/zab-files-update/rollback-pending"
+    marker.write_text('{"version": 2, "check": "x", "attempts": 1}')
+
+
+def _three_there(host, monkeypatch) -> None:
+    for name in ("zab-files.old", "zab-files.new"):
+        (host.root / "opt" / name).mkdir()
+    (host.root / "var/lib/zab-files-update/switch-pending").write_text('{"version": 1}')
+
+
+def _none_there(host, monkeypatch) -> None:
+    shutil.rmtree(host.running)
+
+
+def _no_saved_unit(host, monkeypatch) -> None:
+    (host.root / "opt/zab-files.old").mkdir()  # a switch's two renames made, nothing saved
+    (host.root / "var/lib/zab-files-update/switch-pending").write_text('{"version": 1}')
+
+
+def _cleanup_refused(host, monkeypatch) -> None:
+    """A rollback that passed its checks, and then /var read-only as it removes its markers:
+    the count, written before, rose (#1305's Codex, round 2)."""
+    _counted(host, monkeypatch)
+    host.system.fail.discard("rollback")
+    real = switch.os.unlink
+
+    def unlink(path, *args, **kwargs):
+        if str(path).endswith("-pending"):
+            raise OSError(30, "Read-only file system", str(path))
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(switch.os, "unlink", unlink)
+
+
+DISK_FULL = r"^the rollback failed: \[Errno 28\] No space left on device"
+
+
+@pytest.mark.parametrize(
+    ("state", "quoted", "said", "counted"),
+    [
+        (_counted, "`… the release put back didn't restart`",
+         r"^the release put back didn't restart$", True),
+        (_unit_refused, "(`No space left on device`, `Read-only file system`). Then the helper "
+         "could write the count, and a write after it failed: the rollback's rename in `/opt`, "
+         "its unit in `/etc/systemd/system`", DISK_FULL, True),
+        (_cleanup_refused, "or the removal of its markers in `/var/lib/zab-files-update` "
+         "(#1305's Codex), as the line names it where it can",
+         r"^OSError: \[Errno 30\] Read-only file system: '[^']*/var/lib/zab-files-update/"
+         r"switch-pending'$", True),
+        (_count_refused, "That is `/var`'s, where the count itself couldn't be written",
+         DISK_FULL, False),
+        (_put_back_refused, "as `/opt`'s refuses a switch's rename put back (`OSError: … "
+         "'/opt/zab-files.old' -> '/opt/zab-files'`",
+         r"^OSError: \[Errno 30\] Read-only file system: '[^']*/opt/zab-files\.old' -> "
+         r"'[^']*/opt/zab-files'$", False),
+        (_other_version, "`… is of version …, not 1`", r" is of version 2, not 1$", False),
+        (_three_there, "`… don't say which of its steps it made`",
+         r" don't say which of its steps it made: nothing was moved$", False),
+        (_none_there, "`… is missing, and no cut switch or rollback explains it`",
+         r"/opt/zab-files is missing, and no cut switch or rollback explains it$", False),
+        (_no_saved_unit, "`… has no saved unit: nothing to roll back to`",
+         r"/opt/zab-files\.old has no saved unit: nothing to roll back to$", False),
+    ],
+    ids=["counted", "unit's disk", "markers' disk", "count's disk", "/opt's disk", "version",
+         "which", "missing", "no saved unit"],
+)  # fmt: skip
+def test_the_readmes_retry_goes_on_only_while_the_count_rises(host, monkeypatch, state, quoted,
+                                                              said, counted):  # fmt: skip
+    """#1295 (#1243's Codex, P2a and P2b; #1305's Codex, rounds 1 and 2): the README's retry of
+    a rollback left `broken` starts the next run only while `rollback-pending`'s `attempts`
+    rises. Here, from each state whose run is `broken`: a run that counts its try raises the
+    count by one, and the README says to go on (a disk's error there is one written after the
+    count: `/opt`'s, `/etc`'s or the markers' removal); every other leaves both markers as they
+    were, or none, and the next run says the same, as the README says. Each line the README
+    quotes is the helper's."""
+    readme = " ".join((ROOT / "workshop/files/README.md").read_text().split())
+    assert quoted in readme, quoted
+    state_dir = host.root / "var/lib/zab-files-update"
+
+    def markers() -> dict[str, str | None]:
+        return {name: (state_dir / name).read_text() if (state_dir / name).exists() else None
+                for name in ("switch-pending", "rollback-pending")}  # fmt: skip
+
+    state(host, monkeypatch)
+    before = markers()
+    lines = []
+    for _ in range(2):
+        with pytest.raises(switch.Broken) as broken:
+            upd.recover(host.paths, host.system)
+        assert status(host)["phase"] == "broken"
+        lines.append(str(broken.value))
+        if counted:
+            break
+    after = markers()
+    if counted:
+        count = [json.loads(m["rollback-pending"])["attempts"] for m in (before, after)]
+        assert count == [1, 2] and after["switch-pending"] == before["switch-pending"]
+    else:
+        assert after == before and lines[0] == lines[1], (before, after, lines)
+    assert re.search(said, lines[0]), (said, lines[0])
+
+
+def _switch_cut(host, state_dir) -> None:
+    """A switch cut between its renames, its service still up, the status `broken`."""
+    host.running.rename(host.root / "opt/zab-files.old")
+    host.staged.mkdir()
+    (state_dir / "switch-pending").write_text('{"version": 1}')
+    switch.status(host.paths, {}, "P-9", "broken", "2026-11-22T20:00:00Z")
+    host.system.invoked["zab-files"] = len(host.system.lines)
+    host.system.log("zab-files", f"serving the repositories of {ORG}")
+
+
+WHOLE = "the directories are whole, and zab-files passed its checks"
+
+
+@pytest.mark.parametrize(
+    ("case", "after", "said", "phase"),
+    [
+        ("rollback marker gone", {}, WHOLE, "ready"),
+        ("switch marker gone", {}, WHOLE, "ready"),
+        ("put back, /opt not synced", {"switch-pending": '{"version": 1}'},
+         "a switch cut before its renames changed nothing", "rolled back: cut"),
+        ("first count, the next refused", {"rollback-pending": 0}, None, "broken"),
+    ],
+)  # fmt: skip
+def test_a_run_that_counted_none_is_put_right_or_said_again_by_the_next(
+    host, monkeypatch, case, after, said, phase
+):
+    """#1305's Codex, rounds 1 to 3: the README's retry runs the helper once more after a run
+    that counted no try, and stops once a run leaves the markers as it found them and says what
+    the one before said. A run that made a step and then failed to sync its directory leaves
+    the next to put it right: a rollback that passed its checks, or a cut switch put back, and
+    then removed its marker (the next run checks the service and says `ready`), or a cut switch
+    put back whose rename's sync failed (the next removes its marker). A rollback whose first
+    count, 0, was written and whose next was refused (a /var that filled between them) says
+    the same again, its marker as it was: that is where the block stops."""
+    state_dir = host.root / "var/lib/zab-files-update"
+    if case == "rollback marker gone":
+        _counted(host, monkeypatch)
+        host.system.fail.discard("rollback")
+    elif case == "first count, the next refused":  # both renames made, a saved unit in .old
+        host.running.rename(host.root / "opt/zab-files.old")
+        (host.root / "opt/zab-files.old" / switch.INSTALLED).write_text(OLD_UNIT)
+        host.staged.mkdir()
+        host.staged.rename(host.running)
+        (state_dir / "switch-pending").unlink(missing_ok=True)
+    else:
+        _switch_cut(host, state_dir)
+    gone = "rollback-pending" if case == "rollback marker gone" else "switch-pending"
+    real_sync, real_mark = switch._sync, switch._mark
+
+    def sync(directory):
+        went = not (state_dir / gone).exists()
+        if case.endswith("gone") and directory == str(state_dir) and went:
+            raise OSError(5, "Input/output error")  # os.fsync's, which names no file
+        if case == "put back, /opt not synced" and directory == str(host.root / "opt"):
+            raise OSError(5, "Input/output error")
+        real_sync(directory)
+
+    def mark(path, data):
+        if path.endswith("rollback-pending") and data.get("attempts") == 1:
+            raise OSError(28, "No space left on device", f"{path}.new")
+        real_mark(path, data)
+
+    monkeypatch.setattr(switch, "_sync", sync)
+    if case == "first count, the next refused":
+        (state_dir / "switch-pending").write_text('{"version": 1}')
+        monkeypatch.setattr(switch, "_mark", mark)
+
+    def markers() -> dict[str, object]:
+        found = {}
+        for name in ("switch-pending", "rollback-pending"):
+            if (state_dir / name).exists():
+                text = (state_dir / name).read_text()
+                found[name] = json.loads(text)["attempts"] if "attempts" in text else text
+        return found
+
+    with pytest.raises(switch.Broken) as broken:
+        upd.recover(host.paths, host.system)
+    assert status(host)["phase"] == "broken"
+    first = str(broken.value)
+    if case != "first count, the next refused":
+        assert first == "OSError: [Errno 5] Input/output error"
+        assert markers() == after
+    else:
+        assert first.startswith("the rollback failed: [Errno 28] No space left on device")
+        assert markers() == {"switch-pending": '{"version": 1}', **after}
+        with pytest.raises(switch.Broken) as again:  # the same again: the block stops
+            upd.recover(host.paths, host.system)
+        assert str(again.value) == first
+        assert markers() == {"switch-pending": '{"version": 1}', **after}
+        return
+    monkeypatch.undo()
+    assert upd.recover(host.paths, host.system) == said
+    assert status(host)["phase"] == phase and markers() == {}
+    readme = " ".join((ROOT / "workshop/files/README.md").read_text().split())
+    assert f"says `ready` (`… {WHOLE}`)" in readme

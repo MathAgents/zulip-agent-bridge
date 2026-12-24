@@ -1,5 +1,7 @@
 import asyncio
+import errno
 import itertools
+import json
 import os
 import subprocess
 import sys
@@ -12,9 +14,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from workshop import usermanager
 from zab.commands import doctor, service
 from zab.config import BackendConfig, BridgeConfig, Config, RenderConfig
 from zab.core.types import Check
+from zab.tools import sentinel
 
 pytestmark = pytest.mark.integration
 
@@ -29,7 +33,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "load_config", lambda path: config)
     control = Mock(return_value=SimpleNamespace(returncode=0, stdout=""))
     monkeypatch.setattr(service, "control", control)
-    run = Mock(return_value=SimpleNamespace(returncode=1, stdout=""))
+    run = Mock(return_value=SimpleNamespace(returncode=1, stdout="inactive\n"))
     monkeypatch.setattr(service, "run", run)
     return config, control, run
 
@@ -151,7 +155,7 @@ def test_reinstall_restarts_only_changed_active_units(setup):
     config.backends["codex"] = BackendConfig(kind="codex", codex_home="/isolated")
     assert service.main(["install"]) == 0
     control.reset_mock()
-    run.return_value.returncode = 0
+    run.return_value.returncode, run.return_value.stdout = 0, "active\n"
     config.path = config.path.with_name("different.toml")
     assert service.main(["install"]) == 0
     control.assert_any_call("try-restart", "--no-block", "zab.service", "zab-sentinel.service")
@@ -171,7 +175,7 @@ def test_same_config_path_with_changed_home_restarts_bridge_too(setup):
     config.backends["codex"] = BackendConfig(kind="codex", codex_home="/one")
     assert service.main(["install"]) == 0
     control.reset_mock()
-    run.return_value.returncode = 0
+    run.return_value.returncode, run.return_value.stdout = 0, "active\n"
     config.backends["codex"].codex_home = "/two"
     assert service.main(["install"]) == 0
     restarted = ("codex-app-server.service", "zab.service", "zab-sentinel.service")
@@ -255,8 +259,6 @@ def test_doctor_service_gp_is_informational(setup, monkeypatch, capsys, gp):
 
     monkeypatch.setattr(doctor, "checks", checks)
     assert doctor.main(["--service-env", "--json"]) == 0
-    import json
-
     result = json.loads(capsys.readouterr().out)
     assert [row for row in result if row["name"] == "service:gp"] == [
         {
@@ -371,10 +373,10 @@ def test_the_limit_stays_within_the_user_managers(monkeypatch, manager, expected
 
 
 def _systemd(
-    prlimit_ok: bool = True, main_pid: str = "937\n", show_rc: int = 0, active: bool = True
+    prlimit_ok: bool = True, main_pid: str = "937\n", show_rc: int = 0, state: str = "active"
 ) -> tuple[Mock, list[list[str]]]:
-    """`run` as systemctl and prlimit answer it: by default every unit active, the daemon's PID
-    937, and `prlimit` succeeding."""
+    """`run` as systemctl and prlimit answer it: by default every unit active (`state`), the
+    daemon's PID 937, and `prlimit` succeeding."""
     seen: list[list[str]] = []
 
     def answer(argv, check=True):
@@ -386,7 +388,7 @@ def _systemd(
         if any(a.startswith("--pid=") for a in argv):
             return SimpleNamespace(returncode=0 if prlimit_ok else 1, stdout="")
         if "is-active" in argv:
-            return SimpleNamespace(returncode=0 if active else 3, stdout="")
+            return SimpleNamespace(returncode=0 if state == "active" else 3, stdout=f"{state}\n")
         return SimpleNamespace(returncode=0, stdout="")  # enable-linger
 
     return Mock(side_effect=answer), seen
@@ -513,7 +515,7 @@ def test_an_inactive_daemon_starts_from_the_new_unit(setup, monkeypatch, capsys)
     assert service.main(["install"]) == 0
     unit = service.unit_directory() / "codex-app-server.service"
     unit.write_text(unit.read_text().replace("LimitNOFILE=65536\n", ""))
-    run, seen = _systemd(active=False)
+    run, seen = _systemd(state="inactive")
     monkeypatch.setattr(service, "run", run)
     control.reset_mock()
     capsys.readouterr()
@@ -525,6 +527,450 @@ def test_an_inactive_daemon_starts_from_the_new_unit(setup, monkeypatch, capsys)
     enabled = [call.args for call in control.call_args_list if call.args[0] == "enable"]
     assert enabled and "codex-app-server.service" in enabled[0]
     assert "open-file limit" not in capsys.readouterr().out
+
+
+# ---------------------------------------- --keep-codex (#1350; push_config.py --if-idle, §13.3)
+
+DAEMON = "codex-app-server.service"
+
+
+def _named(control: Mock, name: str) -> list[tuple]:
+    """The `systemctl` calls that name the unit: its disable, try-restart and enable."""
+    return [call.args for call in control.call_args_list if name in call.args]
+
+
+def _installed(setup, monkeypatch) -> tuple[Mock, Path]:
+    """An install with a Codex daemon, as a release before this one left it; `control` reset,
+    `run` answering every unit active (`_systemd`)."""
+    config, control, _ = setup
+    monkeypatch.setattr(service, "nofile_limit", lambda: 65536)
+    config.backends["codex"] = BackendConfig(kind="codex", codex_home="/isolated")
+    assert service.main(["install"]) == 0
+    control.reset_mock()
+    return control, service.unit_directory() / DAEMON
+
+
+def _git_moved(monkeypatch) -> None:
+    """The install's login shell now finds git in a directory of its own: the units' PATH
+    changes (B6 of the verdict on #1414, 7538783823, in the `setup` fixture's terms)."""
+    tools = {"git": "/home/agent/x/git"}
+    monkeypatch.setattr(service.shutil, "which", lambda n: tools.get(n, "/usr/bin/true"))
+
+
+@pytest.mark.parametrize("keep", [True, False], ids=["--keep-codex", "without"])
+def test_keep_codex_leaves_an_active_daemon_whose_unit_would_change(
+    setup, monkeypatch, capsys, keep
+):
+    """#1350: under `--keep-codex` an active Codex daemon whose unit this install would rewrite,
+    and so restart, is left as it was: its file byte for byte, and no `systemctl` call or
+    `prlimit` names it. The other units are installed as usual: the bridge's has the new PATH.
+    The install says so in one fixed line. Without the flag, as before: rewritten, restarted."""
+    control, unit = _installed(setup, monkeypatch)
+    before = unit.read_bytes()
+    _git_moved(monkeypatch)
+    run, seen = _systemd()
+    monkeypatch.setattr(service, "run", run)
+    capsys.readouterr()
+    assert service.main(["install", *["--keep-codex"] * keep]) == 0
+    bridge = (service.unit_directory() / "zab.service").read_text()
+    assert "/home/agent/x:" in bridge
+    restarts = [call.args for call in control.call_args_list if call.args[0] == "try-restart"]
+    out = capsys.readouterr().out
+    if keep:
+        assert unit.read_bytes() == before and _named(control, DAEMON) == []
+        assert not any(a.startswith("--pid=") for argv in seen for a in argv)
+        assert restarts == [("try-restart", "--no-block", "zab.service", "zab-sentinel.service")]
+        assert service.CODEX_KEPT in out.splitlines()
+    else:
+        assert unit.read_bytes() != before and DAEMON in restarts[0]
+        assert service.CODEX_KEPT not in out
+
+
+def test_keep_codex_rewrites_an_inactive_daemons_unit_as_before(setup, monkeypatch, capsys):
+    """Nothing runs in an inactive daemon: its unit is written and the daemon started from it,
+    as without the flag, and the install says nothing of it."""
+    control, unit = _installed(setup, monkeypatch)
+    before = unit.read_bytes()
+    _git_moved(monkeypatch)
+    run, _ = _systemd(state="inactive")
+    monkeypatch.setattr(service, "run", run)
+    capsys.readouterr()
+    assert service.main(["install", "--keep-codex"]) == 0
+    assert unit.read_bytes() != before and b"/home/agent/x:" in unit.read_bytes()
+    assert [c for c in _named(control, DAEMON) if c[0] == "enable"]
+    assert service.CODEX_KEPT not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("keep", [True, False], ids=["--keep-codex", "without"])
+def test_keep_codex_neither_stops_nor_removes_a_unit_it_doesnt_render(
+    setup, monkeypatch, capsys, keep
+):
+    """#1350 item 3: a managed `codex-app-server-0.service` beside the daemon's own, which only
+    a hand leaves there. The install disables and removes every managed unit it doesn't render;
+    under `--keep-codex` it leaves both daemons' units alone, the daemon's own too, whose
+    reload-only change (its limit) waits with it: no write, no `prlimit`, no call names either."""
+    control, unit = _installed(setup, monkeypatch)
+    unit.write_text(unit.read_text().replace("LimitNOFILE=65536\n", ""))  # as v0.2.10 wrote it
+    before = unit.read_bytes()
+    sibling = service.unit_directory() / "codex-app-server-0.service"
+    sibling.write_text(service.MARKER + "[Service]\nExecStart=/bin/true\n")
+    run, seen = _systemd()
+    monkeypatch.setattr(service, "run", run)
+    capsys.readouterr()
+    assert service.main(["install", *["--keep-codex"] * keep]) == 0
+    out = capsys.readouterr().out
+    if keep:
+        assert sibling.read_text() == service.MARKER + "[Service]\nExecStart=/bin/true\n"
+        assert unit.read_bytes() == before
+        assert _named(control, sibling.name) == [] and _named(control, DAEMON) == []
+        assert not any(a.startswith("--pid=") for argv in seen for a in argv)
+        assert service.CODEX_KEPT in out.splitlines()
+    else:
+        assert not sibling.exists() and ("disable", "--now", sibling.name) in _named(
+            control, sibling.name
+        )
+        assert service.CODEX_KEPT not in out
+
+
+def test_keep_codex_changes_nothing_where_no_daemon_would_restart(setup, monkeypatch, capsys):
+    """Where the install would restart or stop no Codex daemon, `--keep-codex` changes nothing:
+    the same calls as without it, and no line. So with a reload-only change (#664): the unit is
+    written and the running daemon `prlimit`ed, as before."""
+    control, unit = _installed(setup, monkeypatch)
+    calls, units = [], []
+    for keep in (False, True):
+        unit.write_text(unit.read_text().replace("LimitNOFILE=65536\n", ""))
+        run, seen = _systemd()
+        monkeypatch.setattr(service, "run", run)
+        control.reset_mock()
+        capsys.readouterr()
+        assert service.main(["install", *["--keep-codex"] * keep]) == 0
+        assert service.CODEX_KEPT not in capsys.readouterr().out
+        assert ["/usr/bin/true", "--pid=937", "--nofile=65536:65536"] in seen
+        calls.append([call.args for call in control.call_args_list])
+        units.append(unit.read_bytes())
+    assert calls[0] == calls[1] and units[0] == units[1]
+    assert b"LimitNOFILE=65536\n" in units[1]
+    assert not [c for c in calls[1] if c[0] == "try-restart" and DAEMON in c]
+    control.reset_mock()
+    assert service.main(["install", "--keep-codex"]) == 0  # nothing changed at all
+    assert [call.args[0] for call in control.call_args_list] == [
+        "daemon-reload", "try-restart", "enable",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("action", ["uninstall", "status"])
+def test_keep_codex_goes_with_install_alone(setup, monkeypatch, capsys, action):
+    """Codex round 1 on #1414: `uninstall` stops every unit, the daemon's too, and `status`
+    changes nothing: with `--keep-codex` either is refused before it touches a unit, never run
+    as if the flag kept anything."""
+    control, unit = _installed(setup, monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        service.main([action, "--keep-codex"])
+    assert exc.value.code == 2 and "--keep-codex goes with install alone" in capsys.readouterr().err
+    control.assert_not_called()
+    assert unit.exists()
+
+
+@pytest.mark.parametrize("keep", [True, False], ids=["--keep-codex", "without"])
+def test_keep_codex_holds_where_the_admin_side_predicted_no_change(
+    tmp_path, monkeypatch, capsys, keep
+):
+    """B6 of the verdict on #1414 (7538783823), through the real lookup: the image's shape with
+    Claude at 2.1.300, and `~/x/git` on the PATH behind `~/.local/bin`, a link to the version
+    file of 2.1.311, which the agent CLIs' step writes. Before that step `which git` finds
+    /usr/bin's (or none), after it `~/x/git`, so the release's own renderer gives the daemon a
+    new PATH, a restart. The admin side's read, made before both steps, saw no change. Under
+    `--keep-codex` the daemon's unit stays as it was, whatever was predicted."""
+    home = tmp_path / "home"
+    for made in (".local/bin", ".local/share/claude/versions", ".elan/bin", "x"):
+        (home / made).mkdir(parents=True)
+    old, new = (home / f".local/share/claude/versions/{v}" for v in ("2.1.300", "2.1.311"))
+    codex = home / ".local/lib/codex-0.169.1/bin/codex"
+    codex.parent.mkdir(parents=True)
+    for program in (old, codex, home / ".local/bin/zab"):
+        program.write_text("#!/bin/sh\n")
+        program.chmod(0o755)
+    (home / ".local/bin/codex").symlink_to(codex)
+    (home / ".local/bin/claude").symlink_to(old)
+    (home / "x" / "git").symlink_to(new)  # dangles until the agent CLIs' step
+    path = ":".join([*(str(home / d) for d in (".elan/bin", ".local/bin", "x")),
+                     "/usr/local/bin", "/usr/bin", "/bin"])  # fmt: skip
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", path)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(service.sys, "platform", "linux")
+    real = service.binary  # the programs as found here; systemd's own faked
+    monkeypatch.setattr(service, "binary", lambda n: f"/usr/bin/{n}" if n in (
+        "systemctl", "loginctl", "prlimit") else real(n))  # fmt: skip
+    codex_home = str(home / ".codex")
+    config = Config(home / "config.toml", BridgeConfig(), [],
+                    {"codex": BackendConfig(kind="codex", codex_home=codex_home)}, [],
+                    RenderConfig())  # fmt: skip
+    monkeypatch.setattr(service, "load_config", lambda path: config)
+    control = Mock(return_value=SimpleNamespace(returncode=0, stdout=""))
+    monkeypatch.setattr(service, "control", control)
+    run, _ = _systemd()
+    monkeypatch.setattr(service, "run", run)
+    assert service.main(["install"]) == 0  # the daemon's unit as it runs now
+    unit = service.unit_directory() / DAEMON
+    before, was = unit.read_bytes(), service.service_path()
+    new.write_text("#!/bin/sh\n")  # the agent CLIs' step: the pin written and linked
+    new.chmod(0o755)
+    (home / ".local/bin/claude").unlink()
+    (home / ".local/bin/claude").symlink_to(new)
+    now = service.service_path()
+    assert was.split(":")[0] != str(home / "x") and now.split(":")[0] == str(home / "x")
+    control.reset_mock()
+    capsys.readouterr()
+    assert service.main(["install", *["--keep-codex"] * keep]) == 0
+    restarts = [call.args for call in control.call_args_list if call.args[0] == "try-restart"]
+    if keep:
+        assert unit.read_bytes() == before and _named(control, DAEMON) == []
+        assert (
+            f"Environment={service.quote('PATH=' + now)}\n"
+            in (service.unit_directory() / "zab.service").read_text()
+        )
+        assert service.CODEX_KEPT in capsys.readouterr().out.splitlines()
+    else:
+        assert unit.read_bytes() != before and DAEMON in restarts[0]
+
+
+# ------------------------------------- what stands under a unit's name (#1435; SPEC §13.3)
+
+SECRET = b"\xff\xfedecoy-secret\n"
+
+
+def _plant(path: Path, kind: str, tmp_path: Path) -> None:
+    """At `path`: bytes that aren't UTF-8, a link or a hard link to a marked file that holds
+    them, a link to one without the marker or to nothing, a FIFO, or a directory."""
+    path.unlink(missing_ok=True)
+    decoy = tmp_path / f"decoy-{path.name}"
+    if kind != "link to nothing":
+        decoy.write_bytes(SECRET if kind in ("bytes", "link to a file") else MARKED + SECRET)
+    if kind == "bytes":
+        path.write_bytes(SECRET)
+    elif kind == "hard link":
+        path.hardlink_to(decoy)
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        path.symlink_to(decoy)
+
+
+MARKED = service.MARKER.encode()
+PLANTS = ["bytes", "link to a file", "link to a unit", "link to nothing", "hard link", "fifo",
+          "directory"]  # fmt: skip
+
+
+@pytest.mark.parametrize("kind", PLANTS)
+def test_a_file_that_is_no_unit_of_zabs_stops_no_install_and_shows_no_byte(
+    setup, monkeypatch, tmp_path, capfd, kind
+):
+    """#1435 item 1: under another `codex-app-server*` name, a file that isn't UTF-8, a link, a
+    hard link, a FIFO or a directory isn't zab's: the install goes through, leaves it there, and
+    says nothing of it. Under the daemon's own name the install refuses before it changes
+    anything, naming the path alone. No byte of the file is in what either prints."""
+    control, unit = _installed(setup, monkeypatch)
+    monkeypatch.setattr(service, "run", _systemd()[0])
+    sibling = unit.with_name("codex-app-server-0.service")
+    _plant(sibling, kind, tmp_path)
+    capfd.readouterr()
+    for flags in ([], ["--keep-codex"]):
+        assert service.main(["install", *flags]) == 0
+    assert os.path.lexists(sibling) and _named(control, sibling.name) == []
+    shown = "".join(capfd.readouterr())
+    assert service.CODEX_KEPT not in shown and "decode" not in shown and "decoy" not in shown
+    control.reset_mock()
+    _plant(unit, kind, tmp_path)
+    assert service.main(["install"]) == 1
+    control.assert_not_called()
+    err = capfd.readouterr().err
+    assert err == f"zab service failed: refusing to overwrite unmanaged unit: {unit}\n"
+
+
+def test_a_unit_of_zabs_with_bytes_that_arent_utf_8_is_replaced(setup, monkeypatch, capfd):
+    """#1435 item 1: a unit that begins with zab's marker is zab's, whatever follows: the install
+    writes it anew and restarts its daemon, or keeps it under `--keep-codex`. The bridge's own,
+    read by the doctor for its environment, gives no error that quotes a byte."""
+    control, unit = _installed(setup, monkeypatch)
+    monkeypatch.setattr(service, "run", _systemd()[0])
+    good = unit.read_bytes()
+    unit.write_bytes(good + SECRET)
+    capfd.readouterr()
+    assert service.main(["install", "--keep-codex"]) == 0
+    assert unit.read_bytes() == good + SECRET and _named(control, DAEMON) == []
+    assert service.main(["install"]) == 0
+    assert unit.read_bytes() == good and _named(control, DAEMON)[0][0] == "try-restart"
+    assert "decode" not in "".join(capfd.readouterr())
+    bridge = unit.with_name("zab.service")
+    bridge.write_bytes(bridge.read_bytes() + b'Environment="X=\xff"\n')
+    with service.service_environment():
+        assert os.environ["PATH"] == service.service_path()
+        assert os.environ["X"] == "\ufffd"  # no lone surrogate for the doctor's JSON to carry
+
+
+def test_an_obsolete_unit_of_zabs_that_isnt_utf_8_is_removed(setup, monkeypatch):
+    """#1648 (N3 of the review of #1623): under a sibling's name too the marker alone makes a file
+    zab's, so a plain install stops and removes it, as any unit it no longer writes; under
+    `--keep-codex` it stays, as any daemon's."""
+    control, unit = _installed(setup, monkeypatch)
+    monkeypatch.setattr(service, "run", _systemd()[0])
+    sibling = unit.with_name("codex-app-server-0.service")
+    sibling.write_bytes(MARKED + SECRET)
+    assert service.main(["install", "--keep-codex"]) == 0
+    assert sibling.exists() and _named(control, sibling.name) == []
+    assert service.main(["install"]) == 0
+    assert not sibling.exists()
+    assert _named(control, sibling.name) == [("disable", "--now", sibling.name)]
+
+
+@pytest.mark.timeout(10)  # only a doctor that hangs on the FIFO waits for it
+@pytest.mark.parametrize(
+    "kind", ["none", "link", "link to nothing", "hard link", "unmarked", "fifo"]
+)
+def test_the_doctor_takes_no_environment_from_a_unit_that_isnt_zabs(
+    setup, monkeypatch, tmp_path, capfd, kind
+):
+    """#1648: a rollout runs `zab doctor --service-env` after an install refused for what stands
+    under the bridge's unit's name too. It followed a link there and took the target's
+    `Environment=` lines, `PATH` among them, and a FIFO hung it. Now it applies nothing, runs no
+    check, and says so in fixed words, whole in the row's 80 characters."""
+    config, _, _ = setup
+    bridge = service.unit_directory() / "zab.service"
+    bridge.parent.mkdir(parents=True)
+    lines, decoy = b'[Service]\nEnvironment="PATH=/decoy-bin"\n', tmp_path / "decoy"
+    decoy.write_bytes(MARKED + lines)
+    if kind.startswith("link"):
+        bridge.symlink_to(decoy if kind == "link" else tmp_path / "nothing")
+    elif kind == "hard link":
+        bridge.hardlink_to(decoy)
+    elif kind == "unmarked":
+        bridge.write_bytes(lines)
+    elif kind == "fifo":
+        os.mkfifo(bridge)
+    checks = AsyncMock(return_value=[])
+    monkeypatch.setattr(doctor, "checks", checks)
+    monkeypatch.setattr(doctor, "load_config", lambda _: config)
+    before = dict(os.environ)
+    assert doctor.main(["--service-env", "--json"]) == 1
+    checks.assert_not_called()
+    assert dict(os.environ) == before
+    said = service.UNIT_MISSING if kind == "none" else service.UNIT_NOT_READ
+    assert len(said) <= 80
+    assert json.loads(capfd.readouterr().out) == [
+        {"name": "config", "ok": False, "detail": said, "warning": False}
+    ]
+
+
+@pytest.mark.parametrize("kind", ["link to a file", "hard link"])
+def test_the_install_writes_through_no_file_planted_under_its_temporary_name(setup, tmp_path, kind):
+    """#1648: each unit is written beside its place, as `zab.tmp` and the like, then renamed. A
+    link there was written through, and then became the unit itself. (A FIFO there hung the
+    install: the same removal ends it.)"""
+    planted = service.unit_directory() / "zab.tmp"
+    planted.parent.mkdir(parents=True)
+    _plant(planted, kind, tmp_path)
+    decoy = tmp_path / "decoy-zab.tmp"
+    before = decoy.read_bytes()
+    assert service.main(["install"]) == 0
+    assert decoy.read_bytes() == before
+    unit = planted.with_name("zab.service")
+    assert not os.path.lexists(planted) and service.unit_text(unit) is not None
+
+
+def test_the_install_opens_no_link_planted_while_it_writes_a_unit(
+    setup, monkeypatch, tmp_path, capfd
+):
+    """#1648 (N3 of the review of #1680): a link planted under the temporary name after the
+    install removed what was there, and before it opens its own file, fails the install: the open
+    is exclusive. The link's target keeps its bytes, and no unit is put in place."""
+    _, control, _ = setup
+    planted = service.unit_directory() / "zab.tmp"
+    planted.parent.mkdir(parents=True)
+    unlink = Path.unlink
+
+    def then_plant(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if path == planted:
+            monkeypatch.setattr(Path, "unlink", unlink)  # `_plant` unlinks too
+            _plant(planted, "link to a file", tmp_path)
+
+    monkeypatch.setattr(Path, "unlink", then_plant)
+    assert service.main(["install"]) == 1
+    assert (tmp_path / "decoy-zab.tmp").read_bytes() == SECRET and planted.is_symlink()
+    assert not os.path.lexists(planted.with_name("zab.service"))
+    control.assert_not_called()
+    said = FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(planted))
+    assert capfd.readouterr().err == f"zab service failed: {said}\n"
+
+
+@pytest.mark.parametrize("kind", ["link to a file", "link to a unit", "hard link"])
+def test_uninstall_refuses_a_linked_unit_before_it_stops_anything(setup, tmp_path, capfd, kind):
+    """#1435: `uninstall` no longer reads a link or a file with another link, so it can't know
+    it for zab's, and its unit may still run: it names it and changes nothing. Removing the rest
+    would take the jobs' slice, and its limits, from under a bridge that runs on (Codex round
+    3). So too where a link's target has no marker: no link is followed to see (#1648). A masked
+    unit (a link to /dev/null) runs nothing, and stops no uninstall."""
+    _, control, _ = setup
+    assert service.main(["install"]) == 0
+    directory = service.unit_directory()
+    bridge = directory / "zab.service"
+    _plant(bridge, kind, tmp_path)
+    (directory / DAEMON).symlink_to("/dev/null")
+    capfd.readouterr()
+    control.reset_mock()
+    assert service.main(["uninstall"]) == 1
+    control.assert_not_called()
+    assert (directory / service.JOBS_SLICE).exists() and (directory / service.SENTINEL).exists()
+    err = capfd.readouterr().err
+    said = "zab service failed: uninstall refused, this unit's file is linked: stop it, remove "
+    assert err == f"{said}the file, retry: {bridge}\n"
+    # whole in the row of `push_config.py --uninstall`, whose failures are cut at 160 characters
+    assert len(f"{said}the file, retry: /home/agent/.config/systemd/user/{DAEMON}") <= 160
+    bridge.unlink()
+    assert service.main(["uninstall"]) == 0
+    assert not (directory / service.JOBS_SLICE).exists()
+
+
+@pytest.mark.parametrize(
+    ("state", "restarts"),
+    [("active", True), ("activating", True), ("", True), ("inactive", False), ("failed", False)],
+)
+def test_only_a_daemon_systemd_calls_inactive_is_taken_as_inactive(
+    setup, monkeypatch, capsys, state, restarts
+):
+    """#1435 item 6: any non-zero exit of `is-active` read as inactive, so a changed unit of a
+    daemon starting (`activating`), or of one systemd didn't answer for, was rewritten under it.
+    Only `inactive` and `failed` are inactive now: under `--keep-codex` any other daemon is
+    kept, and without it `try-restart`ed, which leaves an inactive unit alone."""
+    control, unit = _installed(setup, monkeypatch)
+    before = unit.read_bytes()
+    _git_moved(monkeypatch)
+    monkeypatch.setattr(service, "run", _systemd(state=state)[0])
+    capsys.readouterr()
+    assert service.main(["install", "--keep-codex"]) == 0
+    assert (unit.read_bytes() == before) is restarts
+    assert (service.CODEX_KEPT in capsys.readouterr().out) is restarts
+    unit.write_bytes(before)
+    control.reset_mock()
+    assert service.main(["install"]) == 0
+    assert (DAEMON in _named(control, service.SENTINEL)[0]) is restarts
+
+
+@pytest.mark.parametrize("kind", ["none", "bytes", "link to a unit", "hard link"])
+def test_restart_codex_finds_no_daemon_but_zabs_own(setup, monkeypatch, tmp_path, kind):
+    """#1648 (N4 of the review of #1623): a daemon whose unit is linked, or isn't zab's, is none
+    `!restart codex` restarts. Its answer then is that the VM has no Codex daemon that zab
+    manages (`tests/tools/test_sentinel.py`), true with such a daemon and with none."""
+    _, unit = _installed(setup, monkeypatch)
+    assert sentinel.read_codex_units() == ([DAEMON], False)
+    unit.unlink()
+    if kind != "none":
+        _plant(unit, kind, tmp_path)
+    assert sentinel.read_codex_units() == ([], False)
 
 
 # ------------------------------------------------------------- a job killed for memory (#997)
@@ -654,8 +1100,8 @@ async def test_a_bridge_failing_at_start_backs_off_and_recovers_on_its_own(tmp_p
     )
     me = SimpleNamespace(run=sn.run_command)  # the sentinel's own way to run systemctl
 
-    async def systemctl(*args: str) -> int:
-        return (await sn.run_command(["systemctl", "--user", *args], 30))[0]
+    async def systemctl(*args: str) -> int:  # under the tests' lock on the manager (#1339)
+        return await asyncio.to_thread(usermanager.returncode, *args, timeout=30)  # 124, 126
 
     def times() -> list[float]:
         return [float(t) for t in starts.read_text().split()] if starts.exists() else []
@@ -706,15 +1152,14 @@ def test_a_unit_outlives_its_child_killed_for_memory(tmp_path):
     stops the first, `oom-kill`. The second gets the units' `OOMPolicy=` in its file while it
     runs, then a reload, as a Codex daemon does from the install that adds the line: its shell
     runs on, the same process."""
-    tool = real_which("systemctl")
     units = Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd" / "user"
     units.mkdir(parents=True, exist_ok=True)
     go = tmp_path / "go"
     tag = uuid.uuid4().hex[:12]
     names = [f"zab-test-{tag}-oom-{policy}.service" for policy in ("default", "continue")]
 
-    def systemctl(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run([tool, "--user", *args], capture_output=True, text=True, timeout=30)  # noqa: S603
+    def systemctl(*args: str) -> subprocess.CompletedProcess:  # the tests' lock (#1339)
+        return usermanager.systemctl(*args, timeout=30)
 
     def show(name: str) -> dict[str, str]:
         out = systemctl("show", "-p", "ActiveState", "-p", "Result", "-p", "MainPID", name).stdout

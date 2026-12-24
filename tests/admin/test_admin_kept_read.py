@@ -4,6 +4,7 @@ values not confirmed on a VM, and what a spare gets."""
 
 import dataclasses
 import re
+import zipfile
 
 import pytest
 
@@ -11,7 +12,7 @@ from zab.admin import kept, planning
 from zab.admin.fleet import Ledger
 from zab.admin.planning import Planning
 
-from .botkit import HARVARD, OLGA, incoming, make_site
+from .botkit import HARVARD, OLGA, fake_wheel, incoming, make_site, record_wheel
 from .test_admin_actions import FLEET
 from .test_admin_kept import WS, both, fleet_of
 from .test_admin_status_reply import Reads, alice, read
@@ -103,7 +104,7 @@ async def test_status_answers_with_the_settings_on_record(tmp_path):
         both(server.ledger, "P-0", ["hold", "all"], ["alice", "bob", "carol"],
              verb="provision zulip")  # fmt: skip
         (tmp_path / "wheels").mkdir(exist_ok=True)  # the wheel `!adopt-spare` would install
-        (tmp_path / "wheels" / "zulip_agent_bridge-0.2.5-py3-none-any.whl").touch()
+        fake_wheel(tmp_path / "wheels" / "zulip_agent_bridge-0.2.5-py3-none-any.whl", faithful=True)
         both(server.ledger, "P-1", ["v0.2.5", "all", "steer=off"], ["alice", "bob"])
         await harvard.on_message(incoming(OLGA, "!status all", mid=5000))
         while server.planner.tasks:
@@ -148,7 +149,8 @@ def test_the_spare_line_says_what_adoption_would_refuse(tmp_path):
     refuse to give; the line says why, in adoption's own words (`actions.adoption_check`,
     which its plan raises): no wheel of the fleet's release here, a setting that release
     doesn't act on (`kept.record`), or the fleet's waker on without an alerts channel; and
-    where it gives them, the values it writes for the others (Codex round 7)."""
+    where it gives them, the values it writes for the others (Codex round 7). A wheel whose
+    `zab/config.py` it can't read is refused, as push_config refuses it (#1166)."""
     ledger = Ledger()
     both(ledger, "P-0", ["hold", "all"], ROWS, verb="provision zulip")
     both(ledger, "P-1", ["v0.2.23", "all", "unmentioned=all"], ROWS)
@@ -157,8 +159,8 @@ def test_the_spare_line_says_what_adoption_would_refuse(tmp_path):
         "since no wheel for v0.2.23 on this server: deploy.sh --wheel first",
         {},
     )
-    for version in ("0.2.23", "0.2.10"):  # unreadable: `kept.record` goes by the version
-        (tmp_path / f"zulip_agent_bridge-{version}-py3-none-any.whl").touch()
+    for version in ("0.2.23", "0.2.10"):  # each with its release's fields (`kept.lacking`)
+        fake_wheel(tmp_path / f"zulip_agent_bridge-{version}-py3-none-any.whl", faithful=True)
     # today's push_config defaults, not v0.2.23's own (Codex round 7)
     assert planning.adoption(fleet_now(ledger), wheels) == ("", kept.DEFAULTS)
     no_alerts = dataclasses.replace(FLEET.workshop, alerts_channel=None)
@@ -173,6 +175,18 @@ def test_the_spare_line_says_what_adoption_would_refuse(tmp_path):
         "doesn't act on: roll out a later release",
         {},
     )
+    wheel = tmp_path / "zulip_agent_bridge-0.2.10-py3-none-any.whl"
+    damaged = f"{wheel.name} is damaged (BadZipFile opening it)"  # as push_config says (#1335)
+    unread = f"cannot read zab/config.py of the wheel {wheel.name}"
+    for unreadable, said in ((b"", damaged), (b"not a zip", damaged), (None, unread)):
+        if unreadable is None:  # no zab/config.py
+            with zipfile.ZipFile(wheel, "w") as whl:
+                whl.writestr("zab/__init__.py", "")
+        else:
+            wheel.write_bytes(unreadable)
+        record_wheel(wheel)
+        again = f"since {said}: {kept._again(wheel.name)}"
+        assert planning.adoption(fleet_now(ledger), wheels) == (again, {})
 
 
 async def test_the_settings_fit_what_the_other_lines_leave(tmp_path, monkeypatch):
@@ -268,7 +282,10 @@ async def test_a_wheel_it_cant_check_leaves_the_answer(tmp_path, monkeypatch):
             await next(iter(server.planner.tasks))
         text = site.realm.posts(HARVARD)[-1]["content"]
         assert "\n\n**Settings** on record (#1147): `steer=off` (named), " in text
-        assert ", if `!adopt-spare` takes them: the bot couldn't check." in text
+        assert text.split("\n")[-2] == (  # never "its release's default" (#1166)
+            "**A spare gets** the workshop's: `steer=off`; the others not known: the bot "
+            "couldn't check !adopt-spare."
+        )
         assert text.split("\n")[-1].startswith("`audit #")
     finally:
         await server.close()
@@ -288,6 +305,7 @@ def test_a_damaged_wheel_is_refused(tmp_path):
     start = data.index(b"zab/config.py") + len("zab/config.py")
     data[start + 4 : start + 40] = b"\xff" * 36  # the deflate stream, past its header
     wheel.write_bytes(bytes(data))
+    record_wheel(wheel)
     with pytest.raises(ValueError, match=re.escape("0.2.24-py3-none-any.whl is damaged (error ")):
         kept.lacking(str(wheel))
     ledger = Ledger()
@@ -295,10 +313,7 @@ def test_a_damaged_wheel_is_refused(tmp_path):
     both(ledger, "P-1", ["v0.2.24", "all"], ROWS)
     refused, _ = planning.adoption(fleet_now(ledger), str(tmp_path))
     assert refused.startswith("since zulip_agent_bridge-0.2.24-py3-none-any.whl is damaged")
-    assert refused.endswith(
-        ": move it aside, out of /var/lib/zab-admin/releases/wheels/, then run deploy.sh --wheel "
-        "again"
-    )
+    assert refused.endswith(f"): {kept._again(wheel.name)}")
 
 
 async def test_status_reads_its_answer_once(tmp_path, monkeypatch):

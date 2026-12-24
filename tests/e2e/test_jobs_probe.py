@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_recordings import recording
 from e2e.probes import jobs_systemd as js
 
 
@@ -27,6 +28,13 @@ def made(tmp_path, systemd_run: str = "systemd-run") -> js.Probe:
 def run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
     kwargs.setdefault("check", False)
     return subprocess.run(argv, **kwargs)  # noqa: S603 - this interpreter, the probe's scripts
+
+
+def own(name: str) -> str:
+    """A marker that no other test run on this machine has: `js.marked` finds a process by it
+    whoever started it, and `js.end` kills it. With a fixed one, two suites side by side ended
+    each other's (Dec 23)."""
+    return f"zab-probe655-test-{name}-{os.getpid()}"
 
 
 def wait_for(condition, seconds: float = 10.0) -> None:
@@ -59,7 +67,7 @@ def test_a_stop_ends_the_child_and_the_wrapper_ends_by_its_signal(tmp_path):
     """systemd's stop sends SIGTERM to every process of the unit: the wrapper waits for its
     child, then dies of the same signal, which systemd reports (`EXIT_CODE=killed`)."""
     probe = made(tmp_path)
-    marker = "zab-probe655-test-stop"
+    marker = own("stop")
     argv = [sys.executable, "-I", str(probe.workdir / "exec.py"), "sleep", marker, "/dev/null"]
     wrapper = subprocess.Popen(argv, start_new_session=True)  # noqa: S603 - as above
     try:
@@ -76,7 +84,7 @@ def test_a_stop_ends_the_child_and_the_wrapper_ends_by_its_signal(tmp_path):
 def test_the_setsid_case_leaves_a_grandchild_in_a_session_of_its_own(tmp_path):
     """Without systemd nothing stops it: the case tests what the unit's cgroup must catch."""
     probe = made(tmp_path)
-    marker = "zab-probe655-test-setsid"
+    marker = own("setsid")
     argv = [
         sys.executable,
         "-I",
@@ -222,7 +230,6 @@ def test_the_command_line(tmp_path):
 
 
 FAKE_CLAUDE = Path(__file__).resolve().parents[2] / "src" / "zab" / "testing" / "fake_claude.py"
-FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "claude" / "2.1.283"
 
 
 async def test_a_claude_turn_runs_as_the_bridge_runs_one(tmp_path, monkeypatch):
@@ -235,7 +242,7 @@ async def test_a_claude_turn_runs_as_the_bridge_runs_one(tmp_path, monkeypatch):
     account = tmp_path / "account"
     claude = ClaudeConfig(binary=str(FAKE_CLAUDE), accounts={"main": str(account)}, steer=True)
     log = tmp_path / "calls.jsonl"
-    base = {**os.environ, "ZAB_FAKE_CLAUDE_FIXTURE": str(FIXTURES / "tool_use.jsonl"),
+    base = {**os.environ, "ZAB_FAKE_CLAUDE_FIXTURE": str(recording("tool_use")),
             "ZAB_FAKE_CLAUDE_LOG": str(log)}  # fmt: skip
     setup = (claude, SessionSettings(), str(account), "the bot")
     result = await js.claude_turn(setup, base, "a prompt", str(tmp_path), "zab-probe655-x")
@@ -247,6 +254,49 @@ async def test_a_claude_turn_runs_as_the_bridge_runs_one(tmp_path, monkeypatch):
     assert result["stream"]["results"] and result["after_last_result_s"] is not None
     (call,) = [json.loads(line) for line in log.read_text().splitlines()]
     assert "--input-format" in call["argv"] and call["env"]["CLAUDE_CONFIG_DIR"] == str(account)
+
+
+@pytest.mark.parametrize("switch", ["on", "off", "older"])
+async def test_a_claude_turn_has_the_bridges_task_tools(tmp_path, monkeypatch, switch):
+    """Codex rounds 3 and 4 on #1268: the probe's turn gets the VM's `task_tools`, as a bridge
+    turn does; and against an installed zab whose `ClaudeConfig` and `turn_env` lack it, as
+    0.2.26's do, it passes no such keyword."""
+    from zab.backends import claude as cb
+    from zab.core.types import SessionSettings
+
+    monkeypatch.setattr(js, "SETTLE_S", 0.0)
+    account = tmp_path / "account"
+    claude = cb.ClaudeConfig(
+        binary=str(FAKE_CLAUDE), accounts={"main": str(account)}, steer=True,
+        task_tools=switch == "on",
+    )  # fmt: skip
+    kwargs: list[dict] = []
+    real = cb.turn_env
+
+    def recorded(*args, **kw):
+        kwargs.append(kw)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(cb, "turn_env", recorded)
+    if switch == "older":
+        current = claude
+
+        class Older:  # 0.2.26's `ClaudeConfig`: no `task_tools`
+            def __getattr__(self, name):
+                if name == "task_tools":
+                    raise AttributeError(name)
+                return getattr(current, name)
+
+        claude = Older()
+    log = tmp_path / "calls.jsonl"
+    base = {**os.environ, "ZAB_FAKE_CLAUDE_FIXTURE": str(recording("simple")),
+            "ZAB_FAKE_CLAUDE_LOG": str(log)}  # fmt: skip
+    setup = (claude, SessionSettings(), str(account), "the bot")
+    result = await js.claude_turn(setup, base, "a prompt", str(tmp_path), "zab-probe655-x")
+    assert result["code"] == 0
+    (call,) = [json.loads(line) for line in log.read_text().splitlines()]
+    assert call["env"]["CLAUDE_CODE_ENABLE_TODO_TOOLS"] == ("1" if switch == "on" else None)
+    assert ("task_tools" in kwargs[0]) is (switch == "on")
 
 
 @pytest.mark.parametrize("configured", [True, False])
@@ -263,7 +313,7 @@ async def test_a_configured_model_the_account_cant_use_falls_back(
     account = tmp_path / "account"
     claude = ClaudeConfig(binary=str(FAKE_CLAUDE), accounts={"main": str(account)}, steer=True)
     log = tmp_path / "calls.jsonl"
-    base = {**os.environ, "ZAB_FAKE_CLAUDE_FIXTURE": str(FIXTURES / "simple.jsonl"),
+    base = {**os.environ, "ZAB_FAKE_CLAUDE_FIXTURE": str(recording("simple")),
             "ZAB_FAKE_CLAUDE_LOG": str(log),
             "ZAB_FAKE_CLAUDE_CREDIT_MODELS": "claude-fable-5-2"}  # fmt: skip
     setup = (claude, SessionSettings(model="claude-fable-5-2", effort="high"), str(account), "b")
@@ -293,15 +343,15 @@ async def test_a_claude_turns_parser_is_the_bridges(tmp_path, monkeypatch):
     built = []
     parser = claude_stream.StreamParser
 
-    def recording(*args, **kwargs):
+    def noted(*args, **kwargs):
         built.append(kwargs)
         return parser(*args, **kwargs)
 
-    monkeypatch.setattr(claude_stream, "StreamParser", recording)
+    monkeypatch.setattr(claude_stream, "StreamParser", noted)
     monkeypatch.setattr(js, "SETTLE_S", 0.0)
     account = tmp_path / "account"
     claude = ClaudeConfig(binary=str(FAKE_CLAUDE), accounts={"main": str(account)}, steer=True)
-    base = {**os.environ, "ZAB_FAKE_CLAUDE_FIXTURE": str(FIXTURES / "tool_use.jsonl")}
+    base = {**os.environ, "ZAB_FAKE_CLAUDE_FIXTURE": str(recording("tool_use"))}
     setup = (claude, SessionSettings(effort="high"), str(account), "the bot")
     result = await js.claude_turn(setup, base, "a prompt", str(tmp_path), "zab-probe655-x")
     (kwargs,) = built

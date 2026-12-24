@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import pwd
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator, Sequence
@@ -65,6 +67,23 @@ _NOFILE_LINE = re.compile(r"^LimitNOFILE=.*\n", re.MULTILINE)
 #: running daemon needs no restart for it (systemd 255, DECISIONS, 2026-11-08).
 OOM_POLICY = "OOMPolicy=continue\n"
 _RELOADED_LINE = re.compile(r"^(?:LimitNOFILE|OOMPolicy)=.*\n", re.MULTILINE)
+#: `install --keep-codex` (#1350; `push_config.py --if-idle`, SPEC §13.3): the line it prints when
+#: it left every Codex daemon's unit as it was, since this install would have restarted or stopped
+#: one. `push_config.py` holds a copy (`CODEX_KEPT`), which a test holds to this one.
+CODEX_KEPT = (
+    "zab service: the Codex daemon runs on under its old unit: this install would have "
+    "restarted or stopped it"
+)
+#: The Codex daemons' units' names begin so (`units`, `managed_units`)
+DAEMON_UNITS = "codex-app-server"
+#: The names an install of any release writes (`units`): `uninstall` names what it leaves there
+WRITTEN = re.compile(
+    r"(?:zab|zab-sentinel|codex-app-server(?:-(?:0|[1-9][0-9]*))?)\.service|zab-jobs\.slice"
+)
+#: What `zab doctor --service-env` says where it takes no environment from `zab.service`
+#: (`service_environment`): fixed, and whole in a rollout's row, which cuts it at 80 characters
+UNIT_NOT_READ = "zab.service is linked or not zab's: not read, no other check was run"
+UNIT_MISSING = "there is no zab.service: run zab service install"
 SCRUB = (
     "OPENAI_API_KEY",
     "CODEX_ACCESS_TOKEN",
@@ -244,13 +263,66 @@ def units(config: Config, *, nofile: int = CODEX_NOFILE) -> dict[str, str]:
     return result
 
 
-def managed_units(directory: Path) -> list[Path]:
+def unit_text(path: Path) -> str | None:
+    """The unit at `path` as an install wrote it, or None for anything else (#1435). An install
+    writes a regular file with one link that begins with `MARKER`; the VM's agent can plant
+    something else under a unit's name. So a link is not followed (`O_NOFOLLOW`), a FIFO doesn't
+    hang the open, a hard link to another file is not read, and of any other file only the
+    marker's length is, compared as bytes. The rest is decoded with nothing refused
+    (`surrogateescape`): no byte of a file reaches an error's text, which `push_config.py` shows."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENXIO):  # none, a link, a socket
+            return None
+        raise
+    try:
+        info, marker = os.fstat(fd), MARKER.encode()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        if os.read(fd, len(marker)) != marker:
+            return None
+        with open(fd, "rb", closefd=False) as file:  # from where the marker ends
+            return MARKER + file.read().decode("utf-8", "surrogateescape")
+    finally:
+        os.close(fd)
+
+
+def unit_files(directory: Path) -> list[Path]:
+    """What is there under the names of the units an install writes, or a release's once wrote."""
     return sorted(
         p
         for p in [*directory.glob("*.service"), directory / JOBS_SLICE]
-        if (p.name in ("zab.service", SENTINEL) or p.name.startswith("codex-app-server"))
-        or p.name == JOBS_SLICE
-        if p.is_file() and p.read_text().startswith(MARKER)
+        if p.name in ("zab.service", SENTINEL, JOBS_SLICE) or p.name.startswith(DAEMON_UNITS)
+    )
+
+
+def managed_units(directory: Path) -> list[Path]:
+    return [p for p in unit_files(directory) if unit_text(p) is not None]
+
+
+def linked_units(directory: Path) -> list[Path]:
+    """The links to a file, and the files with another link, under the units' names: systemd may
+    run them, and no install or uninstall reads or removes them (`unit_text`)."""
+    return [
+        p
+        for p in unit_files(directory)
+        if p.is_file() and (p.is_symlink() or p.stat().st_nlink > 1)
+    ]
+
+
+def left_note(name: str) -> str:
+    """The line `uninstall` prints for what it leaves under a name of `WRITTEN` (#1648): a FIFO,
+    a link to /dev/null, someone's own file. A unit that runs outlives its file, as the Codex
+    daemon's does. The bridge's does while systemd takes its watchdog's pings: once the manager
+    reloads, as `uninstall` has it do, no file, or one with none of `Type=notify`, `WatchdogSec=`
+    and `NotifyAccess=` (either of the first two lets the pings in by itself), ends that, and
+    systemd kills the bridge within `WatchdogSec`, 5 minutes (systemd 255).
+    `push_config.py` puts the line in the row's notes (`LEFT_LINE`)."""
+    return (
+        f"{name} left: not a unit file zab wrote; its unit, if running, may run on; "
+        f"to stop it: systemctl --user stop {name}"
     )
 
 
@@ -269,7 +341,16 @@ def control(*args: str) -> subprocess.CompletedProcess:
 
 @contextlib.contextmanager
 def service_environment() -> Iterator[None]:
-    text = (unit_directory() / "zab.service").read_text()
+    """The bridge's own environment, from its unit, for `zab doctor --service-env`. Only a unit
+    the install would manage is read (`unit_text`, #1648): a rollout runs the doctor after an
+    install refused for a linked unit too, and a link's target would choose the programs the
+    doctor runs, or a FIFO hang it."""
+    path = unit_directory() / "zab.service"
+    unit = unit_text(path)
+    if unit is None:
+        raise ValueError(UNIT_NOT_READ if os.path.lexists(path) else UNIT_MISSING)
+    # `replace`: a byte that isn't UTF-8 never reaches the doctor's text (#1435)
+    text = unit.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
     assignments = [
         part
         for line in text.splitlines()
@@ -297,7 +378,15 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="zab service")
     parser.add_argument("action", choices=("install", "uninstall", "status"))
     parser.add_argument("--config")
+    parser.add_argument(
+        "--keep-codex",
+        action="store_true",
+        help="install: leave every Codex daemon's unit as it is where this install would restart "
+        "or stop one (push_config.py --if-idle)",
+    )
     args = parser.parse_args(argv)
+    if args.keep_codex and args.action != "install":  # `uninstall` stops every unit, the
+        parser.error("--keep-codex goes with install alone")  # daemon's too (Codex round 1)
     try:
         if sys.platform != "linux":
             raise ValueError("user services require Linux; run zab run in a terminal on macOS")
@@ -309,27 +398,43 @@ def main(argv: list[str]) -> int:
             changed_active, limited = [], []
             for name in rendered:
                 path = directory / name
-                if path.exists() and not path.read_text().startswith(MARKER):
+                old = unit_text(path)
+                if old is None and os.path.lexists(path):  # a link to nothing too
                     raise ValueError(f"refusing to overwrite unmanaged unit: {path}")
                 if name == JOBS_SLICE:
                     # never restarted, which would stop its jobs; the reload is meant to
                     # update a running one (VERIFY #655 V2, open)
                     continue
-                if path.exists() and path.read_text() != rendered[name]:
-                    state = run(
-                        [binary("systemctl"), "--user", "is-active", "--quiet", name], check=False
-                    )
-                    if state.returncode != 0:
+                if old is not None and old != rendered[name]:
+                    # inactive only where systemd says so (#1435): `activating` is a unit that
+                    # runs or is about to, and no answer says nothing. `try-restart` leaves an
+                    # inactive unit alone, and `--keep-codex` keeps a daemon that may run
+                    state = run([binary("systemctl"), "--user", "is-active", name], check=False)
+                    if state.stdout.strip() in ("inactive", "failed"):
                         continue
                     # a Codex daemon whose unit changed only in its open-file limit or its OOM
                     # policy is not restarted, which would end its running turns: `prlimit`
                     # gives it the limit (#664), the reload below the policy (#997)
-                    old = path.read_text()
                     if name.startswith("codex-app-server") and reload_only(old, rendered[name]):
                         if limit_changed(old, rendered[name]):
                             limited.append(name)
                     else:
                         changed_active.append(name)
+            # `--keep-codex` (#1350): `changed_active` (`try-restart`) and the managed units it
+            # doesn't render (`disable --now`) are this install's only ways to stop or restart
+            # a unit. Where they name a Codex daemon's unit, no `codex-app-server*` unit is
+            # written, removed, restarted, enabled or `prlimit`ed: a daemon may run a sub-agent
+            # no check sees (SPEC §8.4), which a restart would end
+            touched = [n for n in changed_active if n.startswith(DAEMON_UNITS)] + [
+                p.name for p in existing
+                if p.name.startswith(DAEMON_UNITS) and p.name not in rendered
+            ]  # fmt: skip
+            if args.keep_codex and touched:
+                rendered = {n: b for n, b in rendered.items() if not n.startswith(DAEMON_UNITS)}
+                existing = [p for p in existing if not p.name.startswith(DAEMON_UNITS)]
+                changed_active = [n for n in changed_active if n in rendered]
+                limited = [n for n in limited if n in rendered]
+                print(CODEX_KEPT)
             directory.mkdir(parents=True, exist_ok=True)
             for path in existing:
                 if path.name not in rendered:
@@ -338,7 +443,11 @@ def main(argv: list[str]) -> int:
             for name, body in rendered.items():
                 target = directory / name
                 temporary = target.with_suffix(".tmp")
-                temporary.write_text(body)
+                # a new file, never one planted under that name: a link there would be written
+                # through, then renamed to be the unit, and a FIFO would hang (#1648)
+                temporary.unlink(missing_ok=True)
+                with temporary.open("x") as file:
+                    file.write(body)
                 temporary.replace(target)
             control("daemon-reload")
             # The sentinel reads the configuration and its code only when it starts, and keeps
@@ -360,6 +469,17 @@ def main(argv: list[str]) -> int:
                 "Run zab service status, then zab doctor --service-env once active."
             )
         elif args.action == "uninstall":
+            # A link isn't read, so not known as zab's, and its unit may run: refused whole
+            # (#1435). Removing the rest would take the slice, and its limits, from under it.
+            if linked := linked_units(directory):
+                raise ValueError(  # the remedy first: a rollout's row shows 160 characters
+                    "uninstall refused, this unit's file is linked: stop it, remove the file, "
+                    f"retry: {shlex.join(map(str, linked))}"
+                )
+            # Said before anything stops, so also where a stop below fails (#1648)
+            for path in unit_files(directory):
+                if path not in existing and WRITTEN.fullmatch(path.name) and os.path.lexists(path):
+                    print(left_note(path.name))
             # The services first, the slice last: while the bridge stops (up to its 30 s), a
             # turn can still `zab job start`, which would start the slice again, from no file
             # and with no limit, and leave that job running. A failed stop of the slice is

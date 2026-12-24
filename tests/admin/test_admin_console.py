@@ -10,6 +10,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import stat
@@ -21,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from zab.admin import console
+from zab.admin import console, pages
 from zab.admin.console import CSP, Console, read_secret
 from zab.admin.signin import SignIns
 
@@ -254,6 +255,51 @@ def test_an_organizer_moved_to_another_workshop_sees_that_one(app, site, clock):
     assert get(app, "/w/zab-test/", cookie).status == 200
 
 
+# ---------------------------------------------------------- the VMs table's order (#1515)
+
+
+def test_a_workshops_page_sorted_by_its_query(app, site, clock):
+    """`?sort=…&dir=…` sorts the VMs table on the server (`console.sorting`), with the default
+    page's headers; the page refreshes itself as before, which reloads its URL, query and all."""
+    cookie = sign_in(app, site, clock, OLGA)
+    assert get(app, "/w/harvard-2026/?sort=vm&dir=desc").headers["Location"] == "/login"
+    plain = get(app, "/w/harvard-2026/", cookie)
+    page = get(app, "/w/harvard-2026/?sort=vm&dir=desc", cookie)
+    assert (page.status, page.headers) == (200, plain.headers)
+    rows = re.findall(rb'href="/w/harvard-2026/vm/([a-z0-9-]+)"', page.body)
+    assert rows == [b"zed", b"zab-spare-1", b"carol", b"bob", b"alice"]
+    assert b'<th aria-sort="descending"><a href="?sort=vm&amp;dir=asc">VM</a>' in page.body
+    assert b'<meta http-equiv="refresh" content="60">' in page.body
+    assert console.sorting("sort=last-activity&dir=desc") == (pages.SORTS["last-activity"], True)
+    assert console.sorting("sort=read")[0] is pages.SORTS["read"]  # `dir` left out: ascending
+
+
+HOSTILE = [
+    "sort=<script>alert(1)</script>", "sort=vm&dir=<img src=x onerror=alert(2)>",
+    "sort=" + "a" * 5000, "sort=vm&dir=desc&" + "x=1&" * 300, "sort=vm&sort=state",
+    "sort=vm&dir=asc&dir=desc", "sort=VM", "sort=Last-Activity&dir=desc", "sort=vm&dir=DESC",
+    "sort=vm&dir=", "sort=", "sort", "dir=desc", "sort=vm&dir=asc&x=1", "sort=vm;dir=desc",
+    "sort=v%C3%A9", "sort=vé", "sort=vm%00", "sort=vm+", "sort=vm&dir=desc&",
+]  # fmt: skip
+
+
+def test_a_query_that_names_no_order_changes_nothing(app, site, clock):
+    """Criteria 5 and 7: markup, a very long value, a field twice, too many, another column's
+    name in another case, an empty or unknown one: the default page, its headers and bytes,
+    which hold nothing of the query. Another page's query is ignored, as before."""
+    cookie = sign_in(app, site, clock, OLGA)
+    plain = get(app, "/w/harvard-2026/", cookie)
+    for marker in (b"alert", b"aaaa", b"onerror", b"Last-Activity", b"DESC", b"x=1", "é".encode()):
+        assert marker not in plain.body
+    for query in HOSTILE:
+        response = get(app, f"/w/harvard-2026/?{query}", cookie)
+        assert (response.status, response.headers, response.body) == (
+            200, plain.headers, plain.body,
+        ), query[:80]  # fmt: skip
+    for path in ("/", "/w/harvard-2026/vm/alice", "/w/harvard-2026/actions"):
+        assert get(app, f"{path}?sort=vm&dir=desc", cookie).body == get(app, path, cookie).body
+
+
 def test_a_refused_admin_toml_closes_the_console(app, site, clock):
     cookie = sign_in(app, site, clock, DREW)
     site.config_path.write_text("provider = 'gcp'\n")
@@ -337,6 +383,8 @@ def test_the_http_server(app, site, clock):
         cookie = headers["Set-Cookie"].split(";", 1)[0]
         status, headers, body = ask("GET", "/w/harvard-2026/", headers={"Cookie": cookie})
         assert status == 200 and b"harvard-2026" in body and headers["Server"] == "zab-console"
+        sorted_by = ask("GET", "/w/harvard-2026/?sort=read&dir=asc", headers={"Cookie": cookie})
+        assert sorted_by[0] == 200 and b'<th aria-sort="ascending">' in sorted_by[2]  # #1515
         assert ask("POST", "/")[0] == 405
         assert ask("BREW", "/")[0] == 501  # the library's refusal, with our headers
         status, headers, _ = ask("BREW", "/")

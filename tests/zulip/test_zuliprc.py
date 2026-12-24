@@ -260,7 +260,7 @@ def test_the_wakers_direct_mode(bad, tmp_path, monkeypatch, caplog):
     monkeypatch.setitem(sys.modules, "boto3", boto3)
     monkeypatch.setitem(sys.modules, "botocore", types.ModuleType("botocore"))
     monkeypatch.setitem(sys.modules, "botocore.config", botocore_config)
-    settings = {"organizers_channel": 42, "state_dir": str(tmp_path / "state"),
+    settings = {"organizers_channel": 42, "workshop": "w", "state_dir": str(tmp_path / "state"),
                 "bots": [{"instance_id": INSTANCE, "region": "us-east-2"}]}  # fmt: skip
     entries = [(BotConfig(name="codex-a", zuliprc=str(path)), INSTANCE)]
     monkeypatch.setattr(waker, "load", lambda _: (settings, entries))

@@ -32,6 +32,21 @@ _GLUED_JWT = rf"(?:\.eyJ{_CHAR}++(?:\.{_CHAR}*+)++)?"
 #: #828). The other rules repeat single characters, which `re` does in constant memory.
 _TAIL = _CHAR + "*+" + _GLUED_JWT
 
+#: An HTTP credential, whatever its form (#1565). What follows `Bearer`, wherever that stands: an
+#: error that prints one may not name its header (`Illegal header value b'Bearer …'`). And what
+#: follows `Basic`, which is how a bot's e-mail and Zulip key go out, after `Authorization` with no
+#: letter or digit between them but a byte string's `b`: `Basic` is a word of prose too ("Basic
+#: Definitions/Theorems"). 20 characters or more, one of them a capital letter or a digit, so that
+#: `Bearer $TOKEN`, `Bearer authentication/authorization` and most stand-ins stay; a digit alone is
+#: too much to ask (gitleaks looks for a Hugging Face token as `hf_` and 34 letters). JSON may write
+#: its `/`, `+` and `=` escaped (`\/`, `\u002B`). A `?token=` in an address has no rule: it is how a
+#: person opens what they asked for (a notebook server's).
+_AUTHORIZATION = re.compile(
+    r"(?P<prefix>(?i:bearer|authorization[^A-Za-z0-9]+(?:b[\\\"']+)?basic)[ \t]+)"
+    r"(?=[a-z._~+/=\\-]*[A-Z0-9])"
+    r"(?:[A-Za-z0-9._~+/=-]|\\++(?:/|u00(?:2[Bb]|2[Ff]|3[Dd]))){20,}+"
+)
+
 # (pattern, replacement template): the Zulip key rule keeps the line's prefix, so a diff line
 # (`+key=...`, `-key=...`, ` key=...`) or a list item (`- key=...`) is still a whole line.
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -67,6 +82,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(?P<prefix>(?:-u|--user)[ \t]+[\"']?[^\s\"':]+:)[A-Za-z0-9]{32}" + _TAIL),
         r"\g<prefix>[redacted zulip api key]",
     ),
+    # An HTTP credential goes whole: after the two rules above, whose context it could take, and
+    # before every rule that knows a token by its form, which could leave its rest (`sk-….rest`).
+    (_AUTHORIZATION, r"\g<prefix>[redacted token]"),
     # A JWT: three base64url segments, the first two starting with `eyJ` (`{"`). The token
     # boundary before `eyJ` keeps the engine from retrying inside one long run of token
     # characters, which would be quadratic on `eyJ...` with no dot (PR #48 round 1). Its last
@@ -141,10 +159,11 @@ def redact_secrets(text: str) -> str:
     ends wherever `str.splitlines` would end it, a lone carriage return included; the key
     is also caught in `ZULIP_API_KEY=...` and in `curl -u user:key`. JWTs, AWS temporary keys
     (`ASIA...`) and PGP private key blocks are redacted too (issue #36, SPEC §11.6 table and
-    docs/DECISIONS.md). A key prefix matches only at the start of a token, never inside a longer
-    hyphenated one such as a URL slug; a diff's deletion marker in front of it does not count.
-    A match runs to the end of its token, short of a Zulip key's context, and takes a JWT glued
-    behind it, so one pass leaves nothing for a second (#666).
+    docs/DECISIONS.md), and so is what follows `Bearer`, or `Authorization` and `Basic`, whatever
+    its form (`_AUTHORIZATION`). A key prefix matches only at the start of a token, never inside a
+    longer hyphenated one such as a URL slug; a diff's deletion marker in front of it does not
+    count. A match runs to the end of its token, short of a Zulip key's context, and takes a JWT
+    glued behind it, so one pass leaves nothing for a second (#666).
     Redaction is a safety net, not a guarantee; it applies to answers, diffs and status titles
     alike.
     """
@@ -165,7 +184,7 @@ def _other_line_end(text: str) -> bool:
 
 #: The (pattern, replacement) pairs, for a caller that needs where each match is rather than
 #: the replaced text: the admin scrubber (`zab.admin.scrub`) finds spans in several views of
-#: its input and redacts them once.
-SECRET_PATTERNS = _SECRET_PATTERNS
+#: its input and redacts them once. Without `_AUTHORIZATION`, so that the scrubber is unchanged.
+SECRET_PATTERNS = tuple(rule for rule in _SECRET_PATTERNS if rule[0] is not _AUTHORIZATION)
 
 __all__ = ["SECRET_PATTERNS", "redact_secrets"]

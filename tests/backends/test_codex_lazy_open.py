@@ -20,9 +20,11 @@ from backends.test_codex_subagents import seen_running, status, stops
 from zab.backends import codex_rpc
 from zab.backends.codex import CodexBackend, identity_config
 from zab.backends.codex_rpc import RpcError
+from zab.backends.codex_settings import ModelCatalog
 from zab.config import BackendConfig
 from zab.core import types as t
 from zab.core.reason import verified_only
+from zab.core.settings import reset_fields, with_resets
 from zab.testing.fake_codex import FakeAppServer, RpcFailure
 
 pytestmark = pytest.mark.contract
@@ -93,7 +95,7 @@ async def test_a_boot_reopens_every_session_without_loading_one(daemon):
         assert "applied_git_identity" not in info.settings.extra  # not loaded by the bridge
     assert set(backend.mapper.closed) == {i.native_id for i in made}
     # nothing a resume resolves is settled from the reads (codex round 1 on #818)
-    resolved = set(backend.defaults) | set(backend.policies) | set(backend.settings_pending)
+    resolved = set(backend.defaults) | set(backend.sandboxes) | set(backend.settings_pending)
     assert not resolved & set(backend.mapper.closed)
 
     sid = made[2].native_id
@@ -309,6 +311,139 @@ async def test_a_change_then_a_reset_after_a_wake_returns_to_the_sessions_model(
     await turn(backend, sid, "back to mine")
     assert fake.requests("turn/start")[-1].get("model") == "gpt-other"
     assert fake.threads[sid]["model"] == "gpt-other"
+
+
+async def test_a_reset_without_a_catalog_is_tried_again_at_the_next_turn(daemon):
+    """#1588: a reset made without a catalog has no value yet. Where none can be read after a
+    restart either, the turn is sent none and the thread keeps its model: the mark stays,
+    `!model` says it doesn't know, and the next turn with a catalog runs on the default. From
+    then on a terminal's change is kept, by a turn and by the next restart: no mark is left to
+    undo it."""
+    fake, connect = daemon
+    backend = await connect()
+    info = await backend.create_session(spec("/w/0", "topic", model="gpt-other", effort="low"))
+    sid = info.native_id
+    await turn(backend, sid, "one")
+    cleared = replace(info.settings, model=None, effort=None)
+    fake.refuse_model_list, backend.catalog = True, ModelCatalog()
+    both = {"model": None, "effort": None}
+    reset = await backend.update_settings(sid, with_resets(cleared, both))
+    backend = await connect()
+    await backend.open_session(sid, replace(spec("/w/0", "topic"), settings=reset))
+    await turn(backend, sid, "two")
+    assert not {"model", "effort"} & fake.requests("turn/start")[-1].keys()
+    shown = backend.effective_settings(sid)
+    assert (shown.model, shown.effort) == (None, None)
+    assert reset_fields(backend.settings[sid]).keys() == {"model", "effort"}
+    fake.refuse_model_list = False
+    # a fork and a side question run as the topic's next turn will (Codex round 1 on #1699)
+    child = await backend.fork_session(sid, spec("/w/fork", "fork"))
+    assert (child.settings.model, child.settings.effort) == ("gpt-fake", "medium")
+    backend = await connect()
+    await backend.open_session(sid, replace(spec("/w/0", "topic"), settings=reset))
+    await backend.side_question(sid, "Why?", timeout_s=10)
+    assert fake.requests("turn/start")[-1]["effort"] == "medium"
+    await turn(backend, sid, "three", wait=False)
+    ran = (await until(backend, t.SessionChanged, sid)).settings
+    await until(backend, t.TurnCompleted, sid)
+    assert (fake.threads[sid]["model"], fake.threads[sid]["effort"]) == ("gpt-fake", "medium")
+    assert not reset_fields(ran) and backend.specs[sid].settings == ran
+    fake.threads[sid] |= {"model": "gpt-other", "effort": "high"}  # a terminal's change
+    backend = await connect()
+    await backend.open_session(sid, replace(spec("/w/0", "topic"), settings=ran))
+    await turn(backend, sid, "four")
+    assert (fake.threads[sid]["model"], fake.threads[sid]["effort"]) == ("gpt-other", "high")
+
+
+async def test_a_reset_effort_is_not_the_threads_last_after_a_restart(daemon):
+    """#1588: a topic that stores no model and resets its effort, its thread moved to another
+    model by a terminal: that model stays, and the effort is its default, not the thread's.
+    So also after a reopen in the same process, as after a reconnect, and after a restart."""
+    fake, connect = daemon
+    backend = await connect()
+    info = await backend.create_session(spec("/w/0", "topic", effort="low"))
+    sid = info.native_id
+    await turn(backend, sid, "one")
+    fake.threads[sid]["model"] = "gpt-other"
+    backend.observed[sid] = t.SessionSettings(model="gpt-other", effort="low")
+    cleared = with_resets(replace(info.settings, effort=None), {"effort": None})
+    reset = await backend.update_settings(sid, cleared)
+    again = replace(spec("/w/0", "topic"), settings=reset)
+    for _ in range(2):
+        await backend.open_session(sid, again)
+        shown = backend.effective_settings(sid)
+        assert (shown.model, shown.effort) == ("gpt-other", "medium")
+        backend = await connect()
+    await backend.open_session(sid, again)
+    await turn(backend, sid, "two")
+    sent = fake.requests("turn/start")[-1]
+    assert (sent["model"], sent["effort"]) == ("gpt-other", "medium")
+
+
+async def test_a_restart_keeps_the_model_a_reset_named(daemon):
+    """Codex round 2 on #1699: a thread begun on Codex's own default, which its catalog doesn't
+    call the default (the user's `config.toml`), goes back to that one at `!model ""`. The
+    mark holds the name the reply gave, so a restart before the next turn changes nothing, nor
+    does an `!effort` after it."""
+    fake, connect = daemon
+    backend = await connect()
+    fake.defaults["model"] = "gpt-other"
+    info = await backend.create_session(spec("/w/0", "topic"))
+    fake.defaults["model"], sid = "gpt-fake", info.native_id
+    changed = await backend.update_settings(sid, replace(info.settings, model="gpt-fake"))
+    await turn(backend, sid, "one")
+    cleared = with_resets(replace(changed, model=None), {"model": None})
+    reset = await backend.update_settings(sid, cleared)
+    assert backend.effective_settings(sid).model == "gpt-other"
+    for restart in (lambda: None, fake.restart):  # the bridge alone, then the app-server too
+        restart()
+        backend = await connect()
+        await backend.open_session(sid, replace(spec("/w/0", "topic"), settings=reset))
+        shown = backend.effective_settings(sid)
+        assert (shown.model, shown.effort) == ("gpt-other", "medium")
+    same = await backend.update_settings(sid, cleared)  # the same command again
+    assert reset_fields(same) == {"model": "gpt-other", "effort": "medium"}
+    await backend.update_settings(sid, replace(reset, effort="high"))
+    await turn(backend, sid, "two")
+    assert (fake.threads[sid]["model"], fake.threads[sid]["effort"]) == ("gpt-other", "high")
+    # an effort alone, beside a model the topic stores: known before anything loads the catalog
+    chosen = await backend.update_settings(sid, replace(reset, model="gpt-fake", effort=None))
+    reset = await backend.update_settings(sid, with_resets(chosen, {"effort": None}))
+    backend = await connect()
+    await backend.open_session(sid, replace(spec("/w/0", "topic"), settings=reset))
+    assert backend.effective_settings(sid).effort == "medium"
+    # and a model it resolved stays with an `!effort` that finds no catalog
+    reset = await backend.update_settings(
+        sid, with_resets(replace(reset, model=None), {"model": None})
+    )
+    fake.refuse_model_list, backend.catalog = True, ModelCatalog()
+    await backend.update_settings(sid, replace(reset, effort="high"))
+    assert backend.effective_settings(sid).model == "gpt-fake"
+
+
+async def test_a_refused_reset_leaves_the_sessions_defaults(daemon):
+    """Codex round 1 on #1699 (SPEC §7.9): an unmentioned `!model ""` where nothing is stored is
+    refused without a catalog, and changes nothing: a later change and reset still go back to
+    the model the session was on."""
+    fake, connect = daemon
+    fake.defaults["model"] = "gpt-other"  # the session's own, then
+    (info,) = await sessions(await connect(), 1)
+    fake.defaults["model"] = "gpt-fake"
+    backend, sid = await connect(), info.native_id
+    opened = (await backend.open_session(sid, persisted(info))).settings
+    fake.refuse_model_list = True
+    with pytest.raises(t.InvalidSetting), verified_only(True):
+        await backend.update_settings(sid, with_resets(opened, {"model": None}))
+    fake.refuse_model_list = False
+    for own in ("gpt-other", "gpt-fake"):
+        changed = await backend.update_settings(sid, replace(opened, model="gpt-fake"))
+        cleared = with_resets(replace(changed, model=None), {"model": None})
+        await backend.update_settings(sid, cleared)
+        assert backend.effective_settings(sid).model == own
+        # accepted where nothing is stored or marked, it goes to the catalog's from then on
+        backend.settings[sid] = opened
+        await backend.update_settings(sid, with_resets(opened, {"model": None}))
+        assert backend.effective_settings(sid).model == "gpt-fake"
 
 
 async def woken(fake, connect) -> tuple[CodexBackend, str, t.SessionInfo]:
@@ -894,3 +1029,100 @@ async def test_a_slow_unrelated_read_keeps_the_subagents_already_found(daemon, m
     monkeypatch.setattr(fake, "_thread_read", slow)
     assert await backend.stop_subagents(made.native_id) == t.SubagentStop(1, unseen=True)
     assert stops(fake) == [child] and status(fake, child) == "interrupted"
+
+
+def overloaded(fake: FakeAppServer, monkeypatch, method: str, during=None) -> list[dict]:
+    """The app-server answers the next `method` "Server overloaded" (-32001, SPEC §8.2), and
+    `during()` happens before the bridge can send another; the pause before a retry is made
+    small. The requests so answered."""
+    monkeypatch.setattr(codex_rpc, "RETRY_PAUSE_S", 0.01, raising=False)
+    name = "_" + method.replace("/", "_")
+    answer, refused = getattr(fake, name), []
+
+    async def once(params):
+        if refused:
+            return await answer(params)
+        refused.append(params)
+        if during is not None:
+            await during()
+        raise RpcFailure(-32001, "Server overloaded; retry later.")
+
+    monkeypatch.setattr(fake, name, once)
+    return refused
+
+
+@pytest.mark.parametrize("trusted", ["checked", "record"])
+async def test_an_overloaded_resume_never_attaches_to_a_load_made_meanwhile(
+    daemon, monkeypatch, trusted
+):
+    """#1592: the app-server answers `thread/resume` "overloaded", and another client loads the
+    thread, in its own environment, before a retry could go out. The resume isn't sent again
+    (`codex_rpc.SENT_ONCE`): it would attach the bridge to that load, which the identity check
+    before the first one never saw. The next use checks again, and is refused (§5.5). Both for a
+    thread that check found unloaded, and for one the record of the bridge's load vouched for
+    (a restart of the bridge alone), unloaded in between, which `thread/closed` tells."""
+    fake, connect = daemon
+    if trusted == "checked":
+        backend, sid, opened = await woken(fake, connect)
+    else:
+        (opened,) = await sessions(await connect(), 1)
+        backend, sid = await connect(), opened.native_id
+
+    async def terminal_loads_it():
+        if trusted == "record":
+            fake.unload(sid)
+            await fake._send(fake._note("thread/closed", threadId=sid))
+        fake.loaded.add(sid)
+
+    resumes = overloaded(fake, monkeypatch, "thread/resume", terminal_loads_it)
+    turns = len(fake.requests("turn/start"))
+
+    async def use():
+        if trusted == "checked":
+            await backend.start_turn(sid, t.UserInput(text="hi", client_id="c-hi"))
+        else:
+            await backend.open_session(sid, persisted(opened))
+
+    with pytest.raises(RpcError, match="overloaded"):
+        await use()
+    with pytest.raises(t.SessionRefused, match="unverified git identity"):
+        await use()
+    assert len(resumes) == len(fake.requests("thread/resume")) == 1
+    assert len(fake.requests("turn/start")) == turns
+
+
+async def test_an_overloaded_resume_is_sent_again_at_the_next_use(daemon, monkeypatch):
+    """What #1592 costs, and its bound: with no other client, the use whose resume met an
+    overloaded app-server fails, and the next one loads the thread and runs."""
+    fake, connect = daemon
+    backend, sid, _ = await woken(fake, connect)
+    overloaded(fake, monkeypatch, "thread/resume")
+    with pytest.raises(RpcError, match="overloaded"):
+        await backend.start_turn(sid, t.UserInput(text="hi", client_id="c-hi"))
+    assert sid in backend.mapper.closed and sid not in backend.resumed
+    await turn(backend, sid, "again")
+    assert fake.loaded == {sid} and len(fake.requests("thread/resume")) == 2
+
+
+async def test_an_overloaded_identity_check_reads_the_whole_list_again(daemon, monkeypatch):
+    """#1592: `thread/loaded/list` is retried, as other requests are, and the answer the resume
+    follows is the whole list, so a load made in the pause is in it. Read in pages of 100, the
+    retry of a second page would have followed a first one seconds old."""
+    fake, connect = daemon
+    backend, sid, _ = await woken(fake, connect)
+    for _ in range(101):
+        fake._new_thread({}, "/w/other")
+    listed, refused = fake._thread_loaded_list, []
+
+    async def last_page_once(params):
+        if not refused and (params.get("cursor") or params.get("limit") is None):
+            refused.append(params)
+            fake.loaded.add(sid)  # another client; the first thread, so on the first page
+            raise RpcFailure(-32001, "Server overloaded; retry later.")
+        return await listed(params)
+
+    monkeypatch.setattr(codex_rpc, "RETRY_PAUSE_S", 0.01, raising=False)
+    monkeypatch.setattr(fake, "_thread_loaded_list", last_page_once)
+    with pytest.raises(t.SessionRefused, match="unverified git identity"):
+        await backend.start_turn(sid, t.UserInput(text="hi", client_id="c-hi"))
+    assert refused and not fake.requests("thread/resume")

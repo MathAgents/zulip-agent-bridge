@@ -24,7 +24,8 @@ first made (idempotent), and a run that died half-way is finished by the next (r
 - **The server:** a `t4g.small` on stock Ubuntu 24.04, tagged `zab-role=test`, `zab-admin=e2e`,
   never `workshop=`, with termination protection, IMDSv2 (hop limit 1) and a 30 GiB encrypted
   gp3 volume (§1.1). Its ed25519 host key is pinned from the fingerprints cloud-init prints to
-  the console at its first boot, never trusted on first use.
+  the console at its first boot, never trusted on first use. `run.py --fresh-server` replaces
+  it (`replace_server`, #1468): terminated, and gone, before the next is launched.
 - **Teardown:** every instance of the test workshops (`workshop=zab-admin-e2e*` and
   `zab-role=test`, with the scope or without) terminated (its termination protection
   lifted first: A4 protects one), their Elastic IPs released and their volumes deleted; the
@@ -50,12 +51,14 @@ import hashlib
 import ipaddress
 import json
 import re
+import shlex
 import subprocess
 import time
 from collections.abc import Callable
 from functools import partial
 from typing import Any
 
+from e2e.admin.harness import files_host
 from e2e.admin.harness.gate import (
     OWN_ID,
     Aws,
@@ -63,6 +66,7 @@ from e2e.admin.harness.gate import (
     check_policy,
     error_code,
     require_test,
+    rig_server,
     tags_of,
 )
 from e2e.admin.harness.rig import (
@@ -83,6 +87,7 @@ from e2e.admin.harness.rig import (
     AdminRig,
 )
 from e2e.admin.harness.settle import EVERY_S, PROTECTION_S, WITHIN_S, attribute, until_blocking
+from e2e.harness import limit
 
 LIVE = ("pending", "running", "stopping", "stopped", "shutting-down")
 #: EC2's "not visible yet" answers for something just made (eventual consistency).
@@ -94,6 +99,8 @@ FIRST_BOOT_S = 20 * 60
 CONFIRM_S = 30
 #: How long EC2 may take with a terminated instance's volumes (`volumes_settled`).
 VOLUMES_S = WITHIN_S
+#: How long `crowd` waits for an instance that is stopping or ending to be gone.
+SETTLE_S = 300.0
 #: The pauses between `TerminateInstances` refused as `OperationNotPermitted` and the next try,
 #: 5 min 45 s in all: EC2 enforces a lifted protection later still than it shows it (the live
 #: runs of Oct 15: refused right after the lift read False).
@@ -166,6 +173,11 @@ class AwsRig:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.aws, self.rig, self.scan, self.sleep, self.clock = aws, rig, scan, sleep, clock
+        #: what `replace_server` left: the server unprotected, and how to protect it (#1479)
+        self.left_unprotected = ""
+        #: in a dry run, the server as the setup's plan leaves it, running (`start`): the
+        #: teardown's plan stops that one (#1430)
+        self.planned: dict[str, Any] | None = None
 
     @property
     def dry(self) -> bool:
@@ -374,11 +386,22 @@ class AwsRig:
     # ------------------------------------------------------------------- the server
 
     def server(self) -> dict[str, Any] | None:
+        """The rig's server, found by its tags; refused (`NotTestInfrastructure`) if it also
+        carries a fleet tag, as the gate's `rig_server` refuses it, so that neither the setup
+        nor the teardown changes it (Codex round 3 on #1479). In a dry run whose plan has started
+        one (`planned`), that one: EC2 still shows the server as it was before the plan."""
+        if self.planned is not None:
+            return self.planned
         filters = [*tag_filters(SERVER_TAGS), {"Name": "instance-state-name", "Values": list(LIVE)}]
         found = _instances(self.aws.ec2("describe_instances", Filters=filters))
         if len(found) > 1:
             ids = ", ".join(i["InstanceId"] for i in found)
             raise LookupError(f"more than one test admin server: {ids}")
+        if found and not rig_server(found[0]):
+            raise NotTestInfrastructure(
+                f"{found[0]['InstanceId']} carries the server's tags and a fleet tag "
+                "(workshop or participant): not the rig's server. Fix its tags by hand"
+            )
         return found[0] if found else None
 
     def launch_server(self, group: str) -> dict[str, Any]:
@@ -441,6 +464,7 @@ class AwsRig:
         if self.dry:
             if inst["State"]["Name"] != "running":
                 self.aws.ec2("start_instances", guarded=inst, InstanceIds=[iid])
+            self.planned = {**inst, "State": {"Name": "running"}}
             return inst.get("PublicIpAddress") or "<its address>"
         for _ in range(3):
             state = inst["State"]["Name"]
@@ -462,8 +486,14 @@ class AwsRig:
     def stop(self, inst: dict[str, Any], *, wait: bool = True) -> None:
         """The server stopped: one still `pending` (a run that died right after its launch) is
         first waited for until it runs, since EC2 refuses to stop it before; a stop refused
-        mid-transition (`IncorrectInstanceState`) is tried again, within bounds."""
+        mid-transition (`IncorrectInstanceState`) is tried again, within bounds. One already
+        `shutting-down` (a `--fresh-server` run cut after EC2 took the terminate) can never
+        stop: it is waited for until it is terminated (Codex round 1 on #1479)."""
         iid, state = inst["InstanceId"], inst["State"]["Name"]
+        if state == "shutting-down":
+            if wait and not self.dry:
+                self.wait(iid, "terminated")
+            return
         if state == "pending" and not self.dry:
             inst = self.wait(iid, "running", timeout=600)
             state = "running"
@@ -472,6 +502,64 @@ class AwsRig:
                           InstanceIds=[iid])  # fmt: skip
         if wait and not self.dry and state != "stopped":
             self.wait(iid, "stopped")
+
+    def replace_server(self, inst: dict[str, Any]) -> str:
+        """`run.py --fresh-server` (#1468): the rig's server, as `server()` found it by the
+        rig's own tags, terminated, and read until EC2 shows it `terminated`, before the setup
+        launches the new one: the two never run at once, whatever else of the rig runs (three
+        instances at most, the server counted: ADMIN §7). Its termination protection is lifted
+        first (`end`), and the gate lets that through for the rig's server alone
+        (`replacing`). One with an Elastic IP is refused before any change: the rig never gives
+        its server one (`launch_server`), and one put there by hand would stay allocated. A
+        replacement that stops after the lift was sent and before EC2 took its terminate (a
+        refusal that outlasts the retries, an interrupt, one while EC2 answers the lift too:
+        #1430) leaves the server without termination protection, or may:
+        `left_unprotected` then says so, with the command that puts it back, for the run's last
+        lines. The harness never sets it back itself (the rule decided on #1479, 7606502542);
+        a kill says nothing, and the next run's start-up notes it (`unprotected`).
+        Its volume goes with it (`DeleteOnTermination`). Returns what it was, for the report."""
+        iid, state = inst["InstanceId"], inst["State"]["Name"]
+        if not rig_server(inst):  # the gate's own test: nothing else is touched, even on failure
+            raise NotTestInfrastructure(f"{iid} is not the rig's server: not replaced")
+        filters = [{"Name": "instance-id", "Values": [iid]}]
+        held = self.aws.ec2("describe_addresses", Filters=filters)["Addresses"]
+        if held:
+            ids = ", ".join(str(a.get("AllocationId", "?")) for a in held)
+            raise RuntimeError(
+                f"{iid} has an Elastic IP ({ids}), which the rig never gives its server: not "
+                "replaced. Release or move it by hand, then run again"
+            )
+        launched = inst.get("LaunchTime")
+        when = f"{launched.astimezone(dt.UTC):%Y-%m-%d %H:%M}Z" if launched else "?"
+        lifted: list[str] = []
+        try:
+            self.end(inst, replacing=True, lifted=lifted)
+        except BaseException:  # an interrupt too
+            if lifted:
+                why = "the replacement stopped after lifting it"
+                if "made" not in lifted:  # sent, and whether EC2 took it unknown (#1430)
+                    why = "the replacement stopped at its lift, unconfirmed: it may still be on"
+                self.left_unprotected = self.unprotected_line(iid, why)
+            raise
+        if not self.dry:
+            self.wait(iid, "terminated")
+        return f"{iid} ({state}, launched {when})"
+
+    def unprotected_line(self, iid: str, why: str) -> str:
+        """The rig's server `iid` said to be without termination protection (`why`), with the
+        one command that puts it back, an argument list shown as text: nothing runs it."""
+        argv = ["aws", "ec2", "modify-instance-attribute", "--region", self.rig.region,
+                "--instance-id", iid, "--disable-api-termination"]  # fmt: skip
+        return (
+            f"the rig's server {iid} is left without termination protection ({why}); "
+            f"put it back with: {shlex.join(argv)}"
+        )
+
+    def unprotected(self, inst: dict[str, Any]) -> bool:
+        """Whether the rig's server reads without termination protection: one read, for a line
+        of the start-up; nothing is changed (a read EC2 hasn't caught up with costs a wrong line
+        for a couple of minutes, and nothing else)."""
+        return not attribute(self, inst["InstanceId"], "disableApiTermination")
 
     def _retried(
         self, op: str, code: str, pauses: tuple[float, ...] = (10,) * 11, **params: Any
@@ -546,6 +634,69 @@ class AwsRig:
             found += _instances(self.aws.ec2("describe_instances", Filters=filters))
         return [i for i in found if "zab-admin" not in tags_of(i)]
 
+    def test_instances(self) -> list[dict[str, Any]]:
+        """Every instance of the region tagged `zab-role=test` that counts to the limit
+        (`limit.COUNTED`), the rig's or not (#1444), of every page of EC2's answer."""
+        filters = tag_filters(dict([TEST_ROLE]))
+        filters.append({"Name": "instance-state-name", "Values": list(limit.COUNTED)})
+        found, more = [], {}
+        while True:
+            page = self.aws.ec2("describe_instances", Filters=filters, **more)
+            found += _instances(page)
+            if not page.get("NextToken"):
+                return found
+            more = {"NextToken": page["NextToken"]}
+
+    def crowd(self, *own: str, launching: int = 0) -> str:
+        """The test instances up beside the server that leave no room, by kind and count
+        (`limit.shown`), or "". **Before a launch** of `launching` VMs every one counts, the
+        scenario's own too: `launch.py` may launch beside a VM of the same participant (#1625).
+        They fit when they are scenario VMs and, with the server and the VMs to launch, at most
+        `limit.ADMIN_LIMIT`. **Before a start** of VMs already there (no `launching`), those
+        that a start of `own`, rows of the first workshop, reuses are left out by their instance
+        ID (`_reused`), and any other is one too many, one tagged for the same participant in
+        another workshop too (#1625's Codex, 7964867150). One that is
+        stopping or ending counts, but is waited for first (`SETTLE_S`): the scenario before
+        may just have stopped it. While a participant run may be up too (#1711), its side's
+        instances don't count (`limit.admin_side`)."""
+        if own and launching:
+            raise ValueError("a launch leaves no VM out of the count")
+        spare = limit.ADMIN_LIMIT - 1 - launching if launching else 0
+
+        def others() -> list[dict[str, Any]]:
+            reused = self._reused(own) if own else set()
+            up = limit.admin_side(self.test_instances(), files_host=files_host.named(),
+                                  both=limit.both_rigs())  # fmt: skip
+            return [i for i in up
+                    if limit.kind(i) != limit.SERVER and i["InstanceId"] not in reused]  # fmt: skip
+
+        def fits(found: list[dict[str, Any]]) -> bool:
+            return len(found) <= spare and all(limit.kind(i) == limit.SCENARIO_VM for i in found)
+
+        def settled(found: list[dict[str, Any]]) -> bool:
+            staying = [i for i in found if i["State"]["Name"] in ("pending", "running")]
+            return fits(found) or not fits(staying)
+
+        found = self.until(others, settled, what="room for the scenario's VMs", within=SETTLE_S,
+                           strict=False)  # fmt: skip
+        return "" if fits(found) else limit.shown(found)
+
+    def _reused(self, slugs: tuple[str, ...]) -> set[str]:
+        """The instance IDs a start of `slugs`, rows of the first workshop (`E2E`), acts on: as
+        `power.py` looks, that workshop's, in any state but ending. Of a slug with two, none: the
+        one its row names isn't known here, so both count."""
+        found: dict[str, list[str]] = {}
+        for inst in self.participants():
+            tags = tags_of(inst)
+            ending = inst["State"]["Name"] == "shutting-down"
+            if (
+                limit.kind(inst) == limit.SCENARIO_VM
+                and tags["workshop"] == E2E.name
+                and not ending
+            ):
+                found.setdefault(tags["participant"], []).append(str(inst["InstanceId"]))
+        return {ids[0] for slug, ids in found.items() if slug in slugs and len(ids) == 1}
+
     def participants(self) -> list[dict[str, Any]]:
         """The fleet's fake participants (and spares): its instances with a `participant` tag."""
         return [i for i in self.fleet() if "participant" in tags_of(i)]
@@ -581,14 +732,19 @@ class AwsRig:
         return self.until(self.volumes, done, what="the test workshops' volumes",
                           within=within, every=10, strict=False)  # fmt: skip
 
-    def end(self, inst: dict[str, Any]) -> str:
+    def end(
+        self, inst: dict[str, Any], *, replacing: bool = False, lifted: list[str] | None = None
+    ) -> str:
         """One instance of the test workshops terminated; its ID. A protected one has its
         protection lifted first, and EC2 read until it shows the lift (`PROTECTION_S`): a
         terminate right after it was refused (the second live run). One refused still
         (`OperationNotPermitted`: EC2 enforces the lift later still) is tried again after each
         of `TERMINATE_RETRIES_S`, the protection read again first and lifted again if it reads
         on: the first read may have been a stale False, of a protection set just before
-        (A4's, in a short run; review of #377)."""
+        (A4's, in a short run; review of #377). `replacing`: the rig's server instead, for
+        `replace_server` alone, which the gate checks (`gate._the_rig_server`). `lifted` gets
+        "sent" before each lift and "made" once EC2 took it; a refused one goes again, so that a
+        cut while EC2 answers leaves "sent" (#1430)."""
         require_test(inst)
         iid = inst["InstanceId"]
 
@@ -598,8 +754,16 @@ class AwsRig:
         def lift() -> None:
             if not protected():
                 return
-            self.aws.ec2("modify_instance_attribute", guarded=inst, InstanceId=iid,
-                         DisableApiTermination={"Value": False})  # fmt: skip
+            sent = lifted if lifted is not None and not self.dry else []
+            sent.append("sent")
+            try:
+                self.aws.ec2("modify_instance_attribute", guarded=inst, replacing=replacing,
+                             InstanceId=iid, DisableApiTermination={"Value": False})  # fmt: skip
+            except Exception as exc:
+                if isinstance(exc, NotTestInfrastructure) or _refused(exc):
+                    sent.pop()
+                raise
+            sent[-1] = "made"
             if not self.dry:
                 self.until(protected, lambda on: on is False, within=PROTECTION_S,
                            what=f"{iid}'s termination protection lifted")  # fmt: skip
@@ -607,7 +771,8 @@ class AwsRig:
         lift()
         for pause in (*TERMINATE_RETRIES_S, None):
             try:
-                self.aws.ec2("terminate_instances", guarded=inst, InstanceIds=[iid])
+                self.aws.ec2("terminate_instances", guarded=inst, replacing=replacing,
+                             InstanceIds=[iid])  # fmt: skip
                 return str(iid)
             except Exception as exc:
                 if error_code(exc) != "OperationNotPermitted" or pause is None:
@@ -757,6 +922,15 @@ class AwsRig:
         for eni in self.probe_interfaces():
             self.aws.ec2("delete_network_interface", guarded=eni,
                          NetworkInterfaceId=eni["NetworkInterfaceId"])  # fmt: skip
+
+
+def _refused(exc: Exception) -> bool:
+    """Whether EC2 answered that it did not make the change: an error of its own, but for a
+    server error (5xx), or one to boto3's own second try, whose first may have been taken."""
+    if not error_code(exc):
+        return False
+    meta = exc.response.get("ResponseMetadata") or {}  # type: ignore[attr-defined]
+    return int(meta.get("HTTPStatusCode") or 400) < 500 and not meta.get("RetryAttempts")
 
 
 def _ssh_cidrs(sg: dict[str, Any], *, v6: bool = False) -> set[str]:

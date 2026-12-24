@@ -7,6 +7,7 @@ import pytest
 from backends.test_codex_backend import backend
 from zab.backends.codex_rpc import RpcError
 from zab.core import types as t
+from zab.core.settings import reset_fields, with_resets
 
 pytestmark = pytest.mark.contract
 
@@ -101,19 +102,66 @@ async def test_default_display_is_separate_and_resets_are_sent_to_native_turn():
         dict(thread=dict(id="s", cwd="/repo"), model="main", reasoningEffort="medium"),
         {},
     ]
-    info = await b.create_session(t.SessionSpec(cwd="/repo", name="topic"))
+    info = await b.create_session(
+        t.SessionSpec(cwd="/repo", name="topic", settings=t.SessionSettings(approval="never"))
+    )
     assert info.settings.model is None and info.settings.effort is None
     assert b.effective_settings("s").model == "main"
     assert b.effective_settings("s").effort == "medium"
     b.rpc.call.side_effect = None
     b.rpc.call.return_value = dict(data=MODELS)
-    await b.update_settings("s", t.SessionSettings(model="hidden", effort="low"))
-    await b.update_settings("s", t.SessionSettings())
+    await b.update_settings("s", t.SessionSettings(model="hidden", effort="low", approval="never"))
+    await b.update_settings("s", t.SessionSettings(approval="never"))
     b.rpc.call.return_value = dict(turn=dict(id="t"))
     await b.start_turn("s", t.UserInput(text="hello", client_id="c"))
     params = b.rpc.call.call_args.args[1]
     assert params["model"] == "main" and params["effort"] == "medium"
     assert b.settings["s"].model is None and b.settings["s"].effort is None
+
+
+async def test_a_reset_where_nothing_is_stored_undoes_a_terminals_change():
+    """#1588: a topic that stores no model, moved by a terminal: `!model ""` goes back to what
+    the thread started on, where an `!effort` alone keeps the terminal's model."""
+    b = backend()
+    b.rpc.call.return_value = dict(
+        thread=dict(id="s", cwd="/repo"), model="hidden", reasoningEffort="low"
+    )
+    never = t.SessionSettings(approval="never")
+    await b.create_session(t.SessionSpec(cwd="/repo", name="topic", settings=never))
+    b.rpc.call.return_value = dict(data=MODELS)
+    b.observed["s"] = t.SessionSettings(model="main", effort="medium")
+    await b.update_settings("s", t.SessionSettings(effort="high"))
+    assert b.effective_settings("s").model == "main"
+    await b.update_settings("s", with_resets(t.SessionSettings(), {"model": None}))
+    now = b.effective_settings("s")
+    assert (now.model, now.effort) == ("hidden", "low")
+    # an effort nothing tells is that of the model shown, not of the catalog's default model
+    b.settings["s"], b.defaults["s"] = t.SessionSettings(), t.SessionSettings()
+    b.settings_pending.clear()
+    b.observed["s"] = t.SessionSettings(model="hidden")
+    assert b.effective_settings("s").effort == "low"
+
+
+async def test_a_reset_model_no_catalog_names_takes_no_effort_of_the_last_one():
+    """#1588: where no catalog can be read at `!model ""`, neither the model nor its effort is
+    known: a turn without a catalog is sent neither and leaves the mark, and the first one with
+    it is sent the default model at that model's own effort, not at the last model's, which it
+    may not take."""
+    b = backend()
+    b.settings["s"] = t.SessionSettings(model="hidden")
+    b.defaults["s"] = t.SessionSettings(effort="low")  # as the thread's start reported it
+    unread = RpcError(dict(code=-1, message="no list"))
+    b.rpc.call.side_effect = unread
+    await b.update_settings("s", with_resets(t.SessionSettings(approval="never"), {"model": None}))
+    sent = []
+    for answer in (unread, dict(data=MODELS)):
+        assert reset_fields(b.settings["s"]) == {"model": None, "effort": None}
+        b.rpc.call.side_effect = [answer, dict(turn=dict(id="t"))]
+        await b.start_turn("s", t.UserInput(text="hello", client_id="c"))
+        params = b.rpc.call.call_args.args[1]
+        sent.append((params.get("model"), params.get("effort")))
+    assert sent == [(None, None), ("main", "medium")]
+    assert not reset_fields(b.settings["s"])
 
 
 async def test_native_notifications_supply_actual_turn_settings(monkeypatch):
@@ -157,7 +205,11 @@ async def test_invalid_new_options_never_create_a_native_thread():
     b.rpc.call.return_value = dict(data=MODELS)
     with pytest.raises(t.InvalidSetting):
         await b.create_session(
-            t.SessionSpec(cwd="/repo", name="topic", settings=t.SessionSettings(model="banana"))
+            t.SessionSpec(
+                cwd="/repo",
+                name="topic",
+                settings=t.SessionSettings(approval="never", model="banana"),
+            )
         )
     assert [call.args[0] for call in b.rpc.call.call_args_list] == ["model/list"]
 
@@ -165,7 +217,7 @@ async def test_invalid_new_options_never_create_a_native_thread():
 @pytest.mark.parametrize("explicit", [False, True])
 async def test_effort_update_preserves_terminal_selected_model(explicit):
     b = backend()
-    b.settings["s"] = t.SessionSettings(model="main" if explicit else None)
+    b.settings["s"] = t.SessionSettings(model="main" if explicit else None, approval="never")
     b.defaults["s"] = t.SessionSettings(model="main", effort="medium")
     b.observed["s"] = t.SessionSettings(model="hidden", effort="low")
     b.rpc.call.return_value = dict(data=MODELS)
@@ -190,7 +242,11 @@ async def test_new_model_catalog_id_is_sent_as_native_model_name():
         {},
     ]
     info = await b.create_session(
-        t.SessionSpec(cwd="/repo", name="topic", settings=t.SessionSettings(model="hidden-id"))
+        t.SessionSpec(
+            cwd="/repo",
+            name="topic",
+            settings=t.SessionSettings(approval="never", model="hidden-id"),
+        )
     )
     assert b.rpc.call.call_args_list[1].args[1]["model"] == "hidden"
     assert info.settings.model == "hidden-id"
@@ -212,7 +268,9 @@ async def test_null_native_effort_stays_unknown_without_runtime_evidence(monkeyp
             dict(thread=dict(id="native-id", cwd="/repo"), model="main", reasoningEffort=None),
             {},
         ]
-        info = await b.create_session(t.SessionSpec(cwd="/repo", name="topic"))
+        info = await b.create_session(
+            t.SessionSpec(cwd="/repo", name="topic", settings=t.SessionSettings(approval="never"))
+        )
         b.catalog.models = MODELS
         assert b.effective_settings(info.native_id).effort == "medium"
         rpc.incoming.put_nowait(

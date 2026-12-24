@@ -101,9 +101,120 @@ def test_a_good_zuliprc_and_a_missing_one(tmp_path):
         ac.load_zuliprc(str(tmp_path / "missing.zuliprc"))
 
 
+def sent_to(site: str) -> str:
+    """Where the scripts' client sends its first request for a zuliprc's `site`."""
+    asked = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(200, json={"result": "success"})
+
+    zp.ZulipAdmin(site, "p@example.org", "K", transport=httpx.MockTransport(answer)).me()
+    return asked[0]
+
+
+#: Every form of site that a zuliprc in use has or may have, and where its requests go.
+SITES = {
+    "https://org.zulipchat.com": "https://org.zulipchat.com",  # as Zulip's own download has it
+    "https://zulip.example.org/": "https://zulip.example.org",
+    "https://zulip.example.org//": "https://zulip.example.org",
+    "https://zulip.example.org:8443": "https://zulip.example.org:8443",
+    "https://zulip.example.org:443/": "https://zulip.example.org",
+    "https://zulip.example.org:": "https://zulip.example.org",
+    "https://zulip.example.org:0": "https://zulip.example.org:0",  # httpx connects to 443
+    "https://Zulip.Example.org": "https://zulip.example.org",
+    "https://zulip.example.org/chat/": "https://zulip.example.org/chat",
+    "https://zulip_test.example.org": "https://zulip_test.example.org",
+    "https://zülip.example.org": "https://xn--zlip-0ra.example.org",
+    "https://192.0.2.1": "https://192.0.2.1",
+    "https://[2001:db8::1]:8443": "https://[2001:db8::1]:8443",
+    "https://localhost:9991": "https://localhost:9991",  # a development realm
+    "https://org": "https://org",
+}
+
+
+@pytest.mark.parametrize("site", SITES)
+def test_every_site_a_client_can_use_is_read_as_written(tmp_path, site):
+    path = tmp_path / "p.zuliprc"
+    path.write_text(GOOD.replace(SITE, site), encoding="utf-8")
+    assert ac.load_zuliprc(str(path)) == (site.rstrip("/"), "p@example.org", "K" * 32)
+    assert sent_to(site) == f"{SITES[site]}/api/v1/users/me"
+
+
+#: A site no request can go to, and what the client made of it before it was refused: an error
+#: of httpx's or idna's (""), or a request to there.
+NO_SITES = {
+    "https://zulip.example.org:port": "",
+    "https://zulip.example.org:80:90": "",
+    "https://[2001:db8::1": "",
+    "https://zulip.example.org\n  more": "",  # a line that goes on, as configparser reads it
+    "https://xn--zlip-0ra.example_org": "",  # idna's error, which quotes the name
+    "https://xn--99999999.example.org": "",
+    "https://zulip.example.org:99999": "https://zulip.example.org:99999/api/v1/users/me",
+    "https:///chat": "https:/chat/api/v1/users/me",
+    "https://:8443": "https://:8443/api/v1/users/me",
+    "https://zulip.example.org?x=1": "https://zulip.example.org/",
+    "https://zulip.example.org/api/v1/?x=1": "https://zulip.example.org/api/v1/",
+    "https://zulip.example.org/#x": "https://zulip.example.org/users/me#x/api/v1/",
+    "https://<org>.zulipchat.com": "https://%3corg%3e.zulipchat.com/api/v1/users/me",
+    "https://zulip.example.org ; ours": "https://zulip.example.org%20;%20ours/api/v1/users/me",
+}
+
+
+@pytest.mark.parametrize("site", NO_SITES)
+def test_a_site_no_request_can_go_to_is_refused(tmp_path, site):
+    path = tmp_path / "p.zuliprc"
+    path.write_text(GOOD.replace(SITE, site).replace("K" * 32, DECOY))
+    with pytest.raises(ValueError) as caught:
+        ac.load_zuliprc(str(path))
+    assert str(caught.value) == f"{path}: the Zulip site is not the address of one"
+    assert caught.value.__context__ is None and DECOY not in shown(caught.value)
+    if NO_SITES[site]:
+        assert sent_to(site) == NO_SITES[site]
+    else:
+        with pytest.raises((httpx.InvalidURL, UnicodeError)):
+            sent_to(site.replace("\n  ", "\n"))
+
+
+@pytest.mark.parametrize("value", ["", f"{DECOY} {DECOY}", f"{DECOY}\n {DECOY}", f"{DECOY} ; old"])
+@pytest.mark.parametrize("name", ["email", "key"])
+def test_a_blank_or_broken_email_or_key_is_refused(tmp_path, name, value):
+    was = {"email": "p@example.org", "key": "K" * 32}[name]
+    path = tmp_path / "p.zuliprc"
+    path.write_text(GOOD.replace(f"{name}={was}", f"{name}={value}"))
+    with pytest.raises(ValueError) as caught:
+        ac.load_zuliprc(str(path))
+    assert str(caught.value) == f"{path}: the {name} in [api] is blank, or holds a space"
+    assert DECOY not in shown(caught.value)
+    with pytest.raises(ValueError, match="is blank, or holds a space"):  # a deactivation says so
+        zp._zuliprc_email(path)
+
+
+def test_an_email_and_a_key_on_the_next_line_are_read_without_its_end(tmp_path):
+    """Such a file works: Zulip strips both (`validate_api_key`, "to protect users from trivial
+    errors"), so it isn't refused, and the scripts' client sends neither with a line's end."""
+    path = tmp_path / "p.zuliprc"
+    path.write_text(GOOD.replace("email=", "email=\n  ").replace("key=", "key=\n  "))
+    assert ac.load_zuliprc(str(path)) == (SITE, "p@example.org", "K" * 32)
+
+
+def test_what_zulip_provision_writes_is_read_back(tmp_path):
+    """The one writer of a bot's zuliprc in `out/`: the site is that of the zuliprc it was given,
+    read here, and the e-mail and the key are Zulip's."""
+    path = tmp_path / "alice" / "codex.zuliprc"
+    for site in SITES:
+        written = (site.rstrip("/"), "codex-alice-bot@example.org", "Ab1" * 10 + "Cd")
+        zp.write_zuliprc(path, *written)
+        assert ac.load_zuliprc(str(path)) == written
+
+
 def test_zulip_provisions_own_read_of_a_bots_zuliprc_is_silent(bad, capsys):
-    path, _ = bad
-    assert zp._zuliprc_email(path) == ""
+    """It raises the reader's words, for the row's note: only a missing file holds no e-mail."""
+    path, why = bad
+    with pytest.raises(ValueError, match=f": {why}$") as caught:
+        zp._zuliprc_email(path)
+    assert DECOY not in shown(caught.value)
+    assert zp._zuliprc_email(path.with_name("none.zuliprc")) == ""
     assert capsys.readouterr() == ("", "")
 
 
@@ -202,7 +313,8 @@ def test_roster_import(bad, tmp_path):
     upload = tmp_path / "upload.csv"
     upload.write_text(ROSTER.replace("carol@", "carol2@"))
     code, out = run("roster_import.py", "--roster", roster(tmp_path), "--input", upload,
-                    "--zuliprc", path, "--dry-run", *scoped([]))  # fmt: skip
+                    "--out-dir", tmp_path / "out", "--zuliprc", path, "--dry-run",
+                    *scoped([]))  # fmt: skip
     assert code == 1
     assert out == (
         f"refused: carol: e-mail change: cannot check the old address: {path}: {why}\n"

@@ -19,13 +19,18 @@ def session_details(actor: SessionActor, unmentioned: str = "") -> str:
     row = actor.row
     overrides = t.SessionSettings(**json.loads(row["settings_json"]))
     effective = effective_settings(actor.backend, row["native_id"])
+    defaults = actor.new_topic() if actor.new_topic else t.SessionSettings()
     fields = []
     for name in ("model", "effort", "approval", "sandbox", "account"):
         explicit = getattr(overrides, name)
         resolved = getattr(effective, name) if effective else None
         value = resolved or explicit
         if name in ("model", "effort"):
-            value = display_setting(name, overrides, effective)
+            default = getattr(defaults, name)
+            kind = actor.backend.kind
+            shown = display_setting(name, overrides, effective, default, kind=kind)
+            fields.append(f"{name}: {shown}")
+            continue
         if name in ("approval", "sandbox"):
             value = value or "default"
         if value:

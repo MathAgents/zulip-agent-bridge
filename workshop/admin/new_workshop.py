@@ -207,10 +207,13 @@ def may_launch(
     what: str,
 ) -> None:  # fmt: skip
     """A DryRun launch of `instance_type` from `image` in `group`, tagged `tags` (V12), said in
-    `setup` as `what`."""
+    `setup` as `what`: the request `launch.py` makes, its interface asking for an address AWS
+    assigns (`launch.instance_params`, #917; the review of #1327, N6)."""
     specs = [{"ResourceType": kind, "Tags": tag_list(tags)} for kind in ("instance", "volume")]
+    nic = {"DeviceIndex": 0, "AssociatePublicIpAddress": True, "DeleteOnTermination": True,
+           "Groups": [group]}  # fmt: skip
     code = ec2.dry_run(
-        "run_instances", ImageId=image, InstanceType=instance_type, SecurityGroupIds=[group],
+        "run_instances", ImageId=image, InstanceType=instance_type, NetworkInterfaces=[nic],
         TagSpecifications=specs, MinCount=1, MaxCount=1,
     )  # fmt: skip
     _dry(setup, code, what)
@@ -271,6 +274,10 @@ class Workshop:
     @property
     def key_name(self) -> str:
         return f"zab-admin-{self.name}"
+
+    @property
+    def bot_short_name(self) -> str:
+        return f"{self.name}-admin"
 
     @property
     def bot(self) -> str:
@@ -366,6 +373,11 @@ def survey(ws: Workshop, admin: ZulipAdmin, ec2: Any, key: str) -> Survey:
         _check_bot(ws.bot, bot)
     elif any(str(u.get("full_name", "")).casefold() == ws.bot.casefold() for u in users):
         problems.append(f"a user named {ws.bot} exists, not the provisioner's bot")
+    elif address := _taken_address(ws, admin):
+        problems.append(
+            f"a user has the new bot's address, {address}, already (a renamed or deactivated "
+            "bot keeps its address): choose another workshop name"
+        )
     made, members = _state(ws)
     if made and members != _members(ws, me):  # Codex on #423: never others' channels reused
         problems.append(
@@ -390,6 +402,23 @@ def survey(ws: Workshop, admin: ZulipAdmin, ec2: Any, key: str) -> Survey:
     problems += home_problems(ws)
     adopted = participants_channel(ws, admin, visible, setup, me) if ws.channel else None
     return Survey(setup, me, names, bot, made, adopted)
+
+
+def _taken_address(ws: Workshop, admin: ZulipAdmin) -> str:
+    """The address Zulip will give the new bot, when a user has it already, else "" (#1449). The
+    bulk `GET /users` may leave that user out (#1093), and its name may be another, so it is read
+    alone: `POST /bots` would refuse the address at the apply, after the participants' channel is
+    made. Only Zulip's answer for no such user (HTTP 400, `BAD_REQUEST`) says that the address is
+    free; any other failure is raised, and nothing is made."""
+    host = urllib.parse.urlsplit(admin.site).hostname or ""
+    address = f"{ws.bot_short_name}-bot@{host}"  # Zulip's own form (`add_bot_backend`)
+    try:
+        admin.user_by_email(address)
+    except ZulipAdminError as exc:
+        if (exc.status, exc.code) != (400, "BAD_REQUEST"):
+            raise
+        return ""
+    return address
 
 
 def participants_channel(
@@ -589,7 +618,7 @@ def make_zulip(ws: Workshop, admin: ZulipAdmin, s: Survey) -> tuple[dict[str, An
         print(f"made #{ws.channel}, the participants' channel ({ids['participants']})")
     bot = s.bot
     if bot is None:
-        made = admin.create_bot(ws.bot, f"{ws.name}-admin")
+        made = admin.create_bot(ws.bot, ws.bot_short_name)
         user = admin.user(int(made["user_id"]))
         bot = {"user_id": int(made["user_id"]), "api_key": str(made.get("api_key") or ""),
                "email": str(user.get("email") or ""), "full_name": ws.bot}  # fmt: skip

@@ -218,6 +218,13 @@ class TestUser:
         data = await self.client.request("GET", f"messages/{message_id}", apply_markdown=False)
         return {**data["message"], ASKED: asked}
 
+    async def rendered(self, content: str) -> str:
+        """`content` as Zulip renders it for a reader, its HTML (`POST /messages/render`, which
+        posts nothing): the links Zulip makes of it, for a check of what a reader can click
+        (#1223)."""
+        data = await self.client.request("POST", "messages/render", content=content)
+        return str(data.get("rendered", ""))
+
     async def history(self, message_id: int) -> list[dict[str, Any]]:
         """The message's versions, oldest first, each with its raw `content` and `timestamp`."""
         data = await self.client.request("GET", f"messages/{message_id}/history")

@@ -26,9 +26,10 @@ from typing import Any
 
 import pytest
 
-from e2e.admin.harness.chat import READ_S, Refused, Talk, whole
+from e2e.admin.harness.chat import READ_S, Plan, Refused, Talk, whole
 from e2e.admin.harness.rig import E2E, FLEET_GROUP, GLOBAL_BOT, THROWAWAY
 from e2e.admin.test_scenarios_2_bot import PROVISIONER_Q9, records, restart, talk
+from e2e.harness.cleanup import left
 from e2e.harness.zulip_user import dm_narrow
 
 #: As root: what A16's workshop left on the server, by name (`THROWAWAY-<hex>` only).
@@ -39,6 +40,8 @@ rm -f -- "/etc/zab-admin/secrets/bots/$1.zuliprc"
 """
 #: A region the rig never sets up, not in its `[global] regions`: refused before any script.
 NOT_SET_UP = "eu-north-1"
+#: What a failed take-apart of A16's workshop leaves, as the run problem names it (#1171)
+A16_LEFT = "A16's workshop is not wholly taken apart"
 
 
 async def _version_lists(admins: Talk, name: str) -> None:
@@ -51,6 +54,28 @@ async def _version_lists(admins: Talk, name: str) -> None:
         if f"- {name}: " in answer["content"]:
             return
     raise AssertionError(f"!version never listed {name}: the bots did not load the entry")
+
+
+def channel_made(text: str, channel: str, provisioner: str) -> None:
+    """The plan `text` of a `!new-workshop … channel="<channel>"` whose channel the provisioner
+    doesn't see (#627, #1560): the dry run says that the apply makes it, private, for the
+    organizers and the provisioner (`<name> (<ID>)`), that it couldn't check for a private one
+    of that name, and nowhere that it adopts one; the entry's ID waits for the apply."""
+    made = f"\n  #{channel} (private), the participants' channel: the organizers, {provisioner}\n"
+    unchecked = f"\n  unchecked: #{channel} is made only if no private channel has that name: "
+    for shown in (made, unchecked, '\nchannel = "<new>"\n'):
+        assert shown in text, f"the plan lacks {shown!r}"
+    assert "the participants' channel: adopted (" not in text and "MISSING" not in text
+
+
+async def planned(admins: Talk, command: str) -> Plan:
+    """`command`'s plan; a refusal fails with the whole of it, which pytest.log then has (#1559:
+    `Refused` alone shows its first line, as the report's row still does)."""
+    try:
+        return await admins.request(command)
+    except Refused as exc:
+        said = await whole(admins.user, exc.message)
+    raise AssertionError(f"the plan was refused: {said}")
 
 
 def _stat(server: Any, path: str) -> str:
@@ -86,12 +111,16 @@ async def test_a16_new_workshop(scenario, tester, tester2, rigged, admin_rig, se
         said = await whole(tester, refused.value.message)
         assert said.startswith("❌ P-") and "refused" in said.split("\n")[0], said[:300]
         assert f"region={NOT_SET_UP} is not set up for the fleet" in said, said[:300]
+        # with a participants' channel nobody has (#1560): its plan says the apply makes it.
+        # Rejected, so nothing is made, and the workshop below has none
+        channel = f"{THROWAWAY} {name.rsplit('-', 1)[1]} People"
+        plan = await planned(admins, f'{command} channel="{channel}"')
+        me = await tester.me()  # the rig's provisioner
+        channel_made(plan.text, channel, f"{me['full_name']} ({me['user_id']})")
+        await admins.ask(f"!reject {plan.id}", rf"{plan.id} rejected")
+        scenario.notes.append(f'channel="{channel}": the plan says it is made; rejected (#1560)')
         # the plan, and one global admin's approval, the server class's (#558)
-        try:
-            plan = await admins.request(command)
-        except Refused as exc:
-            said = await whole(tester, exc.message)
-            raise AssertionError(f"the plan was refused: {said[:600]}") from None
+        plan = await planned(admins, command)
         tester2_name = (await tester2.me())["full_name"]
         assert plan.phrase == f"new-workshop {name}" and plan.workshop == "server"
         fleet = aws.group(FLEET_GROUP, aws.vpc())  # the rig's region set up (BOOTSTRAP §6)
@@ -161,7 +190,9 @@ async def _forget(admins: Talk, server: Any, name: str, toml: str) -> None:
     while it is still registering its queue (#1169: A29 did, and was never read). Each bot
     registers its own, so that says nothing of the workshops' bots. A failed restart (with
     systemctl's error, and no wait) or the bot's silence is one more of the problems, never an
-    exception of its own (`pytest.fail`'s) that would leave the others unreported."""
+    exception of its own (`pytest.fail`'s) that would leave the others unreported. They are a
+    `Leftover`, a run problem, and the body's own failure, if it failed, stays in A16's row
+    (`cleanup.left`, #1171)."""
     tester = admins.user
     problems, calls = [], []
     try:
@@ -170,8 +201,12 @@ async def _forget(admins: Talk, server: Any, name: str, toml: str) -> None:
         for found in mine:
             user = await tester.client.request("GET", f"users/{found['username']}")
             calls.append(("DELETE", f"bots/{user['user']['user_id']}"))
-        state = server.run(["sudo", "cat", "--", f"/var/lib/zab-admin/ws/{name}/new-workshop.json"],
-                           check=False)  # fmt: skip
+        path = f"/var/lib/zab-admin/ws/{name}/new-workshop.json"
+        state = server.run(["sudo", "cat", "--", path], check=False)
+        if not state.ok and f"cat: {path}: No such file or directory" not in state.stderr:
+            raise RuntimeError(  # never "it made none": `FORGET` removes their only record (#1430)
+                f"its channels, unknown: {path}: exit {state.returncode}: {state.stderr[-200:]}"
+            )
         kept = json.loads(state.stdout) if state.ok and state.stdout.strip() else {}
         made = kept.get("channels") or {}  # new_workshop.py's STATE
         calls += [("DELETE", f"streams/{sid}") for sid in made.values() if type(sid) is int]
@@ -188,4 +223,4 @@ async def _forget(admins: Talk, server: Any, name: str, toml: str) -> None:
         await restart(server, admins)
     except (Exception, pytest.fail.Exception) as exc:  # `ready`'s timeout is `pytest.fail`
         problems.append(f"the server: {exc}")
-    assert not problems, "; ".join(problems)
+    left(A16_LEFT, problems)

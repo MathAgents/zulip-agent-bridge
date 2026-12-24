@@ -53,6 +53,7 @@ from .botkit import (
     TEST,
     TEST_CH,
     audit_text,
+    fake_wheel,
     incoming,
     make_site,
     until,
@@ -282,7 +283,7 @@ async def test_the_posted_approval_messages_with_and_without_a_phrase(site, serv
     phrased = await request(server, "!stop all", mid=5001)
     posted = posts(site, HARVARD)[-1]
     assert "widget_content" not in posted
-    line = f"!approve {phrased.name} {phrased.hash[:6]} stop 3"
+    line = f"!approve {phrased.name} {phrased.hash[:6]} stop 2"
     assert f"\n\n```text\n{line}\n```\n\n" in posted["content"]
     assert f"To reject, send `!reject {phrased.name}`." in posted["content"]
     (shown,) = [m for m in site.realm.messages.values() if m["content"] == posted["content"]]
@@ -305,18 +306,43 @@ async def test_a_plan_above_half_the_fleet_takes_the_phrase(site, server, runner
     plan = await request(server, "!stop all")
     assert "widget_content" not in posts(site, HARVARD)[-1]  # no button types a phrase (#542)
     assert (
-        f"\n```text\n!approve {plan.name} {plan.hash[:6]} stop 3\n```\n"
+        f"\n```text\n!approve {plan.name} {plan.hash[:6]} stop 2\n```\n"
         in posts(site, HARVARD)[-1]["content"]
     )
     harvard = bot_of(server, HARVARD)
     await harvard.on_message(incoming(OLGA, f"!approve {plan.name} {plan.hash[:6]}", mid=LATE))
     assert server.store.get(plan.id).state == PENDING
-    assert "needs the phrase `stop 3`" in posts(site, HARVARD)[-1]["content"]
+    assert "needs the phrase `stop 2`" in posts(site, HARVARD)[-1]["content"]
     await harvard.on_message(
-        incoming(OLGA, f"!approve {plan.name} {plan.hash[:6]} stop 3", mid=LATE + 1)
+        incoming(OLGA, f"!approve {plan.name} {plan.hash[:6]} stop 2", mid=LATE + 1)
     )
     await settle(server)
     assert server.store.get(plan.id).state == APPROVED and len(runner.applied) == 1
+
+
+async def test_runs_of_spaces_are_planned_and_approved_as_one(site, server, runner):
+    """#1533: a command typed with runs of spaces is planned as the single-spaced one, whose
+    text the plan's title, its record and its approval line show; an approval typed with runs
+    of spaces, its phrase's included, approves it."""
+    plain = await request(server, "!stop   alice  ")
+    plan_post, approval_post = posts(site, HARVARD)[-2:]
+    assert plain.state == PENDING and plain.command == "!stop alice"
+    assert " · `!stop alice` · requested by " in plan_post["content"]
+    assert f"`!approve {plain.name} {plain.hash[:6]}`" in approval_post["content"]
+    harvard = bot_of(server, HARVARD)
+    spaced = f"!approve  {plain.name}   {plain.hash[:6]} "
+    await harvard.on_message(incoming(OLGA, spaced, mid=LATE))
+    await settle(server)
+    assert server.store.get(plain.id).state == APPROVED
+    phrased = await request(server, "!stop  all", mid=5001)
+    assert phrased.command == "!stop all"
+    line = f"!approve {phrased.name} {phrased.hash[:6]} stop 2"
+    assert f"\n```text\n{line}\n```\n" in posts(site, HARVARD)[-1]["content"]
+    spaced = f"!approve {phrased.name}  {phrased.hash[:6]}  stop   2"
+    await harvard.on_message(incoming(OLGA, spaced, mid=LATE + 1))
+    await settle(server)
+    assert server.store.get(phrased.id).state == APPROVED
+    assert [job.action.args for job in runner.applied] == [("alice",), ("all",)]
 
 
 async def test_reject_by_click(site, server, runner):
@@ -391,6 +417,35 @@ async def test_a_failed_dry_run_refuses_the_plan(site, server, runner):
     assert text.startswith(f"❌ {plan.name} refused: the dry run failed")
     assert "no such instance" in text
     assert [r["event"] for r in records(site)] == ["request", "refused"]
+
+
+async def test_all_with_no_vm_is_answered_at_once(site, server, runner):
+    """#1550, #1559: `all` of these verbs is the rows with a VM. In a workshop whose rows
+    record none, none is planned: no dry run, no plan to approve, the answer at once. With
+    one, the plan names it alone, and its phrase counts it alone."""
+    roster = site.tmp / "ws" / "harvard-2026" / "roster.csv"
+    roster.write_text(roster.read_text().replace("198.51.100.1,us-west-2", ",us-west-2"))
+    wheel = Path(site.paths.layout.wheels) / "zulip_agent_bridge-0.2.5-py3-none-any.whl"
+    wheel.parent.mkdir(exist_ok=True)
+    fake_wheel(wheel, faithful=True)
+    commands = {"stop": "!stop all", "rollout": "!rollout v0.2.5 all",
+                "idle-stop": "!idle-stop 30 all", "start": "!start all"}  # fmt: skip
+    for i, (verb, text) in enumerate(commands.items()):
+        named = await request(server, text, mid=4900 + i)
+        assert named.targets == ("bob",) and len(runner.prepared) == i + 1
+        if verb != "start":  # which takes no phrase
+            said = f"!approve {named.name} {named.hash[:6]} {verb} 1"
+            assert f"\n```text\n{said}\n```\n" in posts(site, HARVARD)[-1]["content"]
+    roster.write_text(roster.read_text().replace("198.51.100.2,us-west-2", ",us-west-2"))
+    for i, (verb, text) in enumerate(commands.items()):
+        plan = await request(server, text, mid=5001 + i)
+        why = f"!{verb}: `all` names no row with a VM (an ip or instance in the roster), so "
+        why += "nothing runs"
+        assert plan.state == REFUSED and plan.note == why
+        said = f"❌ {plan.name} refused: {why}; nothing was done\n`audit #"  # then its footer
+        assert posts(site, HARVARD)[-1]["content"].startswith(said)
+        assert [r["event"] for r in records(site)][-2:] == ["request", "refused"]
+    assert len(runner.prepared) == len(commands)  # none of these ran a dry run
 
 
 async def test_an_action_error_refuses_the_plan_and_its_id_is_audited(site, server, runner):
@@ -579,7 +634,9 @@ async def test_a_long_dry_run_is_attached(site, server, runner):
     assert "line 39" in text and "line 40" not in text
     assert "60 lines of the dry run left out" in text
     assert f"[{plan.name}-plan.txt](/user_uploads/" in text
-    attached = next(v for k, v in site.realm.uploads.items() if k.endswith("-plan.txt"))
+    attached = next(
+        v for k, v in site.realm.uploads.items() if k.endswith(f"/{plan.name}-plan.txt")
+    )
     assert b"line 99" in attached
 
 
@@ -685,6 +742,21 @@ async def test_status_says_the_waker_is_down(site, server, runner):
     await bot_of(server, HARVARD).on_message(incoming(OLGA, "!status alice", mid=5001))
     await settle(server)
     assert "waker down" not in posts(site, HARVARD)[-1]["content"]
+
+
+async def test_status_says_the_waker_config_is_missing(site, server, runner):
+    """#1178: alice's waker on in the server's record, and no waker config: the answer says
+    so, where it said nothing before (every workshop read as opted out)."""
+
+    async def read(action, fleet):
+        return json.dumps({"schema": 1, "vms": [{"slug": "alice", "bridge": "active"}]})
+
+    runner.read = read
+    await server.audit("apply_end", workshop="harvard-2026", plan="P-9", verb="waker",
+                       args=["on", "alice"], exit=0, targets=["alice"])  # fmt: skip
+    await bot_of(server, HARVARD).on_message(incoming(OLGA, "!status alice"))
+    await settle(server)
+    assert "⚠ waker config missing: the server's record has" in posts(site, HARVARD)[-1]["content"]
 
 
 async def test_a_cost_line_that_fails_never_costs_the_answer(site, server, monkeypatch):
@@ -855,7 +927,14 @@ async def test_busy_holds_before_the_runner_marks_it(site):
 
 async def test_a_plan_of_250_rows_keeps_its_essentials(site, server, runner):
     """Review of #346, finding 3: the hash, the approve and reject commands, the chain head
-    and the closing fences are never cut; the whole plan is attached."""
+    and the closing fences are never cut; the whole plan is attached. The note's counts are
+    checked against what the message shows and the attachment has, never pinned: the
+    commands hold the test's temp paths, so how many of them fit moves with its length
+    (#1357). `tests/admin` passes whole with base temps up to 330 characters (#1379); at about
+    450, under xdist, SQLite can't open the plan store (`unable to open database file`): its
+    path is then past SQLite's limit on one, 512 bytes by default."""
+    from .test_admin_plan_fit import fenced_after
+
     rows = "".join(f"p{n:03d},P,{n},p{n:03d}@example.com,,,\n" for n in range(250))
     roster = Path(server.config.workshop("harvard-2026").roster)
     _append(roster, rows)
@@ -863,16 +942,29 @@ async def test_a_plan_of_250_rows_keeps_its_essentials(site, server, runner):
     plan = await request(server, "!launch all")
     assert plan.state == PENDING, plan.note
     text = posts(site, HARVARD)[-2]["content"]
-    assert len(text) <= 10000 - 100
+    # the bound the product holds a posted plan to, the attachment's link in (#1379)
+    assert len(text) <= 10000 - planning.MARGIN // 2
     assert f"`!approve {plan.name} {plan.hash[:6]}`" in text and f"`!reject {plan.name}`" in text
     head = records(site, "plan")[-1]
     assert f"`{plan.hash[:12]}`" in text and "· chain " in text.splitlines()[-1]
-    assert "*Cut to fit: 210 lines of the dry run left out, and long lines cut." in text
-    assert f"The whole plan: [{plan.name}-plan.txt](/user_uploads/" in text
     assert text.count("```") % 2 == 0  # every fence closed
-    attached = next(v for k, v in site.realm.uploads.items() if k.endswith("-plan.txt"))
+    attached = next(
+        v for k, v in site.realm.uploads.items() if k.endswith(f"/{plan.name}-plan.txt")
+    )
     assert b"p249" in attached and attached.count(b"would launch") == 250
     assert head["hash"] == plan.hash
+    whole = attached.decode().split("\n")
+    commands = whole[whole.index("Commands, in order:") + 1 : whole.index("Dry run:")]
+    steps, dry = fenced_after(text, "**Commands**"), fenced_after(text, "**Dry run**")
+    assert dry == [f"p{n:03d}: would launch" for n in range(planning.DRY_LINES)]  # its cap
+    assert len(commands) == 2 and 1 <= len(steps) <= 2
+    for shown, command in zip(steps, commands, strict=False):  # whole, or cut and marked
+        assert shown == command or (shown.endswith(" …") and command.startswith(shown[:-2]))
+    gone = len(commands) - len(steps)
+    said = f"{gone} command{'s' * (gone > 1)}, " * bool(gone) + f"{250 - len(dry)} lines"
+    cut = ", and long lines cut" * any(line.endswith(" …") for line in steps + dry)
+    note = f"*Cut to fit: {said} of the dry run left out{cut}. The whole plan: "
+    assert f"{note}[{plan.name}-plan.txt](/user_uploads/" in text
 
 
 async def test_a_long_status_is_attached(site, server, runner):
@@ -1141,6 +1233,29 @@ def test_a_long_dry_run_leaves_the_table_only_the_room_that_is_left():
     assert message.text.count("x" * 200) > 30  # the dry run kept most of its lines
 
 
+def test_a_plan_between_its_two_bounds_is_cut_to_the_room_its_margin_leaves():
+    """#1391 (the review of #1390, N2): `MARGIN`, 200, is kept free below Zulip's 10,000. The
+    plan's dry run is one line, so long that the whole message is 9,850 characters: between
+    `plan_message`'s bound, 10000 - 200, and the post's guard, 10000 - 100. So it is cut, and
+    its line is cut to fill the room that is left, 10000 - 200 - `NOTE_ROOM`, to the character
+    but for what the room sets aside for the targets' line: the text less its note lands 55
+    characters under that room, in a window of 100 (#1575), so that the targets' 40-character
+    allowance may rise by 45 before this test fails. A `MARGIN` of 150 or less leaves
+    the message whole; one of 250 or more, or a room that ignores `MARGIN`, moves the cut text
+    out of that window. `NOTE_ROOM`'s slack let a room that ignores `MARGIN`, and a `MARGIN` of
+    100 or 150, pass every other test in tests/admin. Every length is fixed: no temp path in it
+    (#1357)."""
+    short = _status_plan(1, dry="x\n")
+    assert short.full is None  # whole: one character of dry run is one of the message
+    message = _status_plan(1, dry="x" * (1 + 9850 - len(short.text)) + "\n")
+    assert message.full is not None and "x" * (1 + 9850 - len(short.text)) in message.full
+    (note,) = (line for line in message.text.split("\n") if line.startswith("*Cut to fit: "))
+    assert note.endswith(f", and long lines cut. {planning.ATTACH}*")
+    assert re.search(r"\nx+ …\n```\n", message.text)  # the dry run's line, cut
+    room = 10000 - 200 - planning.NOTE_ROOM
+    assert room - 100 <= len(message.text) - len(note) <= room
+
+
 def test_notes_and_the_status_table_both_shown_both_budgeted_both_attached():
     """#367's notes go under the targets, the table after the dry run; when the message is
     cut, each keeps a share, and the attachment holds both."""
@@ -1248,7 +1363,9 @@ async def test_a_command_as_long_as_a_message_still_fits(site, server, runner):
     assert "(301 words in all)" in text and "the command shortened" in text
     assert f"`!approve {plan.name} {plan.hash[:6]} stop 300`" in text
     assert text.splitlines()[-1].startswith("`audit #")
-    attached = next(v for k, v in site.realm.uploads.items() if k.endswith("-plan.txt"))
+    attached = next(
+        v for k, v in site.realm.uploads.items() if k.endswith(f"/{plan.name}-plan.txt")
+    )
     assert command.encode() in attached
     await bot_of(server, HARVARD).on_message(incoming(OLGA, "!plans", mid=LATE))
     assert len(posts(site, HARVARD)[-1]["content"]) < 1000

@@ -1,6 +1,7 @@
 """The collector (docs/ADMIN.md §4.1, §11.2; `zab.admin.collector`): a pass over a fake EC2, the
 waker's status file, the audit log and the bots' `!status` reads, written for the console."""
 
+import copy
 import json
 import os
 import stat
@@ -11,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from zab.admin import collector, costs
+from zab.admin import collector, costs, pages
 from zab.admin.collector import Collector, Paths, cost_line, note_status, secret_files
 from zab.admin.config import parse_admin_config
 
@@ -117,6 +118,20 @@ DISK = {"size_bytes": 103_865_303_040, "used_bytes": 42_585_522_176,
         "available_bytes": 61_263_003_648}  # fmt: skip
 
 
+#: The five rollout settings a VM's bridge reports (#1163)
+SETTINGS = {"steer": "on", "multi-party": "on", "raw-log": "off", "unmentioned": "last",
+            "claude-effort": "medium"}  # fmt: skip
+
+
+#: The tokens recorded for the turns that ended in the hour before a read (#1108)
+TOKENS = {
+    "claude": {"turns": 25, "input_tokens": 34_000_000, "cache_read_tokens": 31_000_000,
+               "cache_write_tokens": 120_000, "output_tokens": 12_345},
+    "codex": {"turns": 1, "input_tokens": 50, "cache_read_tokens": 30,
+              "cache_write_tokens": None, "output_tokens": 5},
+}  # fmt: skip
+
+
 def status(slug, *, idle=True, bridge="active", error=None):
     return {
         "slug": slug, "host": f"ws-{slug}", "bridge": bridge, "sentinel": "ok",  # #588
@@ -128,6 +143,9 @@ def status(slug, *, idle=True, bridge="active", error=None):
         "idle_stop": {"enabled": idle, "active": idle, "minutes": 60 if idle else None,
                       "last_verdict": "busy: 1 session"},
         "doctor_failures": ["claude: not signed in"], "last_error": error, "extra": "dropped",
+        "settings": {"running": dict(SETTINGS), "ready_at": "2027-01-15T07:00:01Z",
+                     "chosen": {"unmentioned": "all"}, "file": None},  # kept for #996 (#1163)
+        "tokens_last_hour": copy.deepcopy(TOKENS),
     }  # fmt: skip
 
 
@@ -196,6 +214,17 @@ def test_the_snapshot_says_since_when_the_waker_is_down(site):
     assert make(site).tick()["workshops"]["harvard-2026"]["waker_down"] is None
 
 
+@pytest.mark.parametrize("value", ["true", "7", "2026-12-23", '"harvard-2026"', '["harvard-2026"]'])
+def test_a_waker_config_of_another_shape_leaves_the_pass_going(site, value):
+    """#1407: a hand edit makes the config's `workshop` no list of tables. The snapshot is written,
+    its VMs as ever; the config opts nobody in, so no waker is down, as far as it tells."""
+    config = Path(site.paths.layout.waker) / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text(f"workshop = {value}\n")
+    ws = make(site).tick()["workshops"]["harvard-2026"]
+    assert ws["waker_down"] is None and "alice" in {vm["slug"] for vm in ws["vms"]}
+
+
 def test_the_snapshot(site):
     note_status(site.paths.state, "harvard-2026", {"schema": 1, "vms": [
         status("alice", error=f"token {LEAKED}"), status("carol", bridge="unreachable")]},
@@ -256,6 +285,183 @@ def test_the_snapshot(site):
     assert on_disk == json.loads(GOLDEN.read_text())
 
 
+#: Numbers that only a damaged file holds, all of which `json.loads` reads (#1582).
+DAMAGED = ("NaN", "Infinity", "-Infinity", "1e400", "1e300", "1" + "0" * 400)
+
+
+def numbers(value, path=()):
+    """The path of every number in a JSON value, so of every time a file keeps as one."""
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, item in items:
+        if isinstance(item, dict | list):
+            yield from numbers(item, (*path, key))
+        elif type(item) in (int, float):
+            yield (*path, key)
+
+
+def damaged(value, paths, literal) -> str:
+    """`value` as JSON text, with `literal` at each of `paths`."""
+    value = copy.deepcopy(value)
+    for *parents, last in paths:
+        at = value
+        for key in parents:
+            at = at[key]
+        at[last] = "@"
+    return json.dumps(value).replace('"@"', literal)
+
+
+def finite(text: str) -> dict:
+    """The snapshot, which holds no number that is not finite, nor one past a float."""
+    assert "0" * 300 not in text
+    return json.loads(text, parse_constant=lambda name: pytest.fail(f"it holds {name}"))
+
+
+def test_a_number_that_is_no_time_is_read_as_unknown():
+    for literal in DAMAGED:
+        assert collector._time(json.loads(literal)) == 0.0, literal
+        assert collector._loads(f'{{"at": [{literal}]}}') == {"at": ["?"]}, literal
+    kept = [0, -1, 1.5, NOW, 2**53, -(2**53), True, None, "NaN"]
+    assert collector._loads(json.dumps(kept)) == kept
+    assert collector._time(NOW) == NOW and collector._time(True) == collector._time("1") == 0.0
+
+
+def test_a_damaged_feed_or_state_leaves_no_such_number_in_the_snapshot(site):
+    """#1582: each number of a bot's feed and of `state.json` (the times of the status values and
+    of the cost history among them), all at once and, for one literal, each alone, as a damaged
+    file could hold it. The files are the collector's and the bot's own, so a new time field is
+    covered. A pass for each: about 0.6 s here."""
+    aws, clock = FakeAws(), Clock()
+    aws.sizes = {"vol-i-a": collector.Volume(150, NOW - 3 * 86400, 200)}
+    down = status("alice", bridge="unreachable")
+    for name, values in (("harvard-2026", status("alice")), ("harvard-2026", down)):
+        note_status(site.paths.state, name, {"vms": [values]}, clock.now)
+        clock.now += 1
+    make(site, aws=aws, clock=clock).tick()
+    own = Path(site.paths.state) / "collector"
+    files = {path: json.loads(path.read_text())
+             for path in (own / "state.json", own / "reads" / "harvard-2026.json")}  # fmt: skip
+    found = {path: list(numbers(value)) for path, value in files.items()}
+    names = {key for paths in found.values() for path in paths for key in path}
+    assert {"at", "tried", "created", "last", "runs", "volumes", "inits"} <= names
+    for literal in DAMAGED:
+        cases = [found] + [{path: [one]} for path, paths in found.items() for one in paths]
+        for case in cases if literal == "Infinity" else cases[:1]:
+            for path, value in files.items():
+                path.write_text(damaged(value, case.get(path, ()), literal))
+            make(site, aws=aws, clock=clock).tick()
+            snapshot = finite(written(site))
+            assert len(snapshot["workshops"]["harvard-2026"]["vms"]) == 5, (literal, case)
+
+
+@pytest.mark.parametrize("literal", DAMAGED, ids=lambda literal: literal[:9])
+def test_a_damaged_waker_file_does_not_stop_the_pass(site, literal):
+    """#1582: at fbbbc438 each of these in `written_at` ended every pass before the snapshot was
+    written (`iso` raised), so the console went stale. Now the waker's data is unknown: no
+    `waker_at`, and no VM's `waker`. A `ready_at` that is no time reads as none: down since the
+    config's write, or since `?` where that isn't known either (#1627)."""
+    config = Path(site.paths.layout.waker) / "config.toml"
+    config.parent.mkdir(exist_ok=True)
+    config.write_text('[[workshop]]\nname = "harvard-2026"\n[[workshop.bots]]\n'
+                      'name = "codex-alice"\ninstance_id = "i-a"\n')  # fmt: skip
+    path = site.tmp / "waker.json"
+    waker = json.loads(path.read_text())
+    waker["workshops"][0]["ready_at"] = NOW - 20
+    os.utime(config, (NOW - 7200, NOW - 7200))
+
+    def read(*fields):
+        path.write_text(damaged(waker, fields, literal))
+        make(site).tick()
+        snapshot = finite(written(site))
+        ws = snapshot["workshops"]["harvard-2026"]
+        return snapshot, ws, next(vm for vm in ws["vms"] if vm["slug"] == "alice")["waker"]
+
+    snapshot, ws, alice = read(("written_at",))
+    assert snapshot["waker_at"] is None and alice is None and ws["waker_down"] is None
+    shown = pages.workshop(
+        "harvard-2026", ws, [], NOW, user="D", sort=(pages.SORTS["waker"], False)
+    )
+    assert "waker down" not in shown and "on, woke" not in shown
+    assert "the waker's data ?." in pages.index(snapshot, ["harvard-2026"], NOW, user="D")
+    one = ("workshops", 0)
+    _, _, alice = read((*one, "checked_at"), (*one, "bots", 0, "last_wake_attempt"))
+    assert alice == {"opted_in": True, "last_wake": None, "state": "running", "at": None}
+    _, ws, _ = read((*one, "ready_at"))
+    assert ws["waker_down"] == "2027-01-15T06:00:00Z"
+    os.utime(config, (0, 0))
+    _, ws, _ = read((*one, "ready_at"))
+    assert ws["waker_down"] == "?"
+    page = pages.workshop("harvard-2026", ws, [], NOW, user="D")
+    assert "waker down since ?: no stopped VM wakes" in page
+
+
+def places(value, path=()):
+    """The path of every value in a JSON value, containers included."""
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, item in items:
+        yield (*path, key)
+        if isinstance(item, dict | list):
+            yield from places(item, (*path, key))
+
+
+def test_a_value_of_a_wrong_type_does_not_stop_the_pass(site):
+    """#1627: any JSON value in any field of the waker's file, and a list or an object as the
+    state of a kept read, in the bot's feed and in `state.json`. On main a `workshops` or `bots`
+    of `true` or a number, and such a state, ended every pass. About 100 passes, one per field
+    and value: about 0.8 s here."""
+    for bridge in ("active", "unreachable"):
+        note_status(site.paths.state, "harvard-2026",
+                    {"vms": [status("alice", bridge=bridge)]}, NOW)  # fmt: skip
+    make(site).tick()
+    own, waker = Path(site.paths.state) / "collector", site.tmp / "waker.json"
+    feed = own / "reads" / "harvard-2026.json"
+    read, tried = ("vms", "alice", "bridge"), ("vms", "alice", "tried", "bridge")
+    files = {waker: None, feed: [read, tried], own / "state.json": [
+        ("status", "harvard-2026/alice", "bridge"),
+        ("status", "harvard-2026/alice", "tried", "bridge")]}  # fmt: skip
+    kept = {path: path.read_text() for path in files}
+    fields = [f[-1] for f in places(json.loads(kept[waker]))]
+    assert {"workshops", "bots", "written_at", "name", "instance"} <= set(fields)
+    for path, some in files.items():
+        value = json.loads(kept[path])
+        for field in some or places(value):
+            for wrong in ("true", "5", '"x"', "[7]", "{}") if some is None else ("[7]", "{}"):
+                (own / "state.json").write_text(kept[own / "state.json"])
+                path.write_text(damaged(value, [field], wrong))
+                snapshot = make(site).tick()
+                vms = snapshot["workshops"]["harvard-2026"]["vms"]
+                assert len(vms) == 5, (path.name, field, wrong)
+        path.write_text(kept[path])
+
+
+def test_a_waker_file_nested_past_pythons_limit_does_not_stop_the_pass(site):
+    """#1627: its `RecursionError` ended the pass. The file counts as unread, like one cut short."""
+    (site.tmp / "waker.json").write_text("[" * 100_000)
+    snapshot = make(site).tick()
+    assert snapshot["waker_at"] is None
+    assert len(snapshot["workshops"]["harvard-2026"]["vms"]) == 5
+
+
+def test_a_damaged_number_in_the_sweeps_answer_reads_as_unknown(site):
+    """#1627: the sweep's answer goes through `_loads`, as the files do."""
+    values = status("alice")
+    answer = damaged({"vms": [values]}, [("vms", 0, "load", "load1")], "NaN")
+    c = sweep_site(site, Clock(), lambda *_: answer)
+    c.tick()
+    c.tick()
+    kept = finite(written(site))["workshops"]["harvard-2026"]["vms"][0]["status"]
+    assert kept["source"] == "sweep" and kept["load"] == {"load1": "?", "cpus": 8}
+
+
+def test_a_slug_of_a_wrong_type_in_the_sweeps_answer_does_not_stop_the_sweep(site):
+    """#1627: a slug that is a list, which no set holds, is no VM's: alice, whom the answer
+    leaves out, still has the try noted."""
+    c = sweep_site(site, Clock(), lambda *_: json.dumps({"vms": [{"slug": [7]}]}))
+    c.tick()
+    c.tick()
+    kept = json.loads(written(site))["workshops"]["harvard-2026"]["vms"][0]["status"]
+    assert kept["tried"]["bridge"] == "no answer"
+
+
 def test_the_audit_view_has_no_argument_list_and_no_secret(site):
     make(site).tick()
     lines = [json.loads(line) for line in written(site, "audit-view.jsonl").splitlines()]
@@ -275,6 +481,30 @@ def test_the_collector_learns_a_key_in_any_zuliprc_form(site):
     make(site).tick()
     text = written(site, "audit-view.jsonl")
     assert LEAKED not in text and "quoting [redacted secret]" in text
+
+
+def test_the_collector_keeps_a_replaced_keys_old_value(site):
+    """#1300: a key replaced on disk (BOOTSTRAP §16, §17) stays in the collector's registry
+    until its restart, as in the bot's: a record that quotes the old key after the change, and
+    the one before it, are still redacted in the audit view, and so is the new key."""
+    rc = site.tmp / "ws" / "harvard-2026" / "out" / "alice" / "codex.zuliprc"
+    rc.write_text(f"[api]\nkey={LEAKED}\n")
+    c = make(site)
+    c.tick()
+    new = "Nw" + "8" * 30
+    rc.with_name("codex.zuliprc.new").write_text(f"[api]\nkey={new}\n")
+    os.replace(rc.with_name("codex.zuliprc.new"), rc)
+    record = {"seq": 4, "ts": "2027-01-15T08:00:30Z", "event": "refused",
+              "workshop": "harvard-2026", "plan": "P-7", "sender": {"id": 107, "name": "Pat"},
+              "code": "not an approver", "reason": f"quoting {LEAKED} and {new}"}  # fmt: skip
+    with (Path(site.paths.state) / "audit.jsonl").open("a") as f:
+        f.write(json.dumps(record) + "\n")
+    c.tick()
+    text = written(site, "audit-view.jsonl")
+    assert LEAKED not in text and new not in text
+    assert json.loads(text.splitlines()[-1])["reason"] == (
+        "quoting [redacted secret] and [redacted secret]"
+    )
 
 
 def test_the_files_the_console_reads_are_0640_under_umask_0077(site):
@@ -369,6 +599,69 @@ def test_a_read_is_its_own_vms_after_a_hand_over(site):
     assert c.due(harvard, clock.now + collector.SWEEP_EVERY) == (["alice"], [])
 
 
+@pytest.mark.parametrize("literal", DAMAGED, ids=lambda literal: literal[:9])
+def test_a_read_of_a_damaged_instance_is_no_vms(site, literal):
+    """Codex on #1619: a number damaged where a read names its VM (`instance`) is another VM's,
+    as any value but the VM's own, never a read with none, which is taken as the row's VM's: in
+    the feed and in `state.json`, its values are not shown, and the idle stop they show doesn't
+    make the VM sweepable as ubuntu."""
+    read = status("alice", idle=False) | {"instance": "i-a"}
+    note_status(site.paths.state, "harvard-2026", {"schema": 1, "vms": [read]}, NOW - 60)
+    make(site).tick()
+    own = Path(site.paths.state) / "collector"
+    feed, state = own / "reads" / "harvard-2026.json", own / "state.json"
+    for path in (feed, state):
+        text = path.read_text()
+        assert text.count('"instance": "i-a"') == 1
+        path.write_text(text.replace('"instance": "i-a"', f'"instance": {literal}'))
+    for _ in range(2):  # both files, then the state as this pass saved it, alone
+        c = make(site)
+        assert c.tick()["workshops"]["harvard-2026"]["vms"][0]["status"] is None
+        assert c.due(c.config.workshops[0], NOW + collector.SWEEP_EVERY) == ([], ["alice"])
+        feed.unlink(missing_ok=True)
+
+
+def test_a_reads_token_totals_are_shown_for_an_hour(site):
+    """#1108: they are of the hour before the read. From a read within the hour the console shows
+    them, whatever has become of the VM since; from an older one it doesn't, though the last
+    snapshot, of a collector down since, has them (Codex on #1702). An older zab gives none."""
+    note_status(site.paths.state, "harvard-2026", {"vms": [status("alice")]}, NOW - 60)
+    clock = Clock()
+    made = make(site, clock=clock)
+
+    def shown():
+        ws = made.tick()["workshops"]["harvard-2026"]
+        alice = next(v for v in ws["vms"] if v["slug"] == "alice")
+        page = pages.vm("harvard-2026", ws, "alice", clock.now, user="Drew")
+        table = pages.workshop("harvard-2026", ws, [], clock.now, user="Drew")
+        return alice["status"]["tokens_last_hour"], page, table
+
+    found, page, table = shown()
+    assert found == TOKENS
+    assert (
+        f"<td>Tokens {pages.TOKENS_ARE}</td><td>Claude: 25 turns, input 34M (cache read 31M, "
+        "cache write 120k), output 12.3k<br>Codex: 1 turn, input 50 (cache read 30), output 5</td>"
+    ) in page
+    assert "<td>Claude 34M, Codex 55</td>" in table and '<p class="note">Tokens are' in table
+    ws = make(site).tick()["workshops"]["harvard-2026"]  # the last snapshot, later
+    for later, there in ((collector.SWEEP_EVERY, True), (pages.TOKENS_FOR - 59, False)):
+        sort = (pages.SORTS["tokens"], True)
+        table = pages.workshop("harvard-2026", ws, [], NOW + later, user="Drew", sort=sort)
+        page = pages.vm("harvard-2026", ws, "alice", NOW + later, user="Drew")
+        assert ("Claude 34M" in table) is ("input 34M" in page) is there
+    down = {"vms": [status("alice", bridge="stopped")]}  # stopped since: that read's stay
+    note_status(site.paths.state, "harvard-2026", down, NOW)
+    clock.now = NOW - 60 + pages.TOKENS_FOR
+    assert "Claude 34M" in shown()[2]
+    clock.now += 1
+    found, page, table = shown()
+    assert found == TOKENS
+    assert f"<td>Tokens {pages.TOKENS_ARE}</td><td>?</td>" in page and "Tokens are" not in table
+    old = {k: v for k, v in status("alice").items() if k != "tokens_last_hour"}
+    note_status(site.paths.state, "harvard-2026", {"vms": [old]}, clock.now)
+    assert shown()[0] is None
+
+
 def test_a_read_that_finds_the_vm_down_keeps_its_values(site):
     run = FakeRun()
     run.answer = {"schema": 1, "vms": [status("alice", idle=False, bridge="unreachable")]}
@@ -406,6 +699,57 @@ def test_protection_is_read_every_ten_minutes(site):
     clock.now += collector.PROTECT_EVERY
     c.tick()
     assert len([call for call in aws.calls if call == ("protected", "i-a")]) == 2
+
+
+def test_protection_reads_are_spread_over_the_passes_and_come_no_later(site):
+    """#918: at 500 VMs every tenth pass read each VM's protection, one call after another, and
+    outlasted its minute. Now the pass that first sees a fleet reads it whole, and each pass
+    after it a tenth. No value is older than it could be before: each VM is read again at the
+    first pass `PROTECT_EVERY` after its last read, or sooner. The passes come a little over a
+    minute apart, as `serve` makes them; VMs are launched one a pass, which must not give them
+    all the same turn; and a pass five minutes late, which reads those of all the turns that it
+    missed, leaves them their turns."""
+    aws, clock = FakeAws(), Clock()
+    fleet = [vm(f"i-{n}", f"p{n}", f"10.0.0.{n}") for n in range(60)]
+    aws.instances = {"us-west-2": fleet[:40], "us-east-1": []}
+    c, read, counts = make(site, aws=aws, clock=clock), {}, []
+    for n in range(60):
+        aws.calls.clear()
+        c.tick()
+        reads = [instance for call, instance in aws.calls if call == "protected"]
+        counts.append(len(reads))
+        for raw in aws.instances["us-west-2"]:
+            instance = raw["InstanceId"]
+            assert instance in reads or clock.now - read[instance] < collector.PROTECT_EVERY
+        read |= dict.fromkeys(reads, clock.now)
+        clock.now += 300 if n == 45 else 60.2
+        aws.instances["us-west-2"] = fleet[: 40 + max(0, n - 14)]  # from pass 16 on, one a pass
+    late = counts.pop(46)
+    assert counts[0] == 40 and max(counts[1:15]) == 4 and sum(counts[1:11]) == 40
+    assert max(counts[15:]) <= 7 and late == 30  # a tenth of the 60, and the one just launched
+    assert len(read) == 60
+
+
+def test_a_protection_read_that_fails_reads_as_unknown(site, monkeypatch):
+    """Not as off, nor as what was read before, for the ten minutes to the next read."""
+    aws, clock = FakeAws(), Clock()
+    c, read = make(site, aws=aws, clock=clock), aws.protected
+
+    def denied(region, instance):
+        read(region, instance)
+        raise RuntimeError("UnauthorizedOperation")
+
+    def alice() -> bool | None:
+        vms = c.tick()["workshops"]["harvard-2026"]["vms"]
+        return next(row["protected"] for row in vms if row["slug"] == "alice")
+
+    assert alice() is True
+    monkeypatch.setattr(aws, "protected", denied)
+    clock.now += collector.PROTECT_EVERY
+    assert alice() is None and aws.calls.count(("protected", "i-a")) == 2
+    monkeypatch.setattr(aws, "protected", read)
+    clock.now += collector.PROTECT_EVERY
+    assert alice() is True
 
 
 def volume_reads(aws: FakeAws) -> int:
@@ -454,7 +798,8 @@ def test_the_volume_read_filters_by_id_in_chunks_and_reads_every_page():
                                 "VolumeInitializationRate": "fast"}]}  # fmt: skip
 
     aws = collector.Aws()
-    aws.clients["us-west-2"] = type("Client", (), {"get_paginator": lambda self, name: Pages()})()
+    client = type("Client", (), {"get_paginator": lambda self, name: Pages()})()
+    aws.client = {"us-west-2": client}.__getitem__
     ids = [f"vol-{n:03d}" for n in range(250)]
     found = aws.volumes("us-west-2", ids)
     assert [len(chunk) for chunk in asked] == [200, 50]
@@ -935,3 +1280,203 @@ def test_an_excluded_row_without_a_vm_is_left_out(site):
     assert list(vms) == ["alice", "bob", "zab-spare-1", "zed", "dave"]
     assert vms["alice"]["kind"] == "participant" and vms["alice"]["instance"] == "i-a"
     assert vms["dave"]["state"] == "no VM"
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["old one first", "old one last"])
+@pytest.mark.parametrize("tag", ["zab-spare-2", "alice"])
+def test_a_row_without_an_instance_has_the_vm_at_its_address(site, tag, last):
+    """Codex round 1 on #1654: alice's row, with no `instance`, names the VM at its `ip`, a spare
+    handed over by hand or one retagged; her old VM still carries her tag. In either order of
+    EC2's the console's page and link are the VM's at her address, and the old one is unlisted.
+    With no VM at her address, the tag still finds hers."""
+    made = make(site)
+    fleet = made.aws.instances["us-west-2"]
+    new, old = vm("i-new", tag, "198.51.100.1"), vm("i-old", "alice", "198.51.100.77")
+    fleet[:1] = [new, old] if last else [old, new]
+    ws = made.tick()["workshops"]["harvard-2026"]
+    kinds = {v.get("instance"): (v["kind"], v["slug"]) for v in ws["vms"]}
+    assert kinds["i-new"] == ("participant", "alice") and kinds["i-old"] == ("unlisted", "alice")
+    page = pages.vm("harvard-2026", ws, "alice", NOW, user="Drew")
+    assert "i-new" in page and "i-old" not in page
+    table = pages.workshop("harvard-2026", ws, [], NOW, user="Drew")
+    assert table.count('href="/w/harvard-2026/vm/alice"') == 1
+    assert '<span class="">alice</span> <span class="kind">unlisted</span>' in table
+    fleet.remove(new)
+    ws = made.tick()["workshops"]["harvard-2026"]
+    assert {v.get("instance"): v["kind"] for v in ws["vms"]}["i-old"] == "participant"
+
+
+def test_anothers_vm_at_a_rows_stale_address_is_not_its(site):
+    """Codex round 1 on #1654: AWS gave alice's former address to bob's VM: the tag of another
+    row still decides, so that VM is bob's, and alice's own is found by her tag."""
+    made = make(site)
+    fleet = made.aws.instances["us-west-2"]
+    fleet[:2] = [vm("i-b", "bob", "198.51.100.1"), vm("i-a", "alice", "198.51.100.77")]
+    ws = made.tick()["workshops"]["harvard-2026"]
+    slugs = {v.get("instance"): (v["kind"], v["slug"]) for v in ws["vms"]}
+    assert slugs["i-b"] == ("participant", "bob") and slugs["i-a"] == ("participant", "alice")
+
+
+def test_the_collector_records_who_holds_a_vms_address(site):
+    """#1408, item 6: `IpOwnerId` is `amazon` for an address AWS assigned, an account's for an
+    Elastic IP, on a secondary private address too; one whose owner isn't shown counts as held,
+    and a stopped VM without an address holds none. The history gets it."""
+    mine, theirs = "111122223333", "amazon"
+
+    def elastic(*owners, **more):
+        links = [{"Association": {"PublicIp": f"198.51.100.{n}", "IpOwnerId": who}}
+                 for n, who in enumerate(owners)]  # fmt: skip
+        return collector.ec2_vm({"InstanceId": "i-1", "NetworkInterfaces": links, **more})[
+            "elastic"
+        ]
+
+    assert elastic(mine) and elastic(theirs, mine) and not elastic(theirs) and not elastic()
+    assert elastic(None) and elastic(PublicIpAddress="198.51.100.9")
+    assert not elastic(theirs, PublicIpAddress="198.51.100.0")
+    second = {"PrivateIpAddresses": [{"Association": {"PublicIp": "198.51.100.5",
+                                                      "IpOwnerId": mine}}]}  # fmt: skip
+    assert collector.ec2_vm({"InstanceId": "i-1", "NetworkInterfaces": [second]})["elastic"]
+    made = make(site)
+    (link,) = made.aws.instances["us-west-2"][0]["NetworkInterfaces"]
+    link["Association"]["IpOwnerId"] = theirs
+    made.tick()
+    held = {iid: seen.elastic[-1][1] for iid, seen in made.history.seen.items()}
+    assert held["i-a"] is False and held["i-b"] is True
+
+
+def test_a_vm_is_matched_by_the_instance_the_roster_names(site):
+    """#917: dave's row names a spare's VM by its instance (handed over by hand, its tag still
+    the spare's): his. Carol kept the address her VM had, which AWS gave alice's since: never
+    matched, as an `instance` names her VM. Bob's row names a VM gone: the one still tagged with
+    his name is not his, and his row reads `no VM` (Codex on #1311)."""
+    (site.tmp / "ws" / "harvard-2026" / "roster.csv").write_text(
+        "slug,email,ip,instance,region\n"
+        "carol,carol@example.com,198.51.100.1,i-gone,us-west-2\n"
+        "dave,dave@example.com,203.0.113.5,i-s,us-west-2\n"
+        "bob,bob@example.com,198.51.100.2,i-gone2,us-west-2\n"
+    )
+    listed = make(site).tick()["workshops"]["harvard-2026"]["vms"]
+    vms = {vm.get("instance") or vm["slug"]: vm for vm in listed}
+    assert (vms["i-s"]["kind"], vms["i-s"]["slug"]) == ("participant", "dave")
+    assert vms["carol"]["state"] == vms["bob"]["state"] == "no VM"
+    assert (vms["i-a"]["kind"], vms["i-a"]["slug"]) == ("unlisted", "alice")
+    assert (vms["i-b"]["kind"], vms["i-b"]["slug"]) == ("unlisted", "Bob")
+
+
+def matched(site, rows: str, fleet: list[dict], last: bool) -> tuple[dict, dict]:
+    """A pass over a roster of `rows` and `fleet` in either listing order: each instance's kind
+    and slug, and the workshop's section."""
+    (site.tmp / "ws" / "harvard-2026" / "roster.csv").write_text(
+        "slug,email,host,ip,instance,region\n" + rows
+    )
+    aws = FakeAws()
+    aws.instances["us-west-2"] = fleet[::-1] if last else fleet
+    ws = make(site, aws=aws).tick()["workshops"]["harvard-2026"]
+    return {v.get("instance", v["slug"]): (v["kind"], v["slug"]) for v in ws["vms"]}, ws
+
+
+ORDERS = pytest.mark.parametrize("last", [False, True], ids=["in order", "reversed"])
+
+
+@ORDERS
+@pytest.mark.parametrize("bob", ["i-b", "", "203.0.113.2"], ids=["instance", "tag", "address"])
+def test_a_mistyped_instance_shows_no_other_rows_vm(site, bob, last):
+    """#1627 (what PR #1654 left, 1): alice's `instance` names bob's VM. That VM stays bob's,
+    named by the same instance, by none or by his address, and alice's row has none of its own,
+    as `!status` refuses it (`aws_common.owner_problem`); never bob's under her name."""
+    iid, ip = (bob, "") if bob.startswith("i-") else ("", bob)
+    mine = f"bob,bob@example.com,ws-bob,{ip},{iid},us-west-2\n"
+    hers = "alice,alice@example.com,ws-alice,,i-b,us-west-2\n"
+    fleet = [vm("i-a", "alice", "203.0.113.1"), vm("i-b", "bob", "203.0.113.2")]
+    for rows in (mine + hers, hers + mine):
+        found, ws = matched(site, rows, fleet, last)
+        assert found == {"i-b": ("participant", "bob"), "i-a": ("unlisted", "alice"),
+                         "alice": ("participant", "alice")}  # fmt: skip
+        page = pages.vm("harvard-2026", ws, "alice", NOW, user="Drew")
+        assert "no VM" in page and "i-b" not in page
+        assert "i-b" in pages.vm("harvard-2026", ws, "bob", NOW, user="Drew")
+
+
+@ORDERS
+@pytest.mark.parametrize("own", [True, False], ids=["own VM too", "no other VM"])
+def test_anothers_old_vm_at_a_rows_stale_address_is_not_its(site, own, last):
+    """#1627 (what PR #1654 left, 2): alice's row has no `instance`, and AWS gave her former
+    address to an old VM still tagged bob's, whose row names his new one by its instance. It is
+    neither's; hers is found by her tag."""
+    rows = ("alice,alice@example.com,ws-alice,203.0.113.1,,us-west-2\n"
+            "bob,bob@example.com,ws-bob,,i-b,us-west-2\n")  # fmt: skip
+    fleet = [vm("i-old", "bob", "203.0.113.1"), vm("i-b", "bob", "203.0.113.2"),
+             *([vm("i-a", "alice", "203.0.113.3")] if own else [])]  # fmt: skip
+    found, _ = matched(site, rows, fleet, last)
+    assert found["i-old"] == ("unlisted", "bob") and found["i-b"] == ("participant", "bob")
+    assert found["i-a" if own else "alice"] == ("participant", "alice")
+
+
+@ORDERS
+def test_a_vm_named_by_its_instance_holds_no_other_rows_place(site, last):
+    """#1627 (N1 of #1654's review): bob's `instance` names a spare's VM handed over by hand,
+    which has alice's former address: his alone, so that hers is still found by her tag."""
+    rows = ("alice,alice@example.com,ws-alice,203.0.113.1,,us-west-2\n"
+            "bob,bob@example.com,ws-bob,,i-b,us-west-2\n")  # fmt: skip
+    fleet = [vm("i-b", "zab-spare-2", "203.0.113.1"), vm("i-a", "alice", "203.0.113.3")]
+    found, _ = matched(site, rows, fleet, last)
+    assert found == {"i-b": ("participant", "bob"), "i-a": ("participant", "alice")}
+
+
+@ORDERS
+@pytest.mark.parametrize("named", [True, False], ids=["instance", "address"])
+def test_a_rows_tag_in_another_case_is_its_own(site, named, last):
+    """Codex round 1 on #1700: bob's row names a VM tagged `Bob`, from before slugs, by its
+    instance or its address, in a roster that names one by its instance: his, as on main, and
+    his old VM, tagged `bob`, is not, in either listing order."""
+    cells = ",i-new" if named else "203.0.113.2,"
+    rows = (f"bob,bob@example.com,ws-bob,{cells},us-west-2\n"
+            "alice,alice@example.com,ws-alice,,i-a,us-west-2\n")  # fmt: skip
+    fleet = [vm("i-new", "Bob", "203.0.113.2"), vm("i-old", "bob", "203.0.113.3"),
+             vm("i-a", "alice", "203.0.113.1")]  # fmt: skip
+    found, _ = matched(site, rows, fleet, last)
+    assert found == {"i-new": ("participant", "bob"), "i-old": ("unlisted", "bob"),
+                     "i-a": ("participant", "alice")}  # fmt: skip
+
+
+@ORDERS
+def test_a_tag_with_a_space_beside_the_slug_is_another_tag(site, monkeypatch, last):
+    """#1627 (Codex on #1713): bob's row names by its instance a VM tagged `bob `. It isn't his, as
+    `!status` says, nor is his old VM shown in its place. Where the row has its address instead,
+    it stays his, as one tagged in another case does: refused, his old VM would take its place."""
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "workshop" / "aws"))
+    import aws_common
+
+    new, old = vm("i-new", "bob ", "203.0.113.2"), vm("i-old", "bob", "203.0.113.3")
+    assert aws_common.owner_problem("bob", new, host="ws-bob")
+    other = "alice,alice@example.com,ws-alice,,i-a,us-west-2\n"
+    fleet = [new, old, vm("i-a", "alice", "203.0.113.1")]
+    rows = "bob,bob@example.com,ws-bob,,i-new,us-west-2\n" + other
+    found, _ = matched(site, rows, fleet, last)
+    assert found == {"i-new": ("unlisted", "bob"), "i-old": ("unlisted", "bob"),
+                     "i-a": ("participant", "alice"), "bob": ("participant", "bob")}  # fmt: skip
+    rows = "bob,bob@example.com,ws-bob,203.0.113.2,,us-west-2\n" + other
+    found, _ = matched(site, rows, fleet, last)
+    assert found["i-new"] == ("participant", "bob") and found["i-old"] == ("unlisted", "bob")
+
+
+def test_a_roster_named_by_addresses_alone_keeps_a_vm_with_another_tag(site):
+    """A roster that names no VM by an instance is read as before: the VM at the row's address
+    is its, whatever its tag, as `!status` reads it (`Addresses.strict`)."""
+    rows = "alice,alice@example.com,ws-alice,203.0.113.1,,us-west-2\n"
+    found, _ = matched(site, rows, [vm("i-a", "former", "203.0.113.1")], False)
+    assert found == {"i-a": ("participant", "alice")}
+
+
+def test_whose_a_vm_is_by_its_tag_is_the_scripts_rule(monkeypatch):
+    """`_owns` is a copy of `aws_common.owner_problem`, which `!status` applies."""
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "workshop" / "aws"))
+    import aws_common
+
+    seen = set()
+    for host in ("ws-alice", "ws-Alice-GH", "ws-bob", ""):
+        for tag in ("alice", "Alice", "Alice-GH", "bob", "zab-spare-1", "zab-spare-1234", "zab-"):
+            why = aws_common.owner_problem("alice", vm("i-1", tag, ""), host=host)
+            assert collector._owns({"slug": "alice", "host": host}, tag) is (why == ""), (host, tag)
+            seen.add(why == "")
+    assert seen == {True, False}

@@ -86,7 +86,7 @@ class LaggingEc2(FakeEc2):
 
 
 def lagging(**lags: float) -> tuple[LaggingEc2, Clock]:
-    """`populated()`'s two VMs (alice i-0001 with eipalloc-0002, bob-2 i-0003 with
+    """`populated()`'s two VMs (alice i-00000001 with eipalloc-0002, bob-2 i-00000003 with
     eipalloc-0004) in a lagging EC2."""
     clock = Clock()
     ec2 = LaggingEc2(clock, **lags)
@@ -120,8 +120,8 @@ def test_protect_reads_it_back_until_ec2_shows_it():
     assert rc == 0
     assert log[2:] == [
         "reading it back until EC2 shows it, for 300 s at most",
-        "alice i-0001: termination protection on: set; EC2 shows it now",
-        "bob-2 i-0003: termination protection on: set; EC2 shows it now",
+        "alice i-00000001: termination protection on: set; EC2 shows it now",
+        "bob-2 i-00000003: termination protection on: set; EC2 shows it now",
     ]
     assert 157 <= clock.now < 170 and set(clock.slept) == {protect.POLL_SECONDS}
     reads = [c for c in ec2.calls if c[0] == "termination_protection"]
@@ -134,11 +134,11 @@ def test_protect_says_ec2_does_not_show_it_yet_and_still_succeeds():
     rc, log = run_protect(ec2, clock, only=["alice"], off=False)
     assert rc == 0
     assert log[-1] == (
-        "alice i-0001: termination protection on: set; EC2 doesn't show it yet "
+        "alice i-00000001: termination protection on: set; EC2 doesn't show it yet "
         "(it can take a few minutes)"
     )
     assert clock.now == protect.SETTLE_SECONDS == 300  # bounded, all VMs together
-    assert ec2.attributes["i-0001"][0] is True
+    assert ec2.attributes["i-00000001"][0] is True
 
 
 def test_protect_off_is_read_back_too_and_only_the_vms_it_changed():
@@ -146,8 +146,10 @@ def test_protect_off_is_read_back_too_and_only_the_vms_it_changed():
     run_protect(ec2, clock)  # both on, then 157 s … and alice off
     ec2.calls.clear()
     rc, log = run_protect(ec2, clock, only=["alice"], off=True)
-    assert rc == 0 and log[-1] == "alice i-0001: termination protection off: set; EC2 shows it now"
-    assert {c[1] for c in ec2.calls if c[0] == "termination_protection"} == {"i-0001"}
+    assert (
+        rc == 0 and log[-1] == "alice i-00000001: termination protection off: set; EC2 shows it now"
+    )
+    assert {c[1] for c in ec2.calls if c[0] == "termination_protection"} == {"i-00000001"}
 
 
 def test_a_failing_read_back_is_said_and_is_no_failure():
@@ -155,7 +157,7 @@ def test_a_failing_read_back_is_said_and_is_no_failure():
     original = ec2.termination_protection
 
     def flaky(iid):
-        if iid == "i-0001":
+        if iid == "i-00000001":
             raise RuntimeError("RequestLimitExceeded")
         return original(iid)
 
@@ -163,10 +165,10 @@ def test_a_failing_read_back_is_said_and_is_no_failure():
     rc, log = run_protect(ec2, clock)
     assert rc == 0 and clock.now == protect.SETTLE_SECONDS
     assert log[-2] == (
-        "alice i-0001: termination protection on: set; EC2 doesn't show it yet (it can take a "
+        "alice i-00000001: termination protection on: set; EC2 doesn't show it yet (it can take a "
         "few minutes); its last read failed: RuntimeError: RequestLimitExceeded"
     )
-    assert log[-1] == "bob-2 i-0003: termination protection on: set; EC2 shows it now"
+    assert log[-1] == "bob-2 i-00000003: termination protection on: set; EC2 shows it now"
 
 
 def test_no_wait_and_dry_run_read_nothing_back(monkeypatch):
@@ -175,7 +177,7 @@ def test_no_wait_and_dry_run_read_nothing_back(monkeypatch):
     assert rc == 0 and clock.slept == []
     assert not any(c[0] == "termination_protection" for c in ec2.calls)
     assert log[-1] == (
-        "bob-2 i-0003: termination protection on: set; not read back (--no-wait): EC2 can take "
+        "bob-2 i-00000003: termination protection on: set; not read back (--no-wait): EC2 can take "
         "a few minutes to show it"
     )
     ec2, clock = lagging(read_lag=157)
@@ -194,15 +196,15 @@ def test_no_wait_and_dry_run_read_nothing_back(monkeypatch):
 def test_teardown_retries_a_vm_whose_lifted_protection_ec2_still_enforces():
     """The admin e2e's run at 14:01Z: reads show it lifted, EC2 still refuses."""
     ec2, clock = lagging(enforce_lag=157)
-    ec2.set_termination_protection("i-0001", True)
+    ec2.set_termination_protection("i-00000001", True)
     clock.now = 1000.0
-    ec2.set_termination_protection("i-0001", False)  # protect.py --off, just now
+    ec2.set_termination_protection("i-00000001", False)  # protect.py --off, just now
     rc, log = run_teardown(ec2, clock)
     assert rc == 0
     assert "EC2 refused the call (ClientError: An error occurred (OperationNotPermitted)" in (
         "\n".join(log)
     )
-    assert "EC2 still refuses i-0001 as protected: trying again in 5 s" in log
+    assert "EC2 still refuses i-00000001 as protected: trying again in 5 s" in log
     assert clock.slept[:4] == [5, 10, 20, 30] and max(clock.slept) == teardown.RETRY_MAX
     assert 157 <= clock.now - 1000 <= teardown.RETRY_SECONDS
     assert all(i["State"]["Name"] == "shutting-down" for i in ec2.instances.values())
@@ -212,37 +214,39 @@ def test_teardown_retries_a_vm_whose_lifted_protection_ec2_still_enforces():
 def test_teardown_reports_a_vm_still_refused_and_tears_down_the_others():
     ec2, clock = lagging(enforce_lag=10_000)
     clock.now = -20_000.0
-    ec2.set_termination_protection("i-0001", True)  # kept, long ago
+    ec2.set_termination_protection("i-00000001", True)  # kept, long ago
     clock.now = 0.0
-    ec2.set_termination_protection("i-0001", False)  # and lifted, but EC2 enforces it on
+    ec2.set_termination_protection("i-00000001", False)  # and lifted, but EC2 enforces it on
     rc, log = run_teardown(ec2, clock)
     assert rc == 1
     assert clock.now == teardown.RETRY_SECONDS  # bounded: about 5 minutes
     assert (
-        "refused i-0001 ws-alice (participant alice): EC2 still refuses it as protected after "
+        "refused i-00000001 ws-alice (participant alice): EC2 still refuses it as protected after "
         "300 s: its termination protection is on, or was lifted moments ago; check, then run "
         "teardown.py again"
     ) in log
-    assert ec2.instances["i-0001"]["State"]["Name"] == "running"
-    assert ec2.instances["i-0003"]["State"]["Name"] == "shutting-down"
-    assert ("wait_terminated", ["i-0003"]) in ec2.calls
+    assert ec2.instances["i-00000001"]["State"]["Name"] == "running"
+    assert ec2.instances["i-00000003"]["State"]["Name"] == "shutting-down"
+    assert ("wait_terminated", ["i-00000003"]) in ec2.calls
     assert list(ec2.addresses) == ["eipalloc-0002"]  # alice's stays with her VM
     assert (
-        "keep eipalloc-0002 203.0.113.2: its instance i-0001 is not terminated; run "
+        "keep eipalloc-0002 203.0.113.2: its instance i-00000001 is not terminated; run "
         "teardown.py again"
     ) in log
 
 
 def test_teardown_retries_only_a_refusal_as_protected():
     ec2, clock = lagging()
-    ec2.refuse["i-0001"] = "InvalidInstanceID.Malformed"
+    ec2.refuse["i-00000001"] = "InvalidInstanceID.Malformed"
     rc, log = run_teardown(ec2, clock)
     assert rc == 1 and clock.slept == []
     assert [c[1] for c in ec2.calls if c[0] == "terminate"] == [
-        ["i-0001", "i-0003"], ["i-0001"], ["i-0003"]
+        ["i-00000001", "i-00000003"], ["i-00000001"], ["i-00000003"]
     ]  # fmt: skip
     assert any(
-        line.startswith("refused i-0001 ws-alice (participant alice): EC2 refused it: ClientError")
+        line.startswith(
+            "refused i-00000001 ws-alice (participant alice): EC2 refused it: ClientError"
+        )
         for line in log
     )
     assert list(ec2.addresses) == ["eipalloc-0002"]
@@ -257,7 +261,9 @@ def test_a_failed_wait_or_release_keeps_the_rest_going():
     ec2.wait_terminated = wait_fails
     rc, log = run_teardown(ec2, clock)
     assert rc == 1 and ec2.addresses.keys() == {"eipalloc-0002", "eipalloc-0004"}
-    assert log[-3].startswith("FAILED: waiting for i-0001, i-0003 to terminate: RuntimeError")
+    assert log[-3].startswith(
+        "FAILED: waiting for i-00000001, i-00000003 to terminate: RuntimeError"
+    )
     ec2, clock = lagging()
     release = ec2.release_address
 
@@ -279,11 +285,11 @@ def test_a_failed_wait_or_release_keeps_the_rest_going():
 def test_teardown_keeps_a_vm_protected_long_ago(read_lag):
     """The safe direction: a VM whose protection EC2 already shows is `keep`, never tried."""
     ec2, clock = lagging(read_lag=read_lag, enforce_lag=read_lag)
-    ec2.set_termination_protection("i-0001", True)
+    ec2.set_termination_protection("i-00000001", True)
     clock.now = 1000.0
     rc, log = run_teardown(ec2, clock)
-    assert rc == 0 and log[0].startswith("keep i-0001 ws-alice: termination protection is on")
-    assert [c[1] for c in ec2.calls if c[0] == "terminate"] == [["i-0003"]]
+    assert rc == 0 and log[0].startswith("keep i-00000001 ws-alice: termination protection is on")
+    assert [c[1] for c in ec2.calls if c[0] == "terminate"] == [["i-00000003"]]
 
 
 # ------------------------------------------------------------------- the admin bot's timeouts
@@ -300,6 +306,36 @@ def test_the_bots_timeouts_cover_the_scripts_worst_case():
     assert waiter == 600
     assert runner.timeout("teardown") >= teardown.RETRY_SECONDS + waiter + CALLS
     assert runner.timeout("protect") >= protect.SETTLE_SECONDS + protect.POLL_SECONDS + CALLS
+
+
+def test_protect_on_after_a_lagging_off_writes_it_whatever_ec2_reads():
+    """Codex round 2 on #1424, point 1, reproduced: EC2's reads lag 400 s, past protect.py's
+    read-back. `--off` exits 0 (EC2 doesn't show it yet); `--strict` teardown keeps the VM, read
+    protected, and sends nothing (exit 3); the bot's line then gives `!protect on alice`, which
+    must protect it though EC2 still reads it protected. It writes it again, so that once the
+    reads catch up the VM is protected, not left as `--off` set it."""
+    ec2, clock = lagging(read_lag=400)
+    ec2.set_termination_protection("i-00000001", True)  # kept, long ago
+    clock.now = 10_000.0
+    rc, log = run_protect(ec2, clock, only=["alice"], off=True)
+    assert rc == 0 and "EC2 doesn't show it yet" in log[-1], log
+    rc, log = run_teardown(ec2, clock, only=["alice"], strict=True)
+    assert rc == teardown.NOTHING_ENDED and not [c for c in ec2.calls if c[0] == "terminate"]
+    rc, log = run_protect(ec2, clock, only=["alice"])
+    assert rc == 0 and log[0].startswith(
+        "alice i-00000001 (running): set termination protection on again"
+    ), log
+    clock.now += 1000.0  # the reads caught up
+    assert ec2.termination_protection("i-00000001") is True
+
+
+def test_the_bots_cells_name_the_scripts_own_exits():
+    """#1404: a `!retire` row's cell for protect.py's refusal of a VM another row names, and for
+    a teardown that ended none of its VMs, is keyed by those scripts' own exit codes, which the
+    stopped row's line reads (`runner.stopped_row`); and neither is 1, any other failure's."""
+    assert runner.EXITS[("aws/protect.py", protect.NAMED)] == runner.NAMED_CELL
+    assert runner.EXITS[("aws/teardown.py", teardown.NOTHING_ENDED)] == runner.KEPT_CELL
+    assert 1 not in (protect.NAMED, teardown.NOTHING_ENDED)
 
 
 def test_teardown_waits_with_the_pinned_waiter():
@@ -327,8 +363,8 @@ def test_teardown_waits_with_the_pinned_waiter():
 def test_a_teardown_that_retries_to_the_end_stays_within_its_bound():
     ec2, clock = lagging(enforce_lag=10_000)
     clock.now = -20_000.0
-    ec2.set_termination_protection("i-0001", True)
+    ec2.set_termination_protection("i-00000001", True)
     clock.now = 0.0
-    ec2.set_termination_protection("i-0001", False)
+    ec2.set_termination_protection("i-00000001", False)
     run_teardown(ec2, clock)
     assert sum(clock.slept) == clock.now == teardown.RETRY_SECONDS  # never past it

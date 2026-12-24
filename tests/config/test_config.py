@@ -2,7 +2,14 @@ from pathlib import Path
 
 import pytest
 
-from zab.config import BotConfig, ConfigError, allowed_users, load_config, merge_settings
+from zab.config import (
+    BotConfig,
+    ConfigError,
+    allowed_users,
+    codex_asks,
+    load_config,
+    merge_settings,
+)
 
 pytestmark = pytest.mark.contract
 
@@ -145,6 +152,17 @@ def test_text_uploads_default_on_and_configurable(tmp_path):
     assert off.render.auto_upload_text_ext == ["lean"] and off.render.max_text_uploads == 0
 
 
+def test_task_tools_option(tmp_path):
+    """#1065: `[backends.claude] task_tools`, off unless set, reaches the backend's config."""
+    path = tmp_path / "c.toml"
+    path.write_text('[backends.claude]\nkind="claude"\naccounts={main="~/.claude"}\n')
+    assert load_config(path).backends["claude"].task_tools is False
+    path.write_text(
+        '[backends.claude]\nkind="claude"\naccounts={main="~/.claude"}\ntask_tools=true\n'
+    )
+    assert load_config(path).backends["claude"].task_tools is True
+
+
 def test_claudeai_connectors_option(tmp_path):
     path = tmp_path / "c.toml"
     path.write_text(
@@ -219,3 +237,43 @@ def test_worktree_post_create_is_an_argument_list(tmp_path):
         path.write_text(f"[bridge]\nworktree_post_create = {bad}\n")
         with pytest.raises(ConfigError, match="worktree_post_create"):
             load_config(path)
+
+
+def test_the_settings_that_have_codex_ask_are_named(tmp_path):
+    """#1520: a config that has them still loads, `answer_external_approvals` too, so that an
+    upgrade never stops the bridge; the journal and the doctor name them (SPEC §7.6)."""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        """
+[backends.codex]
+kind = "codex"
+answer_external_approvals = true
+defaults = { approval = "on-request", model = "m" }
+[backends.second]
+kind = "codex"
+defaults = { model = "m" }
+[backends.claude]
+kind = "claude"
+accounts = { main = "account" }
+default_account = "main"
+defaults = { approval = "bypassPermissions" }
+[[projects]]
+channel = "a"
+path = "."
+[projects.backend_defaults.second]
+approval = ""
+[projects.backend_defaults.claude]
+approval = "plan"
+[[projects]]
+channel = "b"
+path = "."
+[projects.backend_defaults.codex]
+approval = "never"
+"""
+    )
+    config = load_config(path)
+    assert codex_asks(config) == [
+        'backends.codex.defaults.approval = "on-request"',
+        'projects.backend_defaults.second.approval = ""',
+    ]
+    assert codex_asks(load_config(Path(__file__).parents[2] / "config/zab.example.toml")) == []

@@ -193,10 +193,10 @@ def test_concurrent_misses_fetch_once_and_new_tips_refresh(site, monkeypatch):
     store.fetch_interval = 0.1
     original = store.git
 
-    def counted(repo, *args):
+    def counted(repo, *args, **kw):
         if args[0] == "fetch":
             fetches.append(args)
-        return original(repo, *args)
+        return original(repo, *args, **kw)
 
     monkeypatch.setattr(store, "git", counted)
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -840,10 +840,10 @@ def test_bogus_sha_burst_is_coalesced_and_does_not_delay_cached_hits(site, monke
     original, fetches = store.git, []
     original_fetch = store.fetch
 
-    def git_counted(repo, *args):
+    def git_counted(repo, *args, **kw):
         if args[0] == "fetch":
             fetches.append(args)
-        return original(repo, *args)
+        return original(repo, *args, **kw)
 
     def before_fetch(*args):
         cooling.set()
@@ -893,7 +893,8 @@ def test_large_response_chunks_and_never_sends_second_status(fail):
     handler.path, handler.command = "/alice/" + "a" * 40 + "/x", "GET"
     handler.server = SimpleNamespace(
         store=Mock(
-            prepare=Mock(return_value=True), read=Mock(return_value=(payload, "text/plain", False))
+            prepare=Mock(return_value=server.Tip(Path("repo"), None)),
+            read=Mock(return_value=(payload, "text/plain", False)),
         ),
         capacity=threading.BoundedSemaphore(8),
     )
@@ -918,11 +919,11 @@ def test_concurrent_valid_snapshots_wait_through_slow_fetch(site, monkeypatch):
     started, release = threading.Event(), threading.Event()
     original = store.git
 
-    def slow_fetch(repo, *args):
+    def slow_fetch(repo, *args, **kw):
         if args[0] == "fetch":
             started.set()
             assert release.wait(5)
-        return original(repo, *args)
+        return original(repo, *args, **kw)
 
     monkeypatch.setattr(store, "git", slow_fetch)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -942,11 +943,11 @@ def test_twenty_requests_share_one_slow_new_snapshot_fetch(site, monkeypatch):
     original = store.git
     fetched = []
 
-    def slow(repo, *args):
+    def slow(repo, *args, **kw):
         if args[0] == "fetch":
             fetched.append(True)
             threading.Event().wait(1.5)
-        return original(repo, *args)
+        return original(repo, *args, **kw)
 
     monkeypatch.setattr(store, "git", slow)
     barrier = threading.Barrier(20)
@@ -1023,10 +1024,10 @@ def test_thirty_five_participants_can_open_distinct_cold_snapshots(site, monkeyp
         shutil.copytree(remote, remote.with_name(f"guest{i}.git"))
     original = store.git
 
-    def slow_fetch(repo, *args):
+    def slow_fetch(repo, *args, **kw):
         if args[0] == "fetch":
             threading.Event().wait(0.05)
-        return original(repo, *args)
+        return original(repo, *args, **kw)
 
     monkeypatch.setattr(store, "git", slow_fetch)
     burst = threading.Barrier(35)

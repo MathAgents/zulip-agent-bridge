@@ -4,7 +4,8 @@
 
     uv run python workshop/admin/join_server.py --roster ROSTER [--keep keep.txt | --only SLUG …] \\
         --identity ~/.ssh/zab-deployer --server-key zab-admin-fleet.pub \\
-        [--known-hosts workshop/admin/out/known_hosts] [--parallel 8] [--remove] [--dry-run]
+        [--known-hosts workshop/admin/out/known_hosts] [--parallel 8] [--remove] [--dry-run] \\
+        [--region R --scope-tag KEY=VALUE …]
 
 A VM gets the server's fleet key at launch, as its EC2 key pair (ADMIN §5). One launched before
 the server, such as the kept `nt-agents-2026` fleet of Oct 9, has only the keys it got then,
@@ -29,8 +30,10 @@ identity itself (`ssh-keygen -y`) or its `.pub`, and refuses when it can read ne
 
 The key goes on stdin, and the remote program is a fixed text (CONTRIBUTING.md, rule 3). Both
 directions are idempotent. `--dry-run` connects and says what would change. A row without an
-`ip` is skipped. A stopped VM fails to connect: start it (`!start` through the bot needs no
-SSH) and run again.
+`ip` or an `instance` is skipped. A VM the roster names by its `instance` (#917) is reached at
+the address EC2 shows for it now, its key pinned under the instance: that needs `--region`,
+`--scope-tag` and boto3 (`uv run --with boto3`), and the deployer's AWS credential. A stopped
+VM fails to connect: start it (`!start` through the bot needs no SSH) and run again.
 """
 
 from __future__ import annotations
@@ -45,10 +48,14 @@ from pathlib import Path
 
 from admin_common import (
     DEFAULT_KNOWN_HOSTS,
+    Addresses,
+    add_lookup,
     first_line,
     format_table,
     host_of,
+    instance_of,
     load_roster,
+    lookup,
     read_keep,
     run_parallel,
     select_rows,
@@ -167,8 +174,9 @@ def join_argv(
 ) -> list[str]:
     mode = ("count" if remove else "check") if dry_run else "remove" if remove else "add"
     remote = shlex.join(["python3", "-I", "-c", REMOTE, mode])
-    options = ssh_options(known_hosts, identity=identity)
-    return ["ssh", "-F", "/dev/null", *options, f"ubuntu@{host}", "--", remote]
+    # a VM named by its instance has its key pinned under it (#917, `admin_common.Host`)
+    options = ssh_options(known_hosts, identity=identity, alias=getattr(host, "alias", ""))
+    return ["ssh", *options, f"ubuntu@{host}", "--", remote]
 
 
 def why_failed(stderr: str, stdout: str, code: int) -> str:
@@ -183,12 +191,13 @@ def why_failed(stderr: str, stdout: str, code: int) -> str:
 
 
 def join(
-    row, key: str, identity: str, known_hosts: str, *, dry_run: bool, remove: bool, runner
-) -> list[str]:
+    row, key: str, identity: str, known_hosts: str, *, dry_run: bool, remove: bool, runner,
+    addresses: Addresses | None = None,
+) -> list[str]:  # fmt: skip
     slug = slug_of(row)
-    if not (row.get("ip") or "").strip():
+    if not (row.get("ip") or "").strip() and not instance_of(row):
         return [slug, "", "skip: no VM in the roster"]
-    host = host_of(row)
+    host = host_of(row, addresses)  # #917: where EC2 says a VM named by its instance is
     argv = join_argv(host, identity, known_hosts, dry_run=dry_run, remove=remove)
     result = runner(argv, timeout_s=90.0, stdin=key + "\n")
     found = verdict(result.stdout.split(), dry_run=dry_run, remove=remove)
@@ -213,6 +222,7 @@ def main(argv: list[str] | None = None, *, runner=subprocess_runner) -> int:
     parser.add_argument("--parallel", type=int, default=8)
     parser.add_argument("--remove", action="store_true", help="take the key off")
     parser.add_argument("--dry-run", action="store_true")
+    add_lookup(parser)  # #917
     args = parser.parse_args(argv)
     try:
         identity = os.path.expanduser(args.identity)
@@ -231,6 +241,8 @@ def main(argv: list[str] | None = None, *, runner=subprocess_runner) -> int:
         rows = select_rows(load_roster(args.roster), only)
         if not 1 <= args.parallel <= 32:
             raise ValueError("--parallel takes 1 to 32")
+        addresses = lookup(args, rows)  # its dry run connects too
+
     except (ValueError, OSError) as exc:
         print(f"join refused: {exc}", file=sys.stderr)
         return 2
@@ -246,6 +258,7 @@ def main(argv: list[str] | None = None, *, runner=subprocess_runner) -> int:
             dry_run=args.dry_run,
             remove=args.remove,
             runner=runner,
+            addresses=addresses,
         ),
         parallel=args.parallel,
         on_error=lambda row, exc: [slug_of(row), "", f"FAILED: {first_line(str(exc))}"],

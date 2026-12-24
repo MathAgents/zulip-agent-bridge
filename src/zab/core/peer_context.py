@@ -34,6 +34,7 @@ CONTROL = re.compile(
     r"@[^\n]* approval needed:|@[^\n]* turn (?:completed|failed|interrupted)|"
     r"[^\n]+ · (?:\d+m \d+s|started <time:[^>\n]*>) · \d+ actions|"  # a status (#754)
     r"⏳ Waiting for a free slot|⏹ interrupted by bridge restart|"
+    r"⏳ Waiting: zab is being updated|"  # the admission gate's note (#996, `session.GATED`)
     r"💤 Idle ·|⏳ Running ·|⏸ Waiting for approval|⚠️ Error:|⑂ forked to |⑂ `|"
     r"💬 \[btw\]\(|"  # every part of a side answer (`btw.marker`, #716)
     r"(?:⚠️|🔧) \*\*Bridge\*\* \(not [^)\n]+\):)"  # presentation.bridge_note (#677)
@@ -179,7 +180,7 @@ async def peer_context(
     except Exception as exc:
         actor.log_error("Peer context unavailable", exc)
         return f"[Peer context unavailable; consult {topic_link}.]\n\n", None
-    cursor = actor.store.get(f"peer_cursor:{actor.row['id']}", 0)
+    cursor = actor.store.cursor(f"peer_cursor:{actor.row['id']}")
     rows = []
     held = (
         {row["message_id"] for row in actor.store.held(actor.row["id"])} if multi_party else set()

@@ -9,7 +9,8 @@ from dataclasses import replace
 
 import pytest
 
-from backends.claude_backend_helpers import FAKE, FIXTURES, drain
+from backends.claude_backend_helpers import FAKE, drain
+from claude_recordings import MODEL, recording
 from zab.backends import claude as cb
 from zab.backends import claude_usage as cu
 from zab.core.types import SessionSettings, SessionSpec, UserInput
@@ -22,7 +23,7 @@ pytestmark = [
 
 
 def records(name: str) -> list[dict]:
-    lines = (FIXTURES / f"{name}.jsonl").read_text().splitlines()
+    lines = recording(name).read_text().splitlines()
     return [json.loads(line) for line in lines]
 
 
@@ -60,10 +61,10 @@ def test_model_family():
 
 
 def test_a_multi_call_turn_takes_the_context_of_its_last_call():
-    turn = cu.parse_turn(result_of("tool_use"), "claude-haiku-4-5-20251001")
-    assert turn["context_tokens"] == 8 + 28_848 + 153  # the last iterations entry, not the sum
-    assert turn["context_window"] == 200_000
-    assert turn["models"] == {"claude-haiku-4-5-20251001": [60, 1388, 179_471, 15_312, 343]}
+    turn = cu.parse_turn(result_of("tool_use"), MODEL)
+    assert turn["context_tokens"] == 2 + 43_805 + 112  # the last iterations entry, not the sum
+    assert turn["context_window"] == 1_000_000
+    assert turn["models"] == {MODEL: [14, 1292, 266_288, 32_535, 179]}
     # a `[1m]` model finds its entry through canonicalModel; odd shapes are tolerated
     odd = {
         "modelUsage": {
@@ -105,14 +106,13 @@ async def test_usage_after_turns_and_after_a_restart(home):
     await run_turn(backend, sid)
     usage = await backend.usage(sid)
     assert [(w.label, w.used_fraction, w.resets_at) for w in usage.windows] == [
-        ("Session (5-hour)", 0.0, 1790577600.0),
-        ("Weekly · all models", 0.36, 1790910000.0),
+        ("Weekly · all models", 0.25, 4102444800.0),  # as `zab dev scrub` leaves every limit
     ]
     [tokens] = usage.models  # cumulative over both turns
-    assert tokens.model == "claude-haiku-4-5-20251001"
-    assert (tokens.input_tokens, tokens.output_tokens) == (20, 92)
-    assert (tokens.cache_read_tokens, tokens.cache_write_tokens) == (2 * 13_689, 2 * 11_511)
-    assert usage.context_tokens == 10 + 13_689 + 11_511 and usage.context_window == 200_000
+    assert tokens.model == MODEL
+    assert (tokens.input_tokens, tokens.output_tokens) == (4, 8)
+    assert (tokens.cache_read_tokens, tokens.cache_write_tokens) == (2 * 11_382, 2 * 28_091)
+    assert usage.context_tokens == 2 + 11_382 + 28_091 and usage.context_window == 1_000_000
     assert usage.as_of and usage.limits_as_of and not usage.unavailable
     await backend.close()
     # a restarted bridge reads the same numbers from the file
@@ -129,7 +129,8 @@ async def test_the_card_renders_with_the_core_formatter(home, tmp_path, monkeypa
     for r in recs:
         if r.get("kind") == "stdout" and r["data"].get("type") == "rate_limit_event":
             windows = r["data"]["rate_limit_info"]["unifiedWindows"]
-            windows["five_hour"]["utilization"] = 0.03
+            # the recorded event has the weekly window alone; others hold the 5-hour one too
+            windows["five_hour"] = {**windows["seven_day"], "utilization": 0.03}
             windows["seven_day"]["utilization"] = 0.23
             windows["seven_day_overage_included"] = {"utilization": 0.43, "resetsAt": 1790910000}
     fixture = tmp_path / "fable.jsonl"
@@ -144,7 +145,7 @@ async def test_the_card_renders_with_the_core_formatter(home, tmp_path, monkeypa
     assert "| Session (5-hour) | 🟩⬜⬜⬜⬜⬜⬜⬜⬜⬜ 3% |" in text
     assert "| Weekly · all models | 🟩🟩⬜⬜⬜⬜⬜⬜⬜⬜ 23% |" in text
     assert "| Weekly · Fable | 🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 43% |" in text
-    assert "Context: 25.2k of 200k tokens (13%)" in text
+    assert "Context: 39.5k of 1M tokens (4%)" in text
     assert "Cache hit:" in text and "$" not in text
     # the cache line's "cost" is the limits', no price (#1099)
     assert CACHE_WRITES in text and "cost" not in text.replace(CACHE_WRITES, "").lower()
@@ -159,7 +160,7 @@ async def test_limits_from_another_session_and_from_a_model_check(home):
     two = (await backend.create_session(SessionSpec(cwd=str(home["work"]), name="b"))).native_id
     await run_turn(backend, one)
     usage = await backend.usage(two)  # the account's limits, but no turn in this session
-    assert [w.label for w in usage.windows] == ["Session (5-hour)", "Weekly · all models"]
+    assert [w.label for w in usage.windows] == ["Weekly · all models"]
     assert usage.models == () and usage.context_tokens is None
     assert usage.unavailable == ("No turn has finished in this session yet",)
     # a model check is a short turn on the account: it refreshes the limits too
@@ -234,9 +235,9 @@ def test_a_file_from_an_older_release_renders_its_passed_resets_as_unknown(tmp_p
 def test_store_rename_prune_and_a_corrupt_file(tmp_path, caplog):
     path = tmp_path / "u.json"
     store = cu.UsageStore(str(path))
-    store.record_turn("old", result_of("simple"), "claude-haiku-4-5-20251001", 1.0)
+    store.record_turn("old", result_of("simple"), MODEL, 1.0)
     store.rename("old", "new")
-    assert store.usage("new", "acct").models[0].input_tokens == 10
+    assert store.usage("new", "acct").models[0].input_tokens == 2
     assert store.usage("old", "acct") is None
     store.save()
     assert oct(path.stat().st_mode & 0o777) == "0o600"
@@ -263,7 +264,7 @@ def test_totals_count_from_the_first_recorded_turn(tmp_path):
     again = cu.UsageStore(str(path))
     usage = again.usage("s2", "acct")
     assert usage.totals_since == 5.0 and usage.as_of == 9.0
-    assert usage.models[0].input_tokens == 20  # two turns of `simple`'s 10
+    assert usage.models[0].input_tokens == 4  # two turns of `simple`'s 2
 
 
 @pytest.mark.parametrize(

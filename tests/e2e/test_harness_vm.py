@@ -58,6 +58,25 @@ def test_ssh_takes_argument_lists_only_and_quotes_them():
         Vm("ws-zab-test", key=Path("k"), known_hosts=Path("kh"))  # an address, not a name
 
 
+def test_a_vm_named_by_its_instance_is_pinned_under_it_wherever_it_answers():
+    """#917: the key recorded under the instance, as scan_hosts.py records it, at whatever
+    address AWS gave the VM at its latest start (`Vm.at`)."""
+    rec = Recorder()
+    iid = "i-0123456789abcdef0"
+    machine = Vm("198.51.100.4", key=Path("/k/key.pem"), known_hosts=Path("/k/kh"), runner=rec,
+                 alias=iid)  # fmt: skip
+    machine.run(["true"])
+    machine.at("198.51.100.9")
+    machine.run(["true"])
+    assert [argv[-3] for argv in rec.calls] == ["ubuntu@198.51.100.4", "ubuntu@198.51.100.9"]
+    assert all(f"HostKeyAlias={iid}" in argv and "CheckHostIP=no" in argv for argv in rec.calls)
+    assert all("UpdateHostKeys=no" in argv for argv in rec.calls)
+    with pytest.raises(ValueError):
+        machine.at("ws-zab-test")
+    with pytest.raises(ValueError, match="not an instance ID"):
+        Vm("198.51.100.4", key=Path("k"), known_hosts=Path("kh"), alias="ws-zab-test")
+
+
 def test_script_passes_inputs_as_positional_arguments():
     machine, rec = vm()
     machine.script('echo "$1"', "a b; c", sudo=True)
@@ -393,6 +412,19 @@ def test_no_result_is_neither_pass_nor_fail():
     assert report.Report(results=[passed, skipped, failed]).verdict == "FAIL"
     assert report.Report(results=[passed], problems=["pytest exited 2"]).verdict == "FAIL"
     assert report.Report(results=[passed]).verdict == "PASS"
+
+
+@pytest.mark.parametrize(("target", "verdict"), [(True, "PASS"), (False, "NO-RESULT")])
+def test_an_undecided_target_is_no_bound_on_the_verdict(target, verdict):
+    """#1342 (the review of #1403): beside a required scenario that passed every part, another
+    whose timing, 22 s against 20 s with 4 s of the rig's outage, is neither met nor missed
+    (#943). As a target, it is recorded and the run passes; as a hard bound, no result."""
+    required = report.ScenarioResult(1, "Basics", parts=["a"], passed_parts=["a"])
+    timed = report.ScenarioResult(3, "Watchdog", parts=["b"], passed_parts=["b"])
+    took = timed.timing("restart", 22, high=20, target=target, outage=4)
+    assert took.undecided and not took.failed and timed.effective == "passed"
+    run = report.Report(results=[required, timed], required=[1])
+    assert run.missed() == [] and run.verdict == verdict
 
 
 def test_local_commands_read_no_stdin(monkeypatch):

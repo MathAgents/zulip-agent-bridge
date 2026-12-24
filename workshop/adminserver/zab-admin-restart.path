@@ -1,0 +1,16 @@
+# docs/ADMIN.md §1.9 (#1186): restart the units that hold no plan when the bot asks, at its quiet
+# moment, for a library update: it rewrites /var/lib/zab-admin/restart-request in place (which
+# tmpfiles.conf makes, so that it always exists), and its close after the write starts the
+# oneshot. Root never reads the file: its content is the bot's alone, and asks nothing else.
+# Only while the running release takes updates up itself, as needrestart.conf's condition: after
+# a downgrade to a release without it, neither this nor its oneshot starts.
+[Unit]
+Description=zab admin: restart the units that hold no plan when the bots ask
+ConditionPathExists=/opt/zab-admin/current/src/zab/admin/librestart.py
+
+[Path]
+PathChanged=/var/lib/zab-admin/restart-request
+Unit=zab-admin-restart.service
+
+[Install]
+WantedBy=paths.target

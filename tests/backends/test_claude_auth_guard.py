@@ -17,7 +17,8 @@ import time
 
 import pytest
 
-from backends.claude_backend_helpers import FIXTURES, calls, drain, make_backend
+from backends.claude_backend_helpers import calls, drain, make_backend
+from claude_recordings import recording
 from zab.backends import claude as cb
 from zab.core.types import (
     ItemStarted,
@@ -60,7 +61,7 @@ async def until(predicate) -> None:
 def hanging_fixture(tmp_path, monkeypatch, name: str, *, upto: str | None) -> None:
     """Replay `name` up to (not including) its `result`, then wait for a signal; with `upto`,
     keep only the records up to the first `system` object of that subtype (and the result)."""
-    records = [json.loads(line) for line in (FIXTURES / f"{name}.jsonl").read_text().splitlines()]
+    records = [json.loads(line) for line in recording(name).read_text().splitlines()]
     if upto is not None:
         cut = next(
             i

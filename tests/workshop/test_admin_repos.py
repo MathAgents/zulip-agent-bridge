@@ -15,6 +15,7 @@ import urllib.error
 import admin_common as ac
 import provision_repos as pr
 import pytest
+from zulip_provision import ZulipAdminError
 
 TOKEN = "ghp_" + "T" * 36  # a decoy in the token's format: must never reach argv or output
 ROSTER = """slug,github,first_name,last_name,email,repo,github_id,host,ip,zulip_user_id,notes
@@ -127,6 +128,9 @@ class FakeZulip:
         self.fields = {"101": "AliceGH", "102": ""} if fields is None else fields
         self.field_name = field_name
         self.emails = emails or {}  # user id -> delivery e-mail
+        self.unlisted: dict[int, dict] = {}  # user id -> the user `GET /users/{id}` gives
+        self.failing: dict[int, Exception] = {}  # user id -> what that read raises
+        self.asked: list[int] = []
         self.closed = False
 
     def profile_fields(self):
@@ -141,6 +145,16 @@ class FakeZulip:
                 user["delivery_email"] = self.emails[uid]
             users.append(user)
         return users
+
+    def user(self, user_id, *, profile=False):
+        """`GET /users/{id}`: a user the bulk listing leaves out (#1093), else "No such user"."""
+        assert profile  # its GitHub field is read
+        self.asked.append(user_id)
+        if user_id in self.failing:  # a 5xx or a rate limit, its retries spent
+            raise self.failing[user_id]
+        if user_id in self.unlisted:
+            return self.unlisted[user_id]
+        raise ZulipAdminError("BAD_REQUEST", 400, "No such user")
 
     def close(self):
         self.closed = True
@@ -425,6 +439,24 @@ def test_a_failed_push_test_fails_the_row(roster):
     assert rows_of(roster)["alice"]["repo_status"] == "ok"
 
 
+def test_a_failed_clone_fails_the_row_with_the_reason_setup_repo_gives(roster, capsys):
+    """`zab setup-repo` puts the reason on its message's first line (#1718), and it fits."""
+    said = "git clone failed (6 tries in 31 s): git@github.com: Permission denied (publickey)."
+
+    class Refused(FakeRunner):
+        def __call__(self, argv, **kwargs):
+            done = super().__call__(argv, **kwargs)
+            if "setup-repo" in argv[-1] and "alice" in argv[-1]:
+                return ac.RunResult(1, "key: …\n", f"zab setup-repo: {said}\nThe repository …\n")
+            return done
+
+    gh = FakeGitHub()
+    assert run_main(roster, gh, Refused(gh)) == 1
+    status = f"setup-repo: zab setup-repo: {said}"
+    assert rows_of(roster)["alice"]["repo_status"] == status
+    assert f"FAILED: {status}" in capsys.readouterr().out
+
+
 def test_a_github_error_is_reported_per_row_without_the_token(roster, capsys):
     gh = FakeGitHub(fail={"create": f"Bad credentials {TOKEN}"})
     assert run_main(roster, gh, FakeRunner(gh)) == 1
@@ -499,6 +531,128 @@ def test_a_new_repository_is_private_and_its_description_names_no_event():
         "auto_init": False,
     }
     assert not re.search(r"\b20\d\d\b|number theorists|Oct", body["description"])
+
+
+def pub_key(n: int) -> str:
+    """A made-up ed25519 public key, the `n`th: its body, as GitHub lists one."""
+    return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + f"{n:04d}".rjust(43, "Q")
+
+
+class PagedGitHub:
+    """GitHub's listings and its deploy-key endpoints as `pr.GitHub` calls them (#1352): each
+    listing 100 a page by `page`, as GitHub serves them; a POST of a key already registered
+    answers 422 with GitHub's own `errors`."""
+
+    def __init__(self, keys=(), invitations=(), repos=()):
+        self.keys = [{"id": i, "key": k, "title": t, "read_only": False}
+                     for i, (k, t) in enumerate(keys)]  # fmt: skip
+        self.lists = {"/invitations": list(invitations), "/orgs/MathAgents/repos": list(repos)}
+        self.seen: list[tuple[str, str]] = []
+
+    def __call__(self, req, timeout):
+        method, url = req.get_method(), req.full_url.removeprefix("https://api.github.com")
+        self.seen.append((method, url))
+        path, _, query = url.partition("?")
+        if method == "POST" and path.endswith("/keys"):
+            body = json.loads(req.data)
+            body["key"] = " ".join(body["key"].split()[:2])  # GitHub keeps no comment
+            if any(k["key"] == body["key"] for k in self.keys):
+                said = {"message": "Validation Failed", "errors": [
+                    {"resource": "PublicKey", "code": "custom", "field": "key",
+                     "message": "key is already in use"}]}  # fmt: skip
+                raise urllib.error.HTTPError(
+                    req.full_url, 422, "Unprocessable", {}, io.BytesIO(json.dumps(said).encode())
+                )
+            self.keys.append({"id": len(self.keys), "key": body["key"], "title": body["title"]})
+            return FakeResponse(201, self.keys[-1])
+        listing = (
+            self.keys
+            if path.endswith("/keys")
+            else next(v for k, v in self.lists.items() if path.endswith(k))
+        )
+        args = dict(part.split("=", 1) for part in query.split("&"))
+        size, page = int(args.get("per_page", 30)), int(args.get("page", 1))
+        return FakeResponse(200, listing[(page - 1) * size : page * size])
+
+
+def test_every_listing_reads_every_page():
+    """#1352: GitHub serves at most 100 a page. Each listing of the client, the deploy keys, the
+    invitations and the private repositories, reads page after page until one holds fewer;
+    `repo_empty` alone reads one commit, which is all it asks."""
+    keys = [(pub_key(n), f"zab ws-old-{n}") for n in range(101)]
+    invited = [{"id": n, "invitee": {"login": f"user{n}"}} for n in range(250)]
+    repos = [{"name": f"r{n}", "private": True} for n in range(100)]
+    github = PagedGitHub(keys, invited, repos)
+    gh = pr.GitHub(TOKEN, urlopen=github)
+    assert [k["key"] for k in gh.deploy_keys("MathAgents", "alice")] == [k for k, _ in keys]
+    assert len(gh.invitations("MathAgents", "alice")) == 250
+    assert gh.private_repos("MathAgents") == [f"r{n}" for n in range(100)]  # then an empty page
+    assert [url for _, url in github.seen] == [
+        *(f"/repos/MathAgents/alice/keys?per_page=100&page={n}" for n in (1, 2)),
+        *(f"/repos/MathAgents/alice/invitations?per_page=100&page={n}" for n in (1, 2, 3)),
+        *(f"/orgs/MathAgents/repos?type=private&per_page=100&page={n}" for n in (1, 2)),
+    ]
+
+
+def test_a_key_past_the_first_page_is_present_and_never_posted_again(roster, capsys):
+    """#1352, as A5 met it on the rig: a repository with 100 keys of VMs long gone, the VM's own
+    the 101st. A repeat run finds it, on the second page, and posts nothing, where it read the
+    first page alone and posted the key again, which GitHub refused (422)."""
+    gh = FakeGitHub(
+        repos={"alice": {"empty": False}}, collaborators={"alice": {"alicegh": "admin"}}
+    )
+    own = " ".join(PUB[ALICE].split()[:2])
+    github = PagedGitHub(
+        [(pub_key(n), "zab ws-alice") for n in range(100)] + [(own, "zab ws-alice")]
+    )
+    real = pr.GitHub(TOKEN, urlopen=github)
+    gh.deploy_keys, gh.add_deploy_key = real.deploy_keys, real.add_deploy_key
+    assert run_main(roster, gh, FakeRunner(gh), "--only", "alice") == 0
+    assert not any(method == "POST" for method, _ in github.seen) and len(github.keys) == 101
+    assert rows_of(roster)["alice"]["repo_status"] == "ok"
+    assert "alice" in capsys.readouterr().out
+
+
+def test_a_refused_key_says_why_in_the_rows_status(roster, capsys):
+    """#1352: a 422 says what GitHub said of it, `key is already in use`, in the row's status and
+    the result's table, where it said `Validation Failed` alone. Here the listing GitHub gives
+    holds no such key, as a page it never served."""
+    gh = FakeGitHub(
+        repos={"alice": {"empty": False}}, collaborators={"alice": {"alicegh": "admin"}}
+    )
+    github = PagedGitHub([(" ".join(PUB[ALICE].split()[:2]), "zab ws-alice")])
+    real = pr.GitHub(TOKEN, urlopen=github)
+    gh.deploy_keys, gh.add_deploy_key = (lambda org, name: []), real.add_deploy_key
+    assert run_main(roster, gh, FakeRunner(gh), "--only", "alice") == 1
+    said = "HTTP 422 Validation Failed: key is already in use"
+    assert said in rows_of(roster)["alice"]["repo_status"] and said in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("payload", "why"),
+    [
+        ({"message": "Validation Failed", "errors": [{"message": "key is already in use"}]},
+         "Validation Failed: key is already in use"),
+        ({"message": "Validation Failed", "errors": [{"code": "missing_field"}, "plain words"]},
+         "Validation Failed: missing_field; plain words"),
+        ({"message": "Validation Failed", "errors": [{"message": f"e{n}"} for n in range(5)]},
+         "Validation Failed: e0; e1; e2; and 2 more"),
+        ({"message": "Bad", "errors": [{"message": "x" * 500 + "\nsecond line"}]},
+         "Bad: " + "x" * 119 + "…"),
+        ({"message": f"Bad credentials {TOKEN}", "errors": [{"message": f"token={TOKEN}"}]},
+         "Bad credentials [redacted]: token=[redacted]"),
+        ({"errors": "not a list"}, ""),
+        (["not", "a", "dict"], ""),
+        (None, ""),
+    ],
+    ids=["422", "code and words", "five", "long", "token", "odd errors", "a list", "none"],
+)  # fmt: skip
+def test_githubs_own_words_say_why_bounded_and_redacted(payload, why):
+    """#1352: `GitHubError` names GitHub's `message` and its `errors`' own words, each on one
+    line, cut at 120 characters, at most three, redacted as every error here is."""
+    error = pr.GitHubError("POST", "/repos/MathAgents/alice/keys", 422, payload)
+    assert str(error) == f"GitHub POST /repos/MathAgents/alice/keys: HTTP 422 {why}".strip()
+    assert TOKEN not in str(error)
 
 
 def test_the_http_layer_sends_the_token_only_as_a_bearer_header():
@@ -773,6 +927,55 @@ def test_logins_that_cannot_be_invited_are_reported(roster, fields, state):
     assert run_main(roster, gh, FakeRunner(gh), zulip=FakeZulip(fields)) == 0  # not a failure
     assert not any(w[0] == "invite" for w in gh.writes)
     assert invite_state(roster)[1] == state
+
+
+def test_a_recorded_user_the_listing_leaves_out_is_read_on_its_own(roster, capsys):
+    """#1093: alice's recorded 101 isn't in the bulk `GET /users`, but `GET /users/101` has
+    her, GitHub field included: her login is invited, after one request, said on one line."""
+    gh = FakeGitHub()
+    text = pathlib.Path(roster).read_text().replace("alice,AliceGH,", "alice,,")
+    pathlib.Path(roster).write_text(text)
+    zulip = FakeZulip({"102": ""})
+    zulip.unlisted[101] = {"user_id": 101, "is_bot": False, "is_active": True,
+                           "profile_data": {"7": {"value": "AliceGH"}}}  # fmt: skip
+    assert run_main(roster, gh, FakeRunner(gh), zulip=zulip) == 0
+    assert ("invite", "alice", "AliceGH") in gh.writes and zulip.asked == [101]
+    assert invite_state(roster) == ("AliceGH", "invited")
+    assert "user 101: not in GET /users; read from GET /users/101\n" in capsys.readouterr().err
+
+
+def claiming(login: str) -> dict:
+    """A human the bulk listing leaves out, whose GitHub field says `login`."""
+    return {"is_bot": False, "is_active": True, "profile_data": {"7": {"value": login}}}
+
+
+@pytest.mark.parametrize("only", [["--only", "alice"], []], ids=["--only alice", "all"])
+def test_an_unlisted_rows_claim_counts_with_only_or_not(roster, only):
+    """Review of #1206, B1, Codex P1: alice and bob both missing from the bulk listing,
+    both claiming AliceGH in Zulip, neither row recording a login: no invitation, with
+    `--only alice` too, since every row's recorded user is read for its claim."""
+    gh = FakeGitHub()
+    text = pathlib.Path(roster).read_text().replace("alice,AliceGH,", "alice,,")
+    pathlib.Path(roster).write_text(text)
+    zulip = FakeZulip({})
+    zulip.unlisted = {101: {"user_id": 101, **claiming("AliceGH")},
+                      102: {"user_id": 102, **claiming("AliceGH")}}  # fmt: skip
+    assert run_main(roster, gh, FakeRunner(gh), *only, zulip=zulip) == 0
+    assert not any(w[0] == "invite" for w in gh.writes) and sorted(zulip.asked) == [101, 102]
+    assert "also claimed by bob" in invite_state(roster)[1]
+
+
+def test_a_failed_read_of_an_unlisted_user_stops_the_run(roster, capsys):
+    """Review of #1206, B2, Codex P1: a 503 on bob's read is no "no such user": it would
+    drop his claim. The run stops before any GitHub write."""
+    gh = FakeGitHub()
+    text = pathlib.Path(roster).read_text().replace("alice,AliceGH,", "alice,,")
+    pathlib.Path(roster).write_text(text)
+    zulip = FakeZulip({})
+    zulip.unlisted = {101: {"user_id": 101, **claiming("AliceGH")}}
+    zulip.failing = {102: ZulipAdminError("HTTP_ERROR", 503)}
+    assert run_main(roster, gh, FakeRunner(gh), zulip=zulip) == 2
+    assert not gh.writes and "Zulip: Zulip HTTP_ERROR (HTTP 503)" in capsys.readouterr().err
 
 
 def test_a_participant_not_on_zulip_yet(roster):
@@ -1244,14 +1447,23 @@ def test_the_listing_of_private_repositories_is_read_page_by_page():
     def urlopen(req, timeout):
         seen.append(req.full_url)
         page = int(req.full_url.rsplit("page=", 1)[1])
-        return FakeResponse(200, pages[page])
+        return FakeResponse(200, pages.get(page, []))
 
     gh = pr.GitHub(TOKEN, urlopen=urlopen)
     names = gh.private_repos("MathAgents")
     assert len(names) == 101 and names[-1] == "last" and len(seen) == 2
+    # exactly `pages` full pages are all there is when the next is empty (Codex round 2 on
+    # #1353); one item past them is too many
     pages[2] = [{"name": f"s{i}", "private": True} for i in range(100)]
+    assert len(gh.private_repos("MathAgents", pages=2)) == 200 and len(seen) == 5
+    pages[3] = [{"name": "past", "private": True}]
     with pytest.raises(pr.GitHubError, match="over 2 pages"):
         gh.private_repos("MathAgents", pages=2)
+    # a page's records are taken before the next page is read, never all of them at once:
+    # `private_repos` keeps only the names (Codex round 3 on #1353)
+    seen.clear()
+    listing = gh._pages("/orgs/MathAgents/repos?type=private", 2)
+    assert next(listing) == {"name": "r0", "private": True} and len(seen) == 1
 
 
 def test_a_long_state_is_compared_as_the_roster_stores_it(roster, capsys):

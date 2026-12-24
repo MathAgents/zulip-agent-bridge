@@ -26,11 +26,14 @@ import logging
 import os
 import pwd
 import re
+import signal
 import stat
 import tempfile
+import threading
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,7 +41,9 @@ from typing import Any
 
 from zab.config import BotConfig
 from zab.core.store import BotLock, Store
-from zab.waker.service import READY, STATES, WORKSHOP, error_code, forget
+from zab.waker.service import READY, STATES, UNREAD, WORKSHOP, error_code, forget, kind_of
+from zab.waker.service import participant as participant_of
+from zab.waker.starter_client import CALLS, StarterError
 from zab.zulip.client import ZulipClient
 
 LOG = logging.getLogger("zab.waker")
@@ -49,6 +54,10 @@ ADMIN_USER, WAKER_GROUP = "zab-admin", "zab-waker"
 _WORKSHOP_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?")
 STARTER_KEYS = {"starter", "state_dir", "status_file", "workshop"}
 BOT_KEYS = {"name", "instance_id", "zuliprc", "allow_user_ids", "allow_emails"}
+#: Direct mode: seconds that a start's turn lasts, at least. AWS takes 5 `StartInstances` at once
+#: from an account in a region, then 2 a second: with such turns, however fast EC2 answers, at most
+#: 2 + 2t starts reach it in any t seconds (#1639).
+TURN = 0.5
 #: Starter mode: seconds between writes of the status file and checks of the config.
 PUBLISH = 30.0
 #: Starter mode: a workshop's first state refresh is retried after RETRY seconds, doubling to
@@ -107,6 +116,9 @@ def entry(row: dict, names: set[str], check: Callable[[Path], None]) -> tuple[Bo
     bot = BotConfig(**row)
     if not bot.name or bot.name in names:
         raise ValueError("bot names must be nonempty and unique")
+    if not kind_of(bot.name) or not bot.name.partition("-")[2]:
+        # without its row's slug, nothing says whose VM the bot may start (#1407)
+        raise ValueError("a bot's name is codex-<slug> or claude-<slug>, as push_waker.py writes")
     names.add(bot.name)
     if not isinstance(bot.allow_user_ids, list) or any(
         type(uid) is not int or uid <= 0 for uid in bot.allow_user_ids
@@ -117,6 +129,10 @@ def entry(row: dict, names: set[str], check: Callable[[Path], None]) -> tuple[Bo
         for email in bot.allow_emails
     ):
         raise ValueError("invalid allow_emails")
+    if bot.allow_user_ids:
+        # The participant's recorded ID alone (#1459, SPEC §13.4): beside it, the roster e-mail
+        # would admit whoever holds that address now. An entry written before 0.2.27 has both.
+        bot.allow_emails = []
     check(Path(bot.zuliprc))
     return bot, instance
 
@@ -134,7 +150,10 @@ def load(path: Path) -> tuple[dict, list[tuple[BotConfig, str]]]:
     if not isinstance(workshop, str) or not re.fullmatch(r"[A-Za-z0-9._:/=+@-]{1,256}", workshop):
         raise ValueError("workshop must be the value of the VMs' workshop tag")
     names: set[str] = set()
-    entries = [entry(row, names, private_file) for row in config.get("bots", [])]
+    rows = config.get("bots", [])
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("expected [[bots]] entries")
+    entries = [entry(row, names, private_file) for row in rows]
     if not entries:
         raise ValueError("configure at least one opted-in bot")
     return config, entries
@@ -176,8 +195,10 @@ def load_fleets(path: Path, config: dict) -> tuple[dict, list[tuple[BotConfig, s
             raise ValueError(f"workshop {name} appears twice")
         if type(organizers) is not int or organizers <= 0:
             raise ValueError("organizers_channel must be a positive channel ID")
-        fleet = Fleet(name, organizers)
-        for row in table.get("bots", []):
+        fleet, rows = Fleet(name, organizers), table.get("bots", [])
+        if not isinstance(rows, list):
+            raise ValueError("a [[workshop]] has name, organizers_channel and [[workshop.bots]]")
+        for row in rows:
             zuliprc = row.get("zuliprc") if isinstance(row, dict) else None
             if not isinstance(zuliprc, str) or set(row) - BOT_KEYS:
                 raise ValueError(f"a bot has {', '.join(sorted(BOT_KEYS))}")
@@ -195,10 +216,12 @@ def load_fleets(path: Path, config: dict) -> tuple[dict, list[tuple[BotConfig, s
 
 
 class Regions:
-    """Keep region routing inside the EC2 adapter; instance IDs remain opt-in only."""
+    """Keep region routing inside the EC2 adapter; instance IDs remain opt-in only. `workshop`
+    is the VMs' `workshop` tag value."""
 
-    def __init__(self, regions: dict, clients: dict) -> None:
-        self.regions, self.clients = regions, clients
+    def __init__(self, regions: dict, clients: dict, workshop: str) -> None:
+        self.regions, self.clients, self.workshop = regions, clients, workshop
+        self.turn = threading.Lock()  # a start's, with its read
 
     def describe_instances(self, *, Filters: list) -> dict:
         reservations = []
@@ -210,19 +233,50 @@ class Regions:
                     "Values": [i for i, r in self.regions.items() if r == region],
                 }
             )
-            response = client.describe_instances(Filters=filters)
-            reservations.extend(response["Reservations"])
-            while response.get("NextToken"):
-                response = client.describe_instances(
-                    Filters=filters, NextToken=response["NextToken"]
-                )
-                reservations.extend(response["Reservations"])
+            reservations.extend(self.read(client, filters))
         return {"Reservations": reservations}
 
-    def start_instances(self, *, InstanceIds: list[str]) -> dict:
+    @staticmethod
+    def read(client: Any, filters: list) -> list:
+        """One region's reservations, every page."""
+        response = client.describe_instances(Filters=filters)
+        reservations = list(response["Reservations"])
+        while response.get("NextToken"):
+            response = client.describe_instances(Filters=filters, NextToken=response["NextToken"])
+            reservations.extend(response["Reservations"])
+        return reservations
+
+    def start_instances(self, *, InstanceIds: list[str], participant: str) -> dict:
+        """Start one VM, as the admin server's starter does (#1407): read it alone, in its own
+        region, just before, and refuse one whose `participant` tag is another by now, or that
+        isn't stopped. One start at a time, in turns of `TURN` seconds or more: the pool's
+        threads together ask for more than AWS takes (`service.THROTTLED`), and a wake that it
+        refuses three times starts nothing."""
         if len(InstanceIds) != 1:
             raise ValueError("start one opted-in instance at a time")
-        return self.clients[self.regions[InstanceIds[0]]].start_instances(InstanceIds=InstanceIds)
+        with self.turn:
+            over = time.monotonic() + TURN
+            try:
+                return self.start(InstanceIds, participant)
+            finally:
+                time.sleep(max(0.0, over - time.monotonic()))
+
+    def start(self, InstanceIds: list[str], participant: str) -> dict:
+        client = self.clients[self.regions[InstanceIds[0]]]
+        filters = [
+            {"Name": "tag:workshop", "Values": [self.workshop]},
+            {"Name": "instance-id", "Values": InstanceIds},
+        ]
+        try:
+            vms = [i for r in self.read(client, filters) for i in r["Instances"]]
+        except Exception as exc:  # no start was made: said as the starter says it, whatever failed
+            LOG.warning("Can't start %s: it can't be read (%s)", InstanceIds[0], error_code(exc))
+            raise StarterError(UNREAD) from exc
+        if len(vms) != 1 or participant_of(vms[0].get("Tags", [])) != participant:
+            raise StarterError("refused")
+        if vms[0]["State"]["Name"] != "stopped":
+            raise StarterError("not-stopped")
+        return client.start_instances(InstanceIds=InstanceIds)
 
     def close(self) -> None:
         for client in self.clients.values():
@@ -267,7 +321,8 @@ def stored(store: Store, prefix: str, name: str) -> Any:
 
 def ready(store: Store, names: list[str], running: dict[str, float]) -> None:
     """Starter mode: each workshop's `ready_at` (#717), when its waker last served: now, once
-    its run has lasted `UP_AFTER` (`running` holds each run's start). A waker killed at every
+    its run has lasted `UP_AFTER` (`running` holds each run's start), unless its last poll of EC2
+    failed: until a read works, it can start nothing (#1746). A waker killed at every
     start, as on Nov 1, writes the status file at each, but never moves this. It is kept in the
     store, so that a restart (each config change) shows the last run's; a workshop without one,
     new or from an earlier release, gets the first start's. The bots say a waker whose
@@ -275,8 +330,12 @@ def ready(store: Store, names: list[str], running: dict[str, float]) -> None:
     now = time.time()
     for name in names:
         since, last = running.get(name), stored(store, READY, name)
-        if (since is not None and now - since >= UP_AFTER) or type(last) not in (int, float):
-            store.set(f"{READY}{name}", now)  # none yet, or damaged: this start's
+        # Not the last read's time, ever: a slow Zulip can hold the next one back for minutes.
+        seen = stored(store, STATES, name)
+        failing = isinstance(seen, dict) and seen.get(UNREAD)
+        serves = since is not None and now - since >= UP_AFTER and not failing
+        if serves or type(last) not in (int, float):  # none yet, or damaged: this start's
+            store.set(f"{READY}{name}", now)
 
 
 def publish(path: Path, data: dict) -> None:
@@ -310,12 +369,14 @@ async def supervise(
     to `RETRY_MAX`: the starter may not know the workshop (yet, or any more), or fail. Each new
     error is logged once. A run that fails is logged and a new waker built, since `Waker.run`
     closes its Zulip clients. The backoff and the log start afresh only after a run that lasted
-    `RETRY_MAX`. While a run lasts, `running` holds its start, for `ready`."""
-    delay, last, announced = RETRY, None, False
+    `RETRY_MAX`. While a run lasts, `running` holds its start, for `ready`. However many tries the
+    first refresh takes, the catch-up counts from before them (`BotQueues.behind`, #918)."""
+    delay, last, announced, behind = RETRY, None, False, time.time()
     while True:
         waker, started = None, None
         try:
             waker = make()
+            waker.source.behind = behind
             await waker.refresh(force=True)
             if last is not None and not announced:
                 LOG.info("Workshop %s: waker running again", name)
@@ -325,8 +386,10 @@ async def supervise(
                 running[name] = time.time()
             await waker.run()
         except Exception as exc:
-            if started is not None and time.monotonic() - started >= RETRY_MAX:
-                delay, last = RETRY, None  # it ran for a while: a new episode
+            if started is not None:
+                behind = time.time()  # its bots listened until now
+                if time.monotonic() - started >= RETRY_MAX:
+                    delay, last = RETRY, None  # it ran for a while: a new episode
             error = error_code(exc)
             if error != last:
                 LOG.warning("Workshop %s: no waker (%s); retrying with a backoff", name, error)
@@ -367,6 +430,18 @@ async def serve(
             task.cancel()
 
 
+async def stoppable(work: Coroutine[Any, Any, None]) -> None:
+    """Run `work`, either mode's run, which a SIGTERM (`systemctl restart`: a deploy, a library
+    update) ends as a new config ends starter mode's: a wake cut short takes its cooldown back, and
+    the next run asks for its start (#1639)."""
+    task = asyncio.current_task()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        await work
+    except asyncio.CancelledError:
+        LOG.info("Stopped by SIGTERM: exiting")
+
+
 def run_fleets(path: Path, config: dict, entries: list[tuple[BotConfig, str]], store: Store):
     """Starter mode (module doc): no AWS SDK and no AWS credential in this process."""
     from zab.waker.service import Target, Waker
@@ -375,6 +450,9 @@ def run_fleets(path: Path, config: dict, entries: list[tuple[BotConfig, str]], s
     fleets = config["fleets"]
     client = StarterClient(config["starter"], {i: f.name for f in fleets for _, i in f.entries})
     written = path.stat().st_mtime  # a bot's opt-in, at the latest: its catch-up (#403)
+    # The starter has at most `CALLS` calls of every workshop's wakers at once: a start's answer is
+    # waited for no longer than those take (`starter_client.START_TIMEOUT`, #1639).
+    calls = ThreadPoolExecutor(CALLS)
 
     def maker(fleet: Fleet) -> Callable[[], Waker]:
         def make() -> Waker:  # new Zulip clients each time: a finished run closed the last
@@ -382,14 +460,22 @@ def run_fleets(path: Path, config: dict, entries: list[tuple[BotConfig, str]], s
                 Target(bot, i, ZulipClient.from_zuliprc(bot.zuliprc)) for bot, i in fleet.entries
             ]
             key = f"{STATES}{fleet.name}"
-            return Waker(
-                targets, client, store, fleet.organizers, fleet.name, key, opted_in=written
-            )
+            return Waker(targets, client, store, fleet.organizers, fleet.name, key, written, calls)
 
         return make
 
     makers = [(fleet.name, maker(fleet)) for fleet in fleets]
-    asyncio.run(serve(makers, path, config, entries, store))
+
+    async def run() -> None:
+        try:
+            await stoppable(serve(makers, path, config, entries, store))
+        finally:
+            # `calls` waits for its threads: a start's answer would keep the waker away, and
+            # the next run catches up on the last minutes alone (`queues.CATCH_UP_AGE`)
+            client.close()
+
+    with calls:
+        asyncio.run(run())
 
 
 def wait_for(path: Path) -> None:
@@ -496,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 for region in set(regions.values())
             },
+            config["workshop"],
         )
         lock = BotLock(directory, "central-waker")
         try:
@@ -505,7 +592,11 @@ def main(argv: list[str] | None = None) -> int:
             ]
             organizers, workshop = config["organizers_channel"], config["workshop"]
             written = args.config.stat().st_mtime  # a bot's opt-in, at the latest (#403)
-            asyncio.run(Waker(targets, ec2, store, organizers, workshop, opted_in=written).run())
+            with ThreadPoolExecutor(CALLS) as calls:  # its end waits for the starts under way
+                waker = Waker(
+                    targets, ec2, store, organizers, workshop, opted_in=written, pool=calls
+                )
+                asyncio.run(stoppable(waker.run()))
         finally:
             lock.close()
             ec2.close()

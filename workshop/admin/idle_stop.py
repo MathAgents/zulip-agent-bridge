@@ -16,6 +16,10 @@ holds:
     (`!detach` keeps the running turn);
   - a Codex row counts while `zab.service` or any `codex-app-server*` unit is active (Codex
     turns run in the daemon, which outlives the bridge), at any age;
+  - a Claude row whose recorded process group can't be one (`_group`: not a whole number, below 2,
+    or 2^31 and more; the bridge records none such) counts as one with none recorded, and is never
+    checked; when no other turn runs, the verdict names it, "staying up only for a claude turn
+    whose process group can't be checked (possibly stale: …)", like the rows below (#1387);
   - when the only thing holding the VM up is a row with no recorded process in a detached
     session, more than 24 hours old, the verdict names it as possibly stale ("staying up only
     for a detached codex turn running 31 h (possibly stale: check with `zab status`)"); such
@@ -45,7 +49,10 @@ holds:
   ignores don't count: `Store.claim` records every message a bot sees as `ignored` before it
   looks at the sender, so other people's posts in a shared channel would otherwise keep the VM
   up indefinitely (codex on #218). Commands such as `!status` stay `ignored` too; a VM the
-  waker started for one is covered by the first rule;
+  waker started for one is covered by the first rule. A newest activity in the future (the clock
+  set back since, or a store edited by hand) holds the VM until N minutes after it, however far
+  ahead, since it may hide what happened a minute ago; the verdict then says "zab's newest
+  activity is dated 42 min in the future", or "more than a day" (#1387);
 - the 5-minute load average is at least `--max-load` (the participant's own computations);
 - someone is logged in (a `who` line, or an SSH session without a terminal, such as one of a
   `push_config.py` run's connections), or was less than N minutes ago (`/run/zab-idle-stop.login`
@@ -54,7 +61,9 @@ holds:
 - a rollout or a final sync holds it: `push_config.py`, and `final_sync.py` around a sync (#370),
   write an expiry time (epoch seconds) to `/run/zab-idle-stop.hold` before their first change
   and remove the file at the end, so no tick between their SSH connections can stop the VM;
-  an unreadable hold counts for an hour from its mtime. The verdict says "held by a rollout";
+  an unreadable hold, or one that isn't a finite number, counts for an hour from its mtime, and
+  none counts for more than a day from it (`read_hold`; the bridge's sentinel reads it by the same
+  rule, #1387). The verdict says "held by a rollout";
 - the first boot's volume warm-up (`aws_common.WARM_FIRST_BOOT`) can still end (#715): its
   marker `/var/lib/zab-warm.done` is missing, and its unit `zab-warm-volume.service` runs, or
   cloud-init's last stage, which starts it, is still under way. A stop cuts the warm-up off for
@@ -94,7 +103,8 @@ serves it itself (`internal-sftp`), as it may for `ubuntu`).
 **`--in-use`** (#995) prints, as JSON, what says whether anyone used the VM since its boot, and
 changes nothing: `push_config.py --start-stopped` and `trust_fix.py` send this script on stdin,
 as root, to a VM they started for their work (`use_facts`), and stop it again unless `in_use`,
-on the admin server, finds a reason in that answer to leave it running.
+on the admin server, finds a reason in that answer to leave it running. A rollout of idle VMs
+alone (#996) reads the same answer with `not_idle`, over its last minutes instead of the boot.
 
 Every run prints its verdict, which goes to the journal (`journalctl -u zab-idle-stop`).
 `/var/log/zab-idle-stop.log` gets a line only when the verdict changes, and before each power-off,
@@ -130,6 +140,9 @@ LOGIN = "/run/zab-idle-stop.login"
 #: A rollout's or a final sync's hold: an expiry in epoch seconds (push_config.py and
 #: final_sync.py write and remove it, with `admin_common.IDLE_HOLD_ON_CMD` and `_OFF_CMD`).
 HOLD = "/run/zab-idle-stop.hold"
+#: How long a hold counts from its mtime: one that can't be read, and any at most (`read_hold`).
+#: Both are `zab.tools.sentinel`'s too. The scripts write an hour
+HOLD_UNREAD_S, HOLD_MAX_S = 3600, 24 * 3600
 #: A spare's log (`--spare`, #715): the log of a participant's idle stop stays its own.
 SPARE_LOG = "/var/log/zab-idle-stop-spare.log"
 #: The first boot's volume warm-up (`aws_common.WARM_FIRST_BOOT`, #715): its marker, written at
@@ -243,6 +256,15 @@ def _minutes(seconds: float) -> str:
     return f"{int(seconds // 60)} min"
 
 
+def _dated_ahead(last: float, now: float) -> str | None:
+    """The reason for a newest activity a minute or more in the future (#1387), or None; one
+    less far ahead was taken in while the facts were read."""
+    if last - now < 60:
+        return None
+    by = _minutes(last - now) if last - now <= 24 * 3600 else "more than a day"
+    return f"zab's newest activity is dated {by} in the future"
+
+
 def hold_reasons(facts: Facts, minutes: int, max_load: float) -> list[str]:
     """Why the VM stays up; an empty list means power off."""
     idle = minutes * 60
@@ -269,7 +291,8 @@ def hold_reasons(facts: Facts, minutes: int, max_load: float) -> list[str]:
     elif facts.last_job is not None and facts.now - facts.last_job < idle:
         reasons.append(f"a background job ran {_minutes(max(0.0, facts.now - facts.last_job))} ago")
     if facts.last_activity is not None and facts.now - facts.last_activity < idle:
-        reasons.append(f"zab active {_minutes(max(0.0, facts.now - facts.last_activity))} ago")
+        ago = _minutes(max(0.0, facts.now - facts.last_activity))
+        reasons.append(_dated_ahead(facts.last_activity, facts.now) or f"zab active {ago} ago")
     if facts.load5 is None:
         reasons.append("load unknown")
     elif facts.load5 >= max_load:
@@ -351,18 +374,27 @@ def read_mtime(path: str) -> float | None:
 
 
 def read_hold(path: str) -> float | None:
-    """The hold's expiry; an unreadable one counts for an hour from its mtime."""
+    """The hold's expiry: one that can't be read, or isn't a finite number, is an hour from the
+    file's mtime, and none is more than a day from it, so that no hold lasts for good. None:
+    no hold, one removed between the read and the stat, or no mtime to read.
+    `zab.tools.sentinel.hold_until` is the same rule, which this script, without zab's package,
+    can't import: a test runs both over the same files (#1387)."""
     try:
         text = Path(path).read_text()
     except FileNotFoundError:
         return None
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         text = ""
+    mtime = read_mtime(path)
+    if mtime is None:
+        return None
     try:
-        return float(text.split()[0])
+        until = float(text.split()[0])
     except (ValueError, IndexError):
-        mtime = read_mtime(path)
-        return mtime + 3600 if mtime is not None else None
+        until = math.nan
+    if not math.isfinite(until):
+        return mtime + HOLD_UNREAD_S
+    return min(until, mtime + HOLD_MAX_S)
 
 
 def warm_up_running(run: Run, done: str = WARM_DONE) -> bool | None:
@@ -547,10 +579,8 @@ def unknown_since(path: str, now: float, unknown: bool, *, write: bool = True) -
     if not write:
         if not unknown:
             return None
-        try:
-            return min(float(Path(path).read_text().split()[0]), now)
-        except (OSError, ValueError, IndexError):
-            return now
+        since = _recorded(path)
+        return now if since is None else min(since, now)
     if not unknown:
         try:
             os.unlink(path)
@@ -559,15 +589,24 @@ def unknown_since(path: str, now: float, unknown: bool, *, write: bool = True) -
         except OSError as exc:
             print(f"cannot remove {path}: {exc}", file=sys.stderr)
         return None
-    try:
-        return min(float(Path(path).read_text().split()[0]), now)
-    except (OSError, ValueError, IndexError):
-        pass
+    since = _recorded(path)
+    if since is not None:
+        return min(since, now)
     try:
         Path(path).write_text(f"{now:.0f}\n")
     except OSError as exc:
         print(f"cannot write {path}: {exc}", file=sys.stderr)
     return now
+
+
+def _recorded(path: str) -> float | None:
+    """The time `unknown_since` recorded at `path`; None when it can't be read, or isn't a finite
+    number: `-inf` would count the jobs as unknown for ever, so as ended (#1371)."""
+    try:
+        since = float(Path(path).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    return since if math.isfinite(since) else None
 
 
 def group_alive(pgid: int) -> bool:
@@ -581,6 +620,14 @@ def group_alive(pgid: int) -> bool:
     return True
 
 
+def _group(row: dict) -> int | None:
+    """The process group a running turn's row records, or None: none, or a value that can't be
+    one, whose turn can't be shown to be gone (#1387). `killpg` takes a C int, so 2^31 raised
+    `OverflowError` and ended the tick; and `killpg(1, 0)` is `kill(-1, 0)`, every process."""
+    pgid = row.get("pgid")
+    return pgid if type(pgid) is int and 1 < pgid < 2**31 else None
+
+
 def count_running(
     rows: list[dict],
     now: float,
@@ -588,7 +635,8 @@ def count_running(
     alive: Callable[[int], bool] = group_alive,
 ) -> tuple[int, list[str], list[str]]:
     """(rows that hold the VM up; notes on the rows that don't; descriptions of counted rows
-    that are possibly stale: no recorded process, a detached session, more than 24 h old)."""
+    that are possibly stale: no recorded process, a detached session, more than 24 h old; or a
+    recorded process group that can't be one, `_group`)."""
     if not rows:
         return 0, [], []
     try:
@@ -598,14 +646,14 @@ def count_running(
     codex: bool | str | None = "unchecked"
     counted, ignored, suspects = 0, [], []
     for row in rows:
-        kind = row.get("backend") or "?"
-        started = row.get("started_at")
-        age = now - started if isinstance(started, (int, float)) else 0.0
+        kind, damaged = row.get("backend") or "?", False
+        started = _time(row.get("started_at"))  # not a time: no age, so never suspect
+        age = now - started if started is not None else 0.0
         suspect = (
             row.get("session_state") == "detached"
             and age > STALE_ROW_S
             and not row.get("approval")
-            and not (isinstance(row.get("pgid"), int) and row["pgid"] > 0)
+            and _group(row) is None
         )
         if kind == "codex":
             if zab is False:
@@ -621,12 +669,15 @@ def count_running(
             if zab is False:
                 ignored.append(f"a {kind} row with the bridge down")
                 continue
-            pgid = row.get("pgid")
-            if isinstance(pgid, int) and pgid > 0 and not alive(pgid):
+            pgid = _group(row)
+            if pgid is not None and not alive(pgid):
                 ignored.append(f"a {kind} row whose process is gone")
                 continue
+            damaged = pgid is None and row.get("pgid") is not None
         counted += 1  # live, or can't be shown not to be: age never decides (PM on #236)
-        if suspect:
+        if damaged:
+            suspects.append(f"a {kind} turn whose process group can't be checked")
+        elif suspect:
             suspects.append(f"a detached {kind} turn running {int(age // 3600)} h")
     return counted, ignored, suspects
 
@@ -695,7 +746,12 @@ def gather(
             facts.running_turns = None
             facts.errors.append("zab's database: missing")
             return facts
-        facts.last_activity = float(state["last"]) if state["last"] is not None else None
+        facts.last_activity = _time(state["last"])
+        if state["last"] is not None and facts.last_activity is None:
+            # A time edited into the store by hand (`'nan'`, `'-inf'`, text, a blob): SQLite's
+            # max puts it above every number, so it hid the newest activity, and `float` of it
+            # read a VM in use as idle. Unknown, as `zab status` reads it, which holds (#1371)
+            facts.errors.append("zab's newest activity (not a finite time)")
         facts.running_turns, facts.ignored_rows, facts.suspect_rows = count_running(
             list(state["running"]), facts.now, run, alive
         )
@@ -750,19 +806,24 @@ def ancestors(pid: int, proc: str = "/proc") -> set[int]:
 
 def use_facts(
     run: Run, proc: str = "/proc", *, now: float | None = None, pid: int | None = None,
-    monotonic: float | None = None, config: str = CONFIG,
+    monotonic: float | None = None, config: str = CONFIG, hold: str = HOLD,
 ) -> dict[str, object]:  # fmt: skip
     """What `--in-use` prints, as root, writing nothing (#995): the time and the uptime, zab's
     running turns and newest activity (`ZAB_STATUS`), the background jobs that hold the VM up
     (`jobs_running`), and the logins: `who`'s, and the SSH sessions but this check's own and
-    the status reads'. None for what can't be read. A VM whose zab has no config yet, never
-    rolled out (a trust fix before its first rollout), runs no bridge: no turn, no activity."""
-    facts: dict[str, object] = dict.fromkeys(("uptime", "turns", "activity", "jobs", "logins"))
+    the status reads'; for `not_idle` (#996), the load and `HOLD`'s expiry (null: none,
+    `HOLD_UNKNOWN`: one it can't read, `hold_fact`). None for what can't be read. A VM whose zab
+    has no config yet, never rolled out (a trust fix before its first rollout), runs no bridge:
+    no turn, no activity."""
+    keys = ("uptime", "turns", "activity", "jobs", "logins", "load")
+    facts: dict[str, object] = dict.fromkeys(keys)
     facts["now"] = time.time() if now is None else now
-    try:
-        facts["uptime"] = read_uptime(proc)
-    except (OSError, ValueError, IndexError):
-        pass
+    facts["hold"] = hold_fact(hold)
+    for key, read in (("uptime", read_uptime), ("load", read_load5)):
+        try:
+            facts[key] = read(proc)
+        except (OSError, ValueError, IndexError):
+            pass
     if not os.path.lexists(config):  # `zab status` would refuse it: nothing runs to read
         facts["turns"] = 0
     else:
@@ -791,21 +852,54 @@ def use_facts(
     return facts
 
 
+#: `use_facts`'s hold when one is there, or may be, and its mtime doesn't read
+HOLD_UNKNOWN = "unknown"
+
+
+def hold_fact(path: str) -> float | str | None:
+    """`read_hold`, for `use_facts` (#996): None only for a hold that isn't there. One whose
+    mtime fails to read, and which is there or can't be looked at, is
+    `HOLD_UNKNOWN`, which `not_idle` names, never takes for none (Codex round 1 on #1058)."""
+    expiry = read_hold(path)
+    if expiry is not None:
+        return expiry
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pass
+    return HOLD_UNKNOWN
+
+
 def _finite(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+    """A number, and finite: an int too large for a float isn't (Codex round 1 on #1058)."""
+    try:
+        return type(value) in (int, float) and math.isfinite(value)  # type: ignore[arg-type]
+    except OverflowError:
+        return False
 
 
-def in_use(facts: object) -> list[str]:
+def _time(value: object) -> float | None:
+    """A time the store recorded, epoch seconds, as `zab status` reads one
+    (`zab.commands.status._time`, #1354): an int or a float, finite; else None, which a caller
+    takes as unknown (#1371). This script runs on its own, without zab's package."""
+    return float(value) if _finite(value) else None  # type: ignore[arg-type]
+
+
+def in_use(facts: object, *, window: float | None = None) -> list[str]:
     """Why a VM that a rollout started was used since its boot, from `use_facts`'s answer (#995):
     a turn running now, zab's activity since the boot (a message taken in, a turn started or
     ended), a background job running now, a login open now. Its owner controls that answer, so
     whatever is missing or not of its form is a reason too, one of `UNREAD`: the VM is left
-    running. Empty: nobody used it, and it may be stopped again."""
+    running. Empty: nobody used it, and it may be stopped again. With `window` (`not_idle`),
+    zab's activity counts over that many seconds before the answer's time, not since the boot."""
     if not isinstance(facts, dict):
         return [USE_UNREAD]
-    now, up = facts.get("now"), facts.get("uptime")
+    now, up = facts.get("now"), facts.get("uptime") if window is None else window
     timed = _finite(now) and _finite(up)
-    reasons = [] if timed else [UNKNOWN["uptime"]]
+    unknown = UNKNOWN["uptime"] if window is None else "its time unknown"  # `now`, with a window
+    reasons = [] if timed else [unknown]
     for key, what in (("turns", "turn(s)"), ("jobs", "background job(s)")):
         count = facts.get(key)
         if type(count) is not int or count < 0:
@@ -816,13 +910,41 @@ def in_use(facts: object) -> list[str]:
     if last is not None and not _finite(last):
         reasons.append(UNKNOWN["activity"])
     elif last is not None and timed and last >= now - up:  # type: ignore[operator]
-        reasons.append("zab active since its start")
+        ago = _minutes(max(0.0, now - last))  # type: ignore[operator]
+        active = "zab active since its start" if window is None else f"zab active {ago} ago"
+        reasons.append(_dated_ahead(last, now) or active)  # type: ignore[arg-type]
     logins = facts.get("logins")
     if not isinstance(logins, list):
         reasons.append(UNKNOWN["logins"])
     elif logins:
         names = sorted({x for x in logins if isinstance(x, str) and _LOGIN_NAME.fullmatch(x)})
         reasons.append("logged in: " + (", ".join(names[:3]) or f"{len(logins)} session(s)"))
+    return reasons
+
+
+#: `not_idle`'s reason for an unexpired `HOLD`: another rollout's, or a final sync's
+HELD = "held by a rollout or a final sync"
+
+
+def not_idle(facts: object, minutes: int, max_load: float = 0.5) -> list[str]:
+    """Why a VM isn't idle enough for a rollout of idle VMs alone (#996), from `use_facts`'s
+    answer: `in_use`'s reasons, zab's activity over the last `minutes`; a load of `max_load` or
+    more, since stopping the bridge kills what a Claude turn left in its unit (SPEC §13.3); and
+    another run's hold (`HELD`). Unknown is a reason too, a negative load among them. Empty:
+    idle."""
+    reasons = in_use(facts, window=minutes * 60.0)
+    if not isinstance(facts, dict):
+        return reasons
+    load, hold, now = facts.get("load"), facts.get("hold", ""), facts.get("now")
+    if not _finite(load) or load < 0:  # type: ignore[operator]
+        reasons.append("load unknown")
+    elif load >= max_load:  # type: ignore[operator]
+        # a load past the cap is said as at least it (Codex round 2 on #1058)
+        reasons.append(f"load {load:.2f}" if load < 999.0 else "load >= 999.00")  # type: ignore[operator]
+    if hold is not None and not _finite(hold):
+        reasons.append("its hold unknown")
+    elif hold is not None and _finite(now) and now < hold:  # type: ignore[operator]
+        reasons.append(HELD)
     return reasons
 
 
@@ -1025,7 +1147,8 @@ def main(
         print(json.dumps(read_db(args.read_db)))
         return 0
     if args.in_use:  # a rollout's VM, before it stops it again (`in_use`)
-        print(json.dumps(use_facts(run, proc, now=now, monotonic=monotonic, config=config)))
+        print(json.dumps(use_facts(run, proc, now=now, monotonic=monotonic, config=config,
+                                   hold=hold)))  # fmt: skip
         return 0
     if args.setup_read_user:
         setup_read_user(run, home=read_home, src=ubuntu_keys, owner=keys_owner)
@@ -1045,7 +1168,7 @@ def main(
     )  # fmt: skip
     if facts.reads:  # the journal only: they change no verdict
         print(f"not logins: {', '.join(facts.reads)} (status reads, #507)", flush=True)
-    if facts.logins:  # the grace after logout counts from the last time one was seen
+    if facts.logins and not args.dry_run:  # the grace after a logout counts from here
         try:
             Path(login).touch()
         except OSError as exc:

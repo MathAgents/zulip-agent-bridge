@@ -10,21 +10,29 @@ code is in the diff Drew reviews before signing a release (§1.6).
 The protocol: one JSON object on one line per connection, one JSON line back.
 
     {"op": "describe", "workshop": W, "instances": [ID, ...]}
-        -> {"ok": true, "states": {ID: STATE, ...}}     only W's fleet VMs; the rest left out
-    {"op": "start", "workshop": W, "instance": ID}
+        -> {"ok": true, "states": {ID: STATE, ...}, "participants": {ID: TAG, ...}}
+                                                        only W's fleet VMs; the rest left out
+    {"op": "start", "workshop": W, "instance": ID, "participant": TAG}
+                                        TAG: the tag a describe gave; without it, not compared
         -> {"ok": true, "result": "started"}
         -> {"ok": false, "error": E, ...}, E one of: forbidden, bad-request, unknown-workshop,
-           refused (not W's fleet VM), not-stopped (+ state), rate-limited (+ retry_after),
-           unlogged (the start log could not be written), aws (+ code, such as
-           InsufficientInstanceCapacity)
+           refused (not W's fleet VM, or its tag not TAG), not-stopped (+ state), rate-limited
+           (+ retry_after), unlogged (the start log or `starts.json` could not be written), unread
+           (EC2 did not answer the starter's read of the VM: StartInstances was not called), aws
+           (+ code, such as InsufficientInstanceCapacity)
 
 A VM is W's fleet VM when DescribeInstances, in W's region, returns it with every scope tag of
 W (`workshop=W`, then `[global]`'s `zab-scope` and extra tags), a non-blank `participant` tag,
 no `zab-admin` tag in any case, and an availability zone of W's region. Only root and
 `zab-waker` are answered (SO_PEERCRED). A start needs the VM stopped, and at most one
-StartInstances per VM every `INTERVAL` seconds, kept across restarts; DescribeInstances calls
-draw from one token bucket. Requests carry no message text, and the starter logs instance IDs
-and workshops only.
+StartInstances per VM every `INTERVAL` seconds, kept across restarts. A describe's
+DescribeInstances calls draw from one token bucket; a region's starts take turns, from another,
+within AWS's own limit for StartInstances, and each reads its VM in its turn (#1639). The starter
+can't read the roster (its unit hides zab-admin's files), so a describe gives each VM's
+`participant` tag too, by which the waker refuses a VM that is no longer its bots'
+(`zab.waker.service.theirs`, #1407), and the start names that tag, which the starter compares
+with the one it reads just before StartInstances. Requests carry no message text, and the starter
+logs instance IDs and workshops only.
 
 **The start log** (#359). Before each StartInstances, the starter appends one JSON line to
 `log/starts.jsonl` in its state directory: the time, the workshop, the VM's `participant` tag, the
@@ -48,6 +56,7 @@ import re
 import socket
 import struct
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -61,9 +70,16 @@ WAKER = "zab-waker"
 INTERVAL = 30.0  # seconds between two StartInstances of one VM; the waker's own is 60
 LIMIT = 64 * 1024  # bytes in one request
 TIMEOUT = 10.0  # seconds to send it
-MAX_INSTANCES = 500
-CHUNK = 100  # instance IDs per DescribeInstances call
-BURST, RATE = 10, 1.0  # DescribeInstances: a burst of calls, then this many a second
+MAX_INSTANCES = 1000  # in one request, a workshop's: 23 KB of `LIMIT`, and ten calls
+CHUNK = 100  # instance IDs per DescribeInstances call; AWS takes 200 filter values, the tags' too
+#: DescribeInstances for the waker: a burst of calls, then this many a second. AWS allows an account
+#: 100 at once in a region, then 100 a second, of those that filter by instance ID, as these do: so
+#: a compromised waker leaves the rest of it to others, and ten workshops' reads don't queue (#918).
+BURST, RATE = 20, 10.0
+#: Starts, each with its own DescribeInstances: AWS allows an account 5 StartInstances at once in a
+#: region, then 2 a second, and fails the rest (`RequestLimitExceeded`). A turn is taken only after
+#: the start before was sent, so at most 4 + 2t are sent in t seconds, however long the reads take.
+START_BURST, START_RATE = 3, 2.0
 WATCH = 30.0  # seconds between checks of admin.toml
 LOG_DIR, LOG_NAME = "log", "starts.jsonl"  # the start log, in the state directory (#359)
 LOG_MAX = 1024 * 1024  # bytes in starts.jsonl before it is renamed starts.jsonl.1
@@ -92,6 +108,49 @@ class Ec2:
         self._client.start_instances(InstanceIds=[instance])
 
 
+class Clients:
+    """boto3's EC2 clients for a long-lived process, one per region, each made at its first use
+    and kept: the starter's, the bot's (`provider.ec2`) and the collector's.
+
+    boto3 looks for the role's credentials as it makes a client: at the instance's metadata
+    service, for about a second. A client made while that service is late has none for good, and
+    each of its calls fails until the process ends, though the service answers again (#1430). So
+    without credentials no client is made: the caller gets the error such a client's calls raise,
+    botocore's NoCredentialsError, and the next call looks again. A look waits for the network:
+    call `client` in a thread, never on an event loop."""
+
+    def __init__(self, attempts: int) -> None:
+        """`attempts`: botocore's tries of one call, the first included."""
+        self.attempts, self.session, self.made = attempts, None, {}
+        self.lock = threading.Lock()  # a boto3 session is one thread's at a time
+
+    def client(self, region: str) -> Any:
+        with self.lock:
+            if region not in self.made:
+                boto3, Config = sdk()
+                if self.session is None:
+                    self.session = boto3.Session()
+                if self.session.get_credentials() is None:  # kept by the session once found
+                    from botocore.exceptions import NoCredentialsError
+
+                    raise NoCredentialsError
+                retries = {"total_max_attempts": self.attempts}
+                settings = Config(connect_timeout=10, read_timeout=20, retries=retries)
+                self.made[region] = self.session.client("ec2", region_name=region, config=settings)
+            return self.made[region]
+
+
+class RegionEc2(Ec2):
+    """`Ec2` with `clients`' client for `region`, asked for by each call, in the call's thread."""
+
+    def __init__(self, clients: Clients, region: str) -> None:
+        self.clients, self.region = clients, region
+
+    @property
+    def _client(self) -> Any:
+        return self.clients.client(self.region)
+
+
 def fleet_vm(vm: dict, workshop: Workshop) -> bool:
     """Whether DescribeInstances' `vm` is one of `workshop`'s participant VMs (module doc)."""
     tags = {t.get("Key"): t.get("Value") for t in vm.get("Tags") or [] if isinstance(t, dict)}
@@ -106,6 +165,12 @@ def fleet_vm(vm: dict, workshop: Workshop) -> bool:
         and re.fullmatch(re.escape(workshop.aws.region) + "[a-z]", zone) is not None
         and isinstance((vm.get("State") or {}).get("Name"), str)
     )
+
+
+def participant_of(vm: dict) -> str | None:
+    """Its `participant` tag, a non-blank string on a fleet VM (`fleet_vm`)."""
+    tags = {t.get("Key"): t.get("Value") for t in vm.get("Tags") or [] if isinstance(t, dict)}
+    return tags.get("participant")
 
 
 def aws_code(exc: Exception) -> str:
@@ -150,6 +215,7 @@ class Starter:
         self.config, self.ec2, self.state, self.allowed = config, ec2, state, allowed
         self.clock = clock
         self.bucket = Bucket(BURST, RATE)
+        self.turns = {r: (asyncio.Lock(), Bucket(START_BURST, START_RATE)) for r in ec2}
         self.starts = self.load()
 
     def load(self) -> dict[str, float]:
@@ -181,9 +247,8 @@ class Starter:
 
     def log_start(self, workshop: Workshop, vm: dict, peer: int | None, now: float) -> None:
         """One line in the start log (module doc), written and synced before the start."""
-        tags = {t.get("Key"): t.get("Value") for t in vm.get("Tags") or [] if isinstance(t, dict)}
         record = {"t": round(now, 3), "workshop": workshop.name,
-                  "participant": tags.get("participant"), "instance": vm["InstanceId"],
+                  "participant": participant_of(vm), "instance": vm["InstanceId"],
                   "peer": peer_name(peer)}  # fmt: skip
         line = json.dumps(record, ensure_ascii=True, separators=(",", ":")).encode() + b"\n"
         path = self.state / LOG_DIR / LOG_NAME
@@ -234,7 +299,8 @@ class Starter:
 
     async def answer(self, request: Any, peer: int | None = None) -> dict:
         op = request.get("op") if isinstance(request, dict) else None
-        if not isinstance(op, str) or set(request) != KEYS.get(op, ()):
+        optional = {"participant"} if op == "start" else set()
+        if not isinstance(op, str) or set(request) - optional != KEYS.get(op, ()):
             return BAD
         name = request["workshop"]
         workshop = self.config.workshop(name) if isinstance(name, str) else None
@@ -250,28 +316,65 @@ class Starter:
             ):
                 return BAD
             vms = await self.describe(workshop, ids)
-            return {"ok": True, "states": {i: vm["State"]["Name"] for i, vm in vms.items()}}
+            return {"ok": True, "states": {i: vm["State"]["Name"] for i, vm in vms.items()},
+                    "participants": {i: participant_of(vm) for i, vm in vms.items()}}  # fmt: skip
         instance = request["instance"]
         if not isinstance(instance, str) or not _INSTANCE.fullmatch(instance):
             return BAD
-        return await self.start(workshop, instance, peer)
+        if "participant" not in request:  # root's, by hand
+            return await self.start(workshop, instance, peer)
+        if not isinstance(tag := request["participant"], str):
+            return BAD
+        return await self.start(workshop, instance, peer, tag)
 
-    async def describe(self, workshop: Workshop, ids: list[str]) -> dict[str, dict]:
-        """`workshop`'s fleet VMs among `ids`, by ID."""
+    async def describe(
+        self, workshop: Workshop, ids: list[str], bucket: Bucket | None = None
+    ) -> dict[str, dict]:
+        """`workshop`'s fleet VMs among `ids`, by ID; each call waits for `bucket`, by default
+        the describes'."""
+        bucket = bucket or self.bucket
         ec2, wanted, found = self.ec2[workshop.aws.region], set(ids), {}
         scope = [{"Name": f"tag:{key}", "Values": [value]} for key, value in workshop.tags]
         for at in range(0, len(ids), CHUNK):
-            await asyncio.sleep(self.bucket.wait())
+            await asyncio.sleep(bucket.wait())
             filters = [{"Name": "instance-id", "Values": ids[at : at + CHUNK]}, *scope]
             for vm in await asyncio.to_thread(ec2.describe, filters):
                 if vm.get("InstanceId") in wanted and fleet_vm(vm, workshop):
                     found[vm["InstanceId"]] = vm
         return found
 
-    async def start(self, workshop: Workshop, instance: str, peer: int | None = None) -> dict:
-        vm = (await self.describe(workshop, [instance])).get(instance)
+    async def start(
+        self, workshop: Workshop, instance: str, peer: int | None = None, tag: str | None = None
+    ) -> dict:
+        lock, turns = self.turns[workshop.aws.region]
+        async with lock:  # until this start is sent: its turn, its own read, its record
+            refused = await self.admit(workshop, instance, peer, tag, turns)
+        if refused is not None:
+            return refused
+        try:
+            await asyncio.to_thread(self.ec2[workshop.aws.region].start, instance)
+        except Exception as exc:
+            code = aws_code(exc)
+            LOG.warning("StartInstances %s (%s) failed: %s", instance, workshop.name, code)
+            return {"ok": False, "error": "aws", "code": code}
+        LOG.info("Started %s (%s) for the waker", instance, workshop.name)
+        return {"ok": True, "result": "started"}
+
+    async def admit(
+        self, workshop: Workshop, instance: str, peer: int | None, tag: str | None, turns: Bucket
+    ) -> dict | None:
+        """The checks of a start, by its own read once `turns` lets it: the refusal, or None
+        with the start recorded, to be sent now."""
+        try:
+            vm = (await self.describe(workshop, [instance], turns)).get(instance)
+        except Exception as exc:  # said, so that the waker keeps the messages (#1407)
+            LOG.warning("Can't start %s: it can't be read (%s)", instance, aws_code(exc))
+            return {"ok": False, "error": "unread"}
         if vm is None:
             LOG.warning("Refused to start %s: not a fleet VM of %s", instance, workshop.name)
+            return {"ok": False, "error": "refused"}
+        if tag is not None and participant_of(vm) != tag:  # retagged since the describe (#1407)
+            LOG.warning("Refused to start %s: its participant tag changed", instance)
             return {"ok": False, "error": "refused"}
         if (state := vm["State"]["Name"]) != "stopped":
             return {"ok": False, "error": "not-stopped", "state": state}
@@ -285,15 +388,12 @@ class Starter:
             LOG.warning("Refused to start %s: the start log failed (%s)", instance, exc.strerror)
             return {"ok": False, "error": "unlogged"}
         self.starts[instance] = now
-        self.save()
         try:
-            await asyncio.to_thread(self.ec2[workshop.aws.region].start, instance)
-        except Exception as exc:
-            code = aws_code(exc)
-            LOG.warning("StartInstances %s (%s) failed: %s", instance, workshop.name, code)
-            return {"ok": False, "error": "aws", "code": code}
-        LOG.info("Started %s (%s) for the waker", instance, workshop.name)
-        return {"ok": True, "result": "started"}
+            self.save()
+        except OSError as exc:  # not made either: a restart would forget it (#1639)
+            LOG.warning("Refused to start %s: starts.json failed (%s)", instance, exc.strerror)
+            return {"ok": False, "error": "unlogged"}
+        return None
 
     async def serve(self, sock: socket.socket, config: Path | None = None) -> None:
         """Answer on `sock` until `config` (admin.toml) changes: the starter then exits, and the
@@ -367,12 +467,16 @@ def main(config: Path, state: Path | None = None, listen: Path | None = None) ->
         sock.listen()
     for name in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
         os.environ.pop(name, None)
-    boto3, Config = sdk()
-    settings = Config(connect_timeout=10, read_timeout=20, retries={"total_max_attempts": 1})
-    ec2 = {
-        region: Ec2(boto3.client("ec2", region_name=region, config=settings))
-        for region in sorted({ws.aws.region for ws in admin.workshops})
-    }
+    sdk()  # from this release, before any request
+    clients = Clients(attempts=1)
+    ec2 = {r: RegionEc2(clients, r) for r in sorted({ws.aws.region for ws in admin.workshops})}
+    try:
+        for region in ec2:
+            clients.client(region)
+    except Exception as exc:
+        if aws_code(exc) != "NoCredentialsError":
+            raise
+        LOG.warning("No AWS credentials at the start: each request looks for them again")
     directory = state or Path(os.environ.get("STATE_DIRECTORY", str(STATE)).split(":")[0])
     asyncio.run(Starter(admin, ec2, directory, peers()).serve(sock, config))
     return 0

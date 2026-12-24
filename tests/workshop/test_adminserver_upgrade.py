@@ -33,7 +33,6 @@ from workshop.test_adminserver_deploy import (
     Rig,
     _rooted,
     _tools_missing,
-    _user_manager,
     call,
     files_tree_of,
     reviewed_sha256,
@@ -45,9 +44,11 @@ from workshop.test_adminserver_deploy import bootstrapped as bootstrapped  # the
 from workshop.test_adminserver_deploy import index as index
 from zab.admin import upgradehelper as uh
 
+from . import usermanager
+
 pytestmark = [
     pytest.mark.skipif(bool(_tools_missing()), reason=_tools_missing() or "ok"),
-    pytest.mark.deploy_rig,  # a pull request runs it in CI's rigs (3.12) job (#988)
+    pytest.mark.deploy_rig,  # a pull request runs it in CI's rigs (3.12, …) jobs (#988)
 ]
 SERVER = DEPLOY.parent
 REPO = "git@github.com:Example/zab.git"
@@ -107,7 +108,8 @@ class Server:
 
     def plan(self, **fields) -> dict:
         """A plan request, by default with the SHA-256 the deployer's review printed."""
-        fields.setdefault("sha256", self.sha256(fields.get("release", "v0.3.1")))
+        if "sha256" not in fields:  # a review only where its SHA-256 is used (#1446)
+            fields["sha256"] = self.sha256(fields.get("release", "v0.3.1"))
         self.request(**fields)
         code = uh.run(uh.PLAN, self.paths, os.getuid())
         name = fields.get("plan", "P-7")
@@ -342,18 +344,46 @@ def _sanitize(data: bytes) -> bytes:
     return call(["bash", "-c", script], input=data, capture_output=True, check=True).stdout
 
 
-def test_an_encoded_surrogate_is_shown_as_sanitize_shows_it_and_above_unicode_is_not():
-    """#963's review, B1: perl's `utf8::decode` is lax. It decodes an encoded surrogate, which
-    `sanitize` shows as `<U+D800>`, and so does `sanitized` now; before, it showed the line's
-    every byte above 0x7F as `<XX>`. It also decodes a code point above U+10FFFF, which
-    `sanitize` passes through raw, not UTF-8: that stays apart, both visible, each its own way
-    (the follow-up to #963)."""
+#: Code points above U+10FFFF, each as perl encodes it (#975): UTF-8's 4-byte form past
+#: U+10FFFF, up to U+1FFFFF; its old 5- and 6-byte forms; and perl's own extended forms, of 7
+#: bytes (FE) and of 13 (FF).
+ABOVE_UNICODE = {
+    0x110000: b"\xf4\x90\x80\x80",
+    0x1FFFFF: b"\xf7\xbf\xbf\xbf",
+    0x200000: b"\xf8\x88\x80\x80\x80",
+    0x7FFFFFFF: b"\xfd\xbf\xbf\xbf\xbf\xbf",
+    0x80000000: b"\xfe\x82\x80\x80\x80\x80\x80",
+    0x1000000000: b"\xff\x80\x80\x80\x80\x80\x81\x80\x80\x80\x80\x80\x80",
+}
+#: For each code point given: its bytes as perl encodes it, in hex, and whether perl's
+#: `utf8::decode` takes them back to it
+PERL_FORMS = r"""for (@ARGV) {
+  my $b = chr($_); utf8::encode($b); my $d = $b;
+  print unpack("H*", $b), " ", (utf8::decode($d) && ord($d) == $_ ? "decoded" : "refused"), "\n";
+}"""
+
+
+def test_encoded_surrogates_and_code_points_above_unicode_show_alike():
+    """#963's review, B1, and #975: perl's `utf8::decode` is lax. It decodes an encoded
+    surrogate, which `sanitize` shows as `<U+D800>`, and so does `sanitized`. It also decodes a
+    code point above U+10FFFF, in each of the forms of ABOVE_UNICODE, which `sanitize` wrote
+    back raw, in perl's own encoding, where `sanitized`, which decodes strictly, showed the
+    line's bytes. Now `sanitize` takes such a line as not UTF-8 too: both show each of its
+    bytes above 0x7F as `<XX>`, byte for byte alike (perl 5.38.2, as on the server)."""
     surrogates = "· x ".encode() + b"\xed\xa0\x80 \xed\xbf\xbf y\n"
     assert uh.sanitized(surrogates) == ["· x <U+D800> <U+DFFF> y"]
     assert _sanitize(surrogates).decode("utf-8") == "· x <U+D800> <U+DFFF> y\n"
-    above = "· x ".encode() + b"\xf4\x90\x80\x80 y\n"  # U+110000, as perl encodes it
-    assert uh.sanitized(above) == ["<C2><B7> x <F4><90><80><80> y"]
-    assert _sanitize(above) == above  # raw: perl writes U+110000 back in its own encoding
+    forms = call(["perl", "-e", PERL_FORMS, *map(str, ABOVE_UNICODE)], capture_output=True,
+                 text=True, check=True).stdout.splitlines()  # fmt: skip
+    assert forms == [f"{b.hex()} decoded" for b in ABOVE_UNICODE.values()]
+    for code, encoded in ABOVE_UNICODE.items():
+        data = "· x ".encode() + encoded + b" y\n"
+        shown = "<C2><B7> x " + "".join(f"<{b:02X}>" for b in encoded) + " y"
+        assert uh.sanitized(data) == [shown], hex(code)
+        assert _sanitize(data) == f"{shown}\n".encode(), hex(code)
+    # U+10FFFF, the last code point, is UTF-8 to both, and shown as itself
+    data = "· x \U0010ffff y\n".encode()
+    assert uh.sanitized(data) == ["· x \U0010ffff y"] and _sanitize(data) == data
 
 
 def test_a_changed_render_policy_is_said(server):
@@ -453,6 +483,87 @@ def test_a_release_candidate_has_the_unreleased_section(server):
     assert found["text"].endswith("==== CHANGELOG.md, 0.3.1rc1 ====\n## Unreleased\n\nSoon.\n")
 
 
+#: The plan's last line for an rc of 0.3.1 without its own section, whose tree holds two
+#: CHANGELOG fragments beside changelog.d/README.md (#1281).
+NOT_SHOWN = (
+    "(not shown: 2 CHANGELOG fragments in changelog.d/, entries of this release too: at "
+    "v0.3.1rc1, `python3 tools/changelog.py show 0.3.1` prints the whole section)"
+)
+
+
+@pytest.mark.parametrize("unreleased", [True, False], ids=["unreleased", "no section"])
+def test_a_release_candidate_says_its_fragments_are_not_shown(server, capsys, unreleased):
+    """#1281 (the review of #1275, N1; Codex round 7 P2): an rc tagged before its version PR
+    has no `## X.Y.Z`, and part of its notes are its CHANGELOG fragments (`changelog.d/`,
+    #1274), which no section holds yet. Its plan's section ends with a line that counts them
+    and says how to see the whole section: after `## Unreleased`'s older entries (0.2.27's
+    rcs), or after the line that there is no section (from 0.2.28's on). The README beside
+    them is no fragment. The command the line gives prints the whole section at the rc's commit
+    (Codex round 1 on #1293: its `## Unreleased` as `tools/changelog.py` takes one)."""
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    rig = server.rig
+    text = (rig.etc / "admin.toml").read_text()
+    (rig.etc / "admin.toml").write_text(text.replace('release = "final"', 'release = "rc"'))
+    older = "## Unreleased\n\n**Docs**\n\n- Soon.\n" if unreleased else "## 0.3.0\n\nOld.\n"
+
+    def edit(repo):
+        (repo / "CHANGELOG.md").write_text("# Changelog\n\n" + older)
+        (repo / "changelog.d").mkdir()
+        for name, entry in [("README.md", "How.\n"), ("1.md", "Docs\n- One.\n"),
+                            ("2.md", "Docs\n- Two.\n")]:  # fmt: skip
+            (repo / "changelog.d" / name).write_text(entry)
+
+    rig.release("v0.3.1rc1", edit=edit)
+    found = server.plan(release="v0.3.1rc1")
+    assert found["ok"] is True, found["message"]
+    shown = older if unreleased else "(CHANGELOG.md has no section ## 0.3.1)\n"
+    assert found["text"].endswith(f"==== CHANGELOG.md, 0.3.1rc1 ====\n{shown}{NOT_SHOWN}\n")
+    spec = spec_from_file_location("changelog_tool", SERVER.parents[1] / "tools/changelog.py")
+    assert spec is not None and spec.loader is not None
+    tool = module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    assert tool.main(["--root", str(rig.repo), "show", "0.3.1"]) == 0
+    whole = capsys.readouterr().out
+    assert all(f"- {entry}." in whole for entry in ("One", "Two")), whole
+    assert ("- Soon." in whole) is unreleased
+
+
+def test_only_a_release_without_its_section_counts_its_fragments(monkeypatch):
+    """#1281: the count is for a release without its own `## X.Y.Z` alone: one with it, which
+    its version PR assembled, shows its section as before, and no fragment's name is read. One
+    fragment is `fragment`; none, or the README alone, adds no line; a listing that fails says
+    the count is unknown, with how to see the whole section, and refuses no plan."""
+    listed: list[str] = []
+    listing: list[str | None] = [None]
+
+    def git(job, *args, **kw):
+        listed.append(" ".join(args))
+        if listing[0] is None:
+            raise uh.Refused('"fatal: not a tree object"')
+        return listing[0]
+
+    monkeypatch.setattr(uh, "git", git)
+    own = b"# Changelog\n\n## 0.3.1\n\nNew.\n\n## Unreleased\n\nOld.\n"
+    monkeypatch.setattr(uh, "git_bytes", lambda job, *args: own)
+    assert uh.changelog(None, "c" * 40, "v0.3.1rc1") == ["## 0.3.1", "", "New.", ""]  # type: ignore[arg-type]
+    assert not listed
+    monkeypatch.setattr(uh, "git_bytes", lambda job, *args: b"## Unreleased\n\nOld.\n")
+    how = "at v0.3.1rc1, `python3 tools/changelog.py show 0.3.1` prints the whole section"
+    too = "entries of this release too"
+    for names, last in [
+        (None, f"(whether changelog.d/ holds CHANGELOG fragments, {too}, is unknown: {how})"),
+        ("changelog.d/1.md\nchangelog.d/README.md\n",
+         f"(not shown: 1 CHANGELOG fragment in changelog.d/, {too}: {how})"),
+        ("changelog.d/README.md\n", None),
+        ("", None),
+    ]:  # fmt: skip
+        listing[0] = names
+        shown = uh.changelog(None, "c" * 40, "v0.3.1rc1")  # type: ignore[arg-type]
+        assert shown == ["## Unreleased", "", "Old.", *([last] if last else [])], names
+    assert listed[-1] == f"ls-tree --name-only {'c' * 40} changelog.d/"
+
+
 def test_no_downgrade_is_planned_in_band(server):
     """An in-band upgrade only goes forward: an older release is refused, and a request that
     asks for a downgrade at all, whatever it says, is refused before anything is read."""
@@ -534,6 +645,52 @@ def test_a_pyproject_read_as_bytes_as_deploy_sh_reads_it(server):
 
 def test_the_running_release_is_not_planned_again(server):
     refused(server.plan(release="v0.3.0"), r"^v0.3.0 is running already$")
+
+
+@pytest.mark.parametrize(
+    ("marker", "tree", "why"),
+    [
+        ("a" * 40 + " " + "b" * 64 + "\n", True,
+         r"^v0\.3\.1 is built here from a{40}, but is [0-9a-f]{40} in release_repo: a release "
+         r"once built is never built again \(#1464\)"),
+        ("garbage\n", True, None),  # deploy.sh's to refuse, at its build (round 3)
+        ("{commit} " + "b" * 64 + "\n", True, None),  # its own commit: deploy.sh takes it as it is
+        ("a" * 40 + " " + "b" * 64 + "\n", False, None),  # no tree: deploy.sh's to refuse
+        ("building\n", True, None),  # deploy.sh's to refuse, at its build (round 3)
+        (None, True, None),  # a tree with no marker: the same
+    ],
+)  # fmt: skip
+def test_a_release_built_here_at_another_commit_is_refused_before_a_plan(server, marker, tree, why):
+    """#1464's review, R2 and C4: deploy.sh never builds a release again and refuses the version
+    at another commit, after the approval; the plan helper reads its marker and refuses first."""
+    server.rig.release("v0.3.1")
+    commit = server.rig.git("rev-parse", "v0.3.1^{commit}")
+    (server.opt / "built").mkdir()
+    if marker is not None:
+        (server.opt / "built" / "v0.3.1").write_text(marker.format(commit=commit))
+    if tree:
+        (server.opt / "releases" / "v0.3.1").mkdir()
+    found = server.plan()
+    if why is None:
+        assert found["ok"] is True, found
+    else:
+        refused(found, why)
+        assert "nothing was planned" in found["message"] or "would refuse" in found["message"]
+
+
+def test_a_marker_that_is_a_link_or_a_fifo_is_read_as_none_without_a_wait(server, tmp_path):
+    """The marker is read as deploy.sh reads it: a regular file, never a link's target, and
+    never a FIFO, whose open would wait for a writer. Neither names a commit: deploy.sh refuses
+    either at its build (#1464's Codex, round 3)."""
+    for make in (lambda p: p.symlink_to(tmp_path / "elsewhere"), lambda p: os.mkfifo(p)):
+        (server.opt / "built").mkdir(exist_ok=True)
+        (server.opt / "releases" / "v0.3.1").mkdir(exist_ok=True)
+        path = server.opt / "built" / "v0.3.1"
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        (tmp_path / "elsewhere").write_text("a" * 40 + " " + "b" * 64 + "\n")
+        make(path)
+        assert uh.built(server.paths, "v0.3.1") == ""
 
 
 def test_a_tag_release_repo_lacks_is_refused(server):
@@ -798,7 +955,7 @@ def _hardening(unit: str) -> list[str]:
     return argv
 
 
-@pytest.mark.skipif(not _user_manager(), reason="no user systemd manager with namespaces")
+@pytest.mark.skipif(bool(usermanager.lacks()), reason=usermanager.lacks())
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
 def test_the_plan_units_filters_let_an_https_fetch_through(tls, host):
     """#959, the unit's network access: under the plan unit's own filters (its system calls,
@@ -821,8 +978,7 @@ def test_the_plan_units_filters_let_an_https_fetch_through(tls, host):
              f"https://{host}:{tls}/Example/zab.git"]  # fmt: skip
     hardening = _hardening("zab-admin-upgrade-plan.service")
     assert "-p" in hardening and "MemoryDenyWriteExecute=true" in hardening
-    argv = ["systemd-run", "--user", "--wait", "--pipe", "--quiet", *hardening, "--", *env, *fetch]
-    done = call(argv, capture_output=True, text=True, timeout=60)
+    done = usermanager.run_transient("--pipe", *hardening, "--", *env, *fetch, timeout=60)
     assert done.returncode != 0 and re.search(r"(?i)certificate", done.stderr), done.stderr
 
 
@@ -840,7 +996,7 @@ with open(report, "w", encoding="utf-8") as f:
 )
 
 
-@pytest.mark.skipif(not _user_manager(), reason="no user systemd manager with namespaces")
+@pytest.mark.skipif(bool(usermanager.lacks()), reason=usermanager.lacks())
 def test_the_plan_helper_plans_under_its_units_filters(server, tmp_path):
     """#896: the helper's own run, a service of this user's manager under its unit's settings but
     its paths (`run_in_unit`): with no AF_UNIX socket, no socketpair and no io_uring, it fetches
@@ -904,49 +1060,6 @@ class Upgrade:
         return call(argv, capture_output=True, env=self.rig.env, check=True).stdout
 
 
-def test_the_payload_is_the_signed_deploy_sh_byte_for_byte(installed, tmp_path):
-    """Review of #894, B1: root runs the signed blob, never a text-mode copy of it. Here the
-    signed deploy.sh holds a carriage return inside a comment, which bash reads as part of the
-    comment and a text mode would make a line of its own, a command run as root; and a byte
-    that isn't UTF-8, which a text mode would replace. In-band, the release installs, and the
-    command never runs."""
-    rig = installed
-    script = pathlib.Path("workshop/adminserver/deploy.sh")
-    injected = b"export LC_ALL=C # a comment\recho IN-BAND-INJECTED-RAN >&2\n# not UTF-8: \xff\n"
-
-    def edit(repo: pathlib.Path) -> None:
-        data = (repo / script).read_bytes()
-        assert data.count(b"\nexport LC_ALL=C\n") == 1
-        (repo / script).write_bytes(data.replace(b"\nexport LC_ALL=C\n", b"\n" + injected))
-
-    rig.release("v0.3.1", edit=edit)
-    up = Upgrade(rig, tmp_path)
-    plan = up.ask(uh.PLAN)
-    assert plan["ok"] is True, plan["message"]
-    found = up.ask(uh.APPLY, commit=plan["commit"])
-    assert found["ok"] is True and found["current"] == "v0.3.1", found
-    assert not any("IN-BAND-INJECTED-RAN" in line for line in found["log"])
-    payload = up.state / "work" / "P-7.apply" / "payload" / "deploy.sh"
-    assert payload.read_bytes() == up.blob("v0.3.1", str(script))
-    assert injected in payload.read_bytes()
-
-
-def test_the_apply_reads_the_tags_the_plan_took_never_the_fetched_ones(installed, tmp_path):
-    """Review of #894, N1: a later plan's fetch moves `refs/fetched/`, never the copies the plan
-    took (`refs/tags/`), which the apply checks: here release_repo's tag moved to another
-    commit after P-7, a second plan refused it, and P-7 still installs what it showed."""
-    rig = installed
-    rig.release("v0.3.1")
-    up = Upgrade(rig, tmp_path)
-    plan = up.ask(uh.PLAN)
-    assert plan["ok"] is True, plan["message"]
-    rig.git("tag", "-d", "v0.3.1")
-    rig.release("v0.3.1", message="v0.3.1, moved")
-    refused(up.ask(uh.PLAN, plan="P-8"), r"^v0.3.1 moved in release_repo")
-    found = up.ask(uh.APPLY, commit=plan["commit"])
-    assert found["ok"] is True and rig.records()[-1]["commit"] == plan["commit"], found
-
-
 def test_the_apply_checks_the_base_and_the_commit_again(installed, tmp_path):
     """Review of #894, N1: the base must still be deploys.jsonl's commit for the running
     release, and the release's tag the commit asked for, whatever the plan's record says."""
@@ -980,15 +1093,39 @@ def test_without_release_repo_the_apply_is_off_too(server):
 
 def test_an_approved_plan_is_installed_in_band(installed, tmp_path):
     """The apply runs the release's own deploy.sh --server --in-band: the build, the switch,
-    the record with the plan, every unit's restart but the bots'."""
+    the record with the plan, every unit's restart but the bots'. Two more properties of the same
+    run (#1446, C8), both from the review of #894:
+    - B1: root runs the signed blob, never a text-mode copy of it. Here the signed deploy.sh
+      holds a carriage return inside a comment, which bash reads as part of the comment and a
+      text mode would make a line of its own, a command run as root; and a byte that isn't
+      UTF-8, which a text mode would replace. The release installs, and the command never runs;
+    - N1: a later plan's fetch moves `refs/fetched/`, never the copies the plan took
+      (`refs/tags/`), which the apply checks: here release_repo's tag moved to another commit
+      after P-7, a second plan refused it, and P-7 still installs what it showed."""
     rig = installed
     log = systemctl_log(rig)
-    rig.release("v0.3.1")
+    script = pathlib.Path("workshop/adminserver/deploy.sh")
+    injected = b"export LC_ALL=C # a comment\recho IN-BAND-INJECTED-RAN >&2\n# not UTF-8: \xff\n"
+
+    def edit(repo: pathlib.Path) -> None:
+        data = (repo / script).read_bytes()
+        assert data.count(b"\nexport LC_ALL=C\n") == 1
+        (repo / script).write_bytes(data.replace(b"\nexport LC_ALL=C\n", b"\n" + injected))
+
+    rig.release("v0.3.1", edit=edit)
     up = Upgrade(rig, tmp_path)
     plan = up.ask(uh.PLAN)
     assert plan["ok"] is True, plan["message"]
+    signed = up.blob("v0.3.1", str(script))
+    assert injected in signed
+    rig.git("tag", "-d", "v0.3.1")
+    rig.release("v0.3.1", message="v0.3.1, moved")
+    refused(up.ask(uh.PLAN, plan="P-8"), r"^v0.3.1 moved in release_repo")
     found = up.ask(uh.APPLY, commit=plan["commit"])
     assert found["ok"] is True, found
+    assert not any("IN-BAND-INJECTED-RAN" in line for line in found["log"])
+    payload = up.state / "work" / "P-7.apply" / "payload" / "deploy.sh"
+    assert payload.read_bytes() == signed
     assert (found["switched"], found["current"]) == (True, "v0.3.1")
     assert rig.current().endswith("v0.3.1")
     _, wheel, record = rig.records()  # after the bootstrap, the wheel, then the upgrade (#569)
@@ -1053,7 +1190,7 @@ def test_a_wheel_that_does_not_build_installs_nothing(installed, tmp_path):
     plan = up.ask(uh.PLAN)
     assert plan["ok"] is True, plan["message"]
     found = up.ask(uh.APPLY, commit=plan["commit"])
-    refused(found, r"^the fleet wheel was not built \(exit 1\), so nothing was installed: v0.3.0")
+    refused(found, r"^the fleet wheel's run failed \(exit 1\), so nothing was installed: v0.3.0")
     assert "configures the build beyond" in found["message"]
     assert rig.current().endswith("v0.3.0") and len(rig.records()) == 1
     assert not (rig.prefix / WHEELS).exists() or not list((rig.prefix / WHEELS).iterdir())
@@ -1173,7 +1310,7 @@ print(json.dumps(found))
 SANDBOX_KINDS = ("ReadWritePaths", "TemporaryFileSystem", "BindReadOnlyPaths", "InaccessiblePaths")
 
 
-@pytest.mark.skipif(not _user_manager(), reason="no user systemd manager with namespaces")
+@pytest.mark.skipif(bool(usermanager.lacks()), reason=usermanager.lacks())
 def test_the_plan_helper_sees_the_deploy_key_and_none_of_what_it_hides(tmp_path):
     """The unit's mounts, rooted in a test tree, for a service of the user manager: the helper
     writes its own state alone, reads admin.toml and the deploy key, and sees no other key of
@@ -1194,7 +1331,7 @@ def test_the_plan_helper_sees_the_deploy_key_and_none_of_what_it_hides(tmp_path)
         (root / name).write_text(text)
     for name in ("requests", "results"):
         (root / "var/lib/zab-admin-upgrade" / name).mkdir(parents=True)
-    argv = ["systemd-run", "--user", "--wait", "--pipe", "--quiet", "-p", "ProtectSystem=strict"]
+    argv = ["--pipe", "-p", "ProtectSystem=strict"]
     unit = (SERVER / "zab-admin-upgrade-plan.service").read_text()
     for line in unit.splitlines():
         kind, _, value = line.partition("=")
@@ -1204,7 +1341,7 @@ def test_the_plan_helper_sees_the_deploy_key_and_none_of_what_it_hides(tmp_path)
     state = root / "var/lib/zab-admin-upgrade"
     probed = [*(root / name for name in files), state, state / "requests", state / "results"]
     argv += ["--", sys.executable, "-I", "-S", "-c", SANDBOX_PROBE, *map(str, probed)]
-    done = call(argv, capture_output=True, text=True, timeout=60)
+    done = usermanager.run_transient(*argv, timeout=60)
     assert done.returncode == 0, done.stderr
     found = json.loads(done.stdout)
     seen = {pathlib.Path(path).relative_to(root).as_posix(): how for path, how in found.items()}

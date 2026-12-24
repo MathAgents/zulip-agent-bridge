@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from test_fork import KINDS, OWNER
@@ -24,7 +25,17 @@ from zab.backends.claude import ClaudeBackend
 from zab.backends.codex import CodexBackend
 from zab.core import types as t
 from zab.core.commands import NO_TURN, NO_TURN_NOR_SUBAGENT
-from zab.core.session import NEEDS_RECOVERY, WAITED, WAITING, Delivery, Reopen, SessionActor
+from zab.core.session import (
+    DAMAGED,
+    NEEDS_RECOVERY,
+    RETRY,
+    START_FAILS,
+    WAITED,
+    WAITING,
+    Delivery,
+    Reopen,
+    SessionActor,
+)
 from zab.zulip import client as zulip_client
 
 pytestmark = pytest.mark.integration
@@ -288,6 +299,81 @@ async def test_stop_and_an_invalid_effort_that_wake_the_vm_answer_after_the_reop
     assert row(rig)["state"] == "idle"
 
 
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_prompt_and_a_stop_sent_during_the_reopen_run_in_order(restarts, kind, monkeypatch):
+    """#1646 (its note's item 14; §7.8.1): the bridge restarts, and a prompt, then `!stop`, arrive
+    while the session's reopen waits for the backend. The prompt's turn begins, and the
+    `!stop` interrupts it: not "No turn is running", with the turn then left to its end."""
+    rig = await restarts(kind)
+    await first_session(rig)
+    asked, answer = asyncio.Event(), asyncio.Event()
+    original = BACKENDS[kind].open_session
+
+    async def slow(self, *args):
+        asked.set()
+        await answer.wait()
+        return await original(self, *args)
+
+    monkeypatch.setattr(BACKENDS[kind], "open_session", slow)
+    calls: list[str] = []
+    spy(monkeypatch, kind, calls, also=("start_turn", "interrupt", "stop_idle"))
+    if rig.server:
+        rig.server.hold = True  # the turn runs until it is stopped
+    else:
+        monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")
+
+    runtime = await rig.start()
+    (actor,) = runtime.bridges[0].actors.values()
+    await asyncio.wait_for(asked.wait(), 30)
+    rig.fake.post_as(OWNER, "@**Test Bot** a long job", "topic")
+    stop = rig.fake.post_as(OWNER, "@**Test Bot** !stop", "topic")
+    await until_true(lambda: actor.inbox.qsize() >= 2)
+    answer.set()
+    await until_true(lambda: {"interrupt", "stop_idle"} & set(calls))
+    assert calls == ["open_session", "start_turn", "interrupt"]
+    await rig.turns(2)
+    await recovered(runtime)
+    assert max(rig.ended("topic"), key=lambda r: r["id"])["state"] == "interrupted"
+    posts = rig.posts("topic")
+    assert not [p for p in posts if p.startswith("No turn is running") or "⚠️" in p], posts
+    assert "hourglass" in reactions(rig, stop) and row(rig)["state"] == "idle"
+    assert not runtime.store.get(f"deferred:{row(rig)['id']}")
+
+
+async def test_an_early_command_with_no_prompt_before_it_runs_at_once(world):
+    """Of the commands that came before the session was open, one with no prompt sent before it,
+    or whose prompt's turn already runs, isn't held after the reopen: no ⏳, no notice. One
+    sent live, to an open session, is taken as before: a prompt that waits for a slot doesn't
+    hold it."""
+    actor = await world.make("s")
+    world.backend.open_session.side_effect = lambda native, spec: info(world, native)
+    world.backend.capabilities = t.Capabilities(steer=False, live_attach=False, rename=False)
+
+    async def command(text):
+        mid = await actor.poster.client.send(1, "s", text)
+        actor.put((text, Delivery(mid, 20, "Tester", text)))
+        return mid
+
+    actor.ready = False
+    actor.put(Reopen())
+    stop = await command("!stop")  # queued behind the reopen
+    late = await actor.poster.client.send(1, "s", "a prompt sent after it")
+    actor.put(Delivery(late, 20, "Tester", "a prompt sent after it"))
+    await settle(actor)
+    contents = [m["content"] for m in world.fake.messages.values()]
+    assert NO_TURN in contents and not world.fake.messages[stop].get("reactions")
+    assert not [c for c in contents if WAITING in c] and not actor.deferred
+    assert actor.turn["native_turn_id"] == "turn1"
+
+    other = await world.make("t")  # the one slot is taken: its prompt waits
+    await deliver(other, world, "work")
+    mid = await other.poster.client.send(1, "t", "!stop")
+    other.put(("!stop", Delivery(mid, 20, "Tester", "!stop")))
+    await settle(other)
+    assert not other.deferred
+    assert [m["content"] for m in world.fake.messages.values()].count(NO_TURN) == 2
+
+
 async def test_a_stop_for_an_ended_turn_never_stops_the_turn_after_it(world):
     """Review of #1090, N2: a 🛑 is for the turn whose status message it is on. After a
     reconnect, a prompt held, an `!effort` held after it and the 🛑 of a turn that ended
@@ -300,8 +386,8 @@ async def test_a_stop_for_an_ended_turn_never_stops_the_turn_after_it(world):
     actor.ready = False  # the backend reconnects
     await deliver(actor, world, "work")
     mid = await actor.poster.client.send(1, "s", "!effort high")
-    actor.put(("!effort high", None, None, Delivery(mid, 20, "Tester", "!effort high")))
-    actor.put(("!stop", None, None, None, "turn0"))  # the 🛑 of a turn that ended meanwhile
+    actor.put(("!effort high", Delivery(mid, 20, "Tester", "!effort high")))
+    actor.put(("!stop", None, "turn0"))  # the 🛑 of a turn that ended meanwhile
     await settle(actor)
     assert len(actor.deferred) == 2 and not world.backend.update_settings.await_count
 
@@ -310,7 +396,7 @@ async def test_a_stop_for_an_ended_turn_never_stops_the_turn_after_it(world):
     assert actor.turn["native_turn_id"] == "turn1" and not actor.deferred
     world.backend.update_settings.assert_awaited_once()
     world.backend.interrupt.assert_not_awaited()
-    actor.put(("!stop", None, None, None, "turn1"))
+    actor.put(("!stop", None, "turn1"))
     await settle(actor)
     world.backend.interrupt.assert_awaited_once_with("s")
 
@@ -324,7 +410,7 @@ async def test_a_held_command_that_fails_or_meets_a_turn_still_ends_its_notice(w
         actor = await world.make(sid)
         actor.ready = False
         mid = await actor.poster.client.send(1, sid, "!effort high")
-        actor.put(("!effort high", None, None, Delivery(mid, 20, "Tester", "!effort high")))
+        actor.put(("!effort high", Delivery(mid, 20, "Tester", "!effort high")))
         await settle(actor)
         notices.append(actor.waiting_message_id)
         assert world.fake.messages[notices[-1]]["content"] == WAITING
@@ -351,7 +437,7 @@ async def test_held_commands_restore_from_their_fields_and_allowed_senders_only(
     world.store.set("deferred:s", [good, {"message_id": 8, "sender_id": 20},
                                    dict(good, message_id=9, sender_id=99)])  # fmt: skip
     actor = await world.make("s", allowed_senders=frozenset({20}))
-    assert [(e[0], e[3].message_id) for e in actor.deferred] == [("!effort high", 7)]
+    assert [(e[0], e[1].message_id) for e in actor.deferred] == [("!effort high", 7)]
     assert [m["message_id"] for m in world.store.get("deferred:s")] == [7]
     assert {r.getMessage() for r in caplog.records} >= {
         "Held command restore failed: KeyError",
@@ -361,3 +447,188 @@ async def test_held_commands_restore_from_their_fields_and_allowed_senders_only(
     world.store.set("deferred:t", [{"message_id": 8}])
     assert not (await world.make("t", allowed_senders=frozenset({20}))).deferred
     assert not world.store.rows("kv", key="deferred:t")
+
+
+async def hold(actor, world, text, **options) -> None:
+    mid = await actor.poster.client.send(1, actor.row["topic"], text)
+    actor.put((text, Delivery(mid, 20, "Tester", text, **options)))
+    await settle(actor)
+
+
+async def test_each_command_held_in_error_gets_the_line_that_unblocks_it(world):
+    """#1646: after a failed reopen the first command got the needs-recovery line and the next
+    one ⏳ alone, with nothing to come. Each gets the line now, unmentioned or not, and a 🛑's
+    `!stop`; the earlier line is struck out, so one stands, which the recovery strikes out."""
+    actor = await world.make("s")
+    world.backend.update_settings.side_effect = lambda native, settings: settings
+    world.backend.open_session.side_effect = RuntimeError("for the test")
+    actor.put(Reopen())
+    await settle(actor)
+    line = f"⚠️ **Bridge** (not Codex): {NEEDS_RECOVERY}"
+
+    def shown() -> list[str]:
+        posts = [m["content"] for m in world.fake.messages.values()]
+        return [p for p in posts if NEEDS_RECOVERY in p]
+
+    await hold(actor, world, "!model gpt-other")
+    assert shown() == [line]
+    await hold(actor, world, "!effort high")
+    assert shown() == [f"~~{line}~~", line]
+    assert list(world.fake.messages.values())[-1]["content"] == line  # below the command
+    await hold(actor, world, "!effort low", quiet=True)
+    actor.put(("!stop", None, "turn0"))
+    await settle(actor)
+    assert shown() == [f"~~{line}~~"] * 3 + [line]
+    # a prompt still gets it once (§7.3)
+    await deliver(actor, world, "and the colour?")
+    assert len(shown()) == 4 and len(actor.deferred) == 4
+
+
+async def test_each_line_of_a_damaged_session_names_its_way_out(world, monkeypatch):
+    """#1628 (the review of #1754, N5): the line that a message gets in `error`, the one that a
+    command gets, and that of an operation that fails there."""
+    line = NEEDS_RECOVERY.replace(RETRY, DAMAGED)
+    actor = await world.make("s")
+    actor.state(settings_json="{", state="error")
+    await deliver(actor, world, "and the colour?")
+    assert line in world.fake.messages[actor.waiting_message_id]["content"]
+    actor.ready = False
+    await hold(actor, world, "!model gpt-other")
+    assert list(world.fake.messages.values())[-1]["content"].endswith(line)
+    monkeypatch.setattr(actor, "command", AsyncMock(side_effect=KeyError("for the test")))
+    await hold(actor, world, "!queue")
+    assert f"KeyError; {DAMAGED}." in list(world.fake.messages.values())[-1]["content"]
+
+
+async def test_the_line_a_stop_reaction_got_ends_at_a_recovery_after_a_restart(world, monkeypatch):
+    """Codex round 2 on #1649: a 🛑's `!stop` gets the needs-recovery line, and a restart
+    doesn't keep the command. The recovery strikes the line out all the same."""
+    monkeypatch.setattr(zulip_client, "GAP", 0)
+    actor = await world.make("s")
+    world.backend.open_session.side_effect = RuntimeError("for the test")
+    actor.put(Reopen())
+    actor.put(("!stop", None, "turn0"))
+    await settle(actor)
+    mid = actor.waiting_message_id
+    line = world.fake.messages[mid]["content"]
+    assert NEEDS_RECOVERY in line and world.store.get("waiting:s") == mid
+    actor.deferred.clear()  # as the next start restores them: the store has none
+    assert not world.store.get("deferred:s")
+    world.backend.open_session.side_effect = lambda native, spec: info(world, native)
+    actor.put(Reopen())
+    await settle(actor)
+    assert world.fake.messages[mid]["content"] == f"~~{line}~~"
+    assert actor.waiting_message_id is None and actor.row["state"] == "idle"
+
+
+async def test_a_recovery_leaves_the_line_to_the_commands_that_wait_under_it(world, monkeypatch):
+    """The review of #1649, N1: `recover` strikes out only a line nothing waits under. With a
+    command held, the line stands until the command has run, which then strikes it out."""
+    monkeypatch.setattr(zulip_client, "GAP", 0)
+    actor = await world.make("s")
+    order: list[str] = []
+    strike = actor.strike
+
+    async def struck(message_id, text):
+        order.append("struck")
+        await strike(message_id, text)
+
+    def update(native, settings):
+        order.append("ran")
+        return settings
+
+    actor.strike = struck
+    world.backend.update_settings.side_effect = update
+    world.backend.open_session.side_effect = RuntimeError("for the test")
+    actor.put(Reopen())
+    await settle(actor)
+    await hold(actor, world, "!effort high")
+    world.backend.open_session.side_effect = lambda native, spec: info(world, native)
+    actor.put(Reopen())
+    await settle(actor)
+    assert order == ["ran", "struck"]
+
+
+async def test_status_runs_every_command_held_in_error(world, monkeypatch):
+    """#1646: `!status` reopens the session, both held commands run, in order, and no line that
+    asks for a recovery stands."""
+    monkeypatch.setattr(zulip_client, "GAP", 0)
+    actor = await world.make("s")
+    world.backend.update_settings.side_effect = lambda native, settings: settings
+    world.backend.open_session.side_effect = RuntimeError("for the test")
+    actor.put(Reopen())
+    await settle(actor)
+    await hold(actor, world, "!effort high")
+    await hold(actor, world, "!effort low")
+    world.backend.open_session.side_effect = lambda native, spec: info(world, native)
+    await hold(actor, world, "!status")
+    efforts = [c.args[1].effort for c in world.backend.update_settings.await_args_list]
+    assert efforts == ["high", "low"] and not actor.deferred
+    lines = [m["content"] for m in world.fake.messages.values() if NEEDS_RECOVERY in m["content"]]
+    assert len(lines) == 2 and all(p.startswith("~~") for p in lines)
+
+
+@pytest.mark.parametrize(
+    "error, said",
+    [
+        (RuntimeError("for the test"), "RuntimeError; use !status to retry."),
+        (t.SessionRefused("It would ask."), "It would ask."),  # #1520's, at the turn's start
+    ],
+    ids=["fails", "refused"],
+)
+async def test_a_command_behind_a_turn_that_cant_start_is_told_what_frees_it(
+    world, monkeypatch, error, said
+):
+    """#1646: the session is open, and the turn of a held message fails to start, at each `!status`
+    too. A command sent before the reopen waits behind that message, and each later one behind
+    it: the failure's line, and each command's, said to use `!status` alone, which frees none.
+    They name `!queue clear` now, after which the commands run, in order. Not while it is the
+    reopen that fails, which only `!status` tries, or one of the commands."""
+    monkeypatch.setattr(zulip_client, "GAP", 0)
+    actor = await world.make("s")
+    world.backend.open_session.side_effect = RuntimeError("for the test")
+    world.backend.start_turn.side_effect = error
+
+    async def answer(command) -> str:
+        await hold(actor, world, command)
+        return list(world.fake.messages.values())[-1]["content"]
+
+    actor.ready = False
+    await deliver(actor, world, "work")
+    actor.put(Reopen())
+    await settle(actor)
+    marker = "⚠️ **Bridge** (not Codex): "
+    assert await answer("!effort high") == marker + NEEDS_RECOVERY
+    await deliver(actor, world, "more")  # after the command: `!queue clear` drops it too
+    world.backend.open_session.side_effect = lambda native, spec: info(world, native)
+    failed = f"{marker}{said}{START_FAILS}"
+    assert [await answer("!status") for _ in range(2)] == [failed] * 2
+    line = marker + NEEDS_RECOVERY + START_FAILS
+    assert [await answer(command) for command in ("!effort low", "!stop")] == [line] * 2
+    assert len(actor.deferred) == 3 and not world.backend.update_settings.await_count
+    settings = t.SessionSettings(effort="low")
+    world.backend.update_settings.side_effect = [RuntimeError("for the test"), settings]
+    before = set(world.fake.messages)
+    await hold(actor, world, "!queue clear")
+    posts = [m["content"] for mid, m in world.fake.messages.items() if mid not in before]
+    fails = f"{marker}RuntimeError; use !status to retry."
+    assert posts[1:] == ["Queue cleared.", fails, "effort: ` low `", NO_TURN]
+    assert not world.store.held("s")
+    await hold(actor, world, "!status")  # the session's own error ends, and the line with it
+    assert actor.row["state"] == "idle"
+    assert not [m for m in world.fake.messages.values() if m["content"] == line]
+
+
+async def test_a_stop_reaction_behind_a_reopen_leaves_a_held_message_its_turn(world):
+    """#1646: a 🛑 queued behind the reopen has no message to compare with those held: it is taken
+    as before, the held message's turn begins, and the session isn't left in `error`."""
+    actor = await world.make("s")
+    world.backend.open_session.side_effect = lambda native, spec: info(world, native)
+    actor.ready = False
+    await deliver(actor, world, "work")
+    actor.put(Reopen())
+    actor.put(("!stop", None, "turn0"))  # the 🛑 of a turn that ended meanwhile
+    await settle(actor)
+    assert actor.row["state"] == "running" and actor.turn["native_turn_id"] == "turn1"
+    world.backend.interrupt.assert_not_awaited()
+    assert not [m for m in world.fake.messages.values() if "⚠️" in m["content"]]

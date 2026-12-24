@@ -85,13 +85,14 @@ class EditBounds:
     within these bounds:
 
     - two edits of one message are at least `GAP` seconds apart. A *final* edit may go sooner:
-      a turn's summary, or the answer on an approval request. It is meant as that message's last
-      edit, and holding it back would show a finished turn as running. Only the first may: once
+      a turn's summary. It is meant as that message's last edit, and holding it back would
+      show a finished turn as running. Only the first may: once
       one went out (`finals`, kept with the counts), a repeat waits for its gap like any other
       edit, as a summary sent again at each start of a bridge that dies delivering its answer
-      (#806). The message shows it already, unless the first never landed: so a repeat held
-      back is kept in the store until it is sent (`hold_final`), and `Poster` sends it then,
-      tries it again a gap after a failure, and a start sends the ones an earlier run held;
+      (#806). The message shows it already, unless the first never landed, or was the note's of
+      a stop that timed out and the turn then ended: so a repeat held back is kept in the store
+      until it is sent (`hold_final`), and `Poster` sends it then, tries it again a gap after a
+      failure, and a start sends the ones an earlier run held;
     - a message gets at most `MAX_EDITS` edits, a final one included. The others stop one
       short, so that the final edit always has its slot.
 
@@ -264,6 +265,13 @@ class EditBounds:
         return gone
 
 
+def whole(text: str) -> str:
+    """`text` as UTF-8 holds it: an agent's JSON can escape half of a surrogate pair (`\\ud83d`),
+    which no request can carry, so that the message that held it was never posted (#1628). Each
+    half alone becomes U+FFFD, and two halves that meet their character: never longer."""
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 def error_kind(exc: BaseException) -> str:
     """What a caller may say of `exc` without its message, which may quote a secrets file: a
     ZuliprcError's `why` (a parse error's type, as before #527), else the exception's type."""
@@ -386,7 +394,7 @@ class ZulipClient:
         ):
             raise ValueError("expected a relative Zulip API endpoint")
         encoded = {
-            key: json.dumps(value) if not isinstance(value, str) else value
+            key: json.dumps(value) if not isinstance(value, str) else whole(value)
             for key, value in params.items()
         }
         kwargs = {"params": encoded} if method == "GET" else {"data": encoded}

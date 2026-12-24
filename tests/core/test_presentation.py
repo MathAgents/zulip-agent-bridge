@@ -158,13 +158,20 @@ def test_a_note_is_redacted_before_it_is_put_on_one_line(sep):
 
 @pytest.mark.parametrize(
     "text",
-    [f"curl -u\nbot@x.y:{KEY}", f"export ZULIP_API_KEY\n={KEY}", f"key\n= {KEY}", f"a\nkey={KEY}"],
+    [
+        f"curl -u\nbot@x.y:{KEY}",
+        f"export ZULIP_API_KEY\n={KEY}",
+        f"key\n= {KEY}",
+        f"a\nkey={KEY}",
+        f"Authorization:\nBearer {KEY}",  # a header split before its credential (#1565)
+        f"Authorization: Bearer\n{KEY}",
+    ],
 )
 def test_a_code_span_is_redacted_again_on_one_line(text):
     """#666: `code` puts the text on one line, which can make a key's context whole that the
     first redaction didn't see (`-u` and a newline before the user); it redacts again."""
-    out = view.code(text)
-    assert KEY not in out and "[redacted zulip api key]" in out and "\n" not in out
+    out, kind = view.code(text), "token" if "Bearer" in text else "zulip api key"
+    assert KEY not in out and f"[redacted {kind}]" in out and "\n" not in out
 
 
 def test_no_empty_quote_line_when_the_budget_drops_the_first_note():
@@ -199,3 +206,16 @@ def test_a_finished_turn_shows_its_tokens_on_the_second_line():
     for empty in (None, t.TokenUsage(), t.TokenUsage(input_tokens=0, output_tokens=0)):
         assert view.turn_tokens(empty) is None
     assert view.turn_tokens(t.TokenUsage(input_tokens=5, output_tokens=1)) == "Tokens: in 5 · out 1"
+
+
+def test_the_completion_notes_are_the_backends_own():
+    """#1227: recovery keeps after a snapshot's answer only the notes a backend appends to a
+    turn's final text, by their exact words; a paragraph that only starts as a bridge note is
+    no such note."""
+    from zab.backends.claude_stream import BACKGROUND_NOTE
+    from zab.backends.codex_events import subagent_note
+
+    for note in (subagent_note(1), subagent_note(2), subagent_note(12), BACKGROUND_NOTE):
+        assert view.COMPLETION_NOTE.fullmatch(note), note
+    for other in (view.bridge_note("codex", "Connection lost."), f"{BACKGROUND_NOTE} And more."):
+        assert not view.COMPLETION_NOTE.fullmatch(other), other

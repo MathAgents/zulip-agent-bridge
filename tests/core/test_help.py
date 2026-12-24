@@ -24,7 +24,6 @@ def test_help_covers_spec_command_table_and_fits_one_message():
 def test_help_has_one_command_or_tight_group_per_line():
     tight_groups = [
         {"!model", "!effort"},
-        {"!approve", "!approve-session", "!deny"},
         {"!attach", "!detach"},
     ]
     lines = HELP.splitlines()[1:]

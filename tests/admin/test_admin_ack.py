@@ -279,3 +279,37 @@ async def test_no_reaction_from_the_budget_answers_need(site, caplog):
         await srv.close()
     assert acked(site) == [(20, EYES)]
     assert any("no reaction on 21" in r.getMessage() for r in caplog.records)
+
+
+async def test_the_budget_is_read_as_the_command_is_taken_not_when_the_reaction_runs(site, caplog):
+    """#1375: the reserve is checked in `acknowledge`, which makes the reaction's task only if
+    it holds, and starts it eagerly, so that its request takes its slot before `acknowledge`
+    returns (Codex round 1 on #1381): neither depends on when a task first runs, which since
+    Python 3.13 can come after the answer's request, as an `await asyncio.to_thread` whose job
+    is done already doesn't yield. Here the window fills, or empties, right after the command
+    is taken, with no await between."""
+    caplog.set_level(logging.INFO, "zab.admin.bot")
+    srv = site.server()
+    await srv.start()
+    harvard = next(b for b in srv.bots if b.user_id == HARVARD)
+    budget = harvard.client.budget
+    try:
+        budget.sent.clear()
+        budget.sent.extend([time.monotonic()] * 99)
+        harvard.acknowledge(incoming(OLGA, "!help", mid=30))  # taken at 99: it goes
+        assert len(budget.sent) == 100  # its slot, the 100th, taken already
+        budget.sent.extend([time.monotonic()] * 50)  # the window full now: it went anyway
+        await asyncio.gather(*harvard.acks)
+        await asyncio.sleep(0)  # its done-callback, which takes it out of `acks`
+        budget.sent.clear()
+        budget.sent.extend([time.monotonic()] * 100)
+        harvard.acknowledge(incoming(OLGA, "!help", mid=31))  # taken at 100: no task
+        assert not harvard.acks and len(budget.sent) == 100  # and no slot
+        budget.sent.clear()  # the window free again before a task's first step: still none
+        await asyncio.sleep(0)
+    finally:
+        await srv.close()
+    assert acked(site) == [(30, EYES)]
+    assert [r.getMessage() for r in caplog.records if "no reaction" in r.getMessage()] == [
+        "harvard-2026 bot: no reaction on 31: the budget is kept for answers"
+    ]

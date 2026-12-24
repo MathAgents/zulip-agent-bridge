@@ -11,11 +11,18 @@ When each turn has answered, the part reads its session's transcript and measure
 sub-agent's launch to its notification (the one naming the launch's call, taken in after the
 check it arrived during: `transcript`), the gaps between Claude's notes (its texts, the first
 gap from the launch and the last to the notification), and counts the checks (model calls with
-tool calls) made right after another with no note between. Every gap must be at most 65 s
-(#668's criterion), and each topic's gaps go into the report. In a release candidate's run
-(`run.py --require rc`, which sets `ZAB_E2E_RC=1`) the bound is a target, shown but never a
-failure: the model's cadence varies, and the instructions' words are pinned offline. A topic
-with no background sub-agent, no notification or too short a wait fails in any run.
+tool calls), and the silent ones among them: those right after another with no note between.
+The report gives each topic's counts and gaps, its longest gap against 65 s (#668's criterion)
+as a target, and a ⚠️ on its line for a silent check.
+
+A topic fails only where the instructions were plainly not in effect while it waited: no note,
+no check, or more than half of its checks silent; or where nothing could be measured: no
+background sub-agent, no notification, a wait under `WAIT_S`. A gap over 65 s, and silent checks
+short of half, are shown with ⚠️ and never fail the part: whether the model writes a note after
+a given check is its pace, which varies with the run's load, not the bridge's work, and the
+instructions' words are pinned offline (#1389). The runs of Dec 7 and 9 that a hard bound
+failed each had, in one topic, one silent check in six or seven, which made a gap of 74 to 85
+s beside other scenarios; alone, the longest gaps were 42 to 44 s.
 
 The status message can't measure this: since #754 the bridge edits it at most once a minute and
 refreshes its notes every `status_edit_interval_s` (300 s on a workshop's VMs), so the part only
@@ -32,7 +39,6 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-import os
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -43,13 +49,11 @@ from e2e.harness import installed
 from e2e.harness.cleanup import Leftover
 from e2e.harness.flows import Chat, answer, topic_name
 from e2e.harness.rig_failure import RigFailure
-from e2e.test_scenarios_subagents import Entry, claude_entries, clean_up
+from e2e.test_scenarios_subagents import Entry, claude_entries, clean_up, notification
 
 pytestmark = pytest.mark.e2e
-#: #668's bound on the gap between two notes
+#: #668's bound on the gap between two notes: a target (#1389)
 GAP_S = 65.0
-#: Set by `run.py --require rc`: the bound is then a target
-RC_ENV = "ZAB_E2E_RC"
 #: The shortest wait that measures anything: several checks at 30 to 50 s
 WAIT_S = 150.0
 #: The sub-agent's stand-in for a long computation, run twice: each run within the Bash
@@ -102,12 +106,6 @@ class Wait:
         )
 
 
-def _ends(entry: Entry, call: str) -> bool:
-    """Whether `entry` notifies the end of the task that call `call` started: a notification
-    naming that call, or one of them that names none."""
-    return entry.notified is not None and (not call or not entry.notified or entry.notified == call)
-
-
 def waiting(entries: list[Entry]) -> Wait | str:
     """Claude's wait on its first background sub-agent, from its transcript's main thread
     (`transcript`), or why it can't be measured: from the call that started it to the
@@ -116,8 +114,7 @@ def waiting(entries: list[Entry]) -> Wait | str:
     launched = next((i for i, e in enumerate(entries) if e.background_agent), None)
     if launched is None:
         return "Claude started no background sub-agent"
-    call = entries[launched].agent_id
-    notified = next((i for i in range(launched + 1, len(entries)) if _ends(entries[i], call)), None)
+    notified = notification(entries)
     if notified is None:
         return "the transcript has no notification of the sub-agent's end"
     start, end = entries[launched].at, entries[notified].at
@@ -135,6 +132,19 @@ def waiting(entries: list[Entry]) -> Wait | str:
     marks.append(end)
     gaps = tuple(b - a for a, b in itertools.pairwise(marks))
     return Wait(end - start, gaps, notes, checks, silent)
+
+
+def not_in_effect(wait: Wait) -> str | None:
+    """What shows the instructions plainly not in effect during `wait`, which then fails its
+    topic: no note, no check, or more than half of the checks silent; None otherwise. A silent
+    check short of that is the model's pace, shown and never a failure (#1389)."""
+    if not wait.notes:
+        return "no note"
+    if not wait.checks:
+        return "no check"
+    if 2 * wait.silent > wait.checks:
+        return f"{wait.silent} of {wait.checks} checks right after another"
+    return None
 
 
 def edit_times(history: list[dict[str, Any]]) -> list[float]:
@@ -187,19 +197,17 @@ async def one_topic(
 
 @pytest.mark.scenario(17)
 async def test_claude_notes_while_a_subagent_works(chat: Chat, vm, scenario, nonce):
-    """Part 7 (#668): in each of three topics, Claude's notes while its background sub-agent
-    works come at most 65 s apart, from the launch to the notification."""
+    """Part 7 (#668): in each of three topics, the gaps between Claude's notes while its
+    background sub-agent works, from the launch to the notification, reported against 65 s."""
     if not installed.NOTES_WHILE_WAITING.search(installed.instructions(vm)):
         pytest.skip("the installed instructions predate #668's notes while waiting")
     results = await asyncio.gather(
         *(one_topic(chat, vm, nonce, i, label, task) for i, (label, task) in enumerate(TASKS)),
         return_exceptions=True,
     )
-    target = os.environ.get(RC_ENV) == "1"
     failed: list[str] = []
     left: list[Leftover] = []
     rigs: list[str] = []
-    kept = len(scenario.timings)
     for (label, _), result in zip(TASKS, results, strict=True):
         who = f"claude {label}"
         if isinstance(result, Leftover):
@@ -224,18 +232,20 @@ async def test_claude_notes_while_a_subagent_works(chat: Chat, vm, scenario, non
             scenario.notes.append(f"{who}: {measured}; {shown}")
             continue
         scenario.timing(
-            f"{who}: longest gap between notes", measured.longest, high=GAP_S, target=target
+            f"{who}: longest gap between notes", measured.longest, high=GAP_S, target=True
         )
-        scenario.notes.append(f"{who}: {measured.text()}; {shown}")
+        flag = "⚠️ " if measured.silent else ""  # shown, a failure only past half (below)
+        scenario.notes.append(f"{who}: {flag}{measured.text()}; {shown}")
         if measured.seconds < WAIT_S:
             failed.append(f"{who}: the sub-agent ran {measured.seconds:.0f} s, too short to tell")
+        elif lapse := not_in_effect(measured):
+            failed.append(f"{who}: {lapse} in {measured.seconds:.0f} s of waiting")
     if left:  # a clean-up failed: a run problem, after the part's own failures
         first = left[0]
         others = [f"also left: {other.what}" for other in left[1:]]  # review of #922, N4
         first.after = "; ".join([*failed, *rigs, *others])
         raise first
-    missed = [t for t in scenario.timings[kept:] if t.failed]
-    if rigs and not failed and not missed:  # the part runs again (`conftest`, #877)
+    if rigs and not failed:  # the part runs again (`conftest`, #877)
         raise next(r for r in results if isinstance(r, RigFailure))
     # a failure seen stays one: a rig failure beside it never turns it into a rerun (B2)
     if failed or rigs:

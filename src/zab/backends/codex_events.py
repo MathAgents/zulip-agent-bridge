@@ -35,6 +35,11 @@ UNKNOWN_AGENT = "unknown"
 ACTIVITY_STATUS = {"started": "running", "interrupted": "interrupted", "completed": "completed"}
 #: A sub-agent's own `turn/completed` status → its `CollabAgentStatus`.
 CHILD_TURN_STATUS = {"completed": "completed", "interrupted": "interrupted", "failed": "errored"}
+#: The notice for a sign-in failure in an `error` notification without a turn id (#1439)
+SIGN_IN_OUTSIDE = (
+    "Codex reported a sign-in failure outside a turn. This agent isn't connected to your "
+    "ChatGPT subscription yet: send me !login in a direct message."
+)
 
 
 def subagent_note(count: int) -> str:
@@ -49,24 +54,88 @@ def subagent_note(count: int) -> str:
     )
 
 
+#: Every `CodexErrorInfo` code of the pinned schema, `docs/protocol/codex-<PIN>`, to its kind
+#: (#1521; SPEC §7.9, §8.5): its string values, and its object variants by their one key. Each
+#: is decided: a test fails on a committed schema that adds one. The spend limits of 0.177.3 are
+#: `USAGE_LIMIT`, as Codex's other limits are. A refusal by a policy (`cyberPolicy`, 0.177.3's
+#: `bioPolicy`), a bad request, and any code the contract has no kind for are
+#: `OTHER`, whose note is Codex's own message; so is a code no committed schema has, which the
+#: schema's open variant (any string or object) allows, and `other` itself, but for an answer
+#: whose stream stayed cut (`CUT_STREAM`), which is `NETWORK`. `serverOverloaded` and
+#: `internalServerError` are `NETWORK`, whose advice, to send the message again, fits them by
+#: their names, the schema describing neither (#1565). Any object variant that forwards an
+#: HTTP 401 is `AUTH` whatever its key, one no schema has included (`error_info`).
+ERROR_KINDS = {
+    "contextWindowExceeded": t.ErrorKind.CONTEXT_WINDOW,
+    "sessionBudgetExceeded": t.ErrorKind.USAGE_LIMIT,
+    "usageLimitExceeded": t.ErrorKind.USAGE_LIMIT,
+    "apiKeySpendLimitExceeded": t.ErrorKind.USAGE_LIMIT,
+    "projectSpendLimitExceeded": t.ErrorKind.USAGE_LIMIT,
+    "organizationSpendLimitExceeded": t.ErrorKind.USAGE_LIMIT,
+    "rateLimitExceeded": t.ErrorKind.USAGE_LIMIT,
+    "flexUnavailable": t.ErrorKind.OTHER,
+    "serverOverloaded": t.ErrorKind.NETWORK,
+    "modelNotFound": t.ErrorKind.OTHER,
+    "policyCapacityUnavailable": t.ErrorKind.OTHER,
+    "cyberPolicy": t.ErrorKind.OTHER,
+    "bioPolicy": t.ErrorKind.OTHER,
+    "misalignmentPolicyViolation": t.ErrorKind.OTHER,
+    "tooManyDenials": t.ErrorKind.OTHER,
+    "internalServerError": t.ErrorKind.NETWORK,
+    "unauthorized": t.ErrorKind.AUTH,
+    "badRequest": t.ErrorKind.OTHER,
+    "threadRollbackFailed": t.ErrorKind.OTHER,
+    "sandboxError": t.ErrorKind.SANDBOX,
+    "other": t.ErrorKind.OTHER,
+    "inferenceHookDenied": t.ErrorKind.OTHER,
+    "httpConnectionFailed": t.ErrorKind.NETWORK,
+    "responseStreamConnectionFailed": t.ErrorKind.NETWORK,
+    "responseStreamDisconnected": t.ErrorKind.NETWORK,
+    "responseTooManyFailedAttempts": t.ErrorKind.NETWORK,
+    "activeTurnNotSteerable": t.ErrorKind.OTHER,
+}
+
+#: How Codex's message begins for an answer whose stream was cut, and cut again at each of its
+#: five retries: its code is then `other`. Read from Codex 0.177.3 against a local stub on Dec 24,
+#: 2026 (#1565; `tests/fixtures/codex/0.177.3/cut-stream-error.json`). A Codex that words it
+#: otherwise gives `OTHER`, with its message alone, as before.
+CUT_STREAM = "stream disconnected before completion"
+#: The one message that begins so of a stream that wasn't cut: a content filter stopped the answer,
+#: at each retry too. It stays `OTHER`, as a policy's refusal is: the same message in a minute is
+#: no advice for it. Read in the source at `rust-v0.177.3` (`CodexErrorDetails::ContentFilter`,
+#: whose code is `other` too), not seen on a run.
+FILTERED = f"{CUT_STREAM}: Incomplete response returned, reason: content_filter"
+
+
 def error_info(error: dict[str, Any] | None) -> t.ErrorInfo | None:
+    """A `TurnError` as the contract's `ErrorInfo`, its kind by `ERROR_KINDS`. An HTTP 401 that
+    a variant of `codexErrorInfo` forwards in its `httpStatusCode` (`httpConnectionFailed`,
+    `responseStreamConnectionFailed`, `responseStreamDisconnected` and
+    `responseTooManyFailedAttempts`, in every committed schema) is a sign-in the server
+    refused: `AUTH`, as `unauthorized` is, never `NETWORK`, so that the participant is told to
+    send `!login` and the store keeps the kind alone (#1439, #1382). A 429 there stays `NETWORK`:
+    the ones seen were a limit on requests a minute, not a usage limit (#842, #1565). The code
+    `other`, or none, with a message that begins with `CUT_STREAM` is `NETWORK`, but for a
+    content filter's stop (`FILTERED`). `additionalDetails` is not read: it was null in the error
+    of each turn failed against a stub (the verification log, 2026-12-24). A request refused there
+    with a 401, sent without a sign-in, came so; whether an expired ChatGPT sign-in does is not
+    recorded."""
     if not error:
         return None
     code = error.get("codexErrorInfo") or "other"
+    status = None
     if isinstance(code, dict):
+        detail = next(iter(code.values()), None)
+        status = detail.get("httpStatusCode") if isinstance(detail, dict) else None
         code = next(iter(code), "other")
-    kinds = {
-        "usageLimitExceeded": t.ErrorKind.USAGE_LIMIT,
-        "sessionBudgetExceeded": t.ErrorKind.USAGE_LIMIT,
-        "rateLimitExceeded": t.ErrorKind.USAGE_LIMIT,
-        "contextWindowExceeded": t.ErrorKind.CONTEXT_WINDOW,
-        "unauthorized": t.ErrorKind.AUTH,
-        "sandboxError": t.ErrorKind.SANDBOX,
-    }
-    kind = kinds.get(code, t.ErrorKind.OTHER)
-    if code.startswith(("httpConnection", "responseStream", "responseTooMany")):
-        kind = t.ErrorKind.NETWORK
-    return t.ErrorInfo(kind=kind, message=error.get("message", "Codex turn failed"))
+    message = error.get("message", "Codex turn failed")
+    kind = ERROR_KINDS.get(code, t.ErrorKind.OTHER)
+    if code == "other" and isinstance(message, str) and message.startswith(CUT_STREAM):
+        if not message.startswith(FILTERED):
+            kind = t.ErrorKind.NETWORK
+    if status == 401:
+        kind = t.ErrorKind.AUTH
+    return t.ErrorInfo(kind=kind, message=message)
 
 
 def item_info(item: dict[str, Any], completed: bool = True) -> t.ItemInfo:
@@ -131,7 +200,6 @@ class EventMapper:
         self.errors: dict[tuple[str, str], t.ErrorInfo] = {}
         self.totals: dict[str, dict[str, int]] = {}
         self.baselines: dict[tuple[str, str], dict[str, int]] = {}
-        self.items: dict[str, t.ItemInfo] = {}
         self.closed: set[str] = set()
         # The last turn/completed per thread, with the revision it made: open_session reports
         # it when the turn list it read predates that completion (§7.8.1).
@@ -235,10 +303,6 @@ class EventMapper:
             if p["item"].get("type") in ("collabAgentToolCall", "subAgentActivity"):
                 self._subagent_item(sid, p["item"])
             item = item_info(p["item"], method == "item/completed")
-            if item.kind == t.ItemKind.FILE_CHANGE and method == "item/started":
-                self.items[item.item_id] = item
-            elif method == "item/completed":
-                self.items.pop(item.item_id, None)
             if item.kind == t.ItemKind.AGENT_MESSAGE and method == "item/completed":
                 self.last_text[key] = item.text or ""
             cls = t.ItemCompleted if method == "item/completed" else t.ItemStarted
@@ -267,6 +331,10 @@ class EventMapper:
             error = error_info(p.get("error"))
             if error and tid:
                 self.errors[key] = error
+            elif error and error.kind == t.ErrorKind.AUTH:
+                # nothing of its text, as a failed turn's sign-in error (SPEC §4.6; #1439): it
+                # can hold an account's e-mail or a login URL's code, which redaction leaves
+                return [t.Notice(session_id=sid, level="error", message=SIGN_IN_OUTSIDE)]
             elif error:
                 # redacted, NULs dropped first, before the prefix, which would defeat the
                 # line-anchored rules (§11.6; reviews of #678)

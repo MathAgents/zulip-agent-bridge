@@ -29,7 +29,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 NS = time.time_ns()
 HERE = Path(os.environ.get("AT23_DIR") or tempfile.mkdtemp(prefix="zab-at23-"))  # logs, state
-sys.path.insert(0, str(REPO / "src"))
+sys.path[:0] = [str(REPO / "src"), str(REPO / "tests")]
+from claude_recordings import recording  # noqa: E402
 from zab.workspace.local import LocalWorkspace  # noqa: E402
 from zab.zulip.client import ZulipClient  # noqa: E402
 
@@ -41,7 +42,7 @@ BOTS = {  # name -> (zuliprc, mention, user id)
 }
 DURATION_S = float(os.environ.get("AT23_SECONDS", "1800"))
 FAKE = REPO / "src/zab/testing/fake_claude.py"
-FIXTURE = REPO / "tests/fixtures/claude/2.1.283/simple.jsonl"
+FIXTURE = recording("simple")
 ANSWER = "pong"  # the fixture's result
 #: A topic `!status` reply (core/session.py `report_status`): one of these four forms, which no
 #: answer ("pong") or "⏳ **Working**" status message matches.

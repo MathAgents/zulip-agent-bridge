@@ -1,7 +1,9 @@
 import asyncio
+import importlib.util
 import logging
 import re
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
 
@@ -11,8 +13,9 @@ import pytest
 from zab.config import BotConfig
 from zab.core.store import Store
 from zab.testing.fake_zulip import FakeZulip
+from zab.waker import __main__ as cli
 from zab.waker import queues, service
-from zab.waker.service import TAG, Target, Waker
+from zab.waker.service import TAG, WORKSHOP, Target, Waker
 from zab.zulip.client import ZulipClient, ZulipError
 
 pytestmark = pytest.mark.integration
@@ -54,8 +57,9 @@ class EC2:
             ]
         }
 
-    def start_instances(self, **kwargs):
-        self.starts.append(kwargs)
+    def start_instances(self, *, InstanceIds, participant):
+        assert participant == service.participant(self.tags)  # the tag the VM was found by
+        self.starts.append({"InstanceIds": InstanceIds})
         if self.failures:
             self.failures -= 1
             raise CapacityError()
@@ -67,8 +71,15 @@ class EC2:
 async def setup(tmp_path):
     fake = FakeZulip()
     fake.members += [
-        {"user_id": 20, "full_name": "Owner", "email": "OWNER@example.test", "is_bot": False}
+        {
+            "user_id": 20,
+            "full_name": "Owner",
+            "email": "OWNER@example.test",
+            "is_bot": False,
+            "is_active": True,
+        }
     ]
+    fake.unlisted.clear()  # the waker's Zulip knows only the members, the owner among them
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
     target = Target(BotConfig(name="bot", allow_user_ids=[20]), INSTANCE, client)
     store = Store(tmp_path)
@@ -106,7 +117,7 @@ async def test_owner_wakes_stopped_vm_and_gets_ack(setup, dm):
         assert any("Starting your VM" in m["content"] for m in fake.messages.values())
     else:
         assert fake.messages[mid]["reactions"][0]["emoji_code"] == "23f0"
-    assert ec2.describes == 1  # fresh immediately before start
+    assert ec2.describes == 2  # fresh before the owner check, and again before the start
     assert waker.store.get(f"wake:{INSTANCE}")
 
 
@@ -132,6 +143,21 @@ async def test_not_owner_bot_inactive_and_wrong_tag_fail_closed(setup):
     assert not ec2.starts
 
 
+@pytest.mark.parametrize("is_bot", [True, False, None])
+async def test_a_key_that_isnt_a_bots_wakes_nothing(setup, monkeypatch, is_bot):
+    """The waker acts only with a bot's own key: with a person's, even the owner is refused."""
+    waker, target, fake, ec2 = setup
+    ask = target.client.request
+
+    async def request(method, endpoint, **params):
+        answer = await ask(method, endpoint, **params)
+        return answer | {"is_bot": is_bot} if endpoint == "users/me" else answer
+
+    monkeypatch.setattr(target.client, "request", request)
+    await send(waker, target, fake)
+    assert len(ec2.starts) == (is_bot is True)
+
+
 async def test_email_resolution_replaces_owner_and_refreshes(setup):
     waker, target, fake, ec2 = setup
     target.bot.allow_user_ids = []
@@ -142,6 +168,34 @@ async def test_email_resolution_replaces_owner_and_refreshes(setup):
     fake.members[-1]["email"] = "Owner@Example.Test"
     await send(waker, target, fake)
     assert len(ec2.starts) == 1
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_a_bound_entry_wakes_for_its_id_not_for_who_holds_its_address_now(setup, recorded):
+    """#1459: an entry as push_waker.py wrote a bound row before 0.2.27, the Zulip ID and the
+    roster e-mail, loaded as the waker loads it (`__main__.entry`). Another member (21), who
+    holds that address now, can't wake the VM; the participant (20), whose own address
+    changed, can. An unbound row's entry, the e-mail alone, still wakes for whoever holds it."""
+    waker, target, fake, ec2 = setup
+    row = {"name": "codex-alice", "instance_id": INSTANCE, "zuliprc": "decoy"}
+    ec2.tags = [TAG, {"Key": "participant", "Value": "alice"}]
+    row |= {"allow_user_ids": [20] if recorded else [], "allow_emails": ["alice@example.test"]}
+    target.bot, _ = cli.entry(row, set(), lambda _: None)
+    fake.members[-1]["email"] = "alice@new.example.test"
+    fake.members.append(
+        {
+            "user_id": 21,
+            "full_name": "Other",
+            "email": "Alice@Example.test",
+            "is_bot": False,
+            "is_active": True,
+        }
+    )
+    await send(waker, target, fake, uid=21)
+    assert len(ec2.starts) == (0 if recorded else 1)
+    if recorded:
+        await send(waker, target, fake)
+        assert len(ec2.starts) == 1
 
 
 async def test_cooldown_survives_restart_and_is_shared_between_bots(setup):
@@ -191,10 +245,116 @@ async def test_capacity_retries_respect_minute_budget_and_notify(setup, monkeypa
     assert delays == [60, 120]
     contents = [m["content"] for m in fake.messages.values()]
     if failures == 3:
-        assert any("Could not start" in text for text in contents)
+        assert service.FAILED in contents
         assert any("InsufficientInstanceCapacity" in text for text in contents)
     else:
         assert any("Starting your VM" in text for text in contents)
+
+
+@pytest.mark.parametrize("failures", [2, 3])
+async def test_a_throttled_start_is_tried_again(setup, monkeypatch, caplog, failures):
+    """#1639: other programs' starts share AWS's limit, so a start in its turn can still be
+    refused for it. It is tried again after 60 and 120 s, each time from the VM's state and the
+    owner check; a third refusal ends the wake, and no notice calls it a lack of capacity."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    waker, target, fake, ec2 = setup
+    monkeypatch.setattr(CapacityError, "response", {"Error": {"Code": "RequestLimitExceeded"}})
+    ec2.failures, clock, checks, allows = failures, [1000], [], waker.allows
+    monkeypatch.setattr(
+        service, "time", SimpleNamespace(time=lambda: clock[0], monotonic=lambda: clock[0])
+    )
+
+    async def sleep(delay):
+        clock[0] += delay
+
+    async def check(target, uid):
+        checks.append(clock[0])
+        return await allows(target, uid)
+
+    monkeypatch.setattr(service.asyncio, "sleep", sleep)
+    monkeypatch.setattr(waker, "allows", check)
+    await send(waker, target, fake, dm=True)
+    assert len(ec2.starts) == 3 and {1000, 1060, 1180} <= set(checks)
+    results = [line["rest"] for line in wake_lines(caplog) if "result=" in line["rest"]]
+    refused = " result=RequestLimitExceeded"
+    assert results == [refused, refused, refused if failures == 3 else " result=ok"]
+    told = [m["content"] for m in fake.messages.values()]
+    assert any("Starting your VM" in text for text in told) == (failures == 2)
+    assert not any("capacity" in text.lower() for text in told)
+
+
+CAPACITY, LIMIT = "InsufficientInstanceCapacity", "RequestLimitExceeded"
+
+
+@pytest.mark.parametrize(
+    "codes",
+    [
+        (CAPACITY, CAPACITY, CAPACITY),
+        (LIMIT, LIMIT, "EC2ThrottledException"),
+        (LIMIT, LIMIT, CAPACITY),
+        (CAPACITY, CAPACITY, LIMIT),
+        ("Unavailable", "InternalError", "503"),  # EC2's own faults, the last without a code
+        ("ServiceUnavailable", "InternalFailure", "ServerInternal"),
+        ("500", "502", "504"),
+    ],
+)
+async def test_a_wakes_third_failed_start_is_told_in_true_words(setup, monkeypatch, paused, codes):
+    """#1639, item 1: three starts without capacity, three that AWS throttled, three that EC2 failed
+    by a fault of its own (the review of #1749, N3), or a mix. Each end tells the participant and
+    the organizers' topic, once, and the topic each try's own code."""
+    waker, target, fake, ec2 = setup
+    left, to, notify = list(codes), [], waker.notify
+
+    async def noted(target, endpoint="messages", **params):
+        to.append(params["to"])
+        return await notify(target, endpoint, **params)
+
+    monkeypatch.setattr(waker, "notify", noted)
+
+    def start_instances(**kwargs):
+        error = Exception()
+        error.response = {"Error": {"Code": left.pop(0)}}
+        raise error
+
+    monkeypatch.setattr(ec2, "start_instances", start_instances)
+    mid = await send(waker, target, fake, dm=True)
+    assert not left and paused.delays == [60, 120] and not waker.waiting
+    told = [(m["type"], m["content"]) for i, m in fake.messages.items() if i != mid]
+    assert told == [
+        ("private", "Could not confirm that your VM started, after three tries; please contact the "
+                    "organizers."),
+        ("stream", f"VM {INSTANCE}: three starts not confirmed ({', '.join(codes)})."),
+    ]  # fmt: skip
+    assert to == [[20], waker.organizers]  # who wrote, and the organizers' channel
+
+
+@pytest.mark.parametrize("made", [False, True])
+async def test_a_start_that_ec2_fails_by_its_own_fault_is_tried_again(setup, paused, caplog, made):
+    """The review of #1749, N3: a minute of EC2's 5xx dropped the wake, and told the organizers that
+    a deployer needs to look. The start is tried again under the cooldown, a minute later, unless
+    the first was made after all."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    waker, target, fake, ec2 = setup
+    ec2.failures = 1
+
+    class Fault(Exception):
+        response: ClassVar = {"Error": {"Code": "Unavailable"}}
+
+    start = ec2.start_instances
+
+    def start_instances(**kwargs):
+        try:
+            return start(**kwargs)
+        except CapacityError:
+            ec2.state = "pending" if made else "stopped"
+            raise Fault from None
+
+    ec2.start_instances = start_instances
+    mid = await send(waker, target, fake, dm=True)
+    assert paused.delays == [60] and len(ec2.starts) == (1 if made else 2)
+    told = [m["content"] for i, m in fake.messages.items() if i != mid]
+    assert len(told) == (0 if made else 1) and all("Starting your VM" in text for text in told)
+    assert ("Wake not started: " in caplog.text and "(VM pending)" in caplog.text) == made
 
 
 async def test_an_odd_start_error_is_logged_by_its_class(setup, monkeypatch, caplog):
@@ -351,7 +511,13 @@ async def pair(setup, monkeypatch):
     endpoint, content), and every request of each bot's client as (bot, endpoint, params)."""
     first, _, fake, ec2 = setup
     fake.members += [
-        {"user_id": uid, "full_name": name, "email": f"{bot}@example.test", "is_bot": True}
+        {
+            "user_id": uid,
+            "full_name": name,
+            "email": f"{bot}@example.test",
+            "is_bot": True,
+            "is_active": True,
+        }
         for bot, uid, name in BOTS
     ]
     calls = []
@@ -664,9 +830,9 @@ class TwoVms(EC2):
         ]
         return {"Reservations": [{"Instances": instances}]}
 
-    def start_instances(self, **kwargs):
-        self.starts.append(kwargs)
-        self.states[kwargs["InstanceIds"][0]] = "pending"
+    def start_instances(self, *, InstanceIds, participant):
+        self.starts.append({"InstanceIds": InstanceIds})
+        self.states[InstanceIds[0]] = "pending"
         return {}
 
 
@@ -892,8 +1058,6 @@ def http_loggers():
 
 def test_the_waker_logs_httpx_warnings_only(http_loggers, monkeypatch):
     """httpx logs every Zulip long poll at INFO; the waker's own INFO messages stay."""
-    from zab.waker import __main__ as cli
-
     calls = []
     monkeypatch.setattr(cli.logging, "basicConfig", lambda **kwargs: calls.append(kwargs))
     for logger in http_loggers:
@@ -1002,6 +1166,7 @@ async def test_a_refused_start_is_logged_with_its_code(setup, monkeypatch, caplo
         "start", str(mid), " result=UnauthorizedOperation", "INFO"
     )  # fmt: skip
     assert (failed["what"], failed["message"], failed["rest"]) == ("failed (Refused)", str(mid), "")
+    assert waker.cooling(INSTANCE)  # EC2 was asked: a minute before the next start
 
 
 async def test_each_capacity_failure_is_logged(setup, monkeypatch, caplog):
@@ -1090,13 +1255,13 @@ def paused(monkeypatch):
     return state
 
 
-def users_fail(monkeypatch, target, failure):
-    """`GET users` raises `failure(n)` at its n-th call, unless None: the first is the
-    message's owner check (`Waker.trigger`), the wake's own follow."""
+def users_fail(monkeypatch, target, failure, read="users/20"):
+    """`GET users/20`, or `read`, raises `failure(n)` at its n-th call, unless None: the first is
+    the message's owner check (`Waker.trigger`), the wake's own follow."""
     original, calls = target.client.request, []
 
     async def request(method, endpoint, **params):
-        if endpoint == "users":
+        if endpoint == read:
             calls.append(endpoint)
             if (exc := failure(len(calls))) is not None:
                 raise exc
@@ -1132,7 +1297,7 @@ async def test_a_zulip_error_in_the_wakes_check_is_tried_again(
 
     paused.during.append(message)
     mid = await send(waker, target, fake)
-    assert len(ec2.starts) == 1 and paused.delays == [5.0] and ec2.describes == 2
+    assert len(ec2.starts) == 1 and paused.delays == [5.0] and ec2.describes == 3
     for m in (mid, later[0]["id"]):
         assert [r["emoji_code"] for r in fake.messages[m]["reactions"]] == ["23f0"]
     assert [(line["what"], line["rest"], line["level"]) for line in wake_lines(caplog)] == [
@@ -1188,7 +1353,7 @@ async def test_a_refusal_in_the_wakes_check_ends_it_at_once(setup, monkeypatch, 
     caplog.set_level(logging.INFO, "zab.waker")
     waker, target, fake, ec2 = setup
     refused = ZulipError("UNAUTHORIZED", 401)
-    users_fail(monkeypatch, target, lambda n: refused if n > 1 else None)
+    users_fail(monkeypatch, target, lambda n: refused if n > 1 else None, "users/me")
     await send(waker, target, fake)
     assert not ec2.starts and not paused.delays
     (line,) = wake_lines(caplog)
@@ -1256,7 +1421,7 @@ async def test_a_try_zulip_never_answers_ends_at_the_bound(setup, monkeypatch, c
     original, calls = target.client.request, []
 
     async def request(method, endpoint, **params):
-        if endpoint == "users":
+        if endpoint == "users/20":
             calls.append(endpoint)
             if len(calls) == 2:
                 raise ZulipError("INVALID_RESPONSE", 502)
@@ -1272,3 +1437,570 @@ async def test_a_try_zulip_never_answers_ends_at_the_bound(setup, monkeypatch, c
         "not started (Zulip unavailable: ZulipError HTTP 502)",
     ]
     assert not waker.waiting and not waker.tasks
+
+
+# ----------------------------------------------------- an owner read on their own (#1449, #918)
+
+#: `Waker.said`'s line for the owner (20), refused.
+REFUSED = f"Owner check: user 20: GET /users/20 ({{}}): refused (workshop={WORKSHOP})"
+
+
+@pytest.fixture
+def left_out(setup, caplog):
+    """`setup`'s owner (20), whose ID the bot's entry holds, left out of the bulk `GET /users`
+    as on Nov 21 (#1093): the owner check reads `GET /users/20` alone (`owner`, the fake's entry);
+    `reads()` counts those reads, `bulk()` the bulk ones."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    waker, target, fake, ec2 = setup
+    fake.unlisted.append(fake.members.pop() | {"is_active": True})
+
+    def count(path: str) -> int:
+        return sum(p == path for _, p, _ in fake.requests)
+
+    return SimpleNamespace(
+        waker=waker, target=target, fake=fake, ec2=ec2, owner=fake.unlisted[0],
+        reads=lambda: count("users/20"), bulk=lambda: count("users"),
+    )  # fmt: skip
+
+
+def owner_lines(caplog) -> list[tuple[str, str]]:
+    """The waker's `Owner check:` lines (`Waker.said`), each with its level."""
+    return [
+        (r.levelname, r.getMessage())
+        for r in caplog.records
+        if r.name == "zab.waker" and r.getMessage().startswith("Owner check:")
+    ]
+
+
+def answer_20(monkeypatch, target, answer):
+    """`GET users/20` goes to the fake, which records it, and `answer(n, result)` gives what the
+    waker gets instead at the n-th read: the result, another, or an exception raised."""
+    original, reads = target.client.request, []
+
+    async def request(method, endpoint, **params):
+        result = await original(method, endpoint, **params)
+        if endpoint != "users/20":
+            return result
+        reads.append(endpoint)
+        return answer(len(reads), result)
+
+    monkeypatch.setattr(target.client, "request", request)
+
+
+@pytest.mark.parametrize("dm", [False, True])
+async def test_an_owner_the_bulk_list_leaves_out_wakes_their_vm(left_out, caplog, dm):
+    """The VM wakes for its owner, with its ⏰ or its DM. One read per owner check, of that user
+    alone (#918): the message's, then the wake's own before its start (#1022)."""
+    w = left_out
+    mid = await send(w.waker, w.target, w.fake, dm=dm)
+    assert w.ec2.starts == [{"InstanceIds": [INSTANCE]}]
+    if dm:
+        assert any("Starting your VM" in m["content"] for m in w.fake.messages.values())
+    else:
+        assert w.fake.messages[mid]["reactions"][0]["emoji_code"] == "23f0"
+    assert w.reads() == 2 and not w.bulk() and not owner_lines(caplog)
+
+
+@pytest.mark.parametrize("change", [{"is_active": False}, {"is_bot": True}], ids=["off", "bot"])
+async def test_a_left_out_user_deactivated_or_a_bot_wakes_nothing(left_out, caplog, change):
+    """A deactivated user or a bot is refused: no start and no notice."""
+    w = left_out
+    w.owner.update(change)
+    await send(w.waker, w.target, w.fake)
+    assert not w.ec2.starts and len(w.fake.messages) == 1  # the message alone
+    assert w.reads() == 1 and not w.bulk() and not owner_lines(caplog)
+
+
+async def test_a_left_out_owner_deactivated_since_is_refused_at_the_next_check(left_out):
+    """No read outlives its owner check: the owner woke the VM, which idle stop stopped later;
+    deactivated since, they are refused at the next check."""
+    w = left_out
+    await send(w.waker, w.target, w.fake)
+    assert len(w.ec2.starts) == 1
+    w.ec2.state = w.waker.states[INSTANCE] = "stopped"
+    w.waker.store.set(f"wake:{INSTANCE}", 0)  # the cooldown long past
+    w.owner["is_active"] = False
+    await send(w.waker, w.target, w.fake)
+    assert len(w.ec2.starts) == 1 and w.reads() == 3 and not w.bulk()
+
+
+@pytest.mark.parametrize("listed", [True, False])
+async def test_a_strangers_message_costs_no_request(left_out, listed):
+    """The bot's entry holds the owner's ID, so a stranger, in the bulk list (21) or left out of it
+    as the owner is (`GET /users/21` would read them), is refused before any request (#1449,
+    line 2). The owner's message after it wakes the VM."""
+    w = left_out
+    stranger = {"user_id": 21, "full_name": "Stranger", "email": "s@example.test",
+                "is_bot": False, "is_active": True}  # fmt: skip
+    (w.fake.members if listed else w.fake.unlisted).append(stranger)
+    w.fake.requests.clear()
+    await send(w.waker, w.target, w.fake, uid=21)
+    assert not w.ec2.starts and [p for _, p, _ in w.fake.requests] == ["messages"]  # `send`'s own
+    await send(w.waker, w.target, w.fake)
+    assert len(w.ec2.starts) == 1 and w.reads() == 2
+
+
+async def test_a_hundred_messages_from_the_left_out_owner_cost_two_reads(left_out):
+    """Never a read per message: of the owner's 100 DMs, the first finds the VM stopped, 49 join
+    its wake, and 50 come once it has started. Two reads in all, each in an owner check
+    (the first message's, the wake's own), and one `Starting` DM."""
+    w = left_out
+    for i in range(100):
+        await w.waker.message(w.target, w.fake.post_as(20, f"DECOY {i}"))
+        if i == 49:
+            await asyncio.gather(*w.waker.tasks.values())
+    await asyncio.gather(*w.waker.tasks.values())
+    assert len(w.ec2.starts) == 1 and w.reads() == 2 and not w.bulk()
+    assert sum(m["content"].startswith("⏳ Starting") for m in w.fake.messages.values()) == 1
+
+
+@pytest.mark.parametrize("refusal", ["BAD_REQUEST", "another user"])
+async def test_a_refused_one_user_read_wakes_nothing_and_is_logged_once(
+    left_out, monkeypatch, caplog, refusal
+):
+    """Zulip refuses `GET /users/20` (`BAD_REQUEST`, the fake's answer, as Zulip's, for an ID it
+    doesn't know: review of #1509, N3), or answers with another user: nobody is obeyed. Three
+    messages, three owner checks, each with its read, and one warning."""
+    w = left_out
+    if refusal == "BAD_REQUEST":
+        w.fake.unlisted.clear()  # nobody 20 in this Zulip: the owner's ID is a stale one
+    else:
+        other = {"user_id": 21}
+        answer_20(monkeypatch, w.target, lambda n, result: {"user": result["user"] | other})
+    for _ in range(3):
+        await send(w.waker, w.target, w.fake)
+    assert not w.ec2.starts and w.reads() == 3
+    why = "BAD_REQUEST, HTTP 400" if refusal == "BAD_REQUEST" else "another user's answer"
+    assert owner_lines(caplog) == [("WARNING", REFUSED.format(why))]
+
+
+async def test_outcomes_that_alternate_are_each_logged_once(left_out, monkeypatch, caplog):
+    """Codex round 1 on #1509: a refusal, another user's answer, and both again for the same ID:
+    two warnings, not four."""
+    w = left_out
+
+    def answer(n, result):
+        if n % 2:
+            raise ZulipError("BAD_REQUEST", 400)
+        return {"user": result["user"] | {"user_id": 21}}
+
+    answer_20(monkeypatch, w.target, answer)
+    for _ in range(4):
+        await send(w.waker, w.target, w.fake)
+    assert not w.ec2.starts and w.reads() == 4
+    assert owner_lines(caplog) == [
+        ("WARNING", REFUSED.format("BAD_REQUEST, HTTP 400")),
+        ("WARNING", REFUSED.format("another user's answer")),
+    ]
+
+
+async def test_a_one_user_read_zulip_doesnt_answer_delays_the_wake(
+    left_out, monkeypatch, caplog, paused
+):
+    """A 502 on the wake's own read, the message's having passed (#1022): `Wake delayed:`, tried
+    again 5 s later, the VM started; no warning."""
+    w = left_out
+
+    def answer(n, result):
+        if n == 2:
+            raise ZulipError("INVALID_RESPONSE", 502)
+        return result
+
+    answer_20(monkeypatch, w.target, answer)
+    await send(w.waker, w.target, w.fake)
+    assert len(w.ec2.starts) == 1 and paused.delays == [5.0] and w.reads() == 3
+    assert [line["what"] + line["rest"] for line in wake_lines(caplog)] == [
+        "delayed (Zulip unavailable: ZulipError HTTP 502)", "start result=ok"
+    ]  # fmt: skip
+    assert not owner_lines(caplog)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [None, {"is_active": None}, {"is_active": "false"}, {"is_active": 1}, {"is_bot": None}],
+    ids=["missing", "none", "string", "one", "is_bot none"],
+)
+async def test_an_answer_without_boolean_fields_wakes_nothing(left_out, caplog, answer):
+    """Review of #1509, N1: Zulip's user object carries `is_active` and `is_bot` as booleans. A
+    one-user answer that doesn't (`is_active` missing, None, a string, 1; `is_bot` None) is
+    refused, never read as active: no start, and one warning for two messages."""
+    w = left_out
+    if answer is None:
+        del w.owner["is_active"]
+    else:
+        w.owner.update(answer)
+    for _ in range(2):
+        await send(w.waker, w.target, w.fake)
+    assert not w.ec2.starts and w.reads() == 2
+    assert owner_lines(caplog) == [("WARNING", REFUSED.format("no boolean is_active and is_bot"))]
+
+
+@pytest.mark.parametrize("value", ["missing", None, "true", 1])
+async def test_a_listed_user_without_boolean_is_active_wakes_nothing(setup, caplog, value):
+    """#1449, line 8: an owner allowed by e-mail, found in the bulk list, is obeyed only when Zulip
+    says `is_active` with a boolean, as a user read on their own is: no start, and one warning for
+    two messages."""
+    waker, target, fake, ec2 = setup
+    target.bot.allow_user_ids, target.bot.allow_emails = [], ["owner@example.test"]
+    fake.members[-1]["is_active"] = value
+    if value == "missing":
+        del fake.members[-1]["is_active"]
+    for _ in range(2):
+        await send(waker, target, fake)
+    assert not ec2.starts
+    # an inactive one (None) resolves to nobody: a stranger's refusal, unsaid
+    said = [] if value is None else [
+        ("WARNING", "Owner check: user 20: GET /users gives no boolean is_active and is_bot: "
+                    f"refused (workshop={WORKSHOP})")
+    ]  # fmt: skip
+    assert owner_lines(caplog) == said
+
+
+@pytest.mark.parametrize("both", [False, True])
+async def test_direct_mode_reads_the_tag_again_after_the_owner_check(setup, monkeypatch, both):
+    """#1407 (Codex round 3): the waker's last read comes after the wake's owner check, in either
+    mode: alice's VM, retagged as bob's during it with no poll, isn't started. Nor
+    is it when bob's entry names it too, so that it still counts as a configured VM, stopped."""
+    first, target, fake, ec2 = setup
+    ec2.tags = [TAG, {"Key": "participant", "Value": "alice"}]
+    target.bot.name = "codex-alice"
+    bob = Target(BotConfig(name="codex-bob", allow_user_ids=[21]), INSTANCE, target.client)
+    waker, checks = Waker([target, bob] if both else [target], ec2, first.store, 1), []
+    await waker.refresh(force=True)
+    allows = waker.allows
+
+    async def retagged(target, uid):
+        checks.append(uid)
+        if len(checks) == 2:  # the message's own check, then the wake's
+            ec2.tags = [TAG, {"Key": "participant", "Value": "bob"}]
+        return await allows(target, uid)
+
+    monkeypatch.setattr(waker, "allows", retagged)
+    await send(waker, target, fake)
+    assert len(checks) == 3 and not ec2.starts  # the third: `tell_gone`'s
+    assert sum("`!waker on alice`" in m["content"] for m in fake.messages.values()) == 2
+
+
+async def test_a_refresh_never_takes_the_answer_of_a_read_begun_before_it(setup, monkeypatch):
+    """#1639: the VM is retagged while a read is under way that already saw the old tag. The
+    calls that come then share one new read, and return only with its answer. A read
+    that fails serves nobody: the next caller reads."""
+    waker, _, _, ec2 = setup
+    describe, under_way, release = ec2.describe_instances, asyncio.Event(), threading.Event()
+    loop, late = asyncio.get_running_loop(), [TAG, {"Key": "participant", "Value": "bob"}]
+
+    def slow(**kwargs):
+        answer = describe(**kwargs)
+        if ec2.describes == 1:
+            loop.call_soon_threadsafe(under_way.set)
+            assert release.wait(5)
+        if ec2.describes == 2:
+            raise TimeoutError
+        return answer
+
+    monkeypatch.setattr(ec2, "describe_instances", slow)
+    seen = []
+
+    async def ask():
+        await waker.refresh(force=True)
+        seen.append(waker.tags[INSTANCE])
+
+    first = asyncio.create_task(ask())
+    await under_way.wait()
+    ec2.tags = late
+    asked = [asyncio.create_task(ask()) for _ in range(3)]
+    await asyncio.sleep(0)  # each has asked, and waits for the lock
+    release.set()
+    await first
+    failed, *_ = await asyncio.gather(*asked, return_exceptions=True)
+    assert isinstance(failed, TimeoutError)
+    assert seen == [None, "bob", "bob"] and ec2.describes == 3
+
+
+@pytest.fixture
+def regions(monkeypatch):
+    """Direct mode's EC2 (`__main__.Regions`), two regions: alice's VM in the first, bob's in the
+    second. Each read of a region runs its `during` first, if any, once. A start's turn ends with
+    its calls."""
+    monkeypatch.setattr(cli, "TURN", 0.0)
+    path = Path(__file__).parents[1] / "admin/test_admin_starter.py"
+    spec = importlib.util.spec_from_file_location("admin_starter_fakes", path)
+    fakes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fakes)
+
+    class Region(fakes.FakeEc2):
+        during = None
+
+        def describe_instances(self, **kwargs):
+            during, self.during = self.during, None
+            if during is not None:
+                during()
+            return super().describe_instances(**kwargs)
+
+    alice, bob = INSTANCE, "i-0fedcba9876543210"
+    west, east = (
+        Region(fakes.vm(alice, WORKSHOP)),
+        Region(fakes.vm(bob, WORKSHOP, participant="bob")),
+    )
+    ec2 = cli.Regions({alice: "west", bob: "east"}, {"west": west, "east": east}, WORKSHOP)
+    return SimpleNamespace(ec2=ec2, west=west, east=east, alice=alice, bob=bob)
+
+
+def retag(vm, participant):
+    next(t for t in vm["Tags"] if t["Key"] == "participant")["Value"] = participant
+
+
+@pytest.mark.parametrize("change", [None, "tag", "state", "gone"])
+async def test_direct_mode_reads_the_vm_alone_just_before_its_start(setup, regions, caplog, change):
+    """#1407, item 4: the waker reads the regions one after the other, and alice's VM changes
+    while the last read is at bob's region, after hers. The start reads her VM alone, in its
+    region: another's VM, one no longer stopped or one gone isn't started, and she is told when it
+    isn't hers."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    first, target, fake, _ = setup
+    alice = Target(BotConfig(name="codex-alice", allow_user_ids=[20]), regions.alice, target.client)
+    bob = Target(BotConfig(name="codex-bob", allow_user_ids=[21]), regions.bob, target.client)
+    waker, checks = Waker([alice, bob], regions.ec2, first.store, 1), []
+    await waker.refresh(force=True)
+    allows, vm = waker.allows, regions.west.vms[0]
+
+    def changed():
+        if change == "tag":
+            retag(vm, "bob")
+        elif change == "state":
+            vm["State"]["Name"] = "running"
+        elif change == "gone":
+            regions.west.vms.clear()
+
+    async def check(target, uid):
+        checks.append(uid)
+        if len(checks) == 2:  # the message's own check, then the wake's: the last read is next
+            regions.east.during = changed
+        return await allows(target, uid)
+
+    waker.allows = check
+    await send(waker, alice, fake)
+    assert regions.west.starts() == ([] if change else [[regions.alice]])
+    result = {None: "ok", "state": "not-stopped"}.get(change, "refused")
+    assert next(line["rest"] for line in wake_lines(caplog)) == f" result={result}"
+    assert len(checks) == (3 if change in ("tag", "gone") else 2) and not regions.east.starts()
+    told = sum("`!waker on alice`" in m["content"] for m in fake.messages.values())
+    assert told == (2 if change in ("tag", "gone") else 0)
+
+
+async def test_a_vm_started_during_the_wakes_owner_check_gets_no_start(setup, monkeypatch, caplog):
+    """The last read shows the VM up: no start request, and the line says why."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    waker, target, fake, ec2 = setup
+    allows, checks = waker.allows, []
+
+    async def started(target, uid):
+        checks.append(uid)
+        if len(checks) == 2:  # the message's own check, then the wake's
+            ec2.state = "running"
+        return await allows(target, uid)
+
+    monkeypatch.setattr(waker, "allows", started)
+    await send(waker, target, fake)
+    assert not ec2.starts
+    assert [n["what"] + n["rest"] for n in wake_lines(caplog)] == ["not started (VM running)"]
+
+
+async def test_a_failing_read_costs_one_check_a_poll_and_is_said_once(
+    left_out, monkeypatch, caplog
+):
+    """#1449, line 9: `GET /users/20` answers 502 while 50 of the owner's messages wait. Each
+    poll's pass makes one check, two requests, not 100, and one line names the read. Another
+    VM, whose bot's reads pass, wakes in the same pass. Once Zulip answers, the first wakes."""
+    w, other = left_out, "i-0fedcba9876543210"
+    ec2 = TwoVms({INSTANCE: "running", other: "running"})
+    up = ZulipClient("https://zulip.example", "bot", "decoy", transport=w.fake.transport)
+    b = Target(BotConfig(name="b", allow_user_ids=[20]), other, up)
+    waker = Waker([w.target, b], ec2, w.waker.store, 1)
+    await waker.refresh(force=True)
+    down = [True]
+
+    def answer(n, result):
+        if down[0]:
+            raise ZulipError("INVALID_RESPONSE", 502)
+        return result
+
+    answer_20(monkeypatch, w.target, answer)
+    for _ in range(50):
+        await waker.message(w.target, w.fake.post_as(20, "DECOY"))
+    await waker.message(b, w.fake.post_as(20, "DECOY"))
+    ec2.states = dict.fromkeys(ec2.states, "stopped")
+    try:
+        for _ in range(3):
+            await waker.refresh(force=True)
+            mine = len(w.fake.requests)
+            await waker.reconsider()
+            await asyncio.gather(*waker.tasks.values())
+            reads = [p for _, p, _ in w.fake.requests[mine:] if p.startswith("users")]
+            assert reads[:2] == ["users/me", "users/20"]
+            assert ec2.starts == [{"InstanceIds": [other]}]
+        assert reads == reads[:2] and len(waker.waiting[INSTANCE]) == 50
+        said = [r.getMessage() for r in caplog.records if "deferred" in r.getMessage()]
+        assert said == [
+            "Owner check deferred to the next poll: GET /users/20 failed (ZulipError HTTP 502) "
+            f"(workshop={WORKSHOP} vm={INSTANCE})"
+        ]
+        down[0] = False
+        await waker.reconsider()
+        await asyncio.gather(*waker.tasks.values())
+        assert ec2.starts[1:] == [{"InstanceIds": [INSTANCE]}] and "DECOY" not in caplog.text
+    finally:
+        await up.close()
+
+
+# ------------------------------------------------------- what a wake without a start keeps (#1407)
+
+
+async def poll(waker):
+    await waker.refresh(force=True)
+    await waker.reconsider()
+    await asyncio.gather(*waker.tasks.values())
+
+
+@pytest.mark.parametrize("read", [1, 2])
+async def test_a_wake_whose_read_fails_leaves_its_messages_for_the_next_poll(
+    setup, monkeypatch, caplog, read
+):
+    """Item 5: EC2 (or the starter) fails the wake's first read or its last. Nothing starts, and
+    the message waits: a poll that fails too changes nothing, and the next that reads EC2 wakes the
+    VM, once."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    waker, target, fake, ec2 = setup
+    describe, failing = ec2.describe_instances, {read, read + 1}
+
+    def flaky(**kwargs):
+        answer = describe(**kwargs)
+        if ec2.describes in failing:
+            raise TimeoutError
+        return answer
+
+    monkeypatch.setattr(ec2, "describe_instances", flaky)
+    mid = await send(waker, target, fake)
+    assert not ec2.starts and list(waker.waiting[INSTANCE]) == [mid]
+    assert waker.mark(target.bot.name) == mid - 1  # a restart would catch up on it
+    with pytest.raises(TimeoutError):
+        await poll(waker)
+    await poll(waker)
+    assert len(ec2.starts) == 1 and not waker.waiting
+    assert len(fake.messages[mid]["reactions"]) == 1
+    assert [n["what"] + n["rest"] for n in wake_lines(caplog)] == [
+        "failed (TimeoutError)", "start result=ok"
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("code", [None, "RequestLimitExceeded"])
+async def test_direct_modes_own_read_that_fails_starts_nothing_and_drops_nothing(
+    setup, regions, caplog, code
+):
+    """Item 5 (Codex round 1): direct mode's read just before its start gets no answer. No start
+    was made, so the message waits, and the next poll wakes the VM: no minute's cooldown, and no
+    one of the wake's three tries for a read that AWS throttles (round 3). It says so as the
+    starter does: Python 3.12 drops the note of a TimeoutError raised in a thread."""
+    caplog.set_level(logging.INFO, "zab.waker")
+    first, target, fake, _ = setup
+    alice = Target(BotConfig(name="codex-alice", allow_user_ids=[20]), regions.alice, target.client)
+    waker, reads = Waker([alice], regions.ec2, first.store, 1), []
+    await waker.refresh(force=True)
+    describe = regions.west.describe_instances
+
+    def flaky(**kwargs):
+        reads.append(kwargs)
+        if len(reads) == 3:  # the wake's two reads, then the start's own
+            error = TimeoutError()
+            if code:
+                error.response = {"Error": {"Code": code}}
+            raise error
+        return describe(**kwargs)
+
+    regions.west.describe_instances = flaky
+    mid = await send(waker, alice, fake)
+    assert not regions.west.starts() and list(waker.waiting[regions.alice]) == [mid]
+    assert "result=unread" in caplog.text
+    assert f"it can't be read ({code or 'TimeoutError'})" in caplog.text
+    await poll(waker)
+    assert regions.west.starts() == [[regions.alice]] and not waker.waiting
+    assert len(fake.messages[mid]["reactions"]) == 1
+
+
+@pytest.mark.parametrize("error", ["429", "401"])
+async def test_one_bots_failed_check_doesnt_hold_back_the_vms_other_bot(pair, monkeypatch, error):
+    """Item 7: Codex's owner check fails for a reason of its own, a 429 on its requests or a dead
+    key. The VM's messages that Claude saw too, or alone, still wake it, in the same poll. Codex is
+    asked once in the pass, and what it alone saw waits."""
+    waker, codex, claude, fake, ec2, notices = pair
+    request, asked = codex.client.request, []
+
+    async def refused(method, endpoint, **params):
+        if endpoint.startswith("users"):
+            asked.append(endpoint)
+            raise ZulipError("RATE_LIMIT_HIT" if error == "429" else "UNAUTHORIZED", int(error))
+        return await request(method, endpoint, **params)
+
+    monkeypatch.setattr(codex.client, "request", refused)
+    waker.states[INSTANCE] = "running"  # stopped since: all wait for the poll
+    own = [fake.post_as(20, "to Codex alone") for _ in range(2)]
+    for message in own:
+        await deliver(waker, message, (codex, False))
+    await poll(waker)
+    assert not ec2.starts and list(waker.waiting[INSTANCE]) == [m["id"] for m in own]
+    assert asked == ["users/me"]
+    both = fake.post_as(20, "to each", "wake")
+    waker.states[INSTANCE] = "running"
+    await deliver(waker, both, (codex, False), (claude, False))
+    asked.clear()
+    await poll(waker)
+    assert len(ec2.starts) == 1 and alarms(notices) == [("claude", both["id"])]
+    assert asked[0] == "users/me" and len(asked) <= 3  # the pass's, then one a ⏰ and a DM need
+    assert not waker.waiting
+
+
+@pytest.mark.parametrize("refused", [{"private", "stream"}, {"private"}, {"stream"}, "timeout"])
+async def test_a_notice_nobody_got_is_sent_again(setup, monkeypatch, refused):
+    """Item 8: that a VM is gone is said once a day, but counts only if somebody may have been
+    told: Zulip refuses both notices, and the participant's next message sends both. One refused,
+    or an answer that never came (it may have landed), isn't sent twice."""
+    first, target, fake, ec2 = setup
+    ec2.tags = [TAG, {"Key": "participant", "Value": "bob"}]
+    target.bot.name = "codex-alice"
+    waker = Waker([target], ec2, first.store, 1)
+    await waker.refresh(force=True)
+    request, posts = target.client.request, []
+
+    async def answer(method, endpoint, **params):
+        if "waker on alice" in params.get("content", ""):
+            posts.append(params["type"])
+            if refused == "timeout":
+                raise httpx.ReadTimeout("slow")
+            if len(posts) <= 2 and params["type"] in refused:
+                raise ZulipError("BAD_REQUEST", 400)
+        return await request(method, endpoint, **params)
+
+    monkeypatch.setattr(target.client, "request", answer)
+    for _ in range(3):
+        await send(waker, target, fake, dm=True)
+    both = refused == {"private", "stream"}
+    assert posts == ["private", "stream"] * (2 if both else 1) and not ec2.starts
+
+
+async def test_a_strays_caught_up_message_gets_its_notice(setup, monkeypatch):
+    """Item 2: alice's entry names a VM that is bob's now, and running. After a waker restart, the
+    message she sent before that VM was last seen up isn't taken as handled by its bridge, which
+    is bob's: she and the channel are told. A message of the VM's own row is stale, as before."""
+    first, target, fake, ec2 = setup
+    ec2.state, ec2.tags = "running", [TAG, {"Key": "participant", "Value": "bob"}]
+    alice = Target(BotConfig(name="codex-alice", allow_user_ids=[20]), INSTANCE, target.client)
+    bob = Target(BotConfig(name="codex-bob", allow_user_ids=[20]), INSTANCE, target.client)
+    waker = Waker([alice, bob], ec2, first.store, 1)
+    await waker.refresh(force=True)
+    old = service.time.time() - 60
+    for each in (bob, alice):
+        message = fake.post_as(20, "before the restart") | {"timestamp": old}
+        await waker.message(each, message)
+    told = [m["type"] for m in fake.messages.values() if "`!waker on " in m["content"]]
+    assert told == ["private", "stream"] and not waker.waiting and not ec2.starts
+    assert all("alice" in m["content"] for m in fake.messages.values() if "!waker" in m["content"])

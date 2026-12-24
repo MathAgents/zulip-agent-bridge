@@ -188,6 +188,10 @@ CASES = [
     ("implicit", "StartInstances", EAST, "instance", {"tags": FOREIGN}),
     ("implicit", "TerminateInstances", EAST, "instance", {}),
     ("implicit", "AssociateAddress", EAST, "elastic-ip", {"tags": OLD}),
+    # #415: a fleet address onto an interface, never the role's (A13's probe, which a fleet
+    # launched since #917, without Elastic IPs, can't make: Codex round 2 on #1327)
+    ("implicit", "AssociateAddress", EAST, "network-interface", {"tags": {"zab-role": "test"}}),
+    ("implicit", "AssociateAddress", EAST, "network-interface", {"tags": HTAG}),
     ("implicit", "RunInstances", "us-east-1", "instance", {"request": LAUNCH, "itype": M7A}),
     ("implicit", "RunInstances", EAST, "instance", {"request": LAUNCH | FOREIGN, "itype": M7A}),
     ("implicit", "RunInstances", EAST, "image", {}),

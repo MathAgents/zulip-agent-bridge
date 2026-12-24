@@ -1137,7 +1137,11 @@ async def claude_turn(
     claude, settings, account, bot = setup
     session = new_session_id()
     argv = build_argv(claude, settings, session_id=session, resume=False)
-    env = turn_env(account, base, connectors=claude.claudeai_connectors, bot=bot)
+    # a bridge turn's tools on this VM (#1065); the probe runs from the checkout against the
+    # VM's installed zab, whose `ClaudeConfig` and `turn_env` lack `task_tools` in the releases
+    # before it, 0.2.26 among them (Codex on #1268)
+    tools = {"task_tools": True} if getattr(claude, "task_tools", False) else {}
+    env = turn_env(account, base, connectors=claude.claudeai_connectors, bot=bot, **tools)
     stream, final, holder = Stream(), {}, []
     warnings = Warnings()
     logging.getLogger("zab.backends.claude").addHandler(warnings)
@@ -1160,7 +1164,7 @@ async def claude_turn(
         new_turn_id(session),
         cwd=cwd,
         effort=settings.effort,
-        multi_result=stream_input is not None,
+        multi_result=True,  # steering on or off (#1271)
         steers=stream_input.client_ids if stream_input is not None else None,
     )
     task = asyncio.ensure_future(

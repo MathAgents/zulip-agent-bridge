@@ -14,6 +14,7 @@ from zab.backends.claude import (
     NESTING_ENV,
     NO_COMMIT_ATTRIBUTION,
     SCRUBBED_ENV,
+    TODO_TOOLS_ENV,
     ClaudeConfig,
     build_argv,
     copy_memory,
@@ -96,6 +97,7 @@ def test_turn_env_scrubs_api_keys_and_sets_config_dir():
 
 
 def test_effective_settings_overlays_backend_defaults():
+    """But never the approval mode (#1704): the core resolved it, and none is a cleared one."""
     config = ClaudeConfig(
         defaults=SessionSettings(model="sonnet", approval="bypassPermissions"),
         default_account="main",
@@ -103,7 +105,7 @@ def test_effective_settings_overlays_backend_defaults():
     s = effective_settings(config, SessionSettings(model="haiku"))
     assert (s.model, s.approval, s.account, s.effort) == (
         "haiku",
-        "bypassPermissions",
+        None,
         "main",
         None,
     )
@@ -210,6 +212,17 @@ def test_turn_env_turns_off_claudeai_connectors_unless_asked(monkeypatch):
     assert "ENABLE_CLAUDEAI_MCP_SERVERS" not in turn_env("/x", {"PATH": "/bin"}, connectors=True)
     assert ClaudeConfig.from_mapping({}).claudeai_connectors is False
     assert ClaudeConfig.from_mapping({"claudeai_connectors": True}).claudeai_connectors is True
+
+
+def test_turn_env_offers_the_task_tools_only_when_asked():
+    """#1065: `[backends.claude] task_tools`, off by default, sets the variable that brings
+    the task tools, the plan's source, back into `-p`; an inherited value never applies."""
+    assert TODO_TOOLS_ENV == "CLAUDE_CODE_ENABLE_TODO_TOOLS"
+    base = {"PATH": "/bin", TODO_TOOLS_ENV: "1"}
+    assert TODO_TOOLS_ENV not in turn_env("/x", base)  # off: the inherited value removed
+    assert turn_env("/x", {"PATH": "/bin"}, task_tools=True)[TODO_TOOLS_ENV] == "1"
+    assert ClaudeConfig.from_mapping({}).task_tools is False
+    assert ClaudeConfig.from_mapping({"task_tools": True}).task_tools is True
 
 
 def test_turn_env_waits_for_the_mcp_servers_unless_told_not_to():

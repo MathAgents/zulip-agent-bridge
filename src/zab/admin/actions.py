@@ -204,7 +204,10 @@ class Row:
     """A roster row as the scripts read it: its slug (`slug_of`), `ip` and `region` cells, and
     its `host` (`ws-<slug>` once launched), with which `launch.py` leaves a row alone;
     `excluded`, its `excluded` cell set by `!roster remove` (#627); `keep_until`, its kept VM's
-    end as `!keep-until` wrote it (§11.5, #570)."""
+    end as `!keep-until` wrote it (§11.5, #570); `instance`, its VM's ID, by which the scripts
+    find it (#917; "" for one launched before, found at its `ip`); `login`, its GitHub login as
+    written, for a row whose slug is that login's, having no `slug` cell: `launch.py` looks for a
+    VM tagged with it too (`legacy_tags`; #1559)."""
 
     slug: str
     ip: str = ""
@@ -212,6 +215,13 @@ class Row:
     host: str = ""
     excluded: bool = False
     keep_until: str = ""
+    instance: str = ""
+    login: str = ""
+
+    @property
+    def launched(self) -> bool:
+        """Whether the roster records a VM for it: an `ip`, or an `instance` (#917)."""
+        return bool(self.ip or self.instance)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +244,10 @@ class Fleet:
     For `!rollout` (#1147, `kept`): `kept`, each row's record of the five settings a rollout
     writes; `lost`, the named values a rollout from before #1147 put back to the default; and
     `ws_kept`, the workshop's named values, which a row without a record takes (None: its record
-    doesn't read back, and a rollout is refused)."""
+    doesn't read back, and a rollout is refused); `asked`, the values its rollouts of `all` asked
+    for (`fleet.Recorded.asked`, #1559), for the plan of one that leaves rows out. `releases`:
+    each row's release as its last rollout or `!adopt-spare` gave it (`fleet.Recorded.releases`),
+    at which a stopped `!retire` puts the row back in service (`runner._put_back`, #1221)."""
 
     workshop: Workshop
     rows: tuple[Row, ...]
@@ -252,6 +265,8 @@ class Fleet:
     kept: Mapping[str, Mapping[str, Setting]] = field(default_factory=dict)
     lost: Mapping[str, Mapping[str, Lost]] = field(default_factory=dict)
     ws_kept: Mapping[str, str] | None = field(default_factory=dict)
+    asked: Mapping[str, str] = field(default_factory=dict)
+    releases: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         rows_ok = all(
@@ -293,6 +308,11 @@ class Fleet:
             and all(isinstance(k, str) and isinstance(v, str) for k, v in self.retired.items())
         ):
             raise ActionError("each retired row is a slug and when")
+        if not (
+            isinstance(self.releases, Mapping)
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in self.releases.items())
+        ):
+            raise ActionError("each row's release is a slug and a version")
         _check_kept(self)
 
     def present(self, slug: str) -> bool:
@@ -328,9 +348,9 @@ def _check_kept(fleet: Fleet) -> None:
     for lost in fleet.lost.values():
         if not (isinstance(lost, Mapping) and all(type(v) is Lost for v in lost.values())):
             raise ActionError("a row's settings put back are Lost")
-    ws = fleet.ws_kept
-    if ws is not None and not (
-        isinstance(ws, Mapping) and all(kept.valid(k, v) for k, v in ws.items())
+    if any(
+        not (isinstance(ws, Mapping) and all(kept.valid(k, v) for k, v in ws.items()))
+        for ws in ({} if fleet.ws_kept is None else fleet.ws_kept, fleet.asked)
     ):
         raise ActionError("the workshop's settings are values the grammar takes")
 
@@ -383,11 +403,21 @@ class Action:
     #: `settings` (`kept.record`), each target row's named values of the five settings and the
     #: values the rest get; never hashed, since its steps' lists carry them.
     settings: Mapping[str, Any] | None = None
-    #: Its notes on the five settings (#1147, `kept.notes`), which its hash covers, unlike the
-    #: other notes: a record changed between plan and apply in a way that changes them, or the
-    #: commands, makes the plan STALE, so that it never applies what its note didn't say; one
-    #: that changes neither leaves it as it is (Codex rounds 1 and 15 on #1157).
+    #: Its notes on the five settings (#1147, `kept.notes`; a `!launch`'s, #1559), which its
+    #: hash covers, unlike the other notes: a record changed between plan and apply in a way
+    #: that changes them, or the commands, makes the plan STALE, so that it never applies what
+    #: its note didn't say; one that changes neither leaves it as it is (Codex rounds 1 and 15
+    #: on #1157).
     noted: tuple[str, ...] = ()
+    #: `!launch`'s rows that it gives a new VM, by the roster (`new_vms`, #1559): its
+    #: `apply_start` names them, less any `launch.py` finds a VM of, and the ledger drops their
+    #: records of the five settings; never hashed, since the roster and the VMs found are.
+    new_vms: tuple[str, ...] = ()
+    #: A `!rollout` of `all`'s (#1559): the rows still in the workshop that `all` left out, one
+    #: with no VM or an excluded one that has a VM, never a retired one or an excluded one
+    #: without; None for any other plan. Its records name them, and the ledger then gives the
+    #: workshop no value that the others merely share; never hashed, since the roster is.
+    left_out: tuple[str, ...] | None = None
 
     @property
     def dry_runs(self) -> tuple[Argv, ...]:
@@ -405,6 +435,8 @@ class Live:
     (§2.4). `vms`: each target → its VMs' IDs (`provider.targets`); `dry_run`: the dry runs'
     output; `tmpdir`: the plan's TMPDIR. `tagged`, for `!retire`: each target → the VMs tagged
     with its name exactly (`provider.tagged`), which its protection and teardown act on (#559).
+    `reused`, for `!launch` at apply: each of its `Action.new_vms` → the VMs `launch.py` finds
+    rather than launch a new one (`provider.reused`, #1559), never hashed.
     No Zulip lookups (#589): `!roster import`'s and the roster verbs' scripts check Zulip at
     their dry run and again at apply, which refuses what changed since."""
 
@@ -412,6 +444,7 @@ class Live:
     dry_run: str = ""
     tmpdir: str = ""
     tagged: Mapping[str, str] = field(default_factory=dict)
+    reused: Mapping[str, str] = field(default_factory=dict)
 
 
 def normalize_dry_run(text: str, tmpdir: str) -> str:
@@ -424,9 +457,10 @@ def normalize_dry_run(text: str, tmpdir: str) -> str:
 
 
 def normalize_exact(text: str, tmpdir: str) -> str:
-    """§2.4 for a dry run that prints no path, time or duration, `!roster sync`'s: its text as it
-    is, so that every slug, name and e-mail it lists is hashed (`bob-5s` is never `bob-6s`, as
-    `normalize_dry_run`'s durations would make them; review of #641)."""
+    """§2.4 for a dry run that prints no time, duration or temporary path, `!roster sync`'s: its
+    text as it is, so that every slug, name and e-mail it lists is hashed (`bob-5s` is never
+    `bob-6s`, as `normalize_dry_run`'s durations would make them; review of #641). A path it
+    prints is the server's own, such as one of `out/` that can't be read (#1587)."""
     return text
 
 
@@ -458,6 +492,8 @@ class _Job:
         self.timeout: float | None = None
         self.settings: dict[str, Any] | None = None  # `Action.settings` (#1147)
         self.noted: list[str] = []  # `Action.noted` (#1147)
+        self.new_vms: tuple[str, ...] = ()  # `Action.new_vms` (#1559)
+        self.left_out: tuple[str, ...] | None = None  # `Action.left_out` (#1559)
         out = _value(ws.out_dir)
         self.roster = ("--roster", _value(ws.roster))
         self.out = ("--out-dir", out)
@@ -467,6 +503,11 @@ class _Job:
         self.org = _value(ws.github_org)
         self.tags = _cat(*(("--tag", _value(f"{key}={value}")) for key, value in ws.tags))
         self.region = ("--region", _value(ws.aws.region))
+        # where the admin scripts read the address of a VM named by its instance, and the scope
+        # it must carry (#917, `admin_common.lookup`); `power.StartStop`'s too (#995)
+        scope = _cat(*(("--scope-tag", _value(f"{k}={v}")) for k, v in ws.tags))
+        self.lookup = (*self.region, *scope)
+        self.reach = (*self.kh, *self.lookup)  # what a script that connects to VMs gets
         self.refserve = ("--refserve-url", _value(ws.refserve_url))
         # "Start here"'s gift step (#709): free text, so base64url, which is in the alphabet
         gifts = ws.gifts_step and base64.urlsafe_b64encode(ws.gifts_step.encode()).decode()
@@ -504,7 +545,7 @@ def _zulip(j: _Job, slugs: Argv, hold: Argv) -> Argv:
 
 
 def _repos(j: _Job, slugs: Argv, flags: Argv) -> Argv:
-    org = ("--org", j.org, *j.kh, "--no-rebind")
+    org = ("--org", j.org, *j.reach, "--no-rebind")
     return j.run("admin/provision_repos.py", j.roster, j.prov, org, flags, _only(slugs))
 
 
@@ -514,7 +555,7 @@ def _push(j: _Job, release: Argv, *parts: str | Argv) -> Argv:
     (#693): `!rollout`'s and `!adopt-spare`'s steps."""
     owner = ("--refserve-owner", j.org) if release else ()
     mention = j.mention if release else ()
-    head = (j.roster, release, j.out, j.kh, j.refserve, owner, mention)
+    head = (j.roster, release, j.out, j.reach, j.refserve, owner, mention)
     return j.run("admin/push_config.py", *head, *parts)
 
 
@@ -529,7 +570,9 @@ def _build_status(j: _Job) -> tuple[Step, ...]:
 def _build_roster_import(j: _Job) -> tuple[Step, ...]:
     """The upload, then what keeps slugs unique on the server (§2.1): the retired slugs and the
     other workshops' rosters, each passed when it exists (a missing one takes no slug, and
-    roster_import.py refuses a named file it can't read). They are inputs of the hash too."""
+    roster_import.py refuses a named file it can't read). They are inputs of the hash too. The
+    bots' keys in out/, for what a row removed or renamed holds, as `!roster remove` reads them,
+    and what a new row's slug may still name (#1561): read at the dry run and again at apply."""
     shape = re.escape(j.layout.runs.rstrip("/")) + r"/P-[1-9][0-9]{0,8}/roster-upload\.csv"
     if not isinstance(j.upload, str) or not re.fullmatch(shape, j.upload, re.ASCII):
         raise ActionError("the uploaded roster is runs/P-<n>/roster-upload.csv")
@@ -538,7 +581,7 @@ def _build_roster_import(j: _Job) -> tuple[Step, ...]:
     retired = ("--retired", _value(j.layout.retired)) if os.path.isfile(j.layout.retired) else ()
     others = [ws for ws in j.fleet.others if os.path.isfile(ws.roster)]
     taken = [("--workshop-roster", _value(f"{ws.name}={ws.roster}")) for ws in others]
-    upload = ("--input", _value(j.upload), *j.prov, "--org", j.org)
+    upload = ("--input", _value(j.upload), *j.out, *j.prov, "--org", j.org)
     argv = j.run("admin/roster_import.py", j.roster, upload, j.tags, j.region, retired, *taken)
     return (_dry(argv, env=_GH),)
 
@@ -574,42 +617,114 @@ def _build_roster_sync(j: _Job) -> tuple[Step, ...]:
     return (_dry(_roster_sync(j, "--sync", str(channel), *changes)),)
 
 
+def _build_roster_add(j: _Job) -> tuple[Step, ...]:
+    """`!roster add other-slug` (#1534): the row a sync gave, before #1534, to the subscriber it
+    now leaves out by that row of another workshop, which the script finds again at each dry
+    run and at apply. Hashed on its dry run, the row it adds, as `!roster sync` is; its file of
+    approved changes is `runs/P-n/roster-add.txt`."""
+    channel = j.fleet.workshop.channel
+    if channel is None:
+        raise ActionError(
+            "this workshop has no participants' channel (`channel` in admin.toml): !roster add "
+            "gives a row to one of its subscribers"
+        )
+    if not isinstance(j.plan, str) or not re.fullmatch(r"P-[1-9][0-9]{0,8}", j.plan, re.ASCII):
+        raise ActionError("!roster add needs its plan's name, for its approved row")
+    changes = ("--changes", _value(f"{j.layout.runs.rstrip('/')}/{j.plan}/roster-add.txt"))
+    other = _value(j.command.other_slug)
+    return (_dry(_roster_sync(j, "--add", other, str(channel), *changes)),)
+
+
 def _build_roster_edit(j: _Job) -> tuple[Step, ...]:
-    """`!roster remove`, `restore` or `rename` of one row (#627): the script refuses one with
-    anything provisioned (remove, rename) at its dry run and again at apply, and checks a new
-    slug against every roster; the roster and the others' are the hash's inputs."""
-    verb, slug = j.command.verb.split()[1], _value(j.command.slug)
-    excluded = slug in j.fleet.excluded
-    if verb == "remove" and excluded:
-        raise ActionError(f"{slug} is excluded already: !roster restore {slug} brings it back")
-    if verb == "restore" and not excluded:
+    """`!roster remove` or `restore` of the rows it names, in one step (#1428), or `rename` of
+    one row (#627): the script refuses a row with anything provisioned (remove, rename) at its
+    dry run and again at apply, and checks a new slug against every roster. The roster and the
+    others' are the hash's inputs; the slugs, each the roster's own (`_targets`), are in the
+    step's list.
+
+    One row whose mark is already as asked is refused here, in #627's words. A list goes to the
+    dry run whatever its rows' marks: the script checks every row, its mark with the rest, and
+    names each it refuses on a line of its own, which the refusal shows whole, attached when it
+    is long, so that one refusal names them all, whichever check refuses each (Codex round 1:
+    a reason here is cut at `planning.NOTE_CHARS`, and would name only the marks)."""
+    verb = j.command.verb.split()[1]
+    if verb == "rename":
+        slug = _value(j.command.slug)
+        return (_dry(_roster_sync(j, "--rename", slug, _value(j.command.new_slug))),)
+    sel = j.command.selection
+    if sel is None or sel.all or sel.spares or j.spares:  # the grammar's rule, again
+        raise ActionError(f"!roster {verb} names its rows, never `all` or the spares")
+    slugs = tuple(_value(slug) for slug in j.slugs)
+    if len(slugs) == 1 and (slugs[0] in j.fleet.excluded) == (verb == "remove"):
+        slug = slugs[0]
+        if verb == "remove":
+            raise ActionError(f"{slug} is excluded already: !roster restore {slug} brings it back")
         raise ActionError(f"{slug} is not excluded: nothing to restore")
-    mode = (
-        ("--rename", slug, _value(j.command.new_slug)) if verb == "rename" else (f"--{verb}", slug)
-    )
-    return (_dry(_roster_sync(j, *mode)),)
+    return (_dry(_roster_sync(j, f"--{verb}", *slugs)),)
+
+
+def _build_roster_retag(j: _Job) -> tuple[Step, ...]:
+    """`!roster retag slug` (#1522; ADMIN §3.3): `adopt_spare.py --retag` finds the VM by the
+    row's own cells, refuses one that isn't shown to be that row's alone, and corrects the
+    `participant` and `Name` tags of it, its volumes and its Elastic IP. Hashed on its dry run,
+    each tag old and new; its file of approved changes is `runs/P-n/roster-retag.txt`, as
+    `!roster sync`'s. Built without a plan's name, as the bot never does, it has no such file,
+    and the script refuses the list."""
+    argv = ("--retag", j.roster, ("--slug", _value(j.command.slug)), j.region, j.tags)
+    argv += (j.spares_file,)
+    if j.plan is not None:
+        if not re.fullmatch(r"P-[1-9][0-9]{0,8}", j.plan, re.ASCII):
+            raise ActionError("!roster retag needs its plan's name, for its approved changes")
+        file = f"{j.layout.runs.rstrip('/')}/{j.plan}/roster-retag.txt"
+        argv += (("--changes", _value(file)),)
+    return (_dry(j.run("aws/adopt_spare.py", *argv)),)
 
 
 def _build_provision_zulip(j: _Job) -> tuple[Step, ...]:
-    return (_dry(_zulip(j, j.slugs, j.flags())),)
+    """zulip_provision.py; its dry run is the plan's. A row it refuses (`binding changed`, …) is
+    skipped in both (#1489): the dry run writes the rows it refused to
+    `runs/P-n/zulip-refused.json` (`--refused`), and the apply provisions none of them, so that
+    it never does more than the plan showed. Built without a plan's name, as the bot never does,
+    it has no such file, and one refused row fails the dry run."""
+    flags = j.flags()
+    if j.plan is not None:
+        if not re.fullmatch(r"P-[1-9][0-9]{0,8}", j.plan, re.ASCII):
+            raise ActionError("!provision zulip needs its plan's name, for its refused rows")
+        file = f"{j.layout.runs.rstrip('/')}/{j.plan}/zulip-refused.json"
+        flags += ("--refused", _value(file))
+    return (_dry(_zulip(j, j.slugs, flags)),)
 
 
 def _build_provision_repos(j: _Job) -> tuple[Step, ...]:
     return (_dry(_repos(j, j.slugs, j.flags()), "--parallel", "1", env=_GH),)
 
 
+def new_vms(fleet: Fleet, slugs: Sequence[str]) -> tuple[str, ...]:
+    """Those of `slugs` that `launch.py` gives a new VM (#1559), unless it finds one by its tag:
+    the roster records none (`Row.launched`), and its `host` isn't the row's `ws-<slug>`, which a
+    teardown keeps and with which `launch.py` leaves a row it finds no VM for alone."""
+    return tuple(
+        r.slug for r in fleet.rows
+        if r.slug in slugs and not r.launched and r.host.lower() != f"ws-{r.slug}"
+    )  # fmt: skip
+
+
 def _build_launch(j: _Job) -> tuple[Step, ...]:
     """launch.py, then the spares' idle stop (#715), then the rows' host keys: the spares' step
     right after the launch, which it needs (it pins each spare from `spares.json` itself), so
     that no failure of `scan_hosts.py` leaves the new spares running without it (review of
-    #729). A failed launch stops the plan before it: the note says to `!start spares` then."""
+    #729). A failed launch stops the plan before it: the note says to `!start spares` then. A
+    row's new VM starts from the workshop's settings (#1559), which another note says."""
     aws = j.fleet.workshop.aws
+    j.new_vms = new_vms(j.fleet, j.slugs)
+    j.noted = kept.launch_note(j.new_vms, j.fleet.kept, j.fleet.ws_kept)
+    j.notes += j.noted
     image = ("--ami", _value(aws.ami), "--security-group-id", _value(aws.security_group))
     kind = ("--key-name", _value(aws.key_name), "--instance-type", _value(aws.instance_types[0]))
     keys = _cat(*(("--admin-key", _value(key)) for key in aws.admin_keys))
     targets = _only(j.slugs + j.spares)
     argv = j.run("aws/launch.py", j.roster, image, kind, j.region, j.tags, keys, j.spares_file)
-    scan = j.run("admin/scan_hosts.py", j.roster, j.kh, _only(j.slugs)) if j.slugs else None
+    scan = j.run("admin/scan_hosts.py", j.roster, j.reach, _only(j.slugs)) if j.slugs else None
     spares = _spare_idle_stop(j)
     if spares:
         j.notes.append(
@@ -645,18 +760,20 @@ def _spare_idle_stop(j: _Job, *, started: bool = False) -> tuple[Step, ...]:
 
 
 def _build_protect(j: _Job) -> tuple[Step, ...]:
-    off = () if _flag(j.command.on) else ("--off",)
+    # off: never for a VM a row outside the plan names, which no teardown ends (#1404)
+    off = () if _flag(j.command.on) else ("--off", *j.roster)
     return (_dry(j.run("aws/protect.py", j.tags, j.region, off, _only(j.slugs))),)
 
 
 #: `!trust-fix`'s apply deadline (#992): an hour, or this much a row, whichever is more. A VM
 #: takes 12 minutes at worst short of a hang: apt's lock waited out twice (300 s each, after a
 #: start, which then blocks the later steps), or apt, then conda's two installs, a few minutes
-#: each. A stopped one is started first and stopped after (#995): a minute or two as a rule, and
-#: up to about 12 more at worst (`power.START_WAIT_S` for a VM stopping and again for its start,
-#: then the use check's 2). trust_fix.py runs six at a time (`--parallel`), so 2.5 minutes a row
-#: gives each VM 15 minutes: the fix's 12-minute worst case with a usual start and stop, not
-#: every row's worst.
+#: each; 14 where the repair of an Oct 19 image's apt source waits for dpkg's lock before them,
+#: 2 minutes at most (#1779). A stopped one is started first and stopped after (#995): a minute
+#: or two as a rule, and up to about 12 more at worst (`power.START_WAIT_S` for a VM stopping and
+#: again for its start, then the use check's 2). trust_fix.py runs six at a time (`--parallel`),
+#: so 2.5 minutes a row gives each VM 15 minutes: the fix's 12-minute worst case with a usual
+#: start and stop, not every row's worst.
 TRUST_FIX_FLOOR_S, TRUST_FIX_ROW_S = 3600, 150
 #: The stopped VMs a trust fix has started at once (#995): its own six SSH workers.
 TRUST_FIX_AT_ONCE = 6
@@ -668,7 +785,7 @@ def _build_trust_fix(j: _Job) -> tuple[Step, ...]:
     than failing the plan; the apply starts it for its fix and stops it again (#995,
     `--start-stopped`, as `!rollout`'s), and prints each VM's outcome as it ends. Its deadline
     grows with its rows (`TRUST_FIX_ROW_S`)."""
-    power = _starts_stopped(j, TRUST_FIX_AT_ONCE)
+    power = (*_starts_stopped(j, TRUST_FIX_AT_ONCE), *j.lookup)
     argv = j.run("admin/trust_fix.py", j.roster, j.kh, "--admin-bot", power, _only(j.slugs))
     j.timeout = float(max(TRUST_FIX_FLOOR_S, len(j.slugs) * TRUST_FIX_ROW_S))
     j.notes.append(
@@ -704,11 +821,29 @@ STARTS_STOPPED = (
 )
 
 
+#: `!rollout … if-idle` (#996): push_config.py's `--if-idle` at these minutes, and its note.
+IF_IDLE_MINUTES = 10
+IF_IDLE = (
+    f"**Only idle VMs** (`if-idle`): a VM is rolled out only with no turn, no background job and "
+    f"no SSH login now, no message taken in and no turn started or ended for {IF_IDLE_MINUTES} "
+    "minutes, a load under 0.5, and no other rollout's or final sync's hold. Its turns, activity "
+    "and jobs are checked again under its admission gate, which holds new turns back, before its "
+    "bridge is stopped. Any other is skipped, unchanged, as is a VM before 0.2.27, which has no "
+    "gate, one whose running bridge is older than its zab, or one whose Codex daemon the rollout "
+    "would restart, where it can tell before installing (this release moves its Codex, an "
+    "earlier rollout left the daemon behind it, a changed `raw-log`, or a change to the daemon's "
+    "unit): `skipped: …` in the result, which still ends `✅`. No Codex daemon is restarted: "
+    "from 0.2.27 the release's own service install keeps it where it would restart it, the VM "
+    "updated but for its daemon (`note: codex daemon kept: …`), and a release before 0.2.27 is "
+    "refused, with no plan. Send the rollout again later for the rows skipped, or without "
+    "`if-idle`, which interrupts their turns and restarts a daemon kept."
+)
+
+
 def _starts_stopped(j: _Job, at_once: int) -> Argv:
-    """push_config.py's and trust_fix.py's `--start-stopped` (#995), with the workshop's region
-    and every scope tag: `power.StartStop`."""
-    scope = _cat(*(("--scope-tag", _value(f"{k}={v}")) for k, v in j.fleet.workshop.tags))
-    return ("--start-stopped", str(at_once), *j.region, *scope)
+    """push_config.py's and trust_fix.py's `--start-stopped` (#995): `power.StartStop`, with
+    the workshop's region and every scope tag, which each step gets (`_Job.lookup`, #917)."""
+    return ("--start-stopped", str(at_once))
 
 
 #: push_config.py's and trust_fix.py's exits when their `--start-stopped` halted its starts: the
@@ -740,17 +875,40 @@ def _build_rollout(j: _Job) -> tuple[Step, ...]:
     of `lean-shared` and `idle-stop=` left out is its default (#704), which the plan's notes say;
     the rows whose waker is on are read from its config (`waker_rows`) and named, so that one
     opted in or out between plan and apply makes the plan STALE. A stopped VM is started for
-    its row and stopped again (#995, `STARTS_STOPPED`), so the deadline grows with the rows."""
+    its row and stopped again (#995, `STARTS_STOPPED`), so the deadline grows with the rows.
+    First, the waker's copies of the keys of the rows whose waker is on (`_waker_refresh`)."""
     c = j.command
+    if {"if-idle", "restart-codex"} <= c.keywords:  # push_config.py refuses them too
+        raise ActionError(
+            "`if-idle` can't go with `restart-codex`: a Codex sub-agent can run in the daemon "
+            "with no turn of zab's, and the restart would end it. Send one or the other."
+        )
+    if c.selection and c.selection.all:
+        j.left_out = left_out(j.fleet, j.slugs)
     lean, idle = "lean-shared" not in c.keywords, c.idle_stop is None
-    woken = waker_rows(f"{j.layout.waker}/config.toml", j.fleet.workshop.name) if idle else None
+    woken = waker_rows(f"{j.layout.waker}/config.toml", j.fleet.workshop.name)
     defaults = _defaults(j, lean=lean, idle=idle, woken=woken or {})
     power = _starts_stopped(j, START_AT_ONCE)
     flags = (j.flags(), _kept(j))
     push = _push(j, j.wheel(c.version), *flags, defaults, power, _only(j.slugs))
     j.notes += [*_default_notes(j, lean=lean, idle=idle, woken=woken), STARTS_STOPPED]
+    j.notes += [IF_IDLE] * ("if-idle" in c.keywords)
     j.timeout = float(max(ROLLOUT_FLOOR_S, len(j.slugs) * ROLLOUT_ROW_S))
-    return (_dry(push, "--parallel", "1"), Step(_status(j, j.slugs)))
+    refresh = _waker_refresh(j, tuple(s for s in j.slugs if s in (woken or {})))
+    if woken is None:
+        j.notes.append(
+            "**The waker's copies of the bots' keys** aren't refreshed: its config can't be read."
+        )
+    return (*refresh, _dry(push, "--parallel", "1"), Step(_status(j, j.slugs)))
+
+
+def left_out(fleet: Fleet, slugs: Sequence[str]) -> tuple[str, ...]:
+    """The rows still in the workshop that `all`, naming `slugs`, leaves out (`Action.left_out`,
+    #1559): each in service that has a VM or isn't excluded."""
+    return tuple(
+        r.slug for r in fleet.rows
+        if r.slug not in slugs and fleet.present(r.slug) and (r.launched or not r.excluded)
+    )  # fmt: skip
 
 
 def _kept(j: _Job) -> Argv:
@@ -758,7 +916,9 @@ def _kept(j: _Job) -> Argv:
     every row has as push_config's own flags, then each row's other named values
     (`--row-setting`); a value that follows the default goes as no flag. Each row's named values
     go into the apply's records (`Action.settings`). A workshop's record that doesn't read back
-    refuses a rollout whose row without a record of its own would take it."""
+    refuses a rollout whose row without a record of its own would take it. The plan of one of
+    `all` that leaves rows out names the values its rows share that it won't make the workshop's
+    (`kept.not_passed_on`, #1559), right after the settings line, where a cut keeps it."""
     given = kept.named(j.command.tokens())
     if given is None:
         raise ActionError("a setting the grammar doesn't take: refused")
@@ -776,7 +936,12 @@ def _kept(j: _Job) -> Argv:
     shown = [row for row in j.slugs if set(j.fleet.lost.get(row, ())) - set(given)]
     j.settings = _record(got.rows, j.command.version, j.wheel(j.command.version)[1], shown)
     # first among the plan's notes (#1147)
-    j.noted = kept.notes(given, got, j.fleet.kept, j.fleet.lost, j.settings["defaults"])
+    defaults = j.settings["defaults"]
+    j.noted = kept.notes(given, got, j.fleet.kept, j.fleet.lost, defaults)
+    if j.left_out:
+        j.noted[1:1] = kept.not_passed_on(given, got, defaults, j.fleet.ws_kept, j.fleet.asked,
+                                          _some(j.left_out), j.command.text(),
+                                          j.wheel(j.command.version)[1])  # fmt: skip
     j.notes += j.noted
     base = tuple(f"{key}={value}" for key, value in got.base.items() if key not in given)
     own = (("--row-setting", _value(f"{row}:{key}={value}")) for row, key, value in got.own)
@@ -824,7 +989,7 @@ def waker_rows(path: str, workshop: str) -> dict[str, str] | None:
         data = tomllib.loads(raw.decode())
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # nested past Python's limit, by hand
         return None
     entries = data.get("workshop")
     bots: dict[str, set[object]] = {}
@@ -832,10 +997,9 @@ def waker_rows(path: str, workshop: str) -> dict[str, str] | None:
         listed = entry.get("bots") if isinstance(entry, dict) else None
         if isinstance(listed, list) and entry.get("name") == workshop:
             for bot in (b for b in listed if isinstance(b, dict)):
-                vm = bot.get("instance_id")  # a TOML array or table would be unhashable
-                bots.setdefault(str(bot.get("name")), set()).add(
-                    vm if isinstance(vm, str) else None
-                )
+                name, vm = bot.get("name"), bot.get("instance_id")
+                if isinstance(name, str):  # an array or table would be unhashable
+                    bots.setdefault(name, set()).add(vm if isinstance(vm, str) else None)
     out = {}
     for name, ids in bots.items():
         slug, vm = name.removeprefix("codex-"), next(iter(ids)) if len(ids) == 1 else None
@@ -913,11 +1077,15 @@ def _build_power(j: _Job) -> tuple[Step, ...]:
     if (sel.all or sel.spares) and (sel.slugs or sel.spare_names):
         raise ActionError("power.py takes `all` and `spares`, or names, not both: send two")
     which = ("--all",) * _flag(sel.all) + ("--spares",) * _flag(sel.spares)
-    if sel.all and any(r.ip and not j.fleet.in_all(r.slug) for r in j.fleet.rows):
-        # power.py's `--all` is every row with an `ip`, a retired one's too (#559; Codex on
-        # #565): the rows `all` names that have one, then the spares, each named instead
-        launched = [r.slug for r in j.fleet.rows if r.ip and r.slug in j.slugs]
-        which = _only(tuple(launched) + j.spares)
+    differs = sel.all and any(r.launched and not j.fleet.in_all(r.slug) for r in j.fleet.rows)
+    if sel.spares or differs:
+        # each named instead. power.py's `--all` is every row with an `ip` or an `instance`
+        # (#917), a retired one's too (#559; Codex on #565, #1311): the rows `all` names that
+        # have one. Its `--spares` is every spare it finds free, one the plan leaves out
+        # included (`fleet.read_spares` hides one at any row's address): the spares the plan
+        # names, which the approval covers (Codex round 4 on #1311)
+        launched = [r.slug for r in j.fleet.rows if r.launched and r.slug in j.slugs]
+        which = _only(tuple(launched) * _flag(sel.all) + j.spares)
     head = j.run("aws/power.py", j.roster, j.spares_file, j.tags, j.region)
     power = _dry(_cat(head, "--" + j.command.verb, which or _only(j.slugs + j.spares)))
     return (power, *(_spare_idle_stop(j, started=True) if j.command.verb == "start" else ()))
@@ -927,9 +1095,10 @@ def _build_adopt_spare(j: _Job) -> tuple[Step, ...]:
     """The hand-over chain of ORGANIZERS §7.2 (§3, action 7). Later steps depend on the first: no
     dry runs. Both push_config steps replay the fleet's settings: push_config.py's defaults
     (multi-party and steering on, idle stop left as it is) would undo a kill switch on the new VM.
-    With the fleet's waker on (`Fleet.waker`), the VM is opted in once its bots exist and before
-    either push_config step can install the replayed idle stop: the waker before idle stop, so that
-    it never stops without a way to wake (ADMIN §8.4; #440). The first push_config step counts the
+    With the waker on for the fleet (`Fleet.waker`), or for the row alone (#1407), the VM is opted
+    in once its bots exist and before either push_config step can install the replayed idle stop:
+    the waker before idle stop, so that it never stops without a way to wake (ADMIN §8.4; #440).
+    The first push_config step counts the
     row's checkout, which provision_repos clones next, as pending while it is absent
     (`--adopt-spare`, #458); the last one, without the flag, checks the doctor in full. The
     settings the fleet's record leaves out, `lean-shared` and `idle-stop=`, are the rollout's
@@ -956,14 +1125,19 @@ def _build_adopt_spare(j: _Job) -> tuple[Step, ...]:
     one, wheel, same = _only((slug,)), j.wheel(fleet.release), _replay(fleet.settings)
     keys = {word.partition("=")[0] for word in fleet.settings}
     lean, idle = "lean-shared" not in keys, "idle-stop" not in keys
-    woken = {slug: ""} if fleet.waker else {}  # opted in by the chain, before
-    same += _defaults(j, lean=lean, idle=idle, woken=woken)
+    # opted in by the chain, before: with the whole fleet, or on its own, whose entry names the
+    # VM this one replaces (#1407)
+    opted = waker_rows(f"{j.layout.waker}/config.toml", fleet.workshop.name)
+    on = fleet.waker or slug in (opted or {})
+    woken = {slug: ""} if on else None if opted is None else {}  # None: the note says why
+    same += _defaults(j, lean=lean, idle=idle, woken=woken or {})
     j.notes += _default_notes(j, lean=lean, idle=idle, woken=woken, dry=False, again=False)
-    refused = f"the fleet's waker is on, and {NO_ALERTS}: !adopt-spare refused"
-    waker = (Step(_cat(_waker_on(j, (slug,), refused), "--apply")),) if fleet.waker else ()
+    whose = "the fleet's" if fleet.waker else "the row's"
+    refused = f"{whose} waker is on, and {NO_ALERTS}: !adopt-spare refused"
+    waker = (Step(_cat(_waker_on(j, (slug,), refused), "--apply")),) if on else ()
     return (
         _dry(_cat(adopt, j.tags)),
-        Step(j.run("admin/scan_hosts.py", j.roster, j.kh, one)),
+        Step(j.run("admin/scan_hosts.py", j.roster, j.reach, one)),
         Step(_zulip(j, (slug,), ("--hold",) if fleet.held else ())),
         *waker,
         Step(_push(j, wheel, same, "--adopt-spare", slug, one)),
@@ -982,14 +1156,18 @@ def _build_grow_disk(j: _Job) -> tuple[Step, ...]:
     return (_dry(j.run("aws/grow_disk.py", j.roster, j.kh, j.tags, j.region, slug, size)),)
 
 
-def auto_grow(fleet: Fleet, slug: str, cap: int, instance: str, *, layout: Layout = LAYOUT) -> Argv:
+def auto_grow(
+    fleet: Fleet, slug: str, cap: int, instance: str, threshold: int, *, layout: Layout = LAYOUT
+) -> Argv:
     """The automatic growth's argument list (#998, `autogrow`): `!grow-disk`'s apply for one row,
-    built and checked as its plan's is, with `--auto-cap` in place of `--size`, and the VM
-    whose disk was read, `--expect-instance` (Codex round 3 on #1003)."""
+    built and checked as its plan's is, with `--auto-cap` in place of `--size`, the threshold its
+    `df` read checks again before ModifyVolume, `--auto-threshold` (#1005), and the VM whose disk
+    was read, `--expect-instance` (Codex round 3 on #1003)."""
     command = Command("grow-disk", slug=slug, size=cap)
     argv = build(command, fleet, layout=layout).steps[0].argv
     at = argv.index("--size")
-    return (*argv[:at], "--auto-cap", *argv[at + 1 :], "--expect-instance", _value(instance))
+    return (*argv[:at], "--auto-cap", *argv[at + 1 :], "--auto-threshold", str(int(threshold)),
+            "--expect-instance", _value(instance))  # fmt: skip
 
 
 #: How far ahead `!keep-until` may set a kept VM's end (ADMIN §11.5): a month, extended a few
@@ -1083,7 +1261,7 @@ def _build_month_end(j: _Job) -> tuple[Step, ...]:
             f"{_some(far)}: its keep_until is more than {KEEP_UNTIL_DAYS} days ahead: check "
             "the year, and set it again with !keep-until"
         )
-    never = [slug for slug in j.slugs if not rows[slug].ip]
+    never = [slug for slug in j.slugs if not rows[slug].launched]  # an ip or instance (#917)
     if never:
         raise ActionError(
             f"{_some(never)}: no ip in the roster, so no VM to sync: `!retire {never[0]} "
@@ -1131,13 +1309,21 @@ def wheel_of(wheels: str, version: object, fleet: Fleet) -> str:
 def adoption_check(fleet: Fleet, wheels: str, row: str = "a spare") -> tuple[str, dict[str, str]]:
     """Why `!adopt-spare` refuses every spare of a fleet whose records it has (`Fleet.held`,
     `release` and `settings`), in its words: no wheel of the fleet's release here, or a
-    damaged one, a setting of the workshop's that release doesn't act on (`kept.record`, for
-    `row`), or the fleet's waker on without an alerts channel; "" where none holds, with the
+    damaged one, its bytes not those deploy.sh placed among them (#1364), or one whose
+    `zab/config.py` can't be read at all or doesn't parse (`kept.lacking`), or whose
+    `zab/pins.py` push_config can't read (`kept.pins_refusal`, #1218), as push_config refuses
+    it, but only once the spare is retagged (#1166); a setting of the workshop's that release
+    doesn't act on (`kept.record`, for `row`), or the fleet's waker on without an alerts
+    channel; "" where none holds, with the
     values it writes for the five (`kept.record`'s defaults). `_build_adopt_spare` raises
     the refusal, and `!status` says it, or the values (#1147: Codex rounds 5 and 7 on
     #1160)."""
     try:
         wheel = wheel_of(wheels, fleet.release, fleet)
+        if kept.lacking(wheel) is None:  # push_config refuses it, past the retag (#1166)
+            return kept.unreadable(wheel), {}
+        if pins := kept.pins_refusal(wheel):  # push_config's next refusal, past the retag too
+            return pins, {}
         named = kept.named(fleet.settings or ()) or {}
         record = kept.record({row: named}, fleet.release, wheel, steps_first=True)
     except (ActionError, ValueError) as exc:
@@ -1164,6 +1350,19 @@ def _waker_on(j: _Job, slugs: Argv, refused: str = f"{NO_ALERTS}: !waker on refu
     return j.run("admin/push_waker.py", _waker_head(j), keys, alerts, _only(slugs))
 
 
+def _waker_refresh(j: _Job, slugs: Argv) -> tuple[Step, ...]:
+    """`!rollout`'s first step (#1489), for its rows whose waker is on; none without any:
+    push_waker.py --refresh copies their keys from `out/` again, so that the rollout that gives
+    a VM its bots' new keys gives them to the waker too, which restarts once for it.
+    Before push_config.py, so that a VM that fails there leaves no other row's copies dead: a
+    key in `out/` is the live one, whatever its VM still holds. It opts nobody in."""
+    if not slugs:
+        return ()
+    keys = ("--keys", _value(j.fleet.workshop.out_dir), *j.region, *j.tags)
+    argv = j.run("admin/push_waker.py", _waker_head(j), "--refresh", keys, _only(slugs))
+    return (Step(_cat(argv, "--apply"), argv),)
+
+
 def _build_waker(j: _Job) -> tuple[Step, ...]:
     """push_waker.py --config-dir (§3, action 5): its run without `--apply` is the dry run. On:
     `_waker_on`. Off: `--remove`, which makes no AWS call."""
@@ -1180,7 +1379,7 @@ def _build_final_sync(j: _Job) -> tuple[Step, ...]:
     which marks the rows synced (`fleet.Ledger`), means each was synced (review of #367). With
     the GitHub token, which looks up each row's repository first: one the participant deleted
     or transferred is reported, and not synced (#714)."""
-    argv = j.run("admin/final_sync.py", j.roster, j.kh, j.out, "--strict", _only(j.slugs))
+    argv = j.run("admin/final_sync.py", j.roster, j.reach, j.out, "--strict", _only(j.slugs))
     return (_dry(argv, env=_GH),)
 
 
@@ -1202,7 +1401,7 @@ def _build_teardown(j: _Job) -> tuple[Step, ...]:
     (`Protection.wait`, #378); `Planning.rebuild` builds again at apply, so an approval within
     it makes the plan STALE."""
     launched = list(j.slugs)  # every participant row named (spares apart)
-    recorded = {row.slug for row in j.fleet.rows if row.ip}
+    recorded = {row.slug for row in j.fleet.rows if row.launched}
     ends = {s: j.fleet.ending.get(s, Ending()) for s in launched}
     missing = [s for s in launched if not ends[s].counts]
     if missing and "unsynced" not in j.command.keywords:
@@ -1229,6 +1428,61 @@ def _build_teardown(j: _Job) -> tuple[Step, ...]:
     return (Step(_cat(head, "--yes"), _cat(head, "--dry-run")),)
 
 
+#: A `!retire` row's cells for protect.py's `NAMED` (`--off` refused, nothing lifted, for a VM
+#: another row names) and teardown.py's `NOTHING_ENDED` (refused before any termination); the
+#: runner maps those exits to them (`runner.EXITS`), and the stopped row's line and the restart
+#: report read them (#1404).
+NAMED_CELL, KEPT_CELL = "another row names its VM", "nothing terminated"
+#: The cell of a `!retire` row's step that needs the row's VM, for a row with none at apply
+#: under `unsynced` (`Step.gone`): nothing ran (#1463, item 5). The runner writes it, and its
+#: lines and the restart report read it (#1484, item 11).
+NO_VM = "skipped: no VM"
+#: The cell of a `!retire`'s step that ran but whose `retire_step` record couldn't be written,
+#: or may not have been (an error after it landed): not on record, so not done as the ledger
+#: has it (#837), though the step ran (`runner.stopped_row`, `runner._put_back`).
+UNRECORDED = "failed: may not be on the audit log"
+
+
+def protection_note(cells: Mapping[str, str], cut: str = "") -> str:
+    """The one sentence on a `!retire` row's protection off (#1484), which the result
+    (`runner.Runner._after`) and the restart report (`Planning._left`) append to the row's line,
+    whichever wrote the rest of it, or "". It states the fact and offers no command: what an
+    organizer does then, and why the bot's own `!protect on <row>` isn't always right (a month-end
+    guard's stop, a VM changed or a row moved since), is ORGANIZERS §5.3's, said once. `cut`: the
+    stage a restart may have cut while it ran, which has no record (`Planning._left`); "" for the
+    result, whose `not run` is a step never begun. Each cell of the rule is a case of
+    `PROTECTION_TABLE` in `tests/admin/test_admin_retire.py`.
+
+    The rule. None for a row with no VM at apply (a cell says `no VM`); none where the protection
+    off lifted nothing: not reached, never started (`failed: not run`), refused for a VM another
+    row names (`NAMED_CELL`), or skipped; and none once the teardown is on record as `ok`. That
+    record holds an exit 0, which means that every VM the teardown selected by the row's tag
+    ended, which leaves out the lifted VM if the tag moved off it before (#1484). A teardown
+    selects by the row's tag when it runs, so an exit 0 whose record wasn't written
+    (`UNRECORDED`) doesn't establish that the VM it ended is the one lifted (Codex on 8dbca59f).
+    Otherwise "ran" when the step exited 0 (`ok`, this run's or an earlier run's that a month-end
+    run resumed restores, or `UNRECORDED`), and "may have run" when it failed after it may have
+    lifted the protection (protect.py lifts it, then sets the shutdown behaviour, which may fail:
+    exit 1; a timeout), or when a restart may have cut it."""
+    protect, teardown = cells.get("protect", "not run"), cells.get("teardown", "not run")
+    if any("no VM" in cell for cell in cells.values()) or teardown == "ok":
+        return ""
+    if protect in ("ok", UNRECORDED):
+        return (
+            "Its protection off ran: its VM, if it is still there, may no longer be protected "
+            "(ORGANIZERS §5.3)."
+        )
+    if cut == "protect" or (
+        protect.startswith("failed")
+        and not protect.startswith((f"failed: {NAMED_CELL}", "failed: not run"))
+    ):
+        return (
+            "Its protection off may have run: its VM, if it is still there, may no longer be "
+            "protected (ORGANIZERS §5.3)."
+        )
+    return ""
+
+
 #: `!retire`'s stages for each row, in order (#559): the separate verbs' steps, run for that
 #: row alone; each is a column of the result. `export` only with the keyword.
 STAGES = ("start", "idle-stop", "waker", "uninstall", "final-sync", "export", "protect",
@@ -1241,12 +1495,23 @@ STAGES = ("start", "idle-stop", "waker", "uninstall", "final-sync", "export", "p
 RETIRE_ROW_S, RETIRE_FLOOR_S, EXPORT_ROW_S, EXPORT_ROWS = 1200.0, 3600.0, 3300.0, 3
 
 
+def _retire_vm(row: Row | None) -> str:
+    """`!retire`'s plan line for the row's VM: its instance, by which the plan finds it, with
+    the address it was last read at, which another VM may have now (#917; the review of #1311,
+    N2); `VM at <ip>` for a row launched before, named by its Elastic IP."""
+    if row is not None and row.instance:
+        return f"VM {row.instance}" + (f" (last at {row.ip})" if row.ip else "")
+    return f"VM at {row.ip}" if row is not None and row.ip else "no ip in the roster"
+
+
 def _build_retire(j: _Job) -> tuple[Step, ...]:
     """#559: one plan that ends the named rows. Each row in turn, alone (`--only`), runs the
     separate verbs' steps (`STAGES`): its VM started and waited for, idle stop off, the waker
     off, `!uninstall`, `!final-sync`, `!export` with `export`, its termination protection off
-    (`protect.py --off` reads it back until EC2 shows it), `!teardown` with `--strict` (a VM
-    EC2 still reads as protected fails the row), and `!deactivate-bots`. A row stops at its
+    (`protect.py --off` reads it back until EC2 shows it, and refuses first, with `--roster`, a
+    VM a row outside the run names, which the teardown would refuse: #1404), `!teardown` with
+    `--strict` (a VM EC2 still reads as protected fails the row), and `!deactivate-bots`. A
+    row stops at its
     first failure, the others go on. `unsynced` tolerates a failure of the steps that save the
     row's work (start to export), and lets a row with no VM (gone, or never launched) be
     retired: its bots deactivated, anything with its tag torn down. Before the rows, one
@@ -1259,7 +1524,8 @@ def _build_retire(j: _Job) -> tuple[Step, ...]:
     unsynced, export = "unsynced" in words, "export" in words
     if sel is None or sel.all or sel.spares or j.spares:
         raise ActionError("!retire names the rows that end, never `all` or the spares")
-    ips = {row.slug: row.ip for row in j.fleet.rows}
+    # each row's VM, as the plan names it: its address, or its instance alone (#917)
+    ips = {row.slug: row.ip or row.instance for row in j.fleet.rows}
     never = [s for s in j.slugs if not ips.get(s)]
     if never and not unsynced and not j.scheduled:  # a run's resumed row: its teardown cleared it
         raise ActionError(
@@ -1295,8 +1561,8 @@ def _build_retire(j: _Job) -> tuple[Step, ...]:
             ("start", _cat(power, "--wait", one)),
             ("idle-stop", _push(j, (), ("--idle-stop", "0"), one)),
             ("uninstall", _push(j, (), "--uninstall", one)),
-            ("final-sync", j.run("admin/final_sync.py", j.roster, j.kh, j.out, "--strict", one)),
-            *([("export", j.run("admin/collect_exports.py", j.roster, j.kh, exports, one))]
+            ("final-sync", j.run("admin/final_sync.py", j.roster, j.reach, j.out, "--strict", one)),
+            *([("export", j.run("admin/collect_exports.py", j.roster, j.reach, exports, one))]
               * export),
         ]  # fmt: skip
         waker = _cat(j.run("admin/push_waker.py", _waker_head(j), "--remove", one), "--apply")
@@ -1306,8 +1572,10 @@ def _build_retire(j: _Job) -> tuple[Step, ...]:
         mine.insert(2, Step(waker, row=slug, stage="waker"))
         steps += [
             *mine,
-            # a failed protection stops a row with a VM, `unsynced` or not (review of #564)
-            Step(j.run("aws/protect.py", j.tags, j.region, "--off", one), row=slug,
+            # a failed protection stops a row with a VM, `unsynced` or not (review of #564);
+            # `--roster`: never lifted for a VM another row names, which its teardown would
+            # then refuse, leaving it unprotected (#1404)
+            Step(j.run("aws/protect.py", j.tags, j.region, "--off", j.roster, one), row=slug,
                  stage="protect", vm=True, gone=unsynced),
             Step(_cat(head, "--yes", "--strict", one), row=slug, stage="teardown"),
             Step(_cat(bots, one), row=slug, stage="bots"),
@@ -1335,10 +1603,11 @@ def _retire_notes(j: _Job, ips: Mapping[str, str], *, unsynced: bool, export: bo
         ) + ". A VM the dry run lists `keep` is protected (kept): its protection is turned off "
         "first.",
     ]  # fmt: skip
+    rows = {row.slug: row for row in j.fleet.rows}
     for slug in j.slugs:
         kinds = [k for k in BOT_KINDS if os.path.isfile(f"{out}/{slug}/{k}.zuliprc")]
         bots = " and ".join(f"{k.capitalize()} · {slug}" for k in kinds) or "no bots"
-        where = f"VM at {ips[slug]}" if ips.get(slug) else "no ip in the roster"
+        where = _retire_vm(rows.get(slug))
         fate = (
             "no VM to sync: torn down unsynced (a VM with its tag goes too)" if not ips.get(slug)
             else f"synced{then}, then torn down" + " (unsynced if its sync fails)" * unsynced
@@ -1364,7 +1633,7 @@ def _retire_notes(j: _Job, ips: Mapping[str, str], *, unsynced: bool, export: bo
 #: harmless), `!status` (a read), `!deactivate-bots` and `!provision zulip` still name (#559).
 REACH_VM = frozenset({"start", "stop", "rollout", "idle-stop", "uninstall", "final-sync",
                       "export", "protect", "provision repos", "grow-disk",
-                      "trust-fix"})  # fmt: skip
+                      "trust-fix", "roster retag"})  # fmt: skip
 
 
 #: What brings a retired row back into service (round 2 of #565): `launch.py` leaves a row alone
@@ -1375,7 +1644,7 @@ REACH_VM = frozenset({"start", "stop", "rollout", "idle-stop", "uninstall", "fin
 #: `zulip_provision.py --deactivate` deactivates no other bot, so its key on the server does it.
 #: Seven retired rows of 32 characters still fit `planning.NOTE_CHARS`, as a STALE too.
 BACK = (
-    "To bring it back, a deployer, as zab-admin on the server, clears its host and ip in "
+    "To bring it back, a deployer, as zab-admin on the server, clears its host, ip and instance in "
     "roster.csv and reactivates its bots with the provisioner's key (only their owner or a Zulip "
     "administrator can; ADMIN §3.3); then !launch or !adopt-spare it"
 )
@@ -1402,7 +1671,7 @@ def _build_export(j: _Job) -> tuple[Step, ...]:
     """workshop/admin/README.md §7.2, steps 1 to 4: the archives go to the workshop's
     `out/exports/`, 0600."""
     exports = ("--out-dir", _value(f"{j.out[1]}/exports"))
-    return (_dry(j.run("admin/collect_exports.py", j.roster, j.kh, exports, _only(j.slugs))),)
+    return (_dry(j.run("admin/collect_exports.py", j.roster, j.reach, exports, _only(j.slugs))),)
 
 
 def _server_verb(j: _Job) -> tuple[Step, ...]:
@@ -1415,7 +1684,7 @@ class Verb:
     hashed: str
     region: bool = False  # a one-region script: a row recorded in another region is refused
     status: bool = False  # the plan also reads the targets' status (§2.4, step 2)
-    launched: bool = False  # `all` is the rows with a VM (an `ip`): the script refuses others
+    launched: bool = False  # `all` is the rows with a VM (`Row.launched`): no work on others
     normalize: Callable[[str, str], str] | None = None  # DRY_RUN: its output's normalizer
     nothing: bool = False  # its one step's dry run may exit `NOTHING`: nothing to change (#708)
     nothing_flag: str = ""  # with `nothing`: only a dry run that passes this flag may say so
@@ -1429,11 +1698,18 @@ VERBS: dict[str, Verb] = {
     # #627: the channel's subscribers, hashed on its dry run (every addition, rename, removal
     # and exclusion); exit 3 (`NOTHING`): nothing to change, so no plan (#708)
     "roster sync": Verb(_build_roster_sync, DRY_RUN, normalize=normalize_exact, nothing=True),
-    # one row each: the roster and the others' are the inputs; the script checks Zulip and EC2
-    # again at apply (#589's rule for `!roster import`)
+    # #1534: hashed on its dry run, the row it adds, as the sync; a refusal, never `NOTHING`
+    "roster add": Verb(_build_roster_add, DRY_RUN, normalize=normalize_exact),
+    # the rows named (#1428), or one for `rename`: the roster and the others' are the inputs;
+    # the script checks Zulip and EC2 again at apply (#589's rule for `!roster import`)
     "roster remove": Verb(_build_roster_edit, INPUTS),
     "roster restore": Verb(_build_roster_edit, INPUTS),
     "roster rename": Verb(_build_roster_edit, INPUTS),
+    # #1522: hashed on its dry run, the tags of each resource, old and new, and no VM's state;
+    # exit 3 (`NOTHING`): every tag is right, so no plan (#708)
+    "roster retag": Verb(
+        _build_roster_retag, DRY_RUN, region=True, normalize=normalize_exact, nothing=True
+    ),
     "provision zulip": Verb(_build_provision_zulip, RECONCILER),
     # exit 3 (`NOTHING`) from `invites-only`'s dry run alone: nothing to change (#708)
     "provision repos": Verb(
@@ -1445,13 +1721,22 @@ VERBS: dict[str, Verb] = {
     # dry run, live state such as an unattended upgrade's, is shown, not hashed; `all` is the
     # rows with a VM, which the script would skip otherwise
     "trust-fix": Verb(_build_trust_fix, RECONCILER, status=True, launched=True),
-    "rollout": Verb(_build_rollout, DRY_RUN, status=True, normalize=normalize_dry_run),
-    "idle-stop": Verb(_build_idle_stop, DRY_RUN, status=True, normalize=normalize_dry_run),
+    # `all` is the rows with a VM (#1559): push_config.py fails a row without one, so that a
+    # plan of `all` that named it failed its dry run. Such a row's record of the settings (#1147)
+    # stays as it is, and the workshop's takes what the rows named were given
+    "rollout": Verb(
+        _build_rollout, DRY_RUN, status=True, launched=True, normalize=normalize_dry_run
+    ),
+    "idle-stop": Verb(
+        _build_idle_stop, DRY_RUN, status=True, launched=True, normalize=normalize_dry_run
+    ),
     # No --wait: !start returns once EC2 has the requests. --wait has one deadline for all VMs
     # since #334 (10 minutes and a round, under the 15-minute timeout); the month-end's per-row
-    # `power.py --start --only <slug> --wait` uses it (§11.5).
-    "start": Verb(_build_power, TARGETS, region=True, status=True),
-    "stop": Verb(_build_power, TARGETS, region=True, status=True),
+    # `power.py --start --only <slug> --wait` uses it (§11.5). `all` is the rows with a VM
+    # (#1550): a row without one is no target and not in `stop <n>`, and power.py's `--all`
+    # still lists it as `skip`; a workshop with none is refused at once, with no plan
+    "start": Verb(_build_power, TARGETS, region=True, status=True, launched=True),
+    "stop": Verb(_build_power, TARGETS, region=True, status=True, launched=True),
     "adopt-spare": Verb(_build_adopt_spare, TARGETS, region=True),
     # its target material, the row's VMs: one replaced between plan and apply is STALE; the
     # volume's size and modifications are read again by the script at apply
@@ -1463,8 +1748,9 @@ VERBS: dict[str, Verb] = {
     MONTH_END: Verb(
         _build_month_end, RETIRE, region=True, status=True, normalize=normalize_teardown
     ),
-    # Hashed on its dry run: the workshop's waker entry as it will be written (VMs, allowlists,
-    # keys). push_waker.py --config-dir prints only this workshop's entry (§2.1).
+    # Hashed on its dry run: a line per selected row's opt-in (its VM, its bots, its allowlist's
+    # counts) and the workshop's totals, never an address (#1088); the roster, an input of every
+    # plan, covers the allowlists. push_waker.py prints nothing of another workshop (§2.1).
     "waker": Verb(_build_waker, DRY_RUN, region=True, launched=True, normalize=normalize_dry_run),
     # stage 3 (§3, action 7). `all` is the rows with a VM where a row without an `ip` has
     # nothing to act on; teardown.py also finds a VM by its participant tag alone
@@ -1508,7 +1794,11 @@ KEYWORD_FLAGS: dict[str, dict[str, Argv]] = {
     "provision zulip": {"hold": ("--hold",)},
     "provision repos": {"invites-only": ("--invites-only",), "no-invite": ("--no-invite",)},
     "launch": {"protect": ("--protect",)},
-    "rollout": {"lean-shared": ("--lean-shared",), "restart-codex": ("--restart-codex",)},
+    "rollout": {
+        "lean-shared": ("--lean-shared",),
+        "restart-codex": ("--restart-codex",),
+        "if-idle": ("--if-idle", str(IF_IDLE_MINUTES)),  # #996
+    },
     "teardown": {"unsynced": ()},  # the bot's own check: no flag (_build_teardown)
     "retire": {"export": (), "unsynced": ()},  # which steps it has (_build_retire): no flag
 }
@@ -1537,13 +1827,13 @@ _RECORDED: dict[str, Callable[[str], object]] = {
 
 def _replay(words: object) -> Argv:
     """The push_config flags of a fleet's recorded settings (`Fleet.settings`): each word is
-    one of `!rollout`'s keywords other than `restart-codex`, or one of its `key=value`
-    settings, at most once, mapped through the same tables as `!rollout` itself."""
+    one of `!rollout`'s keywords other than `restart-codex` and `if-idle`, or one of its
+    `key=value` settings, at most once, mapped through the same tables as `!rollout` itself."""
     if not isinstance(words, tuple) or not all(isinstance(word, str) for word in words):
         raise ActionError("the recorded settings are a tuple of words")
     out, keys = list[str](), [word.partition("=")[0] for word in words]
     for word, key in zip(words, keys, strict=True):
-        if keys.count(key) > 1 or key == "restart-codex":
+        if keys.count(key) > 1 or key in ("restart-codex", "if-idle"):
             raise ActionError("a recorded setting twice, or one that is not replayed")
         if key in _RECORDED:  # a bare `steer` has no value, and its parser refuses it
             out += SETTING_FLAGS[key](_RECORDED[key](word.partition("=")[2]))
@@ -1582,8 +1872,13 @@ def build(
     # row whose `ip` was cleared still leaves the waker (review of #362)
     launched = verb.launched and not (name == "waker" and command.on is False)
     if launched and command.selection and command.selection.all:
-        job.slugs = tuple(r.slug for r in fleet.rows if r.ip and fleet.in_all(r.slug))
-    if not (job.slugs or job.spares or name in ("roster import", "roster sync")):
+        job.slugs = tuple(r.slug for r in fleet.rows if r.launched and fleet.in_all(r.slug))
+        if not (job.slugs or job.spares):  # #1550: why, in the words of `all`
+            raise ActionError(
+                f"!{name}: `all` names no row with a VM (an ip or instance in the roster), so "
+                "nothing runs"
+            )
+    if not (job.slugs or job.spares or name in ("roster import", "roster sync", "roster add")):
         raise ActionError(f"!{name}: nothing selected, so nothing runs")
     out = [s for s in job.slugs if s in fleet.excluded] if name not in KEEP_EXCLUDED else []
     if out:  # nothing is provisioned for it (#627): not until it is restored
@@ -1599,20 +1894,27 @@ def build(
         )
     # the ledger's retired mark, and a `host`, which launch.py leaves alone, or an `ip`, which
     # adopt_spare.py refuses; its teardown cleared the ip and kept the host (#604)
-    kept = {r.slug for r in fleet.rows if r.ip or r.host}
+    kept = {r.slug for r in fleet.rows if r.launched or r.host}
     back = [s for s in job.slugs if not fleet.present(s) and s in kept]
     if name in ("launch", "adopt-spare") and back:  # it would launch nothing (round 2 of #565)
         raise ActionError(
-            f"{_some(back)} retired ({fleet.retired[back[0]]}), and the roster keeps its host "
-            f"or ip, so launch.py would leave it alone and adopt_spare.py refuse it. {BACK}"
+            f"{_some(back)} retired ({fleet.retired[back[0]]}), and its row keeps a host, ip or "
+            f"instance, which launch.py leaves alone and adopt_spare.py refuses. {BACK}"
         )
     here = ws.aws.region  # a VM's row without a region reads as us-west-2, as in power.py
-    if verb.region and any(  # and status.py; a row without a VM gets this region at launch
-        (r.region or ("us-west-2" if r.ip else here)) != here
-        for r in fleet.rows
-        if r.slug in job.slugs
-    ):
+    far = [  # and status.py; a row without a VM gets this region at launch
+        r for r in fleet.rows
+        if verb.region and r.slug in job.slugs
+        and (r.region or ("us-west-2" if r.launched else here)) != here
+    ]  # fmt: skip
+    if any(r.launched for r in far):
         raise ActionError(f"a selected row's VM is outside this workshop's region {here}")
+    if far:  # #1559: a row with no VM has none outside it, only the region its roster names
+        where = ", ".join(dict.fromkeys(r.region for r in far))
+        raise ActionError(
+            f"{_some([r.slug for r in far])}: no VM in the roster (no ip or instance), recorded "
+            f"for {where}, outside this workshop's region {here}"
+        )
     steps = verb.build(job)
     for argv in [a for step in steps for a in (step.argv, step.dry_run) if a]:
         if not all(isinstance(word, str) and _WORD.fullmatch(word) for word in argv):
@@ -1638,6 +1940,8 @@ def build(
         timeout=job.timeout,
         settings=job.settings,
         noted=tuple(job.noted),
+        new_vms=job.new_vms,
+        left_out=job.left_out,
     )
 
 
@@ -1685,8 +1989,8 @@ def target_material(action: Action, live: Live) -> dict[str, object]:
 def plan_hash(action: Action, *, release: str, digests: Mapping[str, str], live: Live) -> str:
     """SHA-256 of the canonical JSON of a plan (§2.4, step 3): the server's release, the verb
     and its arguments, every step, the inputs' digests, the target material, and, for a
-    teardown, each row's end of the workshop (`Action.ends`); for a rollout, its notes on the
-    five settings (`Action.noted`, #1147)."""
+    teardown, each row's end of the workshop (`Action.ends`); for a rollout, an adoption or a
+    launch, its notes on the five settings (`Action.noted`, #1147, #1559)."""
     if any(path not in digests for path in action.inputs):
         raise ActionError("an input file was not hashed")
     material = {
@@ -1706,7 +2010,7 @@ def plan_hash(action: Action, *, release: str, digests: Mapping[str, str], live:
 
 def _targets(command: Command, fleet: Fleet) -> tuple[Argv, Argv]:
     """The slugs and spares acted on, in roster and spares order, each one of this fleet's."""
-    if command.verb in ("roster import", "roster sync"):
+    if command.verb in ("roster import", "roster sync", "roster add"):
         return (), ()
     if command.verb == MONTH_END:  # every row in service with an end (§11.5, #570)
         kept = tuple(r.slug for r in fleet.rows if r.keep_until and fleet.in_all(r.slug))
@@ -1716,13 +2020,13 @@ def _targets(command: Command, fleet: Fleet) -> tuple[Argv, Argv]:
                 "!keep-until first"
             )
         return kept, ()
-    if command.verb in ("roster remove", "roster restore", "roster rename"):
+    if command.verb == "roster rename":
         if command.slug not in fleet.slugs:
             raise ActionError("a slug that is not in this workshop's roster: refused")
         return (command.slug,), ()
     if command.verb == "adopt-spare":
         slugs, spares = (command.slug,), (command.spare,)
-    elif command.verb == "grow-disk":
+    elif command.verb in ("grow-disk", "roster retag"):
         slugs, spares = (command.slug,), ()
     else:
         sel = command.selection

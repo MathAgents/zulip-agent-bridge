@@ -31,6 +31,7 @@ def spec(identity=True):
     return t.SessionSpec(
         cwd="/repo",
         name="test",
+        settings=t.SessionSettings(approval="never"),
         git_identity=t.GitIdentity("Codex · test", "test-bot@example.zulipchat.com")
         if identity
         else None,

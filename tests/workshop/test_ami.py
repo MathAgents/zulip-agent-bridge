@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import os
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -74,8 +77,8 @@ def test_pari_is_built_from_source_with_pinned_checksums():
     assert '"$PARI_URL/OLD/${PARI_VERSION%.*}/pari-$PARI_VERSION.tar.gz"' in text  # next release
     assert "$PARI_URL/unix/OLD" not in text  # PARI has no such directory (#945)
     assert (
-        'fetch_checked "${PARI_DATA_SHA256[$name]}" "/tmp/$name.tgz" "$PARI_URL/packages/$name.tgz"'
-        in text
+        'fetch_checked "${PARI_DATA_SHA256[$name]}" "$SCRATCH/$name.tgz"'
+        ' "$PARI_URL/packages/$name.tgz"' in text
     )
     assert "curl -fsSL --retry 5 --retry-all-errors" in text  # a mirror cut a transfer short once
     pari = text.split("# --- 3. PARI", 1)[1].split("# --- 3b.", 1)[0]
@@ -297,7 +300,8 @@ def test_pins_and_mcp_mirror_the_first_boot():
     assert '\'\\n[mcp_servers.lmfdb]\\nurl = "%s"\\n\' "$LMFDB_MCP_URL"' in text
     assert 'mcp add --transport http --scope user lmfdb "$LMFDB_MCP_URL"' in text
     assert 'jq "del(.machineID, .userID)"' in text
-    assert "claude doctor </dev/null 2>&1 | grep -q 'Auto-updates: disabled'" in text
+    assert 'data["env"]["DISABLE_UPDATES"] = "1"' in text  # #1413; the doctor's lines are in
+    assert '.env.DISABLE_UPDATES == \\"1\\""' in text  # test_ami_installers.py
     assert "mcp get lmfdb 2>/dev/null | grep -q '$LMFDB_MCP_URL'" in text
 
 
@@ -553,21 +557,544 @@ def test_every_new_download_is_pinned():
     for name in ("ELAN_SHA256", "GO_SHA256", "RUSTUP_SHA256"):
         assert re.search(rf"^{name}=[0-9a-f]{{64}}", text, re.M), name
         assert f'fetch_checked "${name}"' in text, name
-    for name in ("LANDRUN_COMMIT", "COMPARATOR_COMMIT", "NANODA_COMMIT", "LEAN_COMMIT"):
+    for name in (
+        "LANDRUN_COMMIT",
+        "COMPARATOR_COMMIT",
+        "LEAN4EXPORT_COMMIT",
+        "NANODA_COMMIT",
+        "LEAN_COMMIT",
+        "MATHLIB_COMMIT",
+    ):
         assert re.search(rf"^{name}=[0-9a-f]{{40}}$", text, re.M), name
-    assert re.search(r'LEAN4_SKILLS_SHA="\$\{LEAN4_SKILLS_SHA:-[0-9a-f]{40}\}"', text)
-    assert '[ "$got" = "$LEAN4_SKILLS_SHA" ]' in text  # the tag is checked against the commit
     assert 'grep -q "commit $LEAN_COMMIT"' in text  # elan's toolchain download is unchecked
+    # a tag can move (#1539): it must name Mathlib's pinned commit before the workspace is made
+    # (Codex round 1 on #1541), and the checkout is held to it after
+    tag = text.index("git ls-remote https://github.com/leanprover-community/mathlib4 \\\n")
+    assert text.index("Mathlib's tag $MATHLIB_TAG is not $MATHLIB_COMMIT") > tag
+    assert tag < text.index('lake "+$1" new workspace math')
+    head = text.index('git -C ~/lean/workspace/.lake/packages/mathlib rev-parse HEAD)" = "$1"')
+    assert text.index('lake "+$1" new workspace math') < head
+    assert '_ "$MATHLIB_COMMIT" || { echo "Mathlib is not $MATHLIB_TAG' in text
     assert '"lean-lsp-mcp==$LEAN_LSP_MCP_VERSION"' in text
+
+
+def pin_package_program() -> str:
+    """build.sh's `PIN_PACKAGE`, the Python that points a Lake manifest's package at a commit."""
+    m = re.search(r"^PIN_PACKAGE='(.*?)'$", BUILD_SH.read_text(), re.M | re.S)
+    assert m, "PIN_PACKAGE"
+    return m.group(1)
+
+
+def test_lean4export_is_pinned_in_comparators_manifest_and_checked(tmp_path):
+    """#1539: comparator's manifest names lean4export by a branch's commit (5a9a355, v4.35.0),
+    and Lean v4.36.0 needs a lean4export of its own: build.sh writes LEAN4EXPORT_COMMIT into
+    the manifest, which `lake build` checks out (a lakefile's `rev = "master"` would resolve
+    again only at `lake update`), checks the checkout after the build, and records the pin and
+    the toolchain in $LIB/LEAN4EXPORT, whose change rebuilds."""
+    text = BUILD_SH.read_text()
+    step = text.split("# --- 11.", 1)[1].split("# --- 11b.", 1)[0]
+    assert '/usr/bin/python3 -c "$4" "$src/lake-manifest.json" lean4export "$3"' in step
+    assert 'test "$(git -C .lake/packages/lean4export rev-parse HEAD)" = "$3"' in step
+    assert '_ "$COMPARATOR_COMMIT" "$LEAN_TOOLCHAIN" "$LEAN4EXPORT_COMMIT" "$PIN_PACKAGE"' in step
+    assert '!= "$LEAN4EXPORT_COMMIT $LEAN_TOOLCHAIN" ]' in step
+    assert 'echo "$LEAN4EXPORT_COMMIT $LEAN_TOOLCHAIN" | sudo tee "$LIB/LEAN4EXPORT"' in step
+    manifest = tmp_path / "lake-manifest.json"
+    packages = [{"name": "lean4export", "rev": "5a9a355d", "inputRev": "master"}]
+    manifest.write_text(json.dumps({"version": "1.3.0", "packages": packages}))
+    run = [sys.executable, "-I", "-c", pin_package_program(), str(manifest)]
+    subprocess.run([*run, "lean4export", "df81913e"], check=True)  # noqa: S603
+    pinned = json.loads(manifest.read_text())["packages"][0]
+    assert pinned == {"name": "lean4export", "rev": "df81913e", "inputRev": "master"}
+    missing = subprocess.run([*run, "nanoda", "x"], capture_output=True, check=False)  # noqa: S603
+    assert missing.returncode != 0  # no such package: the build stops
+
+
+TAG_CHECK_PIN = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+OTHER_COMMIT = "1" * 40
+TAG_OBJECT = "2" * 40
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None, reason="bash")
+@pytest.mark.parametrize(
+    ("listed", "passes"),
+    [
+        (f"{TAG_CHECK_PIN}\trefs/tags/v4.36.0\n", True),  # a lightweight tag
+        (f"{TAG_OBJECT}\trefs/tags/v4.36.0\n{TAG_CHECK_PIN}\trefs/tags/v4.36.0^{{}}\n", True),
+        (f"{TAG_CHECK_PIN}\trefs/tags/v4.36.0\n{OTHER_COMMIT}\trefs/tags/v4.36.0^{{}}\n", False),
+        # Codex round 2 on #1541: ls-remote also lists a ref whose tail is the pattern
+        (
+            f"{OTHER_COMMIT}\trefs/tags/v4.36.0\n{TAG_CHECK_PIN}\trefs/tags/z/refs/tags/v4.36.0\n",
+            False,
+        ),
+        (f"{TAG_CHECK_PIN}\trefs/tags/z/refs/tags/v4.36.0\n", False),
+        ("", False),  # no such tag
+    ],
+    ids=["lightweight", "annotated", "peeled elsewhere", "decoy after", "decoy alone", "none"],
+)
+def test_mathlibs_tag_is_checked_by_its_exact_name(tmp_path, listed, passes):
+    """build.sh's check before `lake new`, as written there, with a `git` that prints what
+    `git ls-remote` would: only `refs/tags/<tag>` and its peeled `^{}` count, the peeled one
+    first."""
+    text = BUILD_SH.read_text()
+    start = text.index("as_lean bash -c 'test \"$(git ls-remote")
+    end = text.index('|| { echo "Mathlib\'s tag $MATHLIB_TAG is not $MATHLIB_COMMIT"', start)
+    step = text[start:end].rstrip().removesuffix("\\").rstrip()
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "listed").write_text(listed)
+    (fake / "git").write_text(f'#!/bin/sh\ncat "{fake / "listed"}"\n')
+    (fake / "git").chmod(0o755)
+    script = (
+        f'as_lean() {{ env PATH="{fake}:/usr/bin:/bin" "$@"; }}\n'
+        f"MATHLIB_TAG=v4.36.0 MATHLIB_COMMIT={TAG_CHECK_PIN}\n{step}\n"
+    )
+    run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)  # noqa: S603, S607
+    assert (run.returncode == 0) is passes, run.stderr
+
+
+def test_comparator_runs_the_images_nanoda():
+    """#1539: Lean v4.35 and later ship a `nanoda_bin` of their own, which `lake env` puts
+    first on PATH (an `execve` trace on the development machine: without COMPARATOR_NANODA,
+    comparator ran the toolchain's). comparator-run and build.sh's run of comparator's suite
+    name the image's."""
+    wrapper = (FILES / "bin" / "comparator-run").read_text()
+    assert '-E COMPARATOR_NANODA="$LIB/nanoda_bin"' in wrapper
+    step = BUILD_SH.read_text().split("# --- 11.", 1)[1].split("# --- 11b.", 1)[0]
+    assert 'COMPARATOR_NANODA="$LIB/nanoda_bin" \\\n    bash -c \'cd ~/lean/.comparator-src' in step
 
 
 def test_lean_tools_are_registered_with_both_agents():
     text = BUILD_SH.read_text()
     assert 'mcp add --scope user lean-lsp -- "$AGENT_HOME/.local/bin/lean-lsp-mcp"' in text
     assert "[mcp_servers.lean-lsp]\\ncommand" in text and "tool_timeout_sec = 900" in text
-    assert "plugin install lean4@lean4-skills" in text
-    assert "codex plugin add lean4@lean4-skills" in text
     assert "lake build Mathlib" in text  # the trace files comparator's sandbox cannot write
+
+
+def test_the_image_carries_no_agent_plugin():
+    """#1302 (Drew, Dec 6): the lean4-skills plugin is off the image, for both agents, with its
+    pins; no other plugin or marketplace takes its place, and the instructions name none of its
+    commands. lean-lsp-mcp stays (above)."""
+    text = BUILD_SH.read_text()
+    for gone in ("LEAN4_SKILLS", "cameronfreer"):
+        assert gone not in text, gone
+    assert not re.search(r"plugin (install|add)\b|marketplace add\b", text)  # no install command
+    doc = (FILES / "agent-instructions.md").read_text()
+    for gone in ("lean4-skills", "/lean4:", "$lean4", "Plugin `lean4`"):
+        assert gone not in doc, gone
+
+
+def no_plugins_probe() -> str:
+    """build.sh's `NO_PLUGINS`, the script that checks the builder has no plugin left."""
+    m = re.search(r"^NO_PLUGINS='(.*?)'$", BUILD_SH.read_text(), re.M | re.S)
+    assert m, "NO_PLUGINS"
+    return m.group(1)
+
+
+#: `claude plugin list --json` on a fresh install of 2.1.337 (Dec 7): its built-in plugins only.
+#: The pin, 2.1.311, lists none: `[]` on an instance from #1306's check image
+BUILTINS = '[{"id": "cc-plugin-agents-md@builtin", "enabled": true, "defaultEnabled": true}]'
+
+#: A system Python without `tomllib` (before 3.11), as the probe would run on another base
+NO_TOMLLIB = "#!/bin/bash\necho \"ModuleNotFoundError: No module named 'tomllib'\" >&2\nexit 1\n"
+
+
+@pytest.mark.skipif(
+    not all(shutil.which(tool) for tool in ("bash", "jq", "timeout")),
+    reason="needs bash, jq, timeout",
+)
+def test_a_builder_with_a_plugin_left_stops(tmp_path):
+    """Codex rounds 1 to 4 on #1306: a builder from an older workshop image (`--base-ami`) keeps
+    the lean4 plugin it carried, and build.sh removes no plugin, so step 6 stops on any one
+    trace of it, or of any other plugin installed for either agent, and when Claude's list or
+    Codex's config can't be read, with the reason. A clean builder, Claude Code's own built-in
+    plugins, an empty `[plugins]` table, a comment and a `codex plugin list` that fails or names
+    lean4 other than as a plugin pass. A Claude list that exits non-zero stops, even an empty
+    one (#1328). The probe runs the builder's system Python (3.12 on noble), here this test's
+    own, which has `tomllib` too, and finds the jq and timeout the skip found (Codex round 5).
+    The stop on Claude's failed list names its stderr's last line too, and leaves no temporary
+    file (#1413, N6). A fake CLI is its output, None for none and exit 1, or (output, exit
+    status[, stderr])."""
+    text = BUILD_SH.read_text()
+    step6 = text.split("# --- 6.", 1)[1].split("# --- 7.", 1)[0]
+    guard = 'if ! as_agent bash -c "$NO_PLUGINS"; then'
+    assert step6.count(guard) == 1
+    stop_line = step6.split(guard, 1)[1].split("\nfi\n", 1)[0]
+    assert "from a clean Ubuntu 24.04 image" in stop_line and "exit 1" in stop_line
+    probe = no_plugins_probe()
+    assert probe.count("/usr/bin/python3 -I") == 1
+    probe = probe.replace("/usr/bin/python3 -I", '"$PROBE_PYTHON" -I')
+    no_tomllib = tmp_path / "python3.10"
+    no_tomllib.write_text(NO_TOMLLIB)
+    no_tomllib.chmod(0o755)
+
+    def stop(python: str = sys.executable, **traces) -> str:
+        """The probe's reason to stop the build, or "" when the builder passes."""
+        home, bin_, tmp = tmp_path / "home", tmp_path / "bin", tmp_path / "tmp"
+        for path in (home, bin_, tmp):
+            shutil.rmtree(path, ignore_errors=True)
+        (home / ".codex").mkdir(parents=True)
+        bin_.mkdir()
+        tmp.mkdir()
+        if "marketplace" in traces:
+            (home / ".claude/plugins/marketplaces/lean4-skills").mkdir(parents=True)
+        (home / ".codex/config.toml").write_text(traces.get("config", "[mcp_servers.lmfdb]\n"))
+        for cli, fake in (("claude", traces.get("claude", "[]")), ("codex", traces.get("codex"))):
+            fake = fake if isinstance(fake, tuple) else (fake, int(fake is None))
+            out, status, err = (*fake, None)[:3]
+            body = f"cat <<'EOF'\n{out}\nEOF\n" if out is not None else ""
+            body += f"cat >&2 <<'EOF'\n{err}\nEOF\n" if err is not None else ""
+            (bin_ / cli).write_text(f"#!/bin/bash\n{body}exit {status}\n")
+            (bin_ / cli).chmod(0o755)
+        env = {"HOME": str(home), "PATH": f"{bin_}:{os.environ['PATH']}", "PROBE_PYTHON": python}
+        env["TMPDIR"] = str(tmp)
+        res = subprocess.run(  # noqa: S603
+            ["bash", "-c", probe],  # noqa: S607
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode in (0, 1), res.stderr
+        assert (res.returncode == 1) == bool(res.stderr.strip()), res.stderr  # a reason iff found
+        assert not list(tmp.iterdir())  # the list's stderr file goes, whatever the outcome
+        return res.stderr.strip()
+
+    assert not stop()  # a clean builder: the pin's list, `[]`
+    assert not stop(claude=BUILTINS, codex="other")  # the CLI's own plugins
+    assert not stop(claude=BUILTINS, codex=None)  # `codex plugin list` failing only adds nothing
+    assert not stop(codex="proofs@market  tactics for lean4")  # not a lean4 plugin (#1306's N4)
+    assert not stop(config="[mcp_servers.lmfdb]\n\n[plugins]\n")  # an empty table
+    assert not stop(config="# lean4@lean4-skills was removed\n")  # a comment (Codex round 4)
+    assert stop(marketplace="1")
+    assert "lean4@lean4-skills" in stop(config='[plugins."lean4@lean4-skills"]\nenabled = true\n')
+    assert stop(config='model = "x"\n\n[plugins."other@market"]\nenabled = true\n')
+    assert stop(config='plugins."other@market".enabled = true\n')  # a dotted key at the root
+    assert stop(config='[ "plugins" . "other@market" ]\nenabled = true\n')  # Codex round 3
+    assert "TOMLDecodeError" in stop(config="[mcp_servers\n")  # not TOML, and why (N5)
+    assert "No module named 'tomllib'" in stop(python=str(no_tomllib))  # another base (N5)
+    assert stop(claude='[{"id": "lean4@lean4-skills", "enabled": true}]')
+    assert stop(claude='[{"id": "other@market", "enabled": false}]')  # installed, even if off
+    assert stop(claude=None)  # Claude's list fails
+    assert stop(claude=("[]", 1)).endswith("exited 1")  # an empty list from a failed run (N3)
+    # and why, its stderr's last line (#1393's review, N6)
+    said = "Claude: claude plugin list --json exited 2: Error: settings unreadable"
+    assert stop(claude=("", 2, "loading\nError: settings unreadable")) == said
+    assert not stop(claude=("[]", 0, "a warning"))  # stderr alone stops nothing
+    assert stop(claude="")  # no output, with any jq (Codex round 5)
+    assert stop(claude="[] []")  # or more than one value
+    assert stop(claude='{"plugins": []}')  # or isn't a list
+    assert stop(claude='[{"name": "x"}]')  # or has an entry without an id
+    assert stop(codex="lean4@lean4-skills  enabled")
+
+
+def claude_pinned_probe() -> str:
+    """build.sh's `CLAUDE_PINNED`, which checks that agent's claude is the pinned binary."""
+    m = re.search(r"^CLAUDE_PINNED='(.*?)'$", BUILD_SH.read_text(), re.M | re.S)
+    assert m, "CLAUDE_PINNED"
+    return m.group(1)
+
+
+def gnu_tools() -> bool:
+    """bash, sha256sum and a readlink with `-z` (GNU coreutils), as on the builder (Codex round
+    4 on #1393: a BSD readlink lacks it)."""
+    if not all(shutil.which(tool) for tool in ("bash", "readlink", "sha256sum")):
+        return False
+    done = subprocess.run(["readlink", "-ez", "/"], capture_output=True, check=False)  # noqa: S607
+    return done.returncode == 0 and done.stdout == b"/\0"
+
+
+@pytest.mark.skipif(not gnu_tools(), reason="needs bash, sha256sum and GNU readlink")
+def test_a_claude_binary_other_than_the_pin_stops_the_build(tmp_path):
+    """#1328: step 6 checks the installed binary before anything runs it, and the smoke test
+    again: ~/.local/bin/claude resolves to ~/.local/share/claude/versions/<version>, as the
+    native installer and agent_clis.py lay it out, an executable regular file there, whose
+    SHA-256 is the pin's. The same check, not an unchecked binary's `--version`, decides whether
+    to install (Codex round 1 on #1393), and in the smoke test a mismatch stops it before claude
+    runs (round 2). It runs with the system's bash and tools, not agent's (round 4). Since
+    #1413 step 6 runs no installer: `test_step_6_installs_the_pin_and_runs_nothing_else`."""
+    text = BUILD_SH.read_text()
+    step6 = text.split("# --- 6.", 1)[1].split("# --- 7.", 1)[0]
+    pinned = '"$CLAUDE_PINNED" _ "$CLAUDE_VERSION" \\\n    "$CLAUDE_SHA256"'
+    system = "as_agent /usr/bin/env PATH=/usr/bin:/bin /bin/bash -c "
+    assert f"claude_pinned() {{\n  {system}{pinned}\n}}\n" in step6
+    assert text.count('"$CLAUDE_PINNED"') == 1  # through claude_pinned only
+    reuse = "if ! claude_pinned 2>/dev/null; then"
+    guard = "if ! claude_pinned; then"
+    order = (reuse, 'fetch_checked "$CLAUDE_SHA256"', "install -T -m 0755", "ln -sfn")
+    order += ('find "$CLAUDE_VERSIONS"', guard, '"$AGENT_HOME/.claude.json" <<', "/etc/claude-code")
+    order += ("mcp get lmfdb", '"$NO_PLUGINS"')
+    assert [step6.index(s) for s in order] == sorted(step6.index(s) for s in order)
+    code = [ln for ln in step6.split(guard, 1)[0].splitlines() if not ln.startswith("#")]
+    assert not [ln for ln in code if "--version" in ln]  # nothing runs claude before the check
+    stop_line = step6.split(guard, 1)[1].split("\nfi\n", 1)[0]
+    assert "--claude-sha256" in stop_line and "exit 1" in stop_line
+    smoke = text[text.index("# --- 13. smoke test") : text.index("# --- 14. housekeeping")]
+    assert smoke.count(guard) == 1 and smoke.index(guard) < smoke.index("claude --version")
+    assert "exit 1" in smoke.split(guard, 1)[1].split("\nfi\n", 1)[0]
+    probe = claude_pinned_probe()
+    binary = b"the pinned build\n"
+    pin = hashlib.sha256(binary).hexdigest()
+
+    def stop(
+        link: str | None, files: dict[str, bytes], elsewhere: bool = False, mode: int = 0o755
+    ) -> str:
+        """The probe's reason to stop, or "", for 2.1.311 pinned as `binary`; `elsewhere`, each
+        version a link to a file outside the installer's directory."""
+        home = tmp_path / "home"
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(tmp_path / "elsewhere", ignore_errors=True)
+        versions = home / ".local/share/claude/versions"
+        versions.mkdir(parents=True)
+        (home / ".local/bin").mkdir()
+        (tmp_path / "elsewhere").mkdir()
+        for name, data in files.items():
+            target = tmp_path / "elsewhere" / name if elsewhere else versions / name
+            target.write_bytes(data)
+            target.chmod(mode)
+            if elsewhere:
+                (versions / name).symlink_to(target)
+        if link is not None:  # absolute, as the installer writes it
+            (home / ".local/bin/claude").symlink_to(versions / link)
+        env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+        res = subprocess.run(  # noqa: S603
+            ["bash", "-c", probe, "_", "2.1.311", pin],  # noqa: S607
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode in (0, 1), res.stderr
+        assert (res.returncode == 1) == bool(res.stderr.strip()), res.stderr  # a reason iff not
+        return res.stderr.strip()
+
+    assert not stop("2.1.311", {"2.1.311": binary})
+    other = stop("2.1.311", {"2.1.311": b"another build\n"})  # the manifest's bytes, not the pin's
+    assert f"not the pinned {pin}" in other
+    assert "not versions/2.1.311" in stop("2.1.337", {"2.1.311": binary, "2.1.337": binary})
+    assert "missing" in stop(None, {"2.1.311": binary})  # no link
+    assert "missing" in stop("2.1.311", {})  # a link to nothing
+    # the pinned bytes, but kept outside the installer's directory (Codex round 1 on #1393)
+    assert "not versions/2.1.311" in stop("2.1.311", {"2.1.311": binary}, elsewhere=True)
+    # the pinned bytes, but not executable: reinstalled, not reused (Codex round 2 on #1393)
+    assert "is not executable" in stop("2.1.311", {"2.1.311": binary}, mode=0o644)
+    # a link to a name with a trailing newline, beside the pinned file: the path is read whole,
+    # so the probe looks at the file claude would run (Codex round 3 on #1393)
+    other = {"2.1.311": binary, "2.1.311\n": b"another build\n"}
+    assert "not versions/2.1.311" in stop("2.1.311\n", other)
+
+
+def step6_install() -> str:
+    """Step 6 of build.sh from its log line to the managed settings: the download, the layout,
+    the gate and ~/.claude.json's keys (#1413), with build.sh's `fetch_checked` before it."""
+    text = BUILD_SH.read_text()
+    fetch = re.search(r"^fetch_checked\(\) \{.*?^\}$", text, re.M | re.S)
+    assert fetch, "fetch_checked"
+    step6 = text.split("# --- 6.", 1)[1].split("# --- 7.", 1)[0]
+    start, end = step6.index('log "claude $CLAUDE_VERSION"'), step6.index("sudo install -d")
+    return fetch.group(0) + "\n" + step6[start:end]
+
+
+@pytest.mark.skipif(
+    not (gnu_tools() and os.access("/usr/bin/python3", os.X_OK) and os.path.isdir("/usr/bin")),
+    reason="needs bash, GNU coreutils and /usr/bin/python3, as on the builder",
+)
+def test_step_6_installs_the_pin_and_runs_nothing_else(tmp_path):
+    """#1413: step 6 runs no installer and no release but the pin. It downloads the pin's own
+    file, which `fetch_checked` checks against CLAUDE_SHA256 before anything reads it, then
+    places it as the native installer and agent_clis.py lay it out and links it; the gate checks
+    the placed file before claude first runs; and it writes the keys 2.1.311's `claude install`
+    writes in ~/.claude.json. A builder at the pin downloads nothing, and keeps no other
+    version (#1393's review, N4). The binaries here are programs that leave a mark when run:
+    none may run, so the check can't move after a first run unnoticed, and the fake curl
+    records every URL, so the installer's can't come back unnoticed. Here as_agent is the test's
+    user, where build.sh's is `sudo -u agent`."""
+    text = BUILD_SH.read_text()
+    code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+    assert not [ln for ln in code if "claude.ai/install" in ln or "claude install" in ln]
+    url = "https://downloads.claude.ai/claude-code-releases/2.1.311/linux-x64/claude"
+    mark = tmp_path / "ran"
+
+    def binary(name: str) -> bytes:  # a program that leaves `mark` when anything runs it
+        return f"#!/bin/sh\necho {name} >> '{mark}'\necho '2.1.311 (Claude Code)'\n".encode()
+
+    pinned = binary("pinned")
+    pin = hashlib.sha256(pinned).hexdigest()
+    script = "set -euo pipefail\nlog() { :; }\n"
+    script += "as_agent() {\n"
+    script += '  /usr/bin/env HOME="$AGENT_HOME" PATH="$AGENT_HOME/.local/bin:$PATH" "$@"\n}\n'
+    script += step6_install()
+
+    def run(
+        served: bytes,
+        home: dict[str, bytes | str | None],
+        link: str | None = "2.1.311",
+        launcher_dir: bool = False,
+        share_link: bool = False,
+        versions_loop: bool = False,
+        outside_link: bool = False,
+    ):
+        """Step 6 on a home with `home`'s files under versions/ (None: a directory; a str: a
+        link to that name) and ~/.local/bin/claude linked to `link` (or a directory), or with
+        ~/.local/share/claude a link to `outside` (`share_link`), or versions/ a link to itself
+        (`versions_loop`), or versions/2.1.311 a link to `outside-pin` (`outside_link`), where
+        curl serves `served`; agent's own ~/.local/bin has programs named as the system's tools:
+        its result, the URLs curl was asked for, and the home."""
+        root = tmp_path / "run"
+        shutil.rmtree(root, ignore_errors=True)
+        agent, stubs = root / "home", root / "stubs"
+        versions = agent / ".local/share/claude/versions"
+        (agent / ".local/bin").mkdir(parents=True)  # as step 2 makes it
+        (root / "tmp").mkdir()
+        stubs.mkdir()
+        if share_link:  # someone else's versions/, which the step must not touch
+            (root / "outside/versions").mkdir(parents=True)
+            (root / "outside/versions/keep").write_text("theirs\n")
+            (agent / ".local/share").mkdir()
+            (agent / ".local/share/claude").symlink_to(root / "outside")
+        if versions_loop:
+            versions.parent.mkdir(parents=True)
+            versions.symlink_to("versions")
+        for name, data in home.items():
+            if name == ".claude.json":
+                (agent / name).write_bytes(data or b"")
+            elif data is None:
+                (versions / name).mkdir(parents=True)
+            elif isinstance(data, str):
+                (versions / name).symlink_to(data)
+            else:
+                versions.mkdir(parents=True, exist_ok=True)
+                (versions / name).write_bytes(data)
+                (versions / name).chmod(0o755)
+        if link is not None:
+            (agent / ".local/bin/claude").symlink_to(versions / link)
+        if outside_link:
+            (root / "outside-pin").write_text("theirs\n")
+            versions.mkdir(parents=True)
+            (versions / "2.1.311").symlink_to(root / "outside-pin")
+        for tool in ("env", "bash", "readlink", "sha256sum", "mkdir", "install", "ln", "find",
+                     "rm", "python3"):  # fmt: skip
+            planted = agent / ".local/bin" / tool
+            planted.write_text(f"#!/bin/sh\necho planted {tool} >> '{mark}'\nexit 1\n")
+            planted.chmod(0o755)
+        if launcher_dir:
+            (agent / ".local/bin/claude").mkdir()
+        (root / "served").write_bytes(served)
+        curl = stubs / "curl"  # records its arguments; serves `served` to `-o`, else an installer
+        curl.write_text(
+            '#!/bin/bash\nprintf "%s\\n" "$@" >> "$CURL_LOG"\nout=\n'
+            'while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
+            f'if [ -n "$out" ]; then cat "{root}/served" > "$out"; else echo "echo installer'
+            f" >> '{mark}'\"; fi\n"
+        )
+        curl.chmod(0o755)
+        env = {
+            "PATH": f"{stubs}:{os.environ['PATH']}",
+            "SCRATCH": str(root / "tmp"),
+            "AGENT_HOME": str(agent),
+            "CLAUDE_VERSION": "2.1.311",
+            "CLAUDE_SHA256": pin,
+            "CURL_LOG": str(root / "curl.log"),
+        }
+        res = subprocess.run(  # noqa: S603
+            ["bash", "-c", script],  # noqa: S607
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        log = root / "curl.log"
+        asked = [ln for ln in (log.read_text() if log.exists() else "").splitlines() if "://" in ln]
+        assert not mark.exists(), mark.read_text()  # nothing ran a Claude binary, or an installer
+        return res, asked, agent
+
+    keys = {"installMethod": "native", "autoUpdates": False, "autoUpdatesProtectedForNative": True}
+    # a clean builder: the pin's file, downloaded and checked, placed and linked
+    res, asked, agent = run(pinned, {}, link=None)
+    assert res.returncode == 0, res.stderr
+    assert asked == [url]
+    placed = agent / ".local/share/claude/versions/2.1.311"
+    assert os.readlink(agent / ".local/bin/claude") == str(placed)  # absolute, as the installer's
+    assert placed.read_bytes() == pinned and stat_mode(placed) == 0o755
+    assert json.loads((agent / ".claude.json").read_text()) == keys
+    assert not list((tmp_path / "run/tmp").iterdir())  # the download's directory goes
+    # another file served: refused with both digests, before anything is placed
+    other = binary("other")
+    res, asked, agent = run(other, {}, link=None)
+    assert res.returncode == 1 and asked == [url]
+    assert f"SHA-256 {hashlib.sha256(other).hexdigest()}, expected {pin}" in res.stderr
+    assert not (agent / ".local/share").exists() and not os.path.lexists(
+        agent / ".local/bin/claude"
+    )
+    # a builder at the pin (a rerun, or `--base-ami`): nothing downloaded, the older image's
+    # version and an installer's leftover removed, ~/.claude.json's other keys kept
+    old = {"2.1.311": pinned, "2.1.283": binary("old"), "2.1.311.tmp.1.2.3": b"x", "2.1.200": None}
+    old[".claude.json"] = b'{"mcpServers": {"lmfdb": {}}, "installMethod": "unknown"}'
+    res, asked, agent = run(b"", old)
+    assert res.returncode == 0 and not asked, res.stderr
+    assert sorted(p.name for p in (agent / ".local/share/claude/versions").iterdir()) == ["2.1.311"]
+    assert json.loads((agent / ".claude.json").read_text()) == {"mcpServers": {"lmfdb": {}}, **keys}
+    # the pin's path holding other bytes, linked: downloaded again and replaced, never run
+    res, asked, agent = run(pinned, {"2.1.311": binary("republished")})
+    assert res.returncode == 0 and asked == [url], res.stderr
+    assert (agent / ".local/share/claude/versions/2.1.311").read_bytes() == pinned
+    # a ~/.claude.json that isn't a JSON object stops the build
+    res, _asked, _agent = run(b"", {"2.1.311": pinned, ".claude.json": b"[]"})
+    assert res.returncode == 1 and "AttributeError" in res.stderr
+    # a launcher the link can't replace, a directory: the step stops, nothing written
+    res, asked, agent = run(pinned, {}, link=None, launcher_dir=True)
+    assert res.returncode == 1 and "cannot overwrite directory" in res.stderr
+    assert not (agent / ".claude.json").exists()
+    # versions/ reached through a link: nothing written or removed there (Codex round 1 on #1432)
+    res, asked, agent = run(pinned, {}, link=None, share_link=True)
+    assert res.returncode == 1, res.stderr
+    assert "/.local/share/claude is a link or not a directory, on the way" in res.stderr
+    outside = tmp_path / "run/outside/versions"
+    assert [p.name for p in outside.iterdir()] == ["keep"]
+    assert not os.path.lexists(agent / ".local/bin/claude")
+    # ... or versions/ a link loop, which `readlink -m` passes (Codex round 3 on #1432)
+    res, asked, agent = run(pinned, {}, link=None, versions_loop=True)
+    assert res.returncode == 1, res.stderr
+    assert "/claude/versions is a link or not a directory, on the way" in res.stderr
+    # versions/<pin> a link to a file elsewhere: the link is replaced, the file never written
+    res, asked, agent = run(pinned, {}, outside_link=True)
+    assert res.returncode == 0 and asked == [url], res.stderr
+    assert placed.read_bytes() == pinned and not placed.is_symlink()
+    assert (tmp_path / "run/outside-pin").read_text() == "theirs\n"
+    # a launcher through another entry of versions/: linked directly, then the entry pruned
+    res, asked, agent = run(b"", {"2.1.311": pinned, "current": "2.1.311"}, link="current")
+    assert res.returncode == 0 and not asked, res.stderr
+    assert os.readlink(agent / ".local/bin/claude") == str(placed)
+    assert [p.name for p in (agent / ".local/share/claude/versions").iterdir()] == ["2.1.311"]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_step_6_takes_only_a_version_and_a_sha256():
+    """#1413: step 6 puts CLAUDE_VERSION in its URL and in the paths it removes beside, so the
+    build refuses anything but X.Y.Z, and a CLAUDE_SHA256 that isn't one, before step 1."""
+    text = BUILD_SH.read_text()
+    start = text.index('if ! [[ "$CLAUDE_VERSION" =~')
+    check = text[start : text.index("\nfi\n", start) + 4]
+    assert start < text.index("# --- 1.")
+
+    def refused(version: str, digest: str = "a" * 64) -> bool:
+        env = {"PATH": os.environ["PATH"], "CLAUDE_VERSION": version, "CLAUDE_SHA256": digest}
+        res = subprocess.run(  # noqa: S603
+            ["bash", "-c", check],  # noqa: S607
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.returncode == 1 and "CLAUDE_VERSION must be" in res.stderr
+
+    assert not refused("2.1.311")
+    for version in ("../x", "2.1.311/../..", "2.1", "latest", "2.1.311-rc1", "", "2.1.311\n"):
+        assert refused(version), version
+    assert refused("2.1.311", "A" * 64) and refused("2.1.311", "a" * 63)
+
+
+def stat_mode(path: pathlib.Path) -> int:
+    return path.stat().st_mode & 0o7777
 
 
 def test_agent_instructions_are_installed_for_both_agents_and_say_how_to_share():
@@ -619,7 +1146,8 @@ def test_shipped_files_exist_and_the_wrapper_is_executable():
     for name in ("smoke.tex", "smoke.bib", "Smoke.lean"):
         assert (FILES / "smoke" / name).is_file()
     project = FILES / "smoke" / "comparator"
-    assert (project / "lean-toolchain").read_text().strip() == "leanprover/lean4:v4.34.1"
+    toolchain = re.search(r"^LEAN_TOOLCHAIN=(\S+)$", BUILD_SH.read_text(), re.M).group(1)
+    assert (project / "lean-toolchain").read_text().strip() == toolchain  # comparator's (#1539)
     assert "sorry" in (project / "Challenge.lean").read_text()
     assert "sorry" not in (project / "Solution.lean").read_text()
 
@@ -629,7 +1157,6 @@ def test_smoke_covers_the_v2_additions():
     for needle in (
         'codex-code-mode-host" --help',
         "mcp get lean-lsp",
-        "lean4@lean4-skills",
         "latexmk -pdf",
         "Smoke.lean) && grep -qx 1024",  # lean's own exit status counts
         "comparator-run config.json",
@@ -659,21 +1186,24 @@ def test_the_ami_shares_one_mathlib_and_smoke_tests_it():
 def test_agent_instructions_use_the_shared_mathlib():
     """Issue #205: scratch in ~/lean/workspace, projects through lean-project, narrow imports,
     none of the commands that fail or stall on the shared copy, and the plugin's per-worktree
-    cache advice overridden."""
+    cache advice overridden where the plugin is installed: the VMs from the images through the
+    Nov 18 one keep it, and get this text at every rollout (#1328, workshop/ami/README.md)."""
     doc = (FILES / "agent-instructions.md").read_text()
     for needle in (
         "~/lean/workspace",
         "`lean-project DIR`",
         "lean-project --repair DIR",
         "Before the first `lake` command in",  # whether or not the hook linked it (codex, #261)
+        "`(commit that)`",  # the end of --repair's line where it corrected a name (#1676)
         "Import narrowly",
         "`lake update`, `lake cache get`",
         "`lake exe cache get` or `lake clean`",
-        "lean4 plugin's advice to prime a cache",
+        "If the lean4 plugin is installed, its advice to prime a cache",
         "ask the participant",
         "With their OK, `rm .lake/packages`",  # the private copy, as DECISIONS says (#246)
     ):
         assert needle in doc, needle
+    assert '(commit that)"' in (FILES / "bin" / "lean-project").read_text()
     assert "unpacks its own copy" not in doc  # the per-project Mathlib advice of #224 is gone
 
 
@@ -691,7 +1221,6 @@ def run_pari_data_step(
     step = text[text.index("sudo install -d -m 0755 /usr/local/share/pari") :]
     end = '[ -z "$pari_data" ] || [ "$pari_data" = "$PARI_DATA" ] || rm -rf "$pari_data"'
     step = step[: step.index(end) + len(end)] + "\n"
-    step = step.replace("/tmp/", f"{tmp_path}/")  # noqa: S108 - not used, rewritten
     tmp_path.mkdir(parents=True, exist_ok=True)
     data, calls, curls = tmp_path / "data", tmp_path / "sudo", tmp_path / "curl"
     data.mkdir()
@@ -725,7 +1254,7 @@ def run_pari_data_step(
     )
     run = subprocess.run(  # noqa: S603 - build.sh's own step
         ["bash", "-c", stubs + fetch + step],  # noqa: S607
-        env={"PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path)},
+        env={"PATH": "/usr/bin:/bin", "SCRATCH": str(tmp_path)},
         capture_output=True,
         text=True,
     )

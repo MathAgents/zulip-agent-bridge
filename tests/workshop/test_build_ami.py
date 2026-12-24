@@ -6,7 +6,10 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -17,10 +20,12 @@ from types import SimpleNamespace
 
 import aws_common as ac
 import build_ami as ba
+import launch as fleet_launch
 import m2_debs
 import pytest
 
 from .scope import with_build
+from .test_ami import gnu_tools
 
 #: The real ones: the autouse fixture `deps` replaces them for main()
 DEPS_TARBALL = ba.deps_tarball
@@ -125,45 +130,56 @@ class FakeEc2:
 
 
 class FakeSsh:
+    """`ba.Ssh`'s methods: `calls` records each with the address, `sessions` each one given a
+    `ba.Host` with the instance it names, whose pinned key that session accepts (#1445)."""
+
     def __init__(self, build_exit: int = 0, smoke_result: str = "SMOKE-RESULT 0") -> None:
         self.calls: list[tuple] = []
+        self.sessions: list[tuple[str, str]] = []
         self.build_exit = build_exit
         self.smoke_result = smoke_result
         self.ready = True
+
+    def _to(self, kind: str, host: ba.Host) -> str:
+        assert isinstance(host, ba.Host), host
+        self.sessions.append((kind, host.instance))
+        return host.ip
 
     def wait_port(self, ip, timeout_s=300.0):
         self.calls.append(("wait_port", ip))
         return self.ready
 
-    def pin_host_key(self, ip):
-        self.calls.append(("pin_host_key", ip))
+    def pin_host_key(self, host):
+        self.calls.append(("pin_host_key", self._to("pin_host_key", host)))
         return "SHA256:abcDEF123+/="
 
-    def wait_ready(self, ip, timeout_s=300.0):
-        self.calls.append(("wait_ready", ip))
+    def wait_ready(self, host, timeout_s=300.0):
+        self.calls.append(("wait_ready", self._to("wait_ready", host)))
         return self.ready
 
     fail_cleanup = False
+    smoke_exit = 0  # the smoke scripts' exit status
 
-    def run(self, ip, command, *, timeout_s=3600.0, check=True):
-        self.calls.append(("run", ip, command))
+    def run(self, host, command, *, timeout_s=3600.0, check=True):
+        self.calls.append(("run", self._to("run", host), command))
         if command == ba.FINAL_CLEANUP and self.fail_cleanup:
             raise RuntimeError("ssh 'rm -f …' failed (1): rm: cannot remove")
         out = ""
         if "ZAB_EOF" in command:  # a smoke script (which itself mentions /etc/machine-id)
             out = f"ok   something\n{self.smoke_result}\n"
+            return SimpleNamespace(returncode=self.smoke_exit, stdout=out, stderr="")
         elif "cat /etc/machine-id" in command:
             out = "0123456789abcdef0123456789abcdef\n"
         elif "uptime -s" in command:
             out = "2026-10-02 10:00:00\n"
         return SimpleNamespace(returncode=0, stdout=out, stderr="")
 
-    def stream(self, ip, command, timeout_s=7200.0):
-        self.calls.append(("stream", ip, command))
+    def stream(self, host, command, timeout_s=7200.0):
+        self.calls.append(("stream", self._to("stream", host), command))
         return self.build_exit
 
-    def copy(self, ip, local, remote):
-        self.calls.append(("copy", ip, Path(local).name, remote))
+    def copy(self, host, local, remote):
+        self.calls.append(("copy", self._to("copy", host), Path(local).name, remote))
 
 
 @pytest.fixture(autouse=True)
@@ -221,6 +237,7 @@ def opts(**kw):
         "codex_version": ba.CODEX_VERSION,  # the pin (src/zab/pins.py)
         "codex_sha256": None,
         "claude_version": ba.PINS.claude,
+        "claude_sha256": None,
         "zab_tag": "v0.0.2",
         "zab_wheel": None,
         "pari_version": "2.17.4",
@@ -272,7 +289,7 @@ def test_magma_tarball_excludes_every_licence_file(tmp_path):
         ba.magma_tarball(str(tmp_path), str(tmp_path / "x.tar.gz"))
 
 
-def test_console_fingerprints_and_host_key_verification(quiet_time):
+def test_console_fingerprints_and_host_key_verification(quiet_time, monkeypatch):
     assert ba.console_fingerprints(CONSOLE) == {"SHA256:abcDEF123+/=", "SHA256:rsarsarsa"}
     assert ba.console_fingerprints("nothing yet") == set()
     ec2 = FakeEc2()
@@ -281,10 +298,86 @@ def test_console_fingerprints_and_host_key_verification(quiet_time):
     assert any("matches the console output" in line for line in log)
     with pytest.raises(RuntimeError, match="not in the console output"):
         ba.verify_host_key(ec2, "i-1", "SHA256:somebodyelse", log.append)
-    # a console that never prints fingerprints: warned, first contact trusted (tries bounded)
+    # a console that never prints fingerprints: no key is trusted on first contact, the check
+    # stops after its reads (#1445); a short window here, the module's
+    monkeypatch.setattr(ba, "HOST_KEY_WAIT_S", 30)
     ec2.console_output = lambda iid: ""
-    ba.verify_host_key(ec2, "i-1", "SHA256:abcDEF123+/=", log.append, tries=2)
-    assert any("WARNING" in line for line in log)
+    log.clear()
+    with pytest.raises(RuntimeError) as caught:
+        ba.verify_host_key(ec2, "i-1", "SHA256:abcDEF123+/=", log.append)
+    assert str(caught.value) == (
+        "the console of i-1 showed no host key fingerprints in 3 reads, 15 s apart: its scanned"
+        " key SHA256:abcDEF123+/= is unchecked, so no ssh session is opened"
+    )
+    assert log == []
+
+
+def test_the_host_key_check_waits_as_long_as_launch_py_does(monkeypatch):
+    """#1445, the review's N2: a console that never shows the fingerprints now stops the build,
+    so the check waits as long as `launch.py` (and the admin rig) do for them: 61 reads, 15 s
+    apart, the first at once and the last after 15 minutes of waits, no wait after it; the reads'
+    own time comes on top, which the stop line doesn't count (Codex round 2 on #1499). The
+    clock is a fake's."""
+    clock = FakeClock(monkeypatch)
+    reads: list[float] = []
+    ec2 = FakeEc2()
+    ec2.console_output = lambda iid: reads.append(clock.now) or ""
+    with pytest.raises(RuntimeError, match=r"in 61 reads, 15 s apart: its scanned key"):
+        ba.verify_host_key(ec2, "i-1", "SHA256:abcDEF123+/=", lambda s: None)
+    assert ba.HOST_KEY_WAIT_S == fleet_launch.HOST_KEY_WAIT_S == 900
+    assert clock.slept == [15] * 60 and reads[-1] - reads[0] == 900
+
+
+def test_the_host_key_check_reads_the_console_again_until_the_block_is_whole(monkeypatch):
+    """#1445: the block comes about a minute after ssh answers, so a console without it, or with
+    its first lines only, is read again 15 s later; the whole block is then compared."""
+    clock = FakeClock(monkeypatch)
+    answers = ["[    1.0] booting\n", CONSOLE.split("cloud-init[800]: -----END")[0], CONSOLE]
+    ec2, log = FakeEc2(), []
+    ec2.console_output = lambda iid: answers.pop(0)
+    ba.verify_host_key(ec2, "i-1", "SHA256:abcDEF123+/=", log.append)
+    assert log == ["host key SHA256:abcDEF123+/= matches the console output"]
+    assert clock.slept == [15, 15] and answers == []
+
+
+class NitroConsole:
+    """boto3's EC2 client as a Nitro instance's console answers it: the default, buffered output
+    stays empty, and only `Latest=True` reads cloud-init's block (DECISIONS' verification log,
+    2026-10-05)."""
+
+    def __init__(self) -> None:
+        self.asked: list[dict] = []
+
+    def get_console_output(self, **kw):
+        self.asked.append(kw)
+        return {"Output": CONSOLE} if kw.get("Latest") is True else {"InstanceId": kw["InstanceId"]}
+
+
+def nitro_ec2() -> ba.Ec2:
+    """The build's own `Ec2` over a `NitroConsole`, without boto3."""
+    ec2 = ba.Ec2.__new__(ba.Ec2)
+    ec2._ec2 = NitroConsole()
+    return ec2
+
+
+class NitroFakeEc2(FakeEc2):
+    """`FakeEc2`, whose console the build's own `Ec2.console_output` reads, over a Nitro one."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.console = nitro_ec2()
+
+    def console_output(self, iid):
+        return self.console.console_output(iid)
+
+
+def test_the_build_reads_the_latest_console_output(quiet_time):
+    """#1445: the build's read lacked `Latest=True`, so on Nitro it saw no fingerprints and the
+    key it scanned went unchecked. Without the argument this client returns no output."""
+    ec2, log = nitro_ec2(), []
+    ba.verify_host_key(ec2, "i-1", "SHA256:abcDEF123+/=", log.append)
+    assert log == ["host key SHA256:abcDEF123+/= matches the console output"]
+    assert ec2._ec2.asked == [{"InstanceId": "i-1", "Latest": True}]
 
 
 def test_launch_pins_and_verifies_the_host_key_before_any_ssh_session(quiet_time):
@@ -292,14 +385,15 @@ def test_launch_pins_and_verifies_the_host_key_before_any_ssh_session(quiet_time
     Order: port open, keyscan into known_hosts, console check, then the first strict session."""
     ec2, ssh, res, log = FakeEc2(), FakeSsh(), ba.Resources(), []
     res.security_group, res.key_pair = "sg", "kp"
-    instance, ip, pinned = ba.launch(ec2, ssh, opts(), res, "ami-base", "n", log.append)
-    assert (instance, ip, pinned) == ("i-0001", "198.51.100.7", "SHA256:abcDEF123+/=")
+    instance, host, pinned = ba.launch(ec2, ssh, opts(), res, "ami-base", "n", log.append)
+    assert (instance, pinned) == ("i-0001", "SHA256:abcDEF123+/=")
+    assert host == ba.Host("198.51.100.7", "i-0001")  # its key pinned under its ID (#1445)
     kinds = [c[0] for c in ssh.calls]
     assert kinds == ["wait_port", "pin_host_key", "wait_ready", "run"]
     assert ssh.calls[-1][2] == "sudo shutdown -h +120"  # the safety net, after the first session
     # a mismatch raises before wait_ready, i.e. before any session is opened
     bad = FakeSsh()
-    bad.pin_host_key = lambda ip: "SHA256:intermediary"
+    bad.pin_host_key = lambda host: "SHA256:intermediary"
     with pytest.raises(RuntimeError, match="not in the console output"):
         ba.launch(
             FakeEc2(),
@@ -325,20 +419,34 @@ def test_pin_host_key_stores_the_scanned_key_and_ssh_is_strict(tmp_path, monkeyp
                 returncode=0, stdout="# comment\n198.51.100.7 ssh-ed25519 AAAAC3fake\n", stderr=""
             )
         assert (
-            argv[:2] == ["ssh-keygen", "-lf"]
-            and kw["input"] == "198.51.100.7 ssh-ed25519 AAAAC3fake\n"
+            argv[:2] == ["ssh-keygen", "-lf"] and kw["input"] == "i-0001 ssh-ed25519 AAAAC3fake\n"
         )
         return SimpleNamespace(
-            returncode=0, stdout="256 SHA256:abcDEF123+/= 198.51.100.7 (ED25519)\n", stderr=""
+            returncode=0, stdout="256 SHA256:abcDEF123+/= i-0001 (ED25519)\n", stderr=""
         )
 
     monkeypatch.setattr(ba.subprocess, "run", fake_run)
-    assert ssh.pin_host_key("198.51.100.7") == "SHA256:abcDEF123+/="
-    assert known.read_text() == "198.51.100.7 ssh-ed25519 AAAAC3fake\n"
+    builder, smoke = ba.Host("198.51.100.7", "i-0001"), ba.Host("198.51.100.7", "i-0002")
+    assert ssh.pin_host_key(builder) == "SHA256:abcDEF123+/="
+    assert known.read_text() == "i-0001 ssh-ed25519 AAAAC3fake\n"  # under its ID (#1445)
     assert calls[0][:4] == ["ssh-keyscan", "-t", "ed25519", "-T"]
-    opts_ = ssh._opts()
-    assert "StrictHostKeyChecking=yes" in opts_ and not any("accept-new" in o for o in opts_)
-    assert f"UserKnownHostsFile={known}" in opts_ and "ForwardAgent=no" in opts_
+    assert calls[0][-1] == "198.51.100.7"
+    # #1445, the review's N1: each session names its instance, whose key alone it accepts, from
+    # this file alone; none by its address; and no ssh config file is read (Codex round 2 on
+    # #1499). The whole list, per instance:
+    for host in (builder, smoke):
+        assert ssh._opts(host) == [
+            *("-F", "/dev/null"),
+            *ba.SSH_OPTS,
+            *("-o", f'UserKnownHostsFile="{known}"', "-o", "GlobalKnownHostsFile=/dev/null"),
+            *("-o", f"HostKeyAlias={host.instance}", "-o", "CheckHostIP=no"),
+            *("-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no"),
+        ]
+        assert ssh._argv(host, "true")[-2:] == ["ubuntu@198.51.100.7", "true"]
+        assert ssh._scp_argv(host, "/x/f", "f")[-1] == "ubuntu@198.51.100.7:f"
+    assert "-i" not in ssh._opts(builder) and "ForwardAgent=no" in ba.SSH_OPTS
+    with pytest.raises(ValueError, match="not an instance ID"):
+        ba.Host("198.51.100.7", "i-1 ssh-ed25519 AAAA")  # never a known_hosts line of its own
 
     def no_key(argv, **kw):
         return SimpleNamespace(returncode=1, stdout="", stderr="")
@@ -346,8 +454,89 @@ def test_pin_host_key_stores_the_scanned_key_and_ssh_is_strict(tmp_path, monkeyp
     clock = FakeClock(monkeypatch)
     monkeypatch.setattr(ba.subprocess, "run", no_key)
     with pytest.raises(RuntimeError, match=r"no ed25519 host key scanned from \S+ in 120 s"):
-        ssh.pin_host_key("198.51.100.7")
+        ssh.pin_host_key(builder)
     assert clock.slept == [5.0] * 24  # 25 tries, 5 s apart, the last at 120 s
+
+
+SSHD = shutil.which("sshd", path=f"{os.environ.get('PATH', '')}:/usr/sbin:/sbin")
+
+
+@pytest.mark.skipif(
+    SSHD is None or shutil.which("ssh") is None or shutil.which("ssh-keygen") is None,
+    reason="needs OpenSSH's ssh, sshd and ssh-keygen",
+)
+def test_a_session_to_the_smoke_instance_refuses_the_builders_key_at_its_address(
+    tmp_path, monkeypatch
+):
+    """#1445, the review's N1: AWS may give the smoke instance the builder's released address,
+    and the builder's private host key is in the image's snapshot. Once each instance's key is
+    checked and pinned, a host answering at that address with the builder's key is refused to
+    the smoke instance's sessions: each key is pinned under its instance's ID. A throwaway sshd
+    on loopback plays that host. The builder's session to it gets past the key (authentication,
+    which the sshd offers none of, then fails), so the smoke one's refusal is the key's. Under a
+    second: one sshd's start and two handshakes."""
+    keys = {}
+    for name in ("builder", "smoke"):
+        keygen = ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", tmp_path / name]
+        subprocess.run(keygen, check=True, timeout=30)  # noqa: S603
+        keys[name] = " ".join((tmp_path / f"{name}.pub").read_text().split()[:2])
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    config = tmp_path / "sshd_config"
+    config.write_text(
+        f"ListenAddress 127.0.0.1:{port}\nHostKey {tmp_path / 'builder'}\nPidFile none\n"
+        "UsePAM no\nStrictModes no\nAuthorizedKeysFile none\nPubkeyAuthentication no\n"
+        "PasswordAuthentication no\nKbdInteractiveAuthentication no\n"
+    )
+    real_run = subprocess.run
+    scans = [f"127.0.0.1 {keys['builder']}\n", f"127.0.0.1 {keys['smoke']}\n"]
+
+    def keyscan(argv, **kw):  # each instance's own key, as its keyscan would read it
+        if argv[0] == "ssh-keyscan":
+            return SimpleNamespace(returncode=0, stdout=scans.pop(0), stderr="")
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(ba.subprocess, "run", keyscan)
+    monkeypatch.setattr(  # this sshd's port; no agent and no key of this machine
+        ba, "SSH_OPTS", [*ba.SSH_OPTS, "-o", f"Port={port}", "-o", "IdentityAgent=none"]
+    )
+    known = tmp_path / "known_hosts"
+    ssh = ba.Ssh(str(tmp_path / "no-such-identity"), str(known), lambda s: None)
+    builder, smoke = ba.Host("127.0.0.1", "i-0001"), ba.Host("127.0.0.1", "i-0002")
+    ssh.pin_host_key(builder)
+    ssh.pin_host_key(smoke)  # the smoke instance at the builder's address, its key checked
+    log = tmp_path / "sshd.log"
+    with log.open("w") as errors:
+        sshd = subprocess.Popen(  # noqa: S603
+            [SSHD, "-D", "-e", "-f", str(config)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+        )
+    try:
+        deadline = time.monotonic() + 10
+        while sshd.poll() is None and time.monotonic() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.5).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+        if sshd.poll() is not None and "privilege separation" in log.read_text().lower():
+            # run as root, sshd needs its privilege separation directory and user, which a
+            # container may lack (`Missing privilege separation directory: /run/sshd`): the
+            # sshd this test needs can't start here, which says nothing of the build's ssh
+            # (Codex round 1 on #1499)
+            pytest.skip(f"sshd can't start here: {log.read_text().strip().splitlines()[-1]}")
+        assert sshd.poll() is None, log.read_text()
+        refused = ssh.run(smoke, "true", check=False, timeout_s=30)
+        accepted = ssh.run(builder, "true", check=False, timeout_s=30)
+    finally:
+        sshd.terminate()
+        sshd.wait(timeout=10)
+    assert refused.returncode == 255 and "Host key verification failed" in refused.stderr
+    assert "Host key verification failed" not in accepted.stderr
+    assert "Permission denied" in accepted.stderr, accepted.stderr
 
 
 class FakeClock:
@@ -389,8 +578,8 @@ def test_pin_host_key_tries_again_until_the_key_is_served(tmp_path, monkeypatch)
         )
 
     monkeypatch.setattr(ba.subprocess, "run", fake_run)
-    assert ssh.pin_host_key("198.51.100.7") == "SHA256:late+key="
-    assert known.read_text() == "198.51.100.7 ssh-ed25519 AAAAC3late\n"
+    assert ssh.pin_host_key(ba.Host("198.51.100.7", "i-0001")) == "SHA256:late+key="
+    assert known.read_text() == "i-0001 ssh-ed25519 AAAAC3late\n"
     assert scans == [1000.0, 1005.0, 1010.0] and clock.slept == [5.0, 5.0]
 
 
@@ -404,7 +593,7 @@ def test_pin_host_key_says_how_long_it_tried(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ba.subprocess, "run", refused)
     with pytest.raises(RuntimeError) as caught:
-        ssh.pin_host_key("198.51.100.7", every_s=10.0, for_s=30.0)
+        ssh.pin_host_key(ba.Host("198.51.100.7", "i-0001"), every_s=10.0, for_s=30.0)
     assert str(caught.value) == (
         "no ed25519 host key scanned from 198.51.100.7 in 30 s (4 tries, 10 s apart): "
         "198.51.100.7: Connection reset"
@@ -633,7 +822,41 @@ def test_main_cleans_up_when_build_sh_fails(monkeypatch, pubkey, capsys, quiet_t
     assert rc == 1 and "terminate" not in kinds
     # the group and key pair stay as well: without them the kept instance is unreachable
     assert "delete_security_group" not in kinds and "delete_key_pair" not in kinds
-    assert "--keep: leaving ['i-0001'] running with sg-tmp" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "--keep: leaving ['i-0001'] running with sg-tmp" in out
+    assert "may have no safety shutdown pending" in out  # nor may a set one still be (#1445)
+
+
+def test_a_console_without_fingerprints_stops_the_build_before_any_session(
+    monkeypatch, pubkey, capsys, quiet_time
+):
+    """#1445: a console that never shows the fingerprints no longer lets the build trust the
+    scanned key on first contact. It stops before its first ssh session to the builder: nothing
+    is copied or run there, no image is made, and the builder is terminated."""
+    ec2, ssh = FakeEc2(), FakeSsh()
+    ec2.console_output = lambda iid: ""
+    monkeypatch.setattr(ba, "Ec2", lambda region, profile: ec2)
+    monkeypatch.setattr(ba, "Ssh", lambda key, known_hosts, log: ssh)
+    monkeypatch.setattr(ba, "HOST_KEY_WAIT_S", 30)  # three reads, not the build's 61
+    argv = ["--account-id", "123456789012", "--zab-tag", "v0.0.2", "--my-ip", "203.0.113.5"]
+    rc = with_build(ba.main, [*argv, "--ssh-public-key", pubkey, "--smoke"])
+    lines = capsys.readouterr().out.splitlines()
+    assert rc == 1
+    assert (
+        "ERROR RuntimeError: the console of i-0001 showed no host key fingerprints in 3 reads,"
+        " 15 s apart: its scanned key SHA256:abcDEF123+/= is unchecked, so no ssh session is"
+        " opened"
+    ) in lines
+    assert [c[0] for c in ssh.calls] == ["wait_port", "pin_host_key"]
+    assert not any(line.startswith(("AMI ", "host key ", "WARNING")) for line in lines)
+    kinds = [c[0] for c in ec2.calls]
+    assert "create_image" not in kinds and ec2.instances == ["i-0001"]
+    assert kinds[-4:] == [
+        "terminate",
+        "wait_terminated",
+        "delete_key_pair",
+        "delete_security_group",
+    ]
 
 
 def test_keep_also_applies_when_the_smoke_checks_fail(monkeypatch, pubkey, capsys, quiet_time):
@@ -672,7 +895,7 @@ def test_keep_also_applies_when_the_smoke_checks_fail(monkeypatch, pubkey, capsy
 
 
 def test_main_builds_then_smokes_and_reports_the_ami(monkeypatch, pubkey, capsys, quiet_time):
-    ec2, ssh = FakeEc2(), FakeSsh()
+    ec2, ssh = NitroFakeEc2(), FakeSsh()
     monkeypatch.setattr(ba, "Ec2", lambda region, profile: ec2)
     monkeypatch.setattr(ba, "Ssh", lambda key, known_hosts, log: ssh)
     rc = with_build(
@@ -692,6 +915,22 @@ def test_main_builds_then_smokes_and_reports_the_ami(monkeypatch, pubkey, capsys
     out = capsys.readouterr().out
     assert rc == 0 and "AMI ami-new" in out and "smoke test passed" in out
     assert ec2.instances == ["i-0001", "i-0002"]  # the builder, then the smoke instance
+    # #1445: each one's host key checked against its latest console output, as a real build's
+    # log shows it; none trusted on first contact
+    keys = [line for line in out.splitlines() if "host key" in line]
+    assert keys == ["host key SHA256:abcDEF123+/= matches the console output"] * 2
+    assert "first contact" not in out and "WARNING" not in out
+    assert ec2.console._ec2.asked == [
+        {"InstanceId": "i-0001", "Latest": True},
+        {"InstanceId": "i-0002", "Latest": True},
+    ]
+    # the review's N1: every session (ssh, scp, the stream) names the instance it goes to, whose
+    # pinned key alone it accepts: the builder's up to its image, then the smoke instance's
+    seen = [instance for _kind, instance in ssh.sessions]
+    smoke_from = seen.index("i-0002")
+    assert set(seen[:smoke_from]) == {"i-0001"} and set(seen[smoke_from:]) == {"i-0002"}
+    kinds = {kind for kind, _ in ssh.sessions}
+    assert kinds == {"pin_host_key", "wait_ready", "run", "copy", "stream"}
     sizes = [c[1]["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] for c in ec2.calls
              if c[0] == "run_instance"]  # fmt: skip
     assert sizes == [ac.ROOT_GB, ac.ROOT_GB] == [80, 80]  # #998: the fleet's root
@@ -873,20 +1112,65 @@ def test_smoke_reads_agent_files_as_agent():
 def test_ssh_and_scp_accept_the_shared_options(tmp_path):
     """Codex round 4 on PR #56: `-a` is an ssh flag that scp rejects (`unknown option -- a`), so
     every copy failed. Both programs parse the real argv here without any network: `ssh -G`
-    only prints the resolved configuration, and scp is pointed at /bin/false as its ssh."""
-    ssh = ba.Ssh(None, str(tmp_path / "kh"), lambda s: None)
-    argv = ssh._scp_argv("192.0.2.1", "/dev/null", "x")
+    only prints the resolved configuration, and scp is pointed at /bin/false as its ssh. The
+    known_hosts path is one value, also with a space in it (#1445): unquoted, ssh read a file at
+    its first word, whose keys nobody checked."""
+    kh = tmp_path / "with space" / "kh"
+    ssh = ba.Ssh(None, str(kh), lambda s: None)
+    for bad in ('a"b', "a\nb", "a\rb"):
+        with pytest.raises(ValueError, match="quotes or newlines"):
+            ba.Ssh(None, bad, lambda s: None)
+    host = ba.Host("192.0.2.1", "i-0123456789abcdef0")
+    argv = ssh._scp_argv(host, "/dev/null", "x")
     argv.insert(1, "-S")
     argv.insert(2, "/bin/false")
     res = subprocess.run(argv, capture_output=True, text=True, timeout=60)  # noqa: S603
     assert "unknown option" not in res.stderr and "usage:" not in res.stderr, res.stderr
-    probe = ["ssh", "-G", *ssh._opts(), "ubuntu@192.0.2.1"]
+    probe = ["ssh", "-G", *ssh._opts(host), "ubuntu@192.0.2.1"]
     res = subprocess.run(probe, capture_output=True, text=True, timeout=60)  # noqa: S603
     assert res.returncode == 0, res.stderr
     settings = dict(line.split(" ", 1) for line in res.stdout.splitlines() if " " in line)
     assert settings["forwardagent"] == "no" and settings["stricthostkeychecking"] in ("yes", "true")
-    assert settings["batchmode"] == "yes" and settings["userknownhostsfile"] == str(tmp_path / "kh")
+    assert settings["batchmode"] == "yes" and settings["userknownhostsfile"] == str(kh)
     assert settings["serveraliveinterval"] == "30"  # keepalive for the long, mostly silent build
+    # #1445: the key is looked up under the instance's ID alone, in the build's file alone
+    assert settings["hostkeyalias"] == "i-0123456789abcdef0" and settings["checkhostip"] == "no"
+    assert settings["globalknownhostsfile"] == "/dev/null"
+
+
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs OpenSSH")
+def test_no_ssh_config_file_reaches_the_builds_sessions(tmp_path):
+    """Codex round 2 on #1499: an ssh config file could give the build's sessions another source
+    of trusted keys (`KnownHostsCommand`, `VerifyHostKeyDNS`), a proxy or an identity; they read
+    none (`-F /dev/null`). ssh reads `~/.ssh/config` from the passwd entry's home, not `$HOME`,
+    so a temporary `HOME` can't hold the hostile file: it comes as an earlier `-F`, which ssh
+    reads as it would `~/.ssh/config`, unless a later `-F` replaces it. `ssh -G` only prints the
+    resolved configuration. The agent and `--ssh-key-file` still serve the key: no option names
+    an agent, so ssh's default, `SSH_AUTH_SOCK`, holds (no `identityagent` line), and `-i`'s
+    file is the identity."""
+    hostile = tmp_path / "config"
+    hostile.write_text(
+        "Host *\n  KnownHostsCommand /bin/echo %H\n  VerifyHostKeyDNS yes\n"
+        f"  ProxyJump hostile.invalid\n  IdentityFile {tmp_path / 'hostile_id'}\n"
+    )
+    key = tmp_path / "deployer"
+    key.write_text("ssh -G only names it\n")
+    host = ba.Host("192.0.2.1", "i-0123456789abcdef0")
+    for key_file in (None, str(key)):
+        ssh = ba.Ssh(key_file, str(tmp_path / "kh"), lambda s: None)
+        probe = ["ssh", "-G", "-F", str(hostile), *ssh._opts(host), "ubuntu@192.0.2.1"]
+        res = subprocess.run(probe, capture_output=True, text=True, timeout=60)  # noqa: S603
+        assert res.returncode == 0, res.stderr
+        lines = res.stdout.splitlines()
+        names = {line.split(" ", 1)[0] for line in lines}
+        assert "knownhostscommand" not in names and "verifyhostkeydns false" in lines
+        assert "proxyjump" not in names and "proxycommand" not in names
+        assert f"identityfile {tmp_path / 'hostile_id'}" not in lines
+        assert "identityagent" not in names
+        if key_file:
+            assert [line for line in lines if line.startswith("identityfile ")] == [
+                f"identityfile {key}"
+            ]
 
 
 def test_final_cleanup_is_checked_and_a_failure_prevents_imaging(
@@ -1206,6 +1490,129 @@ def test_a_second_signal_does_not_cut_the_cleanup_short(monkeypatch, pubkey, cap
     assert sig.getsignal(sig.SIGTERM) is not sig.SIG_IGN  # restored afterwards
 
 
+@pytest.mark.parametrize("first", ["SIGINT", "SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("keep", [[], ["--keep"]], ids=["", "--keep"])
+def test_a_signal_to_the_whole_group_still_cleans_up(monkeypatch, pubkey, quiet_time, first, keep):
+    """#1445: Ctrl-C, or a kill of the process group, reaches Python twice under `uv run`, which
+    passes on what it gets, and ends a `| tee`. The second signal, which may come before the
+    cleanup begins, cuts nothing short, nor does a log that can't be written; a build stopped
+    so leaves nothing, with --keep too, also when the signal comes during a request, where
+    botocore wraps, or retries after, any `Exception` (Codex round 2 on #1693). The first line
+    says which process to signal."""
+    ec2, said = FakeEc2(), []
+
+    def request(iid):
+        try:
+            signal.raise_signal(signal.Signals[first])
+        except Exception as exc:
+            raise RuntimeError(f"HTTPClientError: {exc}") from exc
+
+    ec2.wait_running = request
+
+    def out(msg, flush=False):
+        said.append(msg)
+        if msg.startswith("ERROR Interrupted"):
+            signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGINT)
+        if msg.startswith("terminating"):
+            raise BrokenPipeError
+
+    monkeypatch.setattr(ba, "print", out, raising=False)
+    monkeypatch.setattr(ba, "Ec2", lambda region, profile: ec2)
+    monkeypatch.setattr(ba, "Ssh", lambda key, known_hosts, log: FakeSsh())
+    before = signal.getsignal(signal.SIGINT)
+    argv = ["--account-id", "123456789012", "--zab-tag", "v0.0.2", "--my-ip", "203.0.113.5"]
+    assert with_build(ba.main, [*argv, "--ssh-public-key", pubkey, *keep]) == 1
+    assert f"to stop this build, and end its instance: kill {os.getpid()}" in said
+    assert f"ERROR Interrupted: {first}" in said
+    assert [c[0] for c in ec2.calls][-4:] == [
+        "terminate",
+        "wait_terminated",
+        "delete_key_pair",
+        "delete_security_group",
+    ]
+    assert signal.getsignal(signal.SIGINT) is before
+
+
+@pytest.mark.parametrize("call", ["create_security_group", "import_key_pair", "run_instance"])
+def test_a_signal_during_a_creation_waits_until_it_is_registered(
+    monkeypatch, pubkey, quiet_time, call
+):
+    """Codex round 1 on #1693: AWS may have made the resource when the signal comes, so the build
+    stops only once the cleanup knows of it: nothing after it is created, and it is removed."""
+    ec2 = FakeEc2()
+    create = getattr(ec2, call)
+
+    def interrupted(*args, **kw):
+        signal.raise_signal(signal.SIGTERM)
+        return create(*args, **kw)
+
+    setattr(ec2, call, interrupted)
+    monkeypatch.setattr(ba, "Ec2", lambda region, profile: ec2)
+    monkeypatch.setattr(ba, "Ssh", lambda key, known_hosts, log: FakeSsh())
+    argv = ["--account-id", "123456789012", "--zab-tag", "v0.0.2", "--my-ip", "203.0.113.5"]
+    assert with_build(ba.main, [*argv, "--ssh-public-key", pubkey]) == 1
+    made = {
+        "create_security_group": "delete_security_group",
+        "import_key_pair": "delete_key_pair",
+        "run_instance": "terminate",
+    }
+    kinds = [c[0] for c in ec2.calls]
+    created = [k for k in kinds if k in made]
+    assert created[-1] == call and created == list(made)[: len(created)]
+    assert {k for k in kinds if k in made.values()} == {made[k] for k in created}
+
+
+@pytest.mark.parametrize("failures", [2, 99], ids=["not known yet", "never"])
+def test_the_cleanup_tries_again_to_terminate(quiet_time, failures):
+    """Codex round 3 on #1693: EC2 may answer InvalidInstanceID.NotFound for an instance it has
+    just made. The termination is tried again, 12 times 10 s apart, as the group's deletion is; the
+    group and the key pair go in any case, and the last word names the instance."""
+    ec2, log, tries = FakeEc2(), [], []
+    terminate = ec2.terminate
+
+    def unknown(ids):
+        tries.append(ids)
+        if len(tries) <= failures:
+            raise RuntimeError("InvalidInstanceID.NotFound")
+        terminate(ids)
+
+    ec2.terminate = unknown
+    ba.cleanup(ec2, ba.Resources("sg-tmp", "k", ["i-0001"]), log.append)
+    kinds = [c[0] for c in ec2.calls]
+    assert kinds[-2:] == ["delete_key_pair", "delete_security_group"]
+    if failures == 2:
+        assert len(tries) == 3 and "terminate" in kinds and len(log) == 1
+    else:
+        assert len(tries) == 12 and "WARNING terminate i-0001 yourself" in log[-1]
+        assert "wait_terminated" not in kinds  # nothing to wait for
+
+
+def test_the_cleanup_waits_once_for_a_termination_that_aws_accepted(monkeypatch):
+    """#1445 (Codex on #1693): the wait was inside the retry, so an instance that stayed
+    `shutting-down` past the waiter's 10 minutes held the key pair and the group for up to 12 of
+    them, silently. The termination alone is retried; the wait is made once, its failure logged
+    apart. A pause comes first: botocore's waiter gives up at once on an instance that EC2 still
+    shows as `pending`, as it may one just launched (its `InstanceTerminated` acceptors)."""
+    ec2, log = FakeEc2(), []
+    monkeypatch.setattr(ba.time, "sleep", lambda s: ec2.calls.append(("sleep", s)))
+
+    def times_out(ids):
+        ec2.calls.append(("wait_terminated", ids))
+        raise RuntimeError("Max attempts exceeded")
+
+    ec2.wait_terminated = times_out
+    ba.cleanup(ec2, ba.Resources("sg-tmp", "k", ["i-0001"]), log.append)
+    assert ec2.calls == [
+        ("terminate", ["i-0001"]),
+        ("sleep", 10),
+        ("wait_terminated", ["i-0001"]),
+        ("delete_key_pair", "k"),
+        ("delete_security_group", "sg-tmp"),
+    ]
+    assert len(log) == 2 and log[1].startswith("WARNING AWS accepted the end of i-0001; check ")
+
+
 def test_files_tarball_carries_the_ami_files(tmp_path):
     """AMI v2: instructions, smoke sources and comparator-run reach the builder as one tarball,
     which the final cleanup removes."""
@@ -1229,13 +1636,15 @@ def test_smoke_script_checks_the_v2_additions():
     for needle in (
         "codex-code-mode-host",
         "mcp get lean-lsp",
-        "lean4@lean4-skills",
         "latexmk -pdf",
         "time first Mathlib import",
         "comparator-run config.json",
         "Landlock ABI",
     ):
         assert needle in ba.SMOKE_SCRIPT, needle
+    # #1302: no plugin expected, none warned about
+    for gone in ("lean4@", "lean4-skills", "plugin list", "WARN"):
+        assert gone not in ba.SMOKE_SCRIPT, gone
 
 
 def test_the_smoke_instance_runs_on_the_fleet_type():
@@ -1559,6 +1968,117 @@ def test_the_default_codex_release_is_build_sh_s():
     assert f'CODEX_VERSION="${{CODEX_VERSION:-{ba.CODEX_VERSION}}}"' in text
     assert f"rust-v${{CODEX_VERSION}}/{ba.CODEX_PACKAGE}" in text
     assert f"(default {ba.CODEX_VERSION}," in text.split("#   CODEX_VERSION ", 1)[1].split("\n")[0]
+
+
+#: A Claude Code release other than the pin, and a well-formed hash for its binary (#1328)
+CLAUDE_NEW, CLAUDE_SHA = "2.1.340", "fedcba9876543210" * 4
+
+
+def test_another_claude_release_needs_its_sha256_for_build_sh(capsys, pubkey):
+    """#1328: build.sh checks the installed Claude Code against CLAUDE_SHA256, the pin's by
+    default; --claude-sha256 passes another release's. Another --claude-version without it, or
+    a malformed one, is refused before anything in AWS (here, in a dry run), not at step 6 on
+    the builder. So for a smoke-only run, which runs the image's claude (#1413)."""
+    knobs = ba.build_knobs(opts(), {})
+    assert "CLAUDE_SHA256" not in knobs and knobs["CLAUDE_VERSION"] == ba.PINS.claude
+    knobs = ba.build_knobs(opts(claude_version=CLAUDE_NEW, claude_sha256=CLAUDE_SHA), {})
+    assert knobs["CLAUDE_VERSION"] == CLAUDE_NEW and knobs["CLAUDE_SHA256"] == CLAUDE_SHA
+    argv = ["--dry-run", "--account-id", "123456789012", "--zab-tag", "v0.0.2"]
+    argv += ["--ssh-public-key", pubkey]
+    assert with_build(ba.main, [*argv, "--claude-version", CLAUDE_NEW]) == 2
+    err = capsys.readouterr().err
+    assert f"--claude-version {CLAUDE_NEW} needs --claude-sha256" in err
+    assert ba.CLAUDE_MANIFEST.format(version=CLAUDE_NEW) in err
+    for bad in (CLAUDE_SHA.upper(), ""):  # "": a failed lookup (README.md, "Build")
+        new = ["--claude-version", CLAUDE_NEW, "--claude-sha256", bad]
+        assert with_build(ba.main, [*argv, *new]) == 2, bad
+        assert "64 lowercase hex digits" in capsys.readouterr().err
+    new = ["--claude-version", CLAUDE_NEW, "--claude-sha256", CLAUDE_SHA]
+    assert with_build(ba.main, [*argv, *new]) == 0
+    out = capsys.readouterr().out
+    assert f"CLAUDE_SHA256={CLAUDE_SHA}" in out and f"CLAUDE_VERSION={CLAUDE_NEW}" in out
+    smoke = [*argv, "--smoke-only", "ami-0123456789abcdef0", "--my-ip", "203.0.113.5"]
+    assert with_build(ba.main, [*smoke, "--claude-version", CLAUDE_NEW]) == 2
+    assert "needs --claude-sha256" in capsys.readouterr().err
+    assert with_build(ba.main, [*smoke, *new]) == 0
+
+
+def test_the_smoke_checks_the_claude_binary_build_sh_checked(quiet_time):
+    """Codex rounds 1 and 2 on #1393: the instance's smoke test runs build.sh's CLAUDE_PINNED, the
+    same lines, against the pin's hash or --claude-sha256's, --smoke-only's too, and a mismatch
+    ends it before claude runs. The check has no condition: another --claude-version without its
+    hash, which main() refuses, is checked against the pin's (#1413)."""
+    assert claude_pinned(ba.SMOKE_SCRIPT) == claude_pinned(ba.BUILD_SH.read_text())
+    gate = "if ! as_agent /usr/bin/env PATH=/usr/bin:/bin /bin/bash -c "  # system tools (round 4)
+    gate += '"$CLAUDE_PINNED" _ "$CLAUDE_VERSION" \\\n  "$CLAUDE_SHA256" 2>&1; then'
+    assert ba.SMOKE_SCRIPT.count(gate) == 1
+    assert ba.SMOKE_SCRIPT.index(gate) < ba.SMOKE_SCRIPT.index("claude --version")
+    stop = ba.SMOKE_SCRIPT.split(gate, 1)[1].split("\nfi\n", 1)[0]
+    assert 'echo "SMOKE-RESULT 1"' in stop and "exit 1" in stop
+    assert "CLAUDE_SHA256:-" not in ba.SMOKE_SCRIPT
+    identity = {"BUILDER_MACHINE_ID": "builder-id", "BUILDER_HOST_FP": "SHA256:builder"}
+
+    def smoke_env(o) -> str:  # the `env K=V …` line of the first smoke script
+        ssh = FakeSsh()
+        res = ba.Resources(security_group="sg", key_pair="k")
+        assert ba.smoke(FakeEc2(), ssh, o, res, "ami-new", identity, lambda m: None) is True
+        return next(c[2] for c in ssh.calls if c[0] == "run" and "ZAB_EOF" in c[2]).split("\n")[0]
+
+    assert f"CLAUDE_SHA256={ba.PINS.claude_sha256}" in smoke_env(opts())
+    env = smoke_env(opts(claude_version=CLAUDE_NEW, claude_sha256=CLAUDE_SHA))
+    assert f"CLAUDE_SHA256={CLAUDE_SHA}" in env and f"CLAUDE_VERSION={CLAUDE_NEW}" in env
+    assert f"CLAUDE_SHA256={ba.PINS.claude_sha256}" in smoke_env(opts(claude_version=CLAUDE_NEW))
+
+
+def test_a_smoke_passes_on_its_exit_and_its_last_line_only(quiet_time):
+    """Codex round 2 on #1432: the smoke's output holds the Claude guard's reason, a path the
+    image names, so `SMOKE-RESULT 0` elsewhere in it, or a non-zero exit, is no pass."""
+    res = ba.Resources(security_group="sg", key_pair="k")
+    identity = {"BUILDER_MACHINE_ID": "builder-id", "BUILDER_HOST_FP": "SHA256:builder"}
+
+    def passed(result: str, exit_status: int = 0) -> bool:
+        ssh = FakeSsh(smoke_result=result)
+        ssh.smoke_exit = exit_status
+        return ba.smoke(FakeEc2(), ssh, opts(), res, "ami-new", identity, lambda m: None)
+
+    assert passed("SMOKE-RESULT 0")
+    forged = "/x/SMOKE-RESULT 0: SHA-256 0, not the pinned 1\nFAIL claude isn't …\nSMOKE-RESULT 1"
+    assert not passed(forged, 1) and not passed(forged)
+    assert not passed("SMOKE-RESULT 0", 1)  # the right line, a failed exit
+    assert not passed("SMOKE-RESULT 0 and more")
+
+
+@pytest.mark.skipif(not gnu_tools(), reason="needs bash, sha256sum and GNU readlink")
+def test_the_smoke_logs_why_claude_is_not_the_pinned_binary(tmp_path):
+    """Codex round 5 on #1393 (#1413, 2a): `smoke()` logs the script's stdout only, so the
+    guard's reason, which the probe writes to stderr, goes to stdout, just above its FAIL line."""
+    start = ba.SMOKE_SCRIPT.index("CLAUDE_PINNED='")
+    gate = ba.SMOKE_SCRIPT.index("if ! as_agent /usr/bin/env PATH=/usr/bin:/bin /bin/bash -c ")
+    end = ba.SMOKE_SCRIPT.index("\nfi\n", gate) + len("\nfi\n")
+    script = 'as_agent() { env HOME="$AGENT_HOME" "$@"; }\n' + ba.SMOKE_SCRIPT[start:end]
+    (tmp_path / ".local/bin").mkdir(parents=True)  # no claude
+    env = {"PATH": os.environ["PATH"], "AGENT_HOME": str(tmp_path)}
+    env |= {"CLAUDE_VERSION": "2.1.311", "CLAUDE_SHA256": "0" * 64}
+    res = subprocess.run(  # noqa: S603
+        ["bash", "-c", script],  # noqa: S607
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1 and not res.stderr, res.stderr
+    assert res.stdout.splitlines() == [
+        "~/.local/bin/claude is missing, not versions/2.1.311",
+        f"FAIL claude isn't the binary of {'0' * 64} (above), and no claude check runs",
+        "SMOKE-RESULT 1",
+    ]
+
+
+def claude_pinned(text: str) -> str:
+    """The `CLAUDE_PINNED` check's definition, in build.sh or the smoke script."""
+    found = re.findall(r"^CLAUDE_PINNED='.*?'$", text, re.M | re.S)
+    assert len(found) == 1
+    return found[0]
 
 
 def codex_bins(text: str) -> str:

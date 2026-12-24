@@ -255,6 +255,54 @@ def test_a_volume_is_priced_at_the_size_read_from_its_creation():
     assert costs.fixed_hour(80) == FIXED_HOUR
 
 
+def test_an_address_aws_assigned_is_charged_only_while_the_vm_runs():
+    """#1408, item 6: a VM with no Elastic IP pays for its address over its runs, from its
+    creation on; one with an Elastic IP, or not known to have none, in any state."""
+    up = {"type": M, "created": t(10), "launched": t(10), "volume_gb": 80}
+    seen = {}
+    for held in (False, True, None):
+        history = History()
+        history.observe(
+            "i-1", "harvard", "alice", up | {"state": "running", "elastic": held}, t(12)
+        )
+        history.observe("i-1", "harvard", "alice", up | {"state": "stopped", "elastic": held}, NOW)
+        seen[held] = history.seen["i-1"]
+    hours, ran = 10 * 24 + 12, 2 * 24  # Oct 10 to Oct 20 12:00; up until Oct 12
+    left = (month_end(NOW) - NOW) / 3600  # it ran none of the last 7 days
+    volume = costs.fixed_hour(80, 0.0)
+    cost = seen[False].cost(NOW, True, RG)
+    assert cost.month == round(ran * (PRICE + costs.IPV4_HOUR) + hours * volume, 2)
+    assert cost.projected == pytest.approx(cost.month + left * volume, abs=0.01)
+    assert seen[True].cost(NOW, True, RG) == seen[None].cost(NOW, True, RG)
+    assert seen[True].cost(NOW, True, RG).month == round(ran * PRICE + hours * FIXED_HOUR, 2)
+    assert costs.fixed_hour(80, 0.5) == pytest.approx((volume + FIXED_HOUR) / 2)
+
+
+def test_an_address_change_reprices_only_what_follows_and_reads_back():
+    """#1408: an Elastic IP released counts from the read that shows it; a history from before
+    `elastic` keeps its estimate until its next read; pruned as the volumes are."""
+    vm = stopped_since(t(10)) | {"volume_gb": 80}
+    history = History()
+    history.observe("i-1", "harvard", "alice", vm | {"elastic": True}, t(15))
+    before = history.to_json()
+    del before["i-1"]["elastic"]  # as v0.2.27 wrote it
+    old = History.of(before)
+    for each in (history, old):
+        for now in (t(18), NOW):
+            each.observe("i-1", "harvard", "alice", vm | {"elastic": False}, now)
+        seen = each.seen["i-1"]
+        assert seen.elastic == [[t(10), True], [t(18), False]]
+        month = 8 * 24 * FIXED_HOUR + (2 * 24 + 12) * costs.fixed_hour(80, 0.0)
+        assert seen.cost(NOW, True, RG).month == round(month, 2)
+        assert History.of(json.loads(json.dumps(each.to_json()))).to_json() == each.to_json()
+    later = t(10, month=12)
+    history.observe("i-1", "harvard", "alice", vm | {"elastic": False}, later)
+    history.prune(later)
+    assert history.seen["i-1"].elastic == [[t(18), False]]
+    for odd in ("?", [[0, 1]], [["?", True]], [[2, True], [1, False]], [[1]]):
+        assert Seen.of(before["i-1"] | {"elastic": odd}) is None
+
+
 def test_a_grown_volume_reprices_only_what_follows_its_read():
     history = History()
     vm = stopped_since(t(10)) | {"volume_gb": 200}

@@ -283,16 +283,9 @@ def test_the_pinned_uvs_lack_the_root():
     deploy = (ROOT / "workshop" / "adminserver" / "deploy.sh").read_text()
     pinned = re.search(r"^UV_VERSION=(\d+)\.(\d+)\.(\d+)$", deploy, re.M)
     assert pinned and tuple(map(int, pinned.groups())) >= (0, 13, 4)
-    build = BUILD_SH.read_text()
-    floor = 'test "$(printf "0.13.4\\n%s\\n" "$v" | sort -V | head -n1)" = 0.13.4\''
-    assert re.search(
-        r"^UV_FLOOR_OK='v=\$\(~/\.local/bin/uv --version .*" + re.escape(floor), build, re.M
-    )
-    # step 4 installs one where there is none or an older one (review round 1 on #853, N3)
-    step4 = build[build.index("# --- 4. uv") : build.index('log "python venv ~/venv"')]
-    assert 'if ! as_agent bash -c "$UV_FLOOR_OK"; then\n  as_agent bash -c \'curl ' in step4
-    smoke = build.split("# --- 13. smoke test")[1]
-    assert '\ncheck as_agent bash -c "$UV_FLOOR_OK"\n' in smoke
+    # the image's is that pin (test_ami_installers.py), placed at every run (#1413)
+    smoke = BUILD_SH.read_text().split("# --- 13. smoke test")[1]
+    assert "\nfor tool in uv uvx; do\n" in smoke and '" "$UV_VERSION"\ndone\n' in smoke
     # deploy.sh's install_uv checks the binary's version too (review round 1 on #853, N4)
     install = deploy[
         deploy.index("install_uv() {") : deploy.index("\n}\n", deploy.index("install_uv() {"))

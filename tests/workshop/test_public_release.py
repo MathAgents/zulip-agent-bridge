@@ -50,7 +50,7 @@ from zab.admin import upgradehelper as uh
 
 pytestmark = [
     pytest.mark.skipif(bool(_tools_missing()), reason=_tools_missing() or "ok"),
-    pytest.mark.deploy_rig,  # a pull request runs it in CI's rigs (3.12) job (#988)
+    pytest.mark.deploy_rig,  # a pull request runs it in CI's rigs (3.12, …) jobs (#988)
 ]
 #: A file of the private releases that the export leaves out, as it leaves out its own list.
 DROPPED = "notes/private.md"

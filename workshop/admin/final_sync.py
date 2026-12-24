@@ -59,13 +59,17 @@ from admin_common import (
     DEFAULT_KNOWN_HOSTS,
     IDLE_HOLD_OFF_CMD,
     IDLE_HOLD_ON_CMD,
+    Addresses,
     ConnectRetry,
     Runner,
     RunResult,
+    add_lookup,
     first_line,
     format_table,
     host_of,
+    instance_of,
     load_roster,
+    lookup,
     run_parallel,
     select_rows,
     slug_of,
@@ -181,11 +185,13 @@ def sync_vm(
     known_hosts: str = str(DEFAULT_KNOWN_HOSTS),
     strict: bool = False,
     gh: GitHub | None = None,
+    addresses: Addresses | None = None,
 ) -> SyncResult:
     slug = slug_of(row)
     status = (row.get("repo_status") or "").strip()
     if status != "ok":
-        if strict and (row.get("ip") or "").strip():  # a `repo_status` isn't proof of no work
+        # a `repo_status` isn't proof of no work
+        if strict and ((row.get("ip") or "").strip() or instance_of(row)):
             why = (
                 f"repo_status is {first_line(status, 40)!r}, not ok" if status else "no repo_status"
             )
@@ -195,7 +201,7 @@ def sync_vm(
     if gh is not None and _REPO_RE.fullmatch(repo) and repo_gone(gh, *repo.split("/")):
         return SyncResult(slug=slug, problems=[gone_line(repo)], gone=True)
     try:
-        host = host_of(row)
+        host = host_of(row, addresses)  # #917: where EC2 says a VM named by its instance is
     except ValueError as exc:
         return SyncResult(slug=slug, problems=[str(exc)])
 
@@ -263,9 +269,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="a row with a VM skipped as not provisioned is a failure (the admin bot's mode)",
     )
+    add_lookup(parser)  # #917
     args = parser.parse_args(argv)
     try:
         rows = select_rows(load_roster(args.roster), args.only)
+        addresses = lookup(args, rows)  # its dry run reads the VMs too
     except ValueError as exc:
         print(f"roster: {exc}", file=sys.stderr)
         return 1
@@ -282,6 +290,7 @@ def main(argv: list[str] | None = None) -> int:
             known_hosts=args.known_hosts,
             strict=args.strict,
             gh=gh,
+            addresses=addresses,
         ),
         parallel=args.parallel,
         on_error=lambda row, exc: SyncResult(

@@ -301,8 +301,10 @@ def source_of(fields: dict[str, str]) -> tuple[str, str]:
 
 
 def gpg_verify(signed: bytes, key: Path = KEY) -> str:
-    """The text of a clearsigned InRelease, once gpg, given `key` alone, found a valid signature
-    by the PPA's key (`KEY_FPR`, the primary key's fingerprint on gpg's VALIDSIG line)."""
+    """The text of a clearsigned InRelease, once gpg, given `key` alone, found a good signature
+    by the PPA's key (`KEY_FPR`, the primary key's fingerprint on gpg's VALIDSIG line). Of a
+    revoked or expired key gpg prints that line too and exits 0, but REVKEYSIG or EXPKEYSIG in
+    place of GOODSIG before it (#1413, as claude_pin.py)."""
     if not key.is_file():
         raise DepsError(f"no key file at {key}: capture checks InRelease with the committed key")
     with tempfile.TemporaryDirectory() as home:
@@ -321,8 +323,9 @@ def gpg_verify(signed: bytes, key: Path = KEY) -> str:
             reason = exc.stderr.decode(errors="replace").strip()[-200:] if exc.stderr else ""
             raise DepsError(f"gpg couldn't import {key}: {reason}") from None
     status = done.stderr.decode(errors="replace")
-    valid = re.search(rf"^\[GNUPG:\] VALIDSIG \S+ .* {KEY_FPR}$", status, re.M)
-    if done.returncode != 0 or not valid:
+    said = "\n".join(line for line in status.splitlines() if line.startswith("[GNUPG:] "))
+    good = rf"^\[GNUPG:\] GOODSIG .*\n\[GNUPG:\] VALIDSIG \S+ .* {KEY_FPR}$"
+    if done.returncode != 0 or not re.search(good, said, re.M):
         raise DepsError(f"InRelease isn't validly signed by {KEY_FPR}: {status.strip()[-300:]}")
     return done.stdout.decode()
 

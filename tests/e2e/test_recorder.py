@@ -211,7 +211,7 @@ INNER = """
 import asyncio
 
 import pytest
-from e2e.harness.cleanup import Leftover, undo
+from e2e.harness.cleanup import Leftover, left, undo
 
 pytestmark = pytest.mark.e2e
 
@@ -219,6 +219,14 @@ pytestmark = pytest.mark.e2e
 @pytest.mark.scenario(8)
 def test_cold_import(scenario):
     raise Leftover("the warm-up unit is still disabled", OSError("x"), stops=False)
+
+
+@pytest.mark.scenario(9)
+def test_new_workshop(scenario):
+    try:
+        assert False, "the bot crashed during the apply"
+    finally:
+        left("A16's workshop is not wholly taken apart", ["DELETE bots/7: gone", "the server: no"])
 
 
 def refused():
@@ -242,19 +250,23 @@ def test_zulip_outage(scenario):
 """
 
 
-def inner_pytest(tmp_path: Path, source: str, **env: str) -> subprocess.CompletedProcess:
-    """`source` as a test module, in a pytest of its own with the e2e conftest as its plugin;
-    its report goes to `r.json`."""
+def inner_pytest(
+    tmp_path: Path, source: str, plugin: str = "e2e.conftest", **env: str
+) -> subprocess.CompletedProcess:
+    """`source` as a test module, in a pytest of its own with the e2e conftest (or `plugin`,
+    the admin suite's) as its plugin; its report goes to `r.json`."""
     (tmp_path / "test_inner.py").write_text(source)
     markers = ("e2e", "scenario(n)", "slow", "admin_e2e", "admin_scenario(label)")
     (tmp_path / "pytest.ini").write_text(
         "[pytest]\nmarkers =\n" + "".join(f"  {m}\n" for m in markers)
     )
     tests = str(Path(conftest.__file__).parents[1])
-    env = {**os.environ, "PYTHONPATH": tests, "ZAB_E2E_REPORT_JSON": str(tmp_path / "r.json"),
-           **env}  # fmt: skip
+    report_json = str(tmp_path / "r.json")
+    env = {**os.environ, "PYTHONPATH": tests, "ZAB_E2E_REPORT_JSON": report_json,
+           "ZAB_ADMIN_E2E_REPORT_JSON": report_json, **env}  # fmt: skip
     env.pop("ZAB_E2E_SCENARIOS", None)
-    argv = [sys.executable, "-m", "pytest", "-p", "e2e.conftest", "-p", "no:cacheprovider"]
+    env.pop("ZAB_ADMIN_E2E_SCENARIOS", None)
+    argv = [sys.executable, "-m", "pytest", "-p", plugin, "-p", "no:cacheprovider"]
     return subprocess.run(  # noqa: S603 - an argument list
         [*argv, "-p", "no:xdist", "-q", str(tmp_path)], cwd=tmp_path, env=env,
         capture_output=True, text=True, timeout=100, check=False,
@@ -272,14 +284,55 @@ def test_pytest_stops_after_the_scenario_and_the_report_says_why(tmp_path):
     ran = report.Report.read(tmp_path / "r.json")
     assert ran.problems == [
         "scenario 8's clean-up failed: the warm-up unit is still disabled (OSError: x)",
+        "scenario 9's clean-up failed: A16's workshop is not wholly taken apart (DELETE bots/7: "
+        "gone; the server: no)",
         f"{STOPPED} (RuntimeError: exit 1: ssh: no)",
     ]
     rows = {r.number: r for r in ran.results}
+    # a clean-up of several parts keeps the body's own failure in the row too (#1171)
+    assert rows[9].outcome == "failed" and "Leftover: A16's workshop" in rows[9].reason
+    assert rows[9].reason.endswith(
+        "; after the scenario failed: AssertionError: the bot crashed during the apply"
+    )
     assert rows[11].outcome == "failed" and f"Leftover: {IDLE}" in rows[11].reason
     # the scenario's own failure stays in its row (reviewer on #518, N1)
     assert rows[11].reason.endswith("; after the scenario failed: AssertionError: the wake failed")
     assert rows[4].outcome == "skipped" and rows[4].unrun() == ["test_zulip_outage"]
     assert rows[4].reason == STOPPED
+
+
+ADMIN_INNER = """
+import pytest
+from e2e.harness.cleanup import left
+
+pytestmark = pytest.mark.admin_e2e
+
+
+@pytest.mark.admin_scenario("A16")
+def test_a16_new_workshop():
+    try:
+        assert False, "the bot crashed during the apply"
+    finally:
+        left("A16's workshop is not wholly taken apart", ["DELETE bots/7: gone", "the server: no"])
+"""
+
+
+def test_an_admin_scenarios_clean_up_keeps_its_own_failure(tmp_path):
+    """Review of #1209, B1: the admin suite's report hook, as A16 runs under it, keeps the
+    body's failure in the row after the clean-up's, and makes the clean-up's problems a run
+    problem, by the scenario's label."""
+    done = inner_pytest(tmp_path, ADMIN_INNER, plugin="e2e.admin.conftest")
+    assert done.returncode == 1, done.stdout[-2000:] + done.stderr[-2000:]
+    ran = report.Report.read(tmp_path / "r.json")
+    (row,) = [r for r in ran.results if r.number == 16]
+    assert "Leftover: A16's workshop is not wholly taken apart" in row.reason
+    assert row.reason.endswith(
+        "; after the scenario failed: AssertionError: the bot crashed during the apply"
+    )
+    assert ran.problems == [
+        "A16's clean-up failed: A16's workshop is not wholly taken apart (DELETE bots/7: gone; "
+        "the server: no)"
+    ]
 
 
 DECOY = "DECOY-SECRET-519"  # a decoy, never a real key

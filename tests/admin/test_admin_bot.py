@@ -7,6 +7,7 @@ that only it stops must then get through."""
 
 import asyncio
 import dataclasses
+import fcntl
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import shutil
 import signal
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -23,6 +25,8 @@ from zab.admin import bot as botmod
 from zab.admin import (
     checks,
     fleet,
+    inflight,
+    librestart,
     newworkshop,
     setserver,
     setworkshop,
@@ -146,7 +150,8 @@ async def test_help_explains_sel_only_where_a_listed_verb_takes_it(site, server)
         "!help status": True,
         "!help start": True,  # `!start SEL|spares`
         "!help trust-fix": True,  # `!trust-fix SEL` (#992)
-        "!help roster": False,  # `!roster show [slug]`, `!roster import, …`
+        "!help roster": False,  # `!roster show [slug]`, `!roster import, …`, `remove slug...`
+        "!help retire": False,  # `!retire slug… …`: it names its rows, never `all` (#1428)
         "!help adopt-spare": False,
         "!help version": False,
     }
@@ -324,7 +329,8 @@ async def test_a_stranger_never_gets_a_hint(site, server):
 
 
 class Recorder:
-    """A planner that records each command that reaches it, and does nothing."""
+    """A planner that records each command that reaches it, and does nothing: the `Planner`
+    protocol's methods alone, which the bot's dispatch must need no more of (Codex on #1245)."""
 
     def __init__(self):
         self.handled = []
@@ -359,6 +365,8 @@ WRAPPED = [
     "```text\n!approve P-1 abcdef stop 3\n```",
     "```Text only\n!roster show\n```",  # a pasted ```text block, its newline copied
     "  `!help`\n",
+    "`!stop\talice`",  # white space after the verb (#1543): sent plain, `ONLY_SPACES`
+    "```\n!status\u00a0all\n```",
 ]
 
 
@@ -607,6 +615,47 @@ async def test_an_outage_at_start_is_a_startup_error(site):
         await srv.close()
 
 
+RUNBOOK = (Path(__file__).resolve().parents[2] / "docs" / "BOOTSTRAP.md").read_text()
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+async def test_the_lines_step_3_quotes_are_bot_checks(site, capsys, error):
+    """BOOTSTRAP §16 step 3 (#1462 item 15) quotes `bot --check`'s two lines for a connection
+    to Zulip never made, the request never sent, as `check` prints them, the bot's label
+    standing in, and no other name in parentheses: a `ReadTimeout`, or a `ValueError` from an
+    answer's header, can come once the request was sent (#1480's Codex, round 5)."""
+
+    def handle(request):
+        raise error("no route to zulip.example.com", request=request)
+
+    transport = httpx.MockTransport(handle)
+    srv = site.server(connect=lambda path: ZulipClient.from_zuliprc(path, transport=transport))
+    assert await botmod.check(srv) == 1
+    _, said = capsys.readouterr().out.strip().removeprefix("bot check: ").split(" bot: ", 1)
+    assert said == f"GET /users/me failed ({error.__name__})"
+    assert f"`bot check: <name> bot: {said}`" in RUNBOOK
+    quoted = re.findall(r"`bot check: <name> bot: GET /users/me failed \((\w+)\)`", RUNBOOK)
+    assert sorted(quoted) == ["ConnectError", "ConnectTimeout"]
+
+
+@pytest.mark.parametrize(
+    ("me", "line"),
+    [
+        ({"is_bot": False}, "its key is not a bot's"),
+        ({"user_id": 9999}, "its key is user <N>, not <M>"),
+        ({"full_name": "a|b"}, "its name can't be mentioned in commands"),
+    ],
+)
+async def test_the_lines_about_whose_key_it_is_are_bot_checks(site, capsys, me, line):
+    """BOOTSTRAP §16 step 3 (#1462 item 20): the three lines for which it says to make no new
+    key, as `check` prints them."""
+    site.realm.me_override[HARVARD] = site.realm.users[HARVARD] | me
+    assert await botmod.check(site.server()) == 1
+    _, said = capsys.readouterr().out.strip().removeprefix("bot check: ").split(" bot: ", 1)
+    assert said == line.replace("<N>", "9999").replace("<M>", str(HARVARD))
+    assert f"`bot check: <name> bot: {line}`" in RUNBOOK
+
+
 async def _start(site):
     srv = site.server()
     try:
@@ -802,6 +851,17 @@ async def test_no_line_of_a_trusted_log_stops_the_bots(site, log):
     assert verify(site.audit).ok
 
 
+async def test_a_deploy_record_its_other_readers_skip_is_copied_as_unreadable(site):
+    """#1462: `copy_deploys` reads deploys.jsonl by `_deploy_value`, the rule of deploy.sh's and
+    the upgrade helper's readers, never by the wider `_line_value`: a whole JSON record that they
+    skip (it holds a `[`) never names the server's release."""
+    skipped = json.dumps(DEPLOY | {"event": "upgrade", "version": "v0.3.9", "more": ["x"]})
+    _deploys(site, json.dumps(DEPLOY), skipped)
+    srv = await _start(site)
+    assert [r["deploy"] for r in records(site, "upgrade")] == [DEPLOY, {"unreadable": skipped}]
+    assert srv.release == "v0.3.0+aaaaaaaaaaaa"
+
+
 async def test_a_deploys_file_others_can_write_is_not_copied(site):
     _deploys(site, json.dumps(DEPLOY), mode=0o664)
     await _start(site)
@@ -869,6 +929,63 @@ async def test_secrets_reload_when_out_changes(site, server):
     assert key not in server.scrub(reply)
     token = "github_pat_" + "Z" * 40
     assert token not in server.scrub(f"token {token}")  # read at start
+
+
+async def test_a_look_during_anothers_reload_reloads_too(site, server, monkeypatch):
+    """#1320 (Codex round 3 on #1347): the bots' loop and a progress edit each look at the
+    secrets' files (`watch_secrets`). One that looks while the other's reload is still reading
+    them reloads too, never takes the files for read: the reload records what it saw only once
+    its values are registered, so a progress edit never posts a key the loop has seen but not
+    yet registered."""
+    key = "W" * 32
+    reply = f"the key is {key}"
+    bob = site.tmp / "ws" / "harvard-2026" / "out" / "bob"
+    bob.mkdir()
+    (bob / "codex.zuliprc").write_text(f"[api]\nkey={key}\n")
+    reading, go, real = threading.Event(), threading.Event(), botmod.read_secrets
+
+    def slow(**kw):  # the first read waits until the second look has scrubbed
+        if not reading.is_set():
+            reading.set()
+            assert go.wait(30)
+        return real(**kw)
+
+    monkeypatch.setattr(botmod, "read_secrets", slow)
+    loop = asyncio.create_task(server.watch_secrets())
+    assert await asyncio.to_thread(reading.wait, 30)
+    await server.watch_secrets()  # a progress edit's look, while the loop's reload reads
+    try:
+        assert key not in server.scrub(reply)
+    finally:
+        go.set()
+        await loop
+    assert key not in server.scrub(reply)
+
+
+async def test_a_file_replaced_during_a_reload_is_read_at_the_next_look(site, server, monkeypatch):
+    """#1397 (the first review of #1347, N1): a reload takes the files' signature before it reads
+    them. A key's file replaced just after its read, while the reload still runs, no longer
+    matches that signature, so the next look reads it. With the signature taken after the read,
+    the new file would pass for the one read, and its key would stay unscrubbed."""
+    old, new = "V" * 32, "Y" * 32
+    bob = site.tmp / "ws" / "harvard-2026" / "out" / "bob"
+    bob.mkdir()
+    rc, real = bob / "codex.zuliprc", botmod.read_secrets
+    rc.write_text(f"[api]\nkey={old}\n")
+
+    def then_replaced(**kw):
+        found = real(**kw)
+        fresh = bob / "codex.zuliprc.new"
+        fresh.write_text(f"[api]\nkey={new}\n")
+        fresh.replace(rc)
+        return found
+
+    with monkeypatch.context() as m:
+        m.setattr(botmod, "read_secrets", then_replaced)
+        await server.watch_secrets()
+    assert old not in server.scrub(old) and new in server.scrub(new)
+    await server.watch_secrets()
+    assert old not in server.scrub(old) and new not in server.scrub(new)
 
 
 async def test_a_key_in_any_zuliprc_form_is_scrubbed_after_the_reload(site, server):
@@ -1160,6 +1277,40 @@ def test_spares_are_read_as_power_py_selects_them(site):
     }
     (Path(ws.out_dir) / "spares.json").write_text(json.dumps(spares))
     assert fleet.read_fleet(srv.config, ws).spares == ("zab-spare-1", "zab-spare-2")
+    # #917: a spare whose instance a row names is handed over, whatever its address; one at a
+    # row's address too, even a row named by its instance: rather hidden than another's
+    # (Codex round 3 on #1311: an entry from before #154 has no `instance_id`)
+    roster = Path(ws.roster).read_text().splitlines()
+    roster[0] += ",instance"
+    roster[1] += ",i-02020202"
+    Path(ws.roster).write_text("\n".join(roster) + "\n")
+    spares["harvard-2026/us-west-2/zab-spare-2"]["instance_id"] = "i-02020202"
+    (Path(ws.out_dir) / "spares.json").write_text(json.dumps(spares))
+    assert fleet.read_fleet(srv.config, ws).rows[0].instance == "i-02020202"
+    assert fleet.read_fleet(srv.config, ws).spares == ("zab-spare-1",)
+    # Codex round 4 on #1327: a spare named by its instance, at the address alice's VM, named by
+    # its own, had once (AWS gave it to the spare at its start): offered
+    spares["harvard-2026/us-west-2/zab-spare-4"]["instance_id"] = "i-4"
+    (Path(ws.out_dir) / "spares.json").write_text(json.dumps(spares))
+    assert fleet.read_fleet(srv.config, ws).spares == ("zab-spare-1", "zab-spare-4")
+    # Codex round 8 on #1327: one whose fingerprints a row holds, at whatever address: handed
+    # to that row by hand, maybe before #917 at an Elastic IP the spare has lost since
+    roster = Path(ws.roster).read_text().splitlines()
+    roster[0] += ",host_keys"
+    roster[1] += ",SHA256:s1a"
+    Path(ws.roster).write_text("\n".join(roster) + "\n")
+    spares["harvard-2026/us-west-2/zab-spare-1"]["host_keys"] = "SHA256:s1a SHA256:s1b"
+    (Path(ws.out_dir) / "spares.json").write_text(json.dumps(spares))
+    assert fleet.read_fleet(srv.config, ws).spares == ("zab-spare-4",)
+    # the review of #1327 (N1): one with an instance at the address of bob, named by it (launched
+    # before #917): handed to him by hand at its Elastic IP, hidden
+    spares["harvard-2026/us-west-2/zab-spare-8"] = {"ip": "198.51.100.2", "instance_id": "i-8"}
+    (Path(ws.out_dir) / "spares.json").write_text(json.dumps(spares))
+    assert fleet.read_fleet(srv.config, ws).spares == ("zab-spare-4",)
+    # #1406: a spare recorded while it was stopped has its instance and no address
+    spares["harvard-2026/us-west-2/zab-spare-7"]["instance_id"] = "i-7"
+    (Path(ws.out_dir) / "spares.json").write_text(json.dumps(spares))
+    assert fleet.read_fleet(srv.config, ws).spares == ("zab-spare-4", "zab-spare-7")
     (Path(ws.out_dir) / "spares.json").write_text("[]")
     with pytest.raises(fleet.FleetError, match="not a JSON object"):
         fleet.read_fleet(srv.config, ws)
@@ -1212,7 +1363,7 @@ def test_the_selfcheck_checks_what_zab_build_can(site, tmp_path, monkeypatch, ca
     secrets exist: the strict load, the imports, the scripts' `--help`. It reads no secret and
     checks no owner or mode (here, the zuliprcs it names don't exist)."""
     from zab.admin import starter
-    from zab.admin.__main__ import main
+    from zab.admin.__main__ import HELPER_UNIT, main
 
     config = tmp_path / "admin.toml"
     text = site.config_path.read_text().replace(str(site.tmp / "etc"), "/etc/zab-admin")
@@ -1224,7 +1375,10 @@ def test_the_selfcheck_checks_what_zab_build_can(site, tmp_path, monkeypatch, ca
     monkeypatch.setattr(checks, "release_root", lambda: release)
     (release / "workshop" / "aws" / "power.py").write_text("import boto3_missing\n")
     assert main(["selfcheck", "--config", str(config)]) == 1
-    assert "selfcheck: aws/power.py --help exited 1" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "selfcheck: aws/power.py --help exited 1" in out
+    # the root helpers' check runs too (`check_helper`, #1446): this release has none of their units
+    assert f"selfcheck: {HELPER_UNIT}: No such file or directory" in out
 
 
 def test_the_selfcheck_fails_in_a_venv_without_the_bots_imports(site, tmp_path, monkeypatch):
@@ -1331,6 +1485,216 @@ async def test_bot_check_runs_the_startup_checks_alone(site, capsys):
     assert not _exists(site.audit) and not _exists(Path(site.paths.state_db))
 
 
+async def test_bot_check_says_when_the_bot_would_hold_nothing(site, capsys):
+    """#1337 (the review of #1325): a bot that can't take `hold.capable` still starts, and a
+    deploy's or a hand restart's check then holds nothing: `bot --check` says so, exit 1. And
+    #1356 item 4: one that can't be read at all stops that check instead (`inflight.capable`
+    raises), which its own line says."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads a file of mode 000 too")
+    state = Path(site.paths.state)
+    capable = state / librestart.HOLD_CAPABLE
+    capable.parent.mkdir(parents=True, exist_ok=True)
+    capable.write_text("")
+    capable.chmod(0)
+    assert await botmod.check(site.server()) == 1
+    assert capsys.readouterr().out.strip() == (
+        "bot check: hold.capable can't be read (PermissionError): a deploy's or a hand restart's "
+        "check stops at once, asking nothing (ADMIN §2.4 step 6)"
+    )
+    with pytest.raises(PermissionError):  # the check's own read: it stops
+        inflight.capable(state)
+    capable.chmod(0o600)
+    assert await botmod.check(site.server()) == 0
+    assert capsys.readouterr().out.strip() == "bot check: OK (3 bots)"
+    capable.unlink()
+    capable.mkdir()  # one the bot's own open refuses (#1341's Codex, round 4)
+    assert await botmod.check(site.server()) == 1
+    assert capsys.readouterr().out.strip() == (
+        "bot check: hold.capable can't be taken (not a regular file): the bot holds no approvals "
+        "for a deploy's or a hand restart, which then check without a hold (ADMIN §2.4 step 6)"
+    )
+    assert inflight.capable(state) is False  # the check's: no bot holds it, so no hold
+    capable.rmdir()
+    mode = capable.parent.stat().st_mode & 0o777
+    capable.parent.chmod(0o500)  # none, and none can be made there
+    try:
+        assert await botmod.check(site.server()) == 1
+        assert "hold.capable can't be taken (PermissionError)" in capsys.readouterr().out
+    finally:
+        capable.parent.chmod(mode)
+
+
+def test_a_fifo_at_hold_capable_hangs_no_start_and_no_check(tmp_path, caplog):
+    """#1356 item 3: a FIFO at `hold.capable` (put there on purpose: only `zab-admin` and root
+    write there) is opened without waiting for a writer, then refused as no regular file, by the
+    bot's start (`Holds.capable`), by `bot --check` and by a deploy's check, which all go on."""
+    os.mkfifo(tmp_path / librestart.HOLD_CAPABLE)
+    holds = librestart.Holds(SimpleNamespace(paths=SimpleNamespace(state=str(tmp_path))))
+    found: dict[str, object] = {}
+    runs = {
+        "start": holds.capable,
+        "bot --check": lambda: librestart.capable_problem(tmp_path),
+        "inflight": lambda: inflight.capable(tmp_path),
+    }
+    for name, run in runs.items():
+        thread = threading.Thread(target=lambda n=name, r=run: found.__setitem__(n, r()))
+        thread.daemon = True  # one that waits on the FIFO for ever must not hold the run up
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive(), f"{name} waits on the FIFO"
+    assert holds.fds["capable"] == -1
+    assert "hold.capable can't be taken (not a regular file)" in caplog.text
+    assert "can't be taken (not a regular file)" in str(found["bot --check"])
+    assert found["inflight"] is False
+    other = os.open(tmp_path / librestart.HOLD_CAPABLE, os.O_RDONLY | os.O_NONBLOCK)
+    try:  # a lock on the FIFO, which flock allows, is still no bot's (#1356 item 19)
+        fcntl.flock(other, fcntl.LOCK_SH)
+        assert inflight.capable(tmp_path) is False
+    finally:
+        os.close(other)
+
+
+@pytest.mark.parametrize("name", [librestart.HOLD_REQUEST, librestart.HOLD_ANSWER])
+def test_a_fifo_at_the_holds_request_or_answer_hangs_no_start_and_no_check(tmp_path, name):
+    """#1356 item 17 (item 3's sibling): a FIFO at `hold-request` or `hold-answer` is opened
+    without waiting for a writer and refused as no regular file: the bot's start takes it for
+    a file it can't read (its doubt), and a check's reads go on, never a hang."""
+    os.mkfifo(tmp_path / name)
+    holds = librestart.Holds(SimpleNamespace(paths=SimpleNamespace(state=str(tmp_path))))
+    found: dict[str, object] = {}
+    runs = {
+        "start": holds.start,
+        "request": lambda: inflight._request(tmp_path / librestart.HOLD_REQUEST),
+        "answer": lambda: inflight._answer(tmp_path / librestart.HOLD_ANSWER),
+    }
+    for what, run in runs.items():
+        thread = threading.Thread(target=lambda w=what, r=run: found.__setitem__(w, r()))
+        thread.daemon = True  # one that waits on the FIFO for ever must not hold the run up
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive(), f"{what} waits on the FIFO"
+    assert holds.doubt
+    assert found["request"] is None and found["answer"] == (None, False)
+    with pytest.raises(OSError, match="not a regular file"):
+        (inflight._request if name == librestart.HOLD_REQUEST else inflight._answer)(
+            tmp_path / name, strict=True
+        )
+
+
+@pytest.mark.parametrize("reader", [False, True])
+def test_a_fifo_at_the_answers_new_file_hangs_no_start(tmp_path, caplog, reader):
+    """#1422 (from #1399's review: 7487204706, point 2): the bot writes its answer to
+    `hold-answer.new` without waiting on a FIFO there, with no reader (`ENXIO`) or with one (no
+    regular file): an OSError, which its start logs and goes on from, as `_end` and a look
+    do, never a start or an event loop that hangs."""
+    new = tmp_path / f"{librestart.HOLD_ANSWER}.new"
+    os.mkfifo(new)
+    other = os.open(new, os.O_RDONLY | os.O_NONBLOCK) if reader else -1
+    holds = librestart.Holds(SimpleNamespace(paths=SimpleNamespace(state=str(tmp_path))))
+    try:
+        thread = threading.Thread(target=holds.start, daemon=True)
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive(), "the start waits on the FIFO"
+    finally:
+        if other >= 0:
+            os.close(other)
+    assert "a restart's hold: its files can't be written (OSError)" in caplog.text
+    assert holds.fds["said"] == -1 and not (tmp_path / librestart.HOLD_ANSWER).exists()
+
+
+def test_bot_check_names_a_lock_held_on_hold_capable(tmp_path, monkeypatch):
+    """#1422 (from #1377's Codex at 91c7a013): `bot --check` waits out a check's probe, which
+    holds `hold.capable` exclusively for an instant, but names one held on, which keeps the
+    bot's own start waiting (`Holds.capable` takes its lock waiting), where it said nothing."""
+    monkeypatch.setattr(librestart, "CAPABLE_PAUSE", 0.05)  # 0.45 s in all
+    path = tmp_path / librestart.HOLD_CAPABLE
+    path.write_text("")
+    probe = os.open(path, os.O_RDONLY)
+    fcntl.flock(probe, fcntl.LOCK_EX)
+    threading.Timer(0.05, os.close, (probe,)).start()  # a probe's instant
+    assert librestart.capable_problem(tmp_path) == ""
+    held_on = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(held_on, fcntl.LOCK_EX)
+        assert librestart.capable_problem(tmp_path) == (
+            "hold.capable is held locked by another process (a check's probe stopped, say): the "
+            "bot's start waits for it, answering nothing meanwhile (ADMIN §2.4 step 6)"
+        )
+    finally:
+        os.close(held_on)
+
+
+def test_the_holds_files_are_utf8_text_a_bom_no_json(tmp_path):
+    """#1356 item 17's readers keep `read_text`'s decoding: a BOM before the JSON is no request,
+    for the bot and for a check alike, as `deploy.sh`'s probe reads it (#1380)."""
+    path = tmp_path / librestart.HOLD_REQUEST
+    request = json.dumps({"version": 1, "id": "a", "until": 9e9}).encode()
+    path.write_bytes(bytes([239, 187, 191]) + request)
+    assert librestart._read_json(path) is None and inflight._request(path) is None
+    path.write_bytes(request)
+    assert librestart._read_json(path) == inflight._request(path) == json.loads(request)
+
+
+@pytest.mark.parametrize("pause", ["closing the old answer", "before the swap"])
+def test_a_stop_meets_an_answers_thread_and_closes_each_descriptor_once(
+    tmp_path, monkeypatch, pause
+):
+    """#1422 (both reviews' item 1; CI's `EBADF` at #1377's head): `_say` writes the answer in a
+    thread, which a stop's `close` can meet, the look that awaited it cancelled. Forced here, the
+    thread paused while it closes the old answer's descriptor, or just before it swaps in the
+    new one, while `close` runs whole. Each descriptor is closed once, by its one holder: never
+    twice (an `EBADF`, or another file the bot has opened since under that number), and none is
+    left open after `close`. Before the fix: an `EBADF` in the thread, or the new one left."""
+    holds = librestart.Holds(SimpleNamespace(paths=SimpleNamespace(state=str(tmp_path))))
+    holds._answer("a", False)
+    old = holds.fds["said"]
+    at, go, failed, made = threading.Event(), threading.Event(), [], []
+    real_close, real_replace = os.close, os.replace
+
+    def wait_here() -> None:
+        if threading.current_thread() is worker and not at.is_set():
+            at.set()
+            assert go.wait(5)
+
+    def close(fd):
+        if pause == "closing the old answer" and fd == old:
+            wait_here()
+        return real_close(fd)
+
+    def replace(src, dst):
+        real_replace(src, dst)
+        made.append(holds.answer)
+        if pause == "before the swap":
+            wait_here()
+
+    def answer():
+        try:
+            holds._answer("b", True)
+        except BaseException as exc:  # an EBADF, say: reported below, never lost in the thread
+            failed.append(exc)
+
+    monkeypatch.setattr(librestart.os, "close", close)
+    monkeypatch.setattr(librestart.os, "replace", replace)
+    worker = threading.Thread(target=answer)
+    worker.start()
+    try:
+        assert at.wait(5), "the thread never reached its pause"
+        holds.close()
+    finally:
+        go.set()
+        worker.join(5)
+    monkeypatch.undo()
+    assert not worker.is_alive() and not failed, failed
+    assert holds.fds == {"capable": -1, "said": -1}
+    fd = os.open(made[-1], os.O_RDONLY)  # the new answer's file: no lock of the stopped bot's
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
 def _remove(path):
     path.unlink()
 
@@ -1401,6 +1765,7 @@ async def test_sigterm_writes_the_open_windows_records(site):
     os.kill(os.getpid(), signal.SIGTERM)
     await asyncio.wait_for(task, 5)  # serve returns: the signal stopped it, nothing failed
     assert [r["messages"] for r in records(site, "foreign")] == [1]
+    assert srv.holds.stopping  # the restart a hold waits for, which ends it (#1337)
     assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL  # the handler is gone
 
 

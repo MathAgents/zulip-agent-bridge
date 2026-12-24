@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """trust_fix_remote.py [--apply]: one VM's trust stores without a distrusted root (#816), and
-Claude Code's own CA list on the system store (#882).
+Claude Code's own CA list on the system store (#882) and its updates off (#1413).
 
 `trust_fix.py` runs it on a participant VM as root, read from stdin, with `TRUST_STORES` set to
 the base64 of `workshop/ami/files/bin/trust_stores.py`, whose check it uses, and `APT_REPAIR` to
@@ -35,15 +35,18 @@ download goes through a store already fixed:
 5. **Claude Code's own CA list** (#882): `CLAUDE_CODE_CERT_STORE=system` merged into the managed
    settings' `env`, as build.sh and the first boot write it, every other key kept, the file
    replaced whole. The requests that take that list then trust the system store alone, not
-   also Claude Code's bundled roots; a request without it, such as a plain `fetch`, still gets
-   those, G3 among them until a pin of 2.1.304, or of a later release byte-searched the same
-   way (#859). The step changes only a file whose `CLAUDE_CODE_CERT_STORE` isn't `system`
-   (unset, or another value), and creates one where there is none (`absent`, the image's other
-   keys missing too). A file that isn't a JSON object, or whose `env` isn't one, is left as it
-   is: `FAILED`. Nothing is downloaded, so nothing blocks it;
+   also Claude Code's bundled roots, unless it is empty (step 6). On 2.1.283, by a reading of
+   its bundle, a request without it, such as a plain `fetch`, got those, G3 among them (#859).
+   On 2.1.311, the pin since v0.2.22, a byte search found none of G3's forms (#859's row), and
+   what the setting does is #1328's T1 and T2 row (DECISIONS' verification log, both
+   2026-12-07). With it goes `DISABLE_UPDATES=1` (#1413), by which `claude update` and `claude
+   install` refuse, so that only a rollout moves the VM's Claude Code. The step changes only a
+   file where either key isn't so (unset, or another value), and creates one where there is none
+   (`absent`, the image's other keys missing too). A file that isn't a JSON object, or
+   whose `env` isn't one, is left as it is: `FAILED`. Nothing is downloaded, so nothing blocks it;
 6. **the check:** build.sh's smoke test's stores (step 13), and uv's and uvx's versions; the
-   managed settings' `CLAUDE_CODE_CERT_STORE`, and a certificate that agent reads from the
-   system store, without which Claude Code falls back to its bundled roots.
+   managed settings' `CLAUDE_CODE_CERT_STORE` and `DISABLE_UPDATES`, and a certificate that
+   agent reads from the system store, without which Claude Code falls back to its bundled roots.
 
 A step whose download would go through a store that still holds a distrusted root is
 `blocked`, and installs nothing. uv's and conda's go through the system store, so they are
@@ -120,9 +123,10 @@ WHERE_PY = (
     "import certifi; from pip._vendor import certifi as v; print(certifi.where()); print(v.where())"
 )
 VERSION_PY = "import importlib.metadata as m; print(m.version('certifi'))"
-#: Claude Code's managed settings, and the key step 5 merges into their `env` (#882).
+#: Claude Code's managed settings, and the keys step 5 merges into their `env` (#882, #1413).
 MANAGED = Path("/etc/claude-code/managed-settings.json")
-CERT_STORE = "CLAUDE_CODE_CERT_STORE"
+CERT_STORE, UPDATES = "CLAUDE_CODE_CERT_STORE", "DISABLE_UPDATES"
+WANTED = {CERT_STORE: "system", UPDATES: "1"}
 #: As agent: a certificate in the system bundle, and hashed ones beside it. The image's smoke
 #: test runs the same (build.sh's `SYSTEM_STORE`).
 AGENT_READS_STORE = (
@@ -361,31 +365,36 @@ def managed_settings() -> dict | None:
     return data
 
 
-def cert_store_shown(data: dict | None) -> str:
-    """CLAUDE_CODE_CERT_STORE as a cell shows it: `absent` when there is no file (the image's
-    other keys are missing too), `unset`, or its value."""
+def env_shown(data: dict | None, key: str) -> str:
+    """A key of the managed settings' `env` as a cell shows it: `absent` when there is no file
+    (the image's other keys are missing too), `unset`, or its value."""
     if data is None:
         return "absent"
-    have = data.get("env", {}).get(CERT_STORE)
+    have = data.get("env", {}).get(key)
     return "unset" if have is None else (have if isinstance(have, str) else json.dumps(have))[:40]
 
 
 def step_claude(apply: bool) -> str:
-    """Step 5 (#882): CLAUDE_CODE_CERT_STORE=system in the managed settings' `env`, every other
-    key kept, the file replaced whole (0644, root's); a file that isn't valid is left as it is.
+    """Step 5: `WANTED` in the managed settings' `env`, CLAUDE_CODE_CERT_STORE=system (#882) and
+    DISABLE_UPDATES=1 (#1413), every other key kept, the file replaced whole (0644, root's); a
+    file that isn't valid is left as it is. The cell is CLAUDE_CODE_CERT_STORE's, then, only
+    where DISABLE_UPDATES has to change, `; DISABLE_UPDATES …`.
     The new file is written beside it under a fixed name, created afresh: a leftover there, a
     link included, is removed first and never followed."""
     try:
         data = managed_settings()
     except ValueError as exc:
         return f"FAILED: {MANAGED} left as it is: {exc}"
-    have = cert_store_shown(data)
-    if data is not None and data.get("env", {}).get(CERT_STORE) == "system":
+    env = (data or {}).get("env", {})
+    store, updates = env_shown(data, CERT_STORE), env_shown(data, UPDATES)
+    store_ok, updates_ok = (env.get(key) == want for key, want in WANTED.items())
+    if store_ok and updates_ok:
         return "system, current"
     if not apply:
-        return f"{have}: would set system"
+        cell = "system, current" if store_ok else f"{store}: would set system"
+        return cell if updates_ok else f"{cell}; {UPDATES} {updates}: would set 1"
     data = data or {}
-    data.setdefault("env", {})[CERT_STORE] = "system"
+    data.setdefault("env", {}).update(WANTED)
     MANAGED.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     new = MANAGED.with_name(f"{MANAGED.name}.new")
     try:
@@ -399,24 +408,27 @@ def step_claude(apply: bool) -> str:
         os.fchmod(f.fileno(), 0o644)  # whatever the umask
         os.fsync(f.fileno())
     new.replace(MANAGED)  # whole, as Claude Code reads it
-    return f"{have} -> {cert_store_shown(managed_settings())}"
+    now = managed_settings()
+    cell = "system, current" if store_ok else f"{store} -> {env_shown(now, CERT_STORE)}"
+    return cell if updates_ok else f"{cell}; {UPDATES} {updates} -> {env_shown(now, UPDATES)}"
 
 
 def check_claude() -> tuple[str, bool]:
-    """The image's smoke test's (#882): the managed settings set CLAUDE_CODE_CERT_STORE=system,
-    and agent reads the system store, without which Claude Code falls back to its bundled
-    roots. The check's line, and whether it passed."""
+    """The image's smoke test's (#882, #1413): the managed settings set `WANTED`, and agent
+    reads the system store, without which Claude Code falls back to its bundled roots. The
+    check's line, and whether it passed."""
     try:
         data = managed_settings()
     except (OSError, ValueError) as exc:
         return f"FAILED: claude: {MANAGED}: {exc}", False
     if data is None:
         return f"FAILED: claude: no {MANAGED}", False
-    if data.get("env", {}).get(CERT_STORE) != "system":
-        return f"FAILED: claude: {CERT_STORE} is {cert_store_shown(data)} in {MANAGED}", False
+    for key, want in WANTED.items():
+        if data.get("env", {}).get(key) != want:
+            return f"FAILED: claude: {key} is {env_shown(data, key)} in {MANAGED}", False
     if run(["bash", "-c", AGENT_READS_STORE], user=AGENT).returncode:
         return f"FAILED: claude: agent reads no certificate from {SYSTEM_CERTS}", False
-    return f"claude: {CERT_STORE}=system, and agent reads {SYSTEM_CERTS}", True
+    return f"claude: {CERT_STORE}=system, {UPDATES}=1, and agent reads {SYSTEM_CERTS}", True
 
 
 def left_by_agents(path: str) -> dict[str, str] | None:

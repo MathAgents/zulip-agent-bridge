@@ -10,14 +10,23 @@ import pytest
 from test_bridge import bridge as bridge
 from test_bridge import user_message
 
+from zab.backends.codex_rpc import RpcError
 from zab.commands.run import Runtime
 from zab.core import types as t
-from zab.core.session import Delivery, Reopen, SessionActor
+from zab.core.presentation import NO_MESSAGE
+from zab.core.session import (
+    ERROR_SHOWN,
+    Delivery,
+    Reopen,
+    SessionActor,
+    StopTimeout,
+    reopen_failure,
+)
 from zab.core.store import Store
 from zab.render.markdown import MarkdownRenderer
 from zab.testing.fake_zulip import FakeZulip
 from zab.workspace.local import LocalWorkspace
-from zab.zulip.client import ZulipClient
+from zab.zulip.client import ZulipClient, ZulipError
 from zab.zulip.poster import Poster
 
 pytestmark = pytest.mark.integration
@@ -32,9 +41,7 @@ async def world(tmp_path):
     await client.register()
     backend = AsyncMock()
     backend.kind = "codex"
-    backend.capabilities = t.Capabilities(
-        steer=False, approvals=False, live_attach=False, rename=False
-    )
+    backend.capabilities = t.Capabilities(steer=False, live_attach=False, rename=False)
     backend.start_turn.side_effect = ["turn1", "turn2", "turn3"]
     manager = AsyncMock()
     manager.snapshot.return_value = None
@@ -139,6 +146,24 @@ async def test_failed_reopen_leaves_only_that_session_in_error(world, caplog):
     assert [r.getMessage() for r in caplog.records] == ["Session recovery failed: RuntimeError"]
     assert caplog.records[0].session == "bad"
     assert not warnings_posted(world)  # as before: a log line, no "use !status" post
+
+
+def test_what_the_log_says_of_a_failed_reopen():
+    """#1646 (§11.6, §14): another exception's class alone, never its text; an app-server's
+    error on one line, bounded, a key that joining its lines completes redacted too, and a code
+    or message that isn't of its type never shown as sent."""
+    assert reopen_failure(ValueError("PRIVATE")) == "ValueError"
+    error = RpcError({"code": -32603, "message": "a\n\x1b\x00b " + "x" * 5000})
+    error.method = "thread/resume"
+    line = reopen_failure(error)
+    assert line.startswith("RpcError method=thread/resume code=-32603: a b xxx")
+    assert len(line) < ERROR_SHOWN + 100
+    key = "k3Y" * 10 + "zz"
+    assert key not in reopen_failure(RpcError({"code": 1, "message": f"curl -u\nme:{key}"}))
+    odd = reopen_failure(RpcError({"code": "PRIVATE", "message": None}))
+    assert odd == f"RpcError method=None code=none: {NO_MESSAGE}"
+    nested = RpcError({"code": 1, "message": {"detail": f"key={key}"}})  # Codex round 1 on #1649
+    assert reopen_failure(nested) == f"RpcError method=None code=1: {NO_MESSAGE}"
 
 
 REFUSAL = "Codex thread is already loaded with an unverified git identity; restart, then retry"
@@ -312,6 +337,130 @@ async def test_reopen_between_slot_wait_and_begin_keeps_the_slot(world):
     await settle(actor)
     assert actor.turn and actor.turn["native_turn_id"] == "turn1"
     assert actor.slot_owned and world.slots.locked()
+
+
+@pytest.mark.parametrize("free", [1, 2])
+async def test_a_turn_taken_up_beside_a_message_that_waits_takes_one_slot(world, free):
+    """#1442: a held message waits for a slot, and a reopen takes up a terminal's turn. Both then
+    waited for one: of two free at once, one was never given back, and with one, the held
+    message's `begin` gave it back and the turn ran without. The turn has one, and each comes
+    back, after the held message's own turn."""
+    actor = await world.make("a")
+    await world.slots.acquire()
+    await deliver(actor, world, "work")
+    world.backend.open_session.return_value = info(world, "a", active_turn_id="terminal")
+    actor.put(Reopen())
+    await settle(actor)
+    assert actor.turn["native_turn_id"] == "terminal" and not actor.slot_owned
+    for _ in range(free):  # other sessions' turns end
+        world.slots.release()
+    await settle(actor)
+    assert actor.slot_owned and world.slots._value == free - 1
+    ended = t.TurnCompleted(session_id="a", turn_id="terminal", status=t.TurnStatus.COMPLETED)
+    for turn_id, then in (("terminal", "turn1"), ("turn1", None)):
+        actor.put(replace(ended, turn_id=turn_id))
+        await settle(actor)
+        assert (actor.turn and actor.turn["native_turn_id"]) == then
+        assert actor.slot_owned == bool(then)
+    assert world.slots._value == free
+
+
+async def test_a_message_waits_again_when_a_turn_before_it_gave_its_slot_back(world):
+    """#1442: a terminal's turn starts and ends between a held message's slot and its `begin`.
+    Its end gives that slot back, and the message's turn takes another: it ran without one."""
+    actor = await world.make("a")
+    mid = await actor.poster.client.send(1, "a", "work")
+    actor.put(Delivery(mid, 20, "Tester", "work"))
+    actor.put(t.TurnStarted(session_id="a", turn_id="terminal"))
+    actor.put(t.TurnCompleted(session_id="a", turn_id="terminal", status=t.TurnStatus.COMPLETED))
+    await settle(actor)
+    assert actor.turn["native_turn_id"] == "turn1"
+    assert actor.slot_owned and world.slots.locked()
+
+
+async def test_a_turn_taken_up_after_the_messages_slot_was_given_back_takes_its_own(world):
+    """#1442: as above, and a reopen takes up another turn before the message's `begin`. The slot
+    that the message waited for has come and gone, so that turn takes one: it ran without."""
+    actor = await world.make("a")
+    world.backend.open_session.return_value = info(world, "a", active_turn_id="another")
+    mid = await actor.poster.client.send(1, "a", "work")
+    actor.put(Delivery(mid, 20, "Tester", "work"))
+    actor.put(t.TurnStarted(session_id="a", turn_id="terminal"))
+    ended = t.TurnCompleted(session_id="a", turn_id="terminal", status=t.TurnStatus.COMPLETED)
+    actor.put(ended)
+    actor.put(Reopen())
+    await settle(actor)
+    assert actor.turn["native_turn_id"] == "another"
+    assert actor.slot_owned and world.slots.locked()
+    for turn_id, then in (("another", "turn1"), ("turn1", None)):
+        actor.put(replace(ended, turn_id=turn_id))
+        await settle(actor)
+        assert (actor.turn and actor.turn["native_turn_id"]) == then
+        assert actor.slot_owned == world.slots.locked() == bool(then)
+
+
+@pytest.mark.parametrize("how", ["ended", "detached", "note-refused", "note-posted"])
+async def test_a_messages_slot_goes_to_the_turn_before_it_unless_that_has_ended(
+    world, monkeypatch, how
+):
+    """#1442, Codex on #1737: a terminal's turn ends while a held message waits for a slot, and
+    Zulip refuses its answer. The slot that comes then isn't that turn's, which has ended: other
+    sessions have it until the answer is out and the message's turn takes it, or for good after a
+    `!detach`. After the note of a stop never confirmed, refused or posted, the turn may run on,
+    and has the slot until its own end."""
+    stopped = how.startswith("note")
+    actor = await world.make("a")
+    await world.slots.acquire()
+    await deliver(actor, world, "work")
+    actor.put(t.TurnStarted(session_id="a", turn_id="terminal"))
+    await settle(actor)
+    with monkeypatch.context() as patch:
+        if how != "note-posted":
+            refused = AsyncMock(side_effect=ZulipError("SERVER_ERROR", 502))
+            patch.setattr(actor, "post", refused)
+        ended = t.TurnCompleted(session_id="a", turn_id="terminal", status=t.TurnStatus.COMPLETED)
+        actor.put(StopTimeout("terminal") if stopped else ended)
+        await settle(actor)
+    assert bool(actor.turn and actor.completion) == (how != "note-posted")
+    if how == "detached":
+        actor.put(("!detach",))
+        await settle(actor)
+    world.slots.release()  # another session's turn ends
+    await settle(actor)
+    assert actor.slot_owned == world.slots.locked() == stopped
+    if how == "detached":
+        return
+    actor.put(ended if stopped else ("!status",))
+    await settle(actor)
+    assert actor.turn["native_turn_id"] == "turn1" and actor.slot_owned
+
+
+@pytest.mark.parametrize("ends", ["before", "after", "alone"])
+async def test_a_detached_turn_still_waits_for_its_slot(world, ends):
+    """#1442, Codex on #1737: a turn that a reopen took up shares a held message's wait for a slot.
+    `!detach` drops the message, not the turn, which takes the slot that comes, and gives it back
+    at its end, or takes none where it ended before (`ends`). Nor does a terminal's turn that no
+    message waited beside (`alone`): it had none to wait for."""
+    actor = await world.make("a")
+    await world.slots.acquire()
+    if ends == "alone":
+        actor.put(t.TurnStarted(session_id="a", turn_id="terminal"))
+    else:
+        await deliver(actor, world, "work")
+        world.backend.open_session.return_value = info(world, "a", active_turn_id="terminal")
+        actor.put(Reopen())
+    actor.put(("!detach",))
+    await settle(actor)
+    ended = t.TurnCompleted(session_id="a", turn_id="terminal", status=t.TurnStatus.COMPLETED)
+    if ends == "before":
+        actor.put(ended)
+        await settle(actor)
+    world.slots.release()  # another session's turn ends
+    await settle(actor)
+    assert actor.slot_owned == world.slots.locked() == (ends == "after")
+    actor.put(ended)
+    await settle(actor)
+    assert not actor.slot_owned and not world.slots.locked()
 
 
 async def test_reopen_adopts_a_codex_turn_still_running(world):

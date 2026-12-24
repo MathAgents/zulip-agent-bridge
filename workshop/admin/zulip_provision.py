@@ -60,6 +60,10 @@ working; a reactivation revives every copy of the old key, which `--regenerate-k
 `--no-rebind` (the admin bot always passes it; docs/ADMIN.md §2.4) never replaces or clears a
 recorded `zulip_user_id`: a row whose e-mail now matches another user, or none, keeps its id, gets
 no bot, channel or permission change, and is reported (`binding changed: refused`).
+`--refused FILE` (the admin bot's `!provision zulip`, #1489) lets a plan skip the rows that
+`match_rows` refuses: its dry run says so first and writes them to the plan's own FILE, and fails
+for none of them while another row is left; its apply skips them, and never provisions a row that
+the plan showed as refused, whatever changed since (`keep_refused`).
 `--repo-owner` is the owner "Start here" names when the roster's `repo` has none (MathAgents).
 `--refserve-url` is the file server whose host it names, as `push_config.py` gives it to the
 bridges, and `--gifts-step` (the admin bot's `--gifts-step-b64`, admin.toml's `gifts_step`) the
@@ -73,8 +77,11 @@ e-mail), `full_name` and `api_key` but no `user_id`; `POST /bots` (`full_name`, 
 come from the `GET /users` listing (bots included, `email` → `user_id`), or, for a bot the
 listing leaves out, from `GET /users/{its e-mail}` (Oct 8 in issue #36, and #396), and a new
 bot's e-mail from `GET /users/{user_id}`. A zuliprc is written only when both are present.
-`POST /bots` is the endpoint the web app uses but the API reference does not list: VERIFY it on
-the org before the rollout. The custom field query relies on
+The listing can leave out a participant too: a row's recorded `zulip_user_id` that it lacks is
+read from `GET /users/{id}` (`unlisted_users`, #1093), with `--no-rebind` or without (#1449), as
+`roster_sync.py` reads a subscriber it lacks. `POST /bots` is the endpoint the web app uses but
+the API reference does not list: VERIFY it on the org before the rollout. The custom field
+query relies on
 `GET /users?include_custom_profile_fields=true` returning `profile_data` keyed by the field id.
 
 Standalone: `uv run python workshop/admin/zulip_provision.py …` from a checkout. Uses `httpx`
@@ -91,6 +98,7 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping
@@ -103,15 +111,18 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from admin_common import (
     REFSERVE_URL,
+    approved,
     format_table,
     load_roster,
     load_zuliprc,
     move_legacy_keys,
     read_roster,
+    save_changes,
     select_rows,
     slug_of,
     write_roster,
 )
+from aws_common import roster_locked
 
 GITHUB_FIELD = "github"  # the custom profile field's name, compared case-insensitively
 BOT_KINDS = ("codex", "claude")
@@ -273,9 +284,11 @@ class ZulipAdmin:
         """The caller's own bots with `username` (e-mail), `full_name` and `api_key`; no id."""
         return self.request("GET", "bots")["bots"]
 
-    def user(self, user_id: int) -> dict[str, Any]:
-        """One user (bots included): `user_id`, `email`, `full_name`, `is_bot`, …"""
-        return self.request("GET", f"users/{int(user_id)}")["user"]
+    def user(self, user_id: int, *, profile: bool = False) -> dict[str, Any]:
+        """One user (bots included): `user_id`, `email`, `full_name`, `is_bot`, …; with
+        `profile`, its custom profile fields too, as `users` gives them."""
+        fields = {"include_custom_profile_fields": True} if profile else {}
+        return self.request("GET", f"users/{int(user_id)}", **fields)["user"]
 
     def user_by_email(self, email: str) -> dict[str, Any]:
         """One user (bots included) by e-mail: `GET /users/{email}`."""
@@ -585,8 +598,10 @@ def start_here_text(
     names = bot_names(slug, bot_ids)
     files = (
         f" Links to `{wording.files_host}` in the agents' answers open for anyone who has the "
-        "link, and from any of them the rest of your repository as it was at that answer. To "
-        "share one file or folder alone, ask your agent for a share link."  # #710
+        "link, for 30 days, each only the files its answer linked and the files changed during "
+        "that turn, and for a page in a folder, that folder; your agent can revoke one sooner. To "
+        "share one file or folder alone, ask your agent for a share link: it opens until it is "
+        "revoked, or for the time you ask for."  # #710, #1595, #1596
         if wording.files_host
         else ""
     )
@@ -634,6 +649,7 @@ class Report:
     warnings: list[str] = field(default_factory=list)  # reported, not failures
     blocked: bool = False  # ambiguous or shared user: nothing is provisioned for the row
     email: str = ""  # the roster's address of a row not on Zulip, for `invite_line`
+    holder: int | None = None  # `binding changed`: the other user who has the roster e-mail now
 
     @property
     def ok(self) -> bool:
@@ -642,16 +658,26 @@ class Report:
 
 
 def write_zuliprc(path: pathlib.Path, site: str, email: str, key: str) -> None:
-    """A zuliprc readable by its owner only; the directory is 0700 too (README.md §1, step 2)."""
+    """A zuliprc readable by its owner only; the directory is 0700 too (README.md §1, step 2).
+    Written beside the file, or the one a link leads to, then renamed over it, the owner as it was
+    (a run by root): a full disk, or a kill at the write, leaves the old key whole (#1489). The new
+    file's name is each run's own, and git ignores it as it does a key's (Codex round 1, #1762)."""
     if not email or not key or "\n" in email + key + site:
         raise ValueError(f"refusing to write {path.name} without an e-mail and a key")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(path.parent, 0o700)
     content = f"[api]\nemail={email}\nkey={key}\nsite={site}\n"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.chmod(path, 0o600)
+    path = pathlib.Path(os.path.realpath(path))
+    fd, new = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".zuliprc")  # 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if path.exists() and (old := path.stat()).st_uid != os.geteuid():
+                os.fchown(f.fileno(), old.st_uid, old.st_gid)
+            f.write(content)
+        os.replace(new, path)
+    except BaseException:
+        pathlib.Path(new).unlink(missing_ok=True)
+        raise
 
 
 def index_bots(admin: ZulipAdmin, users: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -898,12 +924,42 @@ def invite_state(row: Mapping[str, str], report: Report) -> None:
     report.invite, report.email = NOT_ON_ZULIP, email
 
 
+def bound_line(newly: list[str]) -> str | None:
+    """The line after an apply's table for the rows it bound that have a VM (#1459): until each
+    row's next rollout and `!waker on`, a config or waker entry written before may still admit
+    whoever holds its roster e-mail (ORGANIZERS §3.3). None for none."""
+    if not newly:
+        return None
+    return (
+        f"newly bound, with a VM: {', '.join(newly)}. Until each row's next rollout and next "
+        "!waker on, its bots and waker may still admit whoever holds its roster e-mail"
+    )
+
+
+def refused_line(report: Report) -> str:
+    """The line after the table for a row refused because another user has its roster e-mail
+    now (`binding changed`, #1459): the row, the recorded ID, the other user's, and what that
+    user may still do until the row is pushed again (ORGANIZERS §3.3)."""
+    return (
+        f"{report.slug}: Zulip user {report.holder} has the roster e-mail now, not the recorded "
+        f"user {report.user_id}. Until the row's next rollout and next !waker on, user "
+        f"{report.holder} may still drive its agents and wake its VM"
+    )
+
+
 def invite_line(report: Report) -> str:
     """The line after the table for a row `not on Zulip`: what the organizers do in Zulip."""
     return (
         f"{report.slug}: {NOT_ON_ZULIP}: invite {report.email} in Zulip (Invite users, with the "
         "participants' channel ticked), then provision again once they have joined"
     )
+
+
+def skipped_line(reports: list[Report]) -> str:
+    """A plan's first line when it skips rows (`--refused`, #1489): before the table, so that
+    the approver sees it however long the table is; each row's reason is in its `notes`."""
+    names = ", ".join(r.slug for r in reports)
+    return f"refused, and skipped by the apply too ({len(reports)}): {names}\n"
 
 
 def ensure_start_here(
@@ -944,7 +1000,10 @@ def match_rows(
     """README.md §1, step 1, for every row, then the cross-row rule: one Zulip user, one row.
 
     Rows that end up without a user (unmatched, ambiguous, or sharing their user with another
-    row) get `zulip_user_id` cleared, so a stale id from an earlier run cannot be pushed to a VM.
+    row) get `zulip_user_id` cleared, so a stale id from an earlier run cannot be pushed to a VM;
+    a warning names the id (#1449).
+    `users` must hold each recorded id's user that the bulk listing left out (`unlisted_users`),
+    so that its absence from that listing alone never clears the id (#1449).
     `reserved` maps the ids recorded on the roster's other rows (`--only` leaves them out of
     `rows`) to their slugs: no row is bound to one of them, as `provision_repos.wanted_logins`
     reserves the logins of the whole roster.
@@ -1006,6 +1065,7 @@ def match_rows(
         old = recorded_id(row)
         if no_rebind and old and old != str(report.user_id):
             now = "no single user" if report.user_id is None else f"user {report.user_id}"
+            report.holder = report.user_id  # admitted by the e-mail where a config holds it
             report.notes.append(
                 f"binding changed: refused (zulip_user_id {old} kept; the roster e-mail now "
                 f"matches {now}); a rebind is done by hand"
@@ -1023,8 +1083,82 @@ def match_rows(
             # never bind a user that another row records: one user, one row
             report.notes.append(f"Zulip user {uid} is still recorded for {kept[uid]}: not bound")
             report.user_id, report.matched, report.blocked, uid = None, "", True, ""
+        if not uid and (old := recorded_id(row)):  # never with `no_rebind`, which keeps it
+            hidden = ": no active user this key sees has the roster e-mail (they may hide it)"
+            why = "" if report.blocked else hidden  # a blocked row's notes say why
+            report.warnings.append(f"zulip_user_id {old} cleared{why}")
         row["zulip_user_id"] = uid
     return reports
+
+
+def keep_refused(
+    rows: list[dict[str, str]],
+    reports: list[Report],
+    before: list[str],
+    planned: Mapping[str, str],
+) -> None:
+    """An apply's rows that its plan showed as refused (`planned`, slug to why; #1489) and that
+    `match_rows` no longer refuses: refused all the same, each with the `zulip_user_id` it had
+    (`before`), so that an apply never does more than its approved dry run showed."""
+    for row, report, uid in zip(rows, reports, before, strict=True):
+        if report.slug not in planned or report.blocked:
+            continue
+        row["zulip_user_id"] = uid
+        report.user_id = int(recorded_id(row)) if recorded_id(row) else None
+        report.matched, report.blocked = "kept" if uid else "", True
+        report.notes = [
+            f"refused in the approved plan ({planned[report.slug]}), though not now: provision "
+            "the row again"
+        ]
+
+
+def read_refused(path: str) -> dict[str, str]:
+    """The plan's refused rows as its dry run wrote them (`--refused`); ValueError for anything
+    else, so that an apply that can't tell them provisions nothing."""
+    try:
+        found = json.loads(approved(path))
+    except OSError as exc:
+        raise ValueError(f"the plan's refused rows can't be read: {exc.strerror}") from None
+    except ValueError:
+        raise ValueError("the plan's refused rows don't read back") from None
+    if not isinstance(found, dict) or not all(isinstance(v, str) for v in found.values()):
+        raise ValueError("the plan's refused rows don't read back")
+    return found
+
+
+def unlisted_users(
+    admin: Any,
+    rows: list[dict[str, str]],
+    users: list[dict[str, Any]],
+    reserved: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """The users of `rows`' recorded `zulip_user_id`s that the bulk `GET /users` (`users`) left
+    out, each read from `GET /users/{id}`, as `roster_sync.read_view` reads a subscriber the
+    listing leaves out (#1093); and those of `reserved`, the IDs the roster's other rows record
+    (`match_rows`), so that with `--no-rebind` a `--only` run decides its rows as a whole run
+    would (without it, a row whose e-mail is another row's user's is refused, which a whole run
+    binds, #1449): a row whose e-mail now belongs to another row's unlisted user is refused, never
+    linked by its own ID (#1218). Only `rows` are written, by the caller. One request an ID at
+    most. Zulip's answer for no such user
+    (HTTP 400, `BAD_REQUEST`) adds nothing, and the row is then decided as before; any other
+    failure (a 5xx, a rate limit) is raised, as `roster_sync` lets it, since a user it failed
+    to read would drop a claim (Codex on #1206). Each read says so on one line, with no
+    address. A bot or a deactivated user comes back as such, for the caller to refuse."""
+    listed = {str(u.get("user_id")) for u in users}
+    found = []
+    for uid in dict.fromkeys([*(recorded_id(row) for row in rows), *(reserved or {})]):
+        if not uid or uid in listed:
+            continue
+        try:
+            found.append(admin.user(int(uid), profile=True))
+        except ZulipAdminError as exc:
+            if (exc.status, exc.code) != (400, "BAD_REQUEST"):  # not "No such user"
+                raise
+            print(f"user {uid}: not in GET /users, nor in GET /users/{uid} ({exc.code})",
+                  file=sys.stderr)  # fmt: skip
+            continue
+        print(f"user {uid}: not in GET /users; read from GET /users/{uid}", file=sys.stderr)
+    return found
 
 
 def recorded_id(row: Mapping[str, str]) -> str:
@@ -1054,12 +1188,14 @@ def provision(
     repo_owner: str = REPO_OWNER,
     reserved: Mapping[str, str] | None = None,
     wording: Wording = DEFAULT_WORDING,
+    planned: Mapping[str, str] | None = None,
 ) -> list[Report]:
     """README.md §1 for every row; rows get `zulip_user_id` and `zulip_invite` filled in (the caller
     writes the roster). `bot_client(email, key)` posts as a bot (default: a `ZulipAdmin`).
     `hold`: bots, zuliprc files and a bots-only sandbox, nothing the participant sees.
     `no_rebind`, `reserved`: see `match_rows`. `repo_owner`: the owner "Start here" names;
     `wording`, the workshop's gift step and file host there and in the description.
+    `planned`: the rows the approved plan showed as refused, each with why (`keep_refused`).
     No invitation is sent (`invite_state`, #628)."""
     if bot_client is None:
         site = admin.site
@@ -1067,9 +1203,14 @@ def provision(
     organizer_id = int(admin.me()["user_id"])
     field_id = github_field_id(admin.profile_fields())
     users = admin.users()
+    # the bulk listing may leave a recorded id's user out (#1093): read alone, so that a rebind by
+    # hand (no `no_rebind`) never clears an id for that either (#1449)
+    users += unlisted_users(admin, rows, users, reserved)
     bots_by_name = index_bots(admin, users)
     streams = admin.streams()
+    before = [row.get("zulip_user_id", "") for row in rows]
     reports = match_rows(rows, users, field_id, no_rebind=no_rebind, reserved=reserved)
+    keep_refused(rows, reports, before, planned or {})
     for row, report in zip(rows, reports, strict=True):
         if report.blocked:
             continue
@@ -1155,21 +1296,22 @@ def provision(
 def merge_roster(path: str, rows: list[dict[str, str]]) -> None:
     """Write the provisioned rows' `zulip_user_id`, `zulip_invite` and `zulip_channel_id` back
     into the roster file, keeping the rows that were not provisioned (other slugs with --only,
-    rows without a slug)."""
-    full = read_roster(path)
+    rows without a slug). The read and the write are under the roster's lock (#1406)."""
     done = {slug_of(r): r for r in rows}
-    for r in full:
-        if slug_of(r) in done:
-            for column in ("zulip_user_id", "zulip_invite", "zulip_channel_id"):
-                r[column] = done[slug_of(r)].get(column, "")
-    write_roster(path, full)
+    with roster_locked(path):
+        full = read_roster(path, ips=False)  # as `merge_roster_changes`: this run's work is kept
+        for r in full:
+            if slug_of(r) in done:
+                for column in ("zulip_user_id", "zulip_invite", "zulip_channel_id"):
+                    r[column] = done[slug_of(r)].get(column, "")
+        write_roster(path, full)
 
 
 def _zuliprc_email(path: pathlib.Path) -> str:
-    """The e-mail in a bot's zuliprc, or "" when it can't be read (`load_zuliprc`'s errors)."""
+    """The e-mail in a bot's zuliprc, "" when there is no such file; any other failure raises."""
     try:
         return load_zuliprc(str(path))[1].strip()
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return ""
 
 
@@ -1239,7 +1381,11 @@ def deactivate(
             name = bot_full_name(kind, report.slug)
             bot = bots_by_name.get(name.casefold())
             if out_dir is not None:
-                email = _zuliprc_email(out_dir / report.slug / f"{kind}.zuliprc")
+                try:
+                    email = _zuliprc_email(out_dir / report.slug / f"{kind}.zuliprc")
+                except (OSError, ValueError) as exc:  # there, and doesn't read: never `absent`
+                    report.notes.append(f"{kind} bot: {exc}".replace(f"{out_dir}/", "out/"))
+                    continue
                 chosen = by_email.get(email.casefold()) if email else None
                 if not email and bot is None:
                     report.bots[kind] = "absent"  # never provisioned: nothing to do
@@ -1288,7 +1434,9 @@ def deactivate(
     return reports
 
 
-def render(reports: list[Report]) -> str:
+def render(reports: list[Report], newly: list[str] | None = None) -> str:
+    """The table, then a line for each row not on Zulip, each row refused because another user
+    has its roster e-mail, and the rows an apply bound that have a VM (#1459)."""
     rows = [
         [
             r.slug,
@@ -1305,6 +1453,9 @@ def render(reports: list[Report]) -> str:
     headers = ["participant", "zulip id", "matched by", "invite", "bots", "channel", "start here"]
     table = format_table([*headers, "notes"], rows)
     lines = [invite_line(r) for r in reports if r.invite == NOT_ON_ZULIP]
+    lines += [refused_line(r) for r in reports if r.holder is not None]
+    bound = bound_line(newly or [])
+    lines += [bound] if bound else []
     return "\n".join([table, "", *lines]) if lines else table
 
 
@@ -1333,6 +1484,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="never replace or clear a recorded zulip_user_id: a row whose e-mail now matches "
         "another user, or none, is left untouched and reported (docs/ADMIN.md §2.4)",
+    )
+    parser.add_argument(
+        "--refused",
+        metavar="FILE",
+        help="the admin bot's plan: its dry run writes the refused rows there and doesn't fail "
+        "for them alone, and its apply skips every row it lists (docs/ADMIN.md §2.4)",
     )
     parser.add_argument(
         "--repo-owner",
@@ -1367,6 +1524,8 @@ def main(argv: list[str] | None = None) -> int:
         step = args.gifts_step if b64 is None else decode_gifts_step(b64)
     except ValueError as exc:
         parser.error(f"--gifts-step-b64: {exc}")
+    if args.refused and (args.deactivate or not args.no_rebind):
+        parser.error("--refused goes with --no-rebind, never with --deactivate")
     if step is not None and not gifts_step_ok(step):
         parser.error(
             f"--gifts-step must be one line of at most {GIFTS_STEP_BYTES} bytes, without control "
@@ -1381,9 +1540,17 @@ def main(argv: list[str] | None = None) -> int:
         # the ids recorded on the rows --only leaves out; every id is checked (`recorded_id`)
         ids = [] if args.deactivate else [(recorded_id(r), r) for r in every]
         reserved = {uid: slug_of(r) or "?" for uid, r in ids if uid and id(r) not in chosen}
+        unbound = {id(r) for r in rows if not args.deactivate and not recorded_id(r)}
     except ValueError as exc:
         print(f"roster: {exc}", file=sys.stderr)
         return 1
+    planned: dict[str, str] = {}
+    if args.refused and not args.dry_run:
+        try:
+            planned = read_refused(args.refused)
+        except ValueError as exc:
+            print(f"{exc}; nothing done", file=sys.stderr)
+            return 1
     try:
         site, email, key = load_zuliprc(args.zuliprc)
     except (OSError, ValueError) as exc:  # the file named, never its text (#523)
@@ -1406,16 +1573,34 @@ def main(argv: list[str] | None = None) -> int:
                 repo_owner=args.repo_owner,
                 reserved=reserved,
                 wording=wording,
+                planned=planned,
             )
             if not args.dry_run:
                 merge_roster(args.roster, rows)
     finally:
         admin.close()
-    print(render(reports))
+    # bound now, with a VM (an `ip` or an `instance`): an apply's, once the roster holds the
+    # IDs; a dry run, refused or not, binds nobody (Codex round 1 on #1477)
+    with_vm = [r for r in rows if (r.get("ip") or "").strip() or (r.get("instance") or "").strip()]
+    newly = (
+        [] if args.dry_run else [slug_of(r) for r in with_vm if id(r) in unbound and recorded_id(r)]
+    )
+    skipped = [r for r in reports if r.blocked] if args.refused and args.dry_run else []
+    if args.refused and args.dry_run:
+        try:
+            save_changes(args.refused, json.dumps({r.slug: "; ".join(r.notes) for r in skipped}))
+        except OSError as exc:
+            print(f"the refused rows can't be saved: {exc.strerror}", file=sys.stderr)
+            return 1
+    if len(skipped) == len(reports):
+        skipped = []  # nothing left to do: the plan is refused, as one row's is
+    if skipped:
+        print(skipped_line(skipped))
+    print(render(reports, newly))
     if args.dry_run and step is not None and not args.hold and not args.deactivate:
         # the plan's approvers read the text, not only its base64 in the command (#709)
         print("\n" + GIFTS_SHOWN.format(step))
-    failed = [r for r in reports if r.notes]
+    failed = [r for r in reports if r.notes and not (skipped and r.blocked)]
     if failed:
         print(f"\n{len(failed)} participant(s) need attention", file=sys.stderr)
     return 1 if failed else 0

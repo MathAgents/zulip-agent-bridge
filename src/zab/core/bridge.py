@@ -21,6 +21,7 @@ from zab.config import BotConfig, Config, allowed_users
 from zab.core import btw, unmentioned
 from zab.core import presentation as view
 from zab.core import types as t
+from zab.core.admission import Gate
 from zab.core.attach import attach
 from zab.core.catchup import MAX_AGE, Catchup
 from zab.core.commands import (
@@ -30,12 +31,14 @@ from zab.core.commands import (
     FORK_DM,
     HELP,
     UNKNOWN,
+    has_verb,
     is_new,
     new_in_dm,
     new_with_sessions,
     status_login_hint,
 )
 from zab.core.creation import create_session
+from zab.core.detached import forget_undelivered
 from zab.core.fork import (
     defer_fork,
     drop_pending_fork,
@@ -51,8 +54,9 @@ from zab.core.login import Login
 from zab.core.metrics import Metrics
 from zab.core.router import Route, Router
 from zab.core.session import Delivery, Reopen, SessionActor
+from zab.core.settings import new_topic_defaults
 from zab.core.store import Store
-from zab.core.watchdog import Heartbeat, waiting, waiting_lock
+from zab.core.watchdog import Heartbeat, end_task, waiting, waiting_lock
 from zab.zulip.client import ZulipClient, ZulipError
 from zab.zulip.poster import Poster
 
@@ -213,7 +217,7 @@ class BotBridge:
         (§7.8.2) cost a request or two per session; through the bot's budget they delayed
         the answer to the message that woke the VM by a minute and more. Routing confirms
         the cards a message depends on first (`ensure_location`). Sessions that can post
-        before any message reaches them (a turn, held or pending input, an approval) are
+        before any message reaches them (a turn, held or pending input) are
         confirmed here, before the replay, as all sessions were before."""
         if self.router is None:
             await self.initialize()
@@ -242,16 +246,22 @@ class BotBridge:
 
     async def confirm_working_cards(self) -> None:
         """No card location is confirmed any more (`unverify`); those of the sessions that can
-        post before a message reaches them (a turn, held or pending input, an approval) are
+        post before a message reaches them (a turn, held or pending input) are
         confirmed now (§4.4): at start-up and after an event-queue loss (§7.1, §7.8.2). Every
         other card is confirmed when a message reaches its topic (`ensure_location`) or its
         session posts (`verify_card`), and the recent ones by the housekeeping after the
         replay: their cost grows with the sessions, and no answer waits for it."""
         self.forget_channels()
         self.unverify()
+        pending = None  # the sessions with a pending delivery: one read for all (#1784)
         for row in self.store.rows("sessions", bot=self.bot.name):
-            if row["state"] != "detached" and self.has_work(row):
+            if row["state"] == "detached":
+                continue
+            if pending is None:
+                pending = {p["session_id"] for p in self.store.pending_deliveries(self.bot.name)}
+            if self.has_work(row, pending):
                 await self.verify_card(row["id"])
+                pending = None  # read again: one may have come, or gone, during the request
 
     async def housekeep(self, catchup: Catchup) -> None:
         """After the replay of a start-up or of an event-queue loss's recovery, in the
@@ -315,17 +325,17 @@ class BotBridge:
             or self.store.rows("turns", session_id=session_id, state="delivery_pending")
         )
 
-    def has_work(self, row: dict[str, Any]) -> bool:
+    def has_work(self, row: dict[str, Any], pending: set[str | None]) -> bool:
         """Whether the session can post before a message reaches it: recovering a turn,
-        delivering held or pending input, or a pending approval."""
+        delivering held or pending input. `pending`: the sessions with a pending delivery."""
         sid = row["id"]
         return bool(
             self.has_turn(sid)
             or self.store.held(sid)
-            or self.store.rows("approvals", session_id=sid, state="pending")
+            or self.store.has(f"unconfirmed_turn:{sid}")  # a stop's, owed its answer (#1442)
             or self.store.get(f"waiting:{sid}")
             or self.store.get(f"deferred:{sid}")  # commands held for its reopen (#1089)
-            or any(p["session_id"] == sid for p in self.store.pending_deliveries(self.bot.name))
+            or sid in pending
         )
 
     async def report_metrics(self) -> None:
@@ -380,9 +390,11 @@ class BotBridge:
         return members
 
     async def multi_party(self, stream_id: int) -> bool:
+        """Whether the multi-party rule holds in the channel (§4.5): not with its switch off."""
+        return self.config.bridge.multi_party and await self.several_people(stream_id)
+
+    async def several_people(self, stream_id: int) -> bool:
         """Count active human subscribers (`channel_members`)."""
-        if not self.config.bridge.multi_party:
-            return False
         members = await self.channel_members(stream_id)
         if members is None:
             return True  # Unknown membership must not turn casual chat into a prompt.
@@ -776,10 +788,14 @@ class BotBridge:
 
     def prepare_actors(self) -> None:
         """An actor for every session, without a request: deliveries reach them, and the
-        backend's first `BackendStatus(up)` reopens them (§7.8.1)."""
+        backend's first `BackendStatus(up)` reopens them (§7.8.1). A detached session gets
+        none: what its undelivered answers kept for a retry is deleted
+        (`detached.forget_undelivered`, #1439)."""
+        pending = self.store.pending_deliveries(self.bot.name)  # one read for all (#1784)
         for row in self.store.rows("sessions", bot=self.bot.name):
             if row["state"] != "detached" and row["native_id"] not in self.actors:
-                self.make_actor(row, self.resume_hint(row)).ready = False
+                self.make_actor(row, self.resume_hint(row), pending).ready = False
+        forget_undelivered(self)
 
     async def verify_card(self, session_id: str, *, background: bool = False) -> None:
         """Confirm one session's card location (§4.4): the session moves with its card, is
@@ -933,7 +949,12 @@ class BotBridge:
         if config.kind == "claude":
             from zab.backends.claude import memory_dir, resume_settings
 
-            account = json.loads(row["settings_json"]).get("account") or config.default_account
+            account = None
+            # a row that doesn't read stops no bot: its own session's reopen fails (#1628)
+            with contextlib.suppress(AttributeError, RecursionError, ValueError):
+                account = json.loads(row["settings_json"]).get("account")
+            if not isinstance(account, str) or not account:
+                account = config.default_account
             home = str(Path(config.accounts.get(account, "~/.claude")).expanduser())
             # the session's own memory directory, as its turns have it (#1113)
             memory = resume_settings(memory_dir(home, row.get("id", ""), row["native_id"]))
@@ -963,7 +984,11 @@ class BotBridge:
             if self.store.get(f"rename_pending:{actor.row['id']}", False):
                 await self.rename_session(actor)
 
-    def make_actor(self, row: dict[str, Any], resume: str) -> SessionActor:
+    def make_actor(
+        self, row: dict[str, Any], resume: str, deliveries: list[dict[str, Any]] | None = None
+    ) -> SessionActor:
+        """The session's actor, made if there is none, with its pending deliveries: out of
+        `deliveries`, the bot's, where the caller has just read them, else read here."""
         if row["native_id"] in self.actors:
             actor = self.actors[row["native_id"]]
             actor.row.update(row)
@@ -1040,10 +1065,14 @@ class BotBridge:
             confirm_location=self.verify_card,
             reopened=self.pending_forks_soon,
             unmentioned_here=self.unmentioned_here,
+            new_topic=lambda: new_topic_defaults(self.config, self.bot.backend),
             jobs=self.jobs,
+            gate=Gate(self.store.state_dir),  # the store's directory: `zab gate`'s (§7.4.1)
         )
         self.actors[row["native_id"]] = actor
-        for pending in self.store.pending_deliveries(self.bot.name):
+        if deliveries is None:
+            deliveries = self.store.pending_deliveries(self.bot.name)
+        for pending in deliveries:
             if pending["session_id"] == row["id"]:
                 if pending["sender_id"] in self.router.allowlist:
                     actor.put(
@@ -1361,7 +1390,7 @@ class BotBridge:
         elif event["type"] == "message":
             message = event["message"]
             if cursor is None:
-                cursor = self.store.get(f"catchup_cursor:{self.bot.name}", 0)
+                cursor = self.store.cursor(f"catchup_cursor:{self.bot.name}")
             if message["id"] <= cursor:
                 return
             uid = message["sender_id"]
@@ -1472,9 +1501,7 @@ class BotBridge:
                         self.note(self.renderer.render_inline(str(exc))[:800]),
                     )
             elif (
-                route.action == "command"
-                and not route.session
-                and (route.text == "!attach" or route.text.startswith("!attach "))
+                route.action == "command" and not route.session and has_verb(route.text, "!attach")
             ):
                 try:
                     await attach(self, message, route.text, channel)
@@ -1509,8 +1536,6 @@ class BotBridge:
                         actor.put(
                             (
                                 route.text,
-                                None,
-                                None,
                                 Delivery(
                                     message["id"],
                                     uid,
@@ -1572,18 +1597,7 @@ class BotBridge:
                     and actor.turn["status_message_id"] == event["message_id"]
                     and event["emoji_code"] == "1f6d1"
                 ):
-                    actor.put(("!stop", None, None, None, actor.turn["native_turn_id"]))
-                for approval in self.store.rows(
-                    "approvals", session_id=actor.row["id"], state="pending"
-                ):
-                    if approval["message_id"] == event["message_id"]:
-                        decision = {
-                            "1f44d": t.ApprovalDecision.ACCEPT,
-                            "1f501": t.ApprovalDecision.ACCEPT_FOR_SESSION,
-                            "1f44e": t.ApprovalDecision.DECLINE,
-                        }.get(event["emoji_code"])
-                        if decision:
-                            actor.put(("", decision, approval["request_id"]))
+                    actor.put(("!stop", None, actor.turn["native_turn_id"]))
 
     def note(self, text: str) -> str:
         """`text` as the bridge's own warning in a topic (SPEC §4.9, issue #677)."""
@@ -1895,50 +1909,41 @@ class BotBridge:
         for actor in list(self.actors.values()):
             if actor.row["state"] in ("readonly", "detached") or not actor.ready:
                 continue
-            approvals = self.store.rows("approvals", session_id=actor.row["id"], state="pending")
-            mids = {a["message_id"] for a in approvals if a["message_id"]}
-            if actor.turn and actor.turn["status_message_id"]:
-                mids.add(actor.turn["status_message_id"])
-            for mid in mids:
-                try:
-                    result = await self.poster.call(
-                        lambda mid=mid: self.client.request(
-                            "GET", f"messages/{mid}", apply_markdown=False
-                        )
+            if not actor.turn or not (mid := actor.turn["status_message_id"]):
+                continue
+            try:
+                result = await self.poster.call(
+                    lambda mid=mid: self.client.request(
+                        "GET", f"messages/{mid}", apply_markdown=False
                     )
-                except ZulipError as exc:
-                    if exc.status in (400, 403, 404):
-                        continue
-                    raise
-                for reaction in result["message"].get("reactions", []):
-                    key = (
-                        f"reaction:{self.bot.name}:{mid}:"
-                        f"{reaction.get('user_id')}:{reaction.get('emoji_code')}"
-                    )
-                    if self.store.get(key):
-                        continue
-                    await self.handle(dict(reaction, type="reaction", op="add", message_id=mid))
-                    await waiting(actor.inbox.join())
-                    if actor.row["state"] != "error":
-                        self.store.set(key, True)
+                )
+            except ZulipError as exc:
+                if exc.status in (400, 403, 404):
+                    continue
+                raise
+            for reaction in result["message"].get("reactions", []):
+                key = (
+                    f"reaction:{self.bot.name}:{mid}:"
+                    f"{reaction.get('user_id')}:{reaction.get('emoji_code')}"
+                )
+                if self.store.get(key):
+                    continue
+                await self.handle(dict(reaction, type="reaction", op="add", message_id=mid))
+                await waiting(actor.inbox.join())
+                if actor.row["state"] != "error":
+                    self.store.set(key, True)
 
     async def close(self) -> None:
         if self.listener:  # first: its recovery starts a housekeeping (`listen`)
-            self.listener.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.listener
+            await end_task(self.listener)
         await self.stop_housekeeping()
-        await self.login.close()
+        await self.login.close(stopping=True)
         for task in list(self.background):  # pending forks a reopen started, `!btw` answers
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await end_task(task)
         for actor in self.actors.values():
             await actor.close()
         await self.poster.close()
         await self.client.close()
         if self.metric_task:
-            self.metric_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self.metric_task
+            await end_task(self.metric_task)
         self.client.metrics.emit()

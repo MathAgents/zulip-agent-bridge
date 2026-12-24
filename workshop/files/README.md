@@ -19,7 +19,8 @@ repository index, branch-name access, or secret URL prefix. Someone with a snaps
 browse that snapshot's permitted files. Treat these URLs as capabilities.
 The SPEC §11.4 denylist is applied again, including to tracked files and listings;
 symlinks and submodules are not served. HTML renders, text is UTF-8, directories
-list their children, and successful content responses are immutable for one year.
+list their children, and successful content responses are immutable: a share's for one year, a
+snapshot's until its end (*An answer's link ends*, below).
 Scriptable HTML/SVG/XML responses carry a CSP sandbox with `allow-scripts`,
 `allow-popups`, `allow-popups-to-escape-sandbox`, `allow-modals` and
 `allow-downloads`, but never `allow-same-origin`. They get isolated opaque origins
@@ -34,7 +35,49 @@ validated incrementally without decoding a whole blob at once.
 
 **A deleted or transferred repository** (#714): its mirror goes within the hour, and its links
 then answer 404 (*Operations and bounds*, below). A copy that a browser has already opened
-can't be recalled: content responses are immutable for a year, and the browser may keep it.
+can't be recalled: content responses are immutable, a snapshot's until its end and a share's for
+a year, and the browser may keep it.
+
+**An answer's link ends** (#1595). A turn snapshot, the commit an answer's links open, is served
+for 30 days after its commit's date, the committer's, which the bridge's `commit-tree` takes
+from the VM's clock: the host's `ZAB_FILES_SNAPSHOT_DAYS` (§3). A bridge from #1596 on commits
+only the files that answer and its diff link (an HTML or Markdown page outside the repository's
+root with its folder), so the snapshot's root lists those alone and any other path of the
+repository answers 404; one from an earlier bridge holds the repository as it was then. The
+host serves either as its commit holds it, and changes for neither. The 30 days hold for every
+snapshot, those mirrored and those linked before the host's upgrade too, from that upgrade on:
+every answer's link older than 30 days then stops opening. Share links and live links (below) are
+served until they are revoked, whatever their commits' dates, or a share link made for a time
+until its own end (*For a time*, below).
+- **Its caching:** each of a snapshot's responses that isn't `no-store` (a file, a listing, a
+  rendered page) carries `Cache-Control: public, max-age=<the seconds left, a year at most>,
+  must-revalidate, immutable` and `Expires: <its end>` (the year 9999's last second at most): a
+  cache that follows HTTP's rules uses a copy only until the snapshot's end, and must ask the
+  host again after it, which answers 410. That bounds a cache's use of a copy, not what it
+  keeps: a copy already downloaded or saved stays, and can't be recalled. One kept from before
+  the upgrade may be used for its year, and one kept before a shorter `ZAB_FILES_SNAPSHOT_DAYS`
+  for the time it was given then.
+- **From its end on,** every URL of the snapshot, whatever its path (a file, a folder, its root,
+  a missing or a denylisted file, `?raw=1`, a rendered view), answers **410** with one page,
+  `Cache-Control: no-store`: the link has ended, its files may still be in the participant's
+  repository, and to get a link again, ask the agent to link the file again, or for a share link
+  to pass on. It holds nothing of the snapshot, nor its repository's name. A commit the host
+  never knew stays the plain 404, and so does a repository's once its mirror is gone.
+- **Kept, not pruned.** The mirror is a copy of GitHub's refs, which its next fetch would bring
+  back. No URL reaches an ended snapshot; its objects go with its mirror (*Operations and
+  bounds*). A file that a later snapshot holds too opens as that snapshot's.
+- **A commit over 256 KiB** (#1599). The host reads a snapshot's date from its commit before a
+  response slot, once, and keeps it in memory (*Operations and bounds*), since a commit's date
+  never changes. It reads the commit's header first, alone: a turn ref at anything but a
+  commit of 256 KiB at most (a tag, or a commit with a long message) is the plain 404, its
+  commit not read. The bridge's snapshot commits carry a message of a line or three, so only a
+  ref pushed by hand loses its link.
+- **Clocks.** A VM whose clock is behind ends its snapshots that much sooner, at once when it is
+  30 days behind or more; one ahead keeps them open that much longer, their caching still a year
+  at most. zab and the image leave Ubuntu's own time synchronization as it is. A wrong clock on
+  the host counts the other way. Whoever can push to a repository can date a snapshot of it as
+  they like, which lengthens or shortens only that repository's own links: no more than a share
+  link already gives them.
 
 **Rendered views (issue #256).** When a browser navigates to a Markdown or source
 file (`Sec-Fetch-Dest: document` or `iframe`), it gets a page:
@@ -58,9 +101,9 @@ file (`Sec-Fetch-Dest: document` or `iframe`), it gets a page:
   page. A `HEAD` request for a page never renders it: it gets the bytes' headers, uncached.
 - **Assets** are served from `/_zab/static/`: the stylesheet, KaTeX and its fonts. No page loads
   anything from a CDN.
-- **Caching:** content responses are immutable for a year, so a browser that fetched a URL
-  before this feature was deployed keeps showing its raw text. Adding any query string, such as
-  `?view`, makes a new URL.
+- **Caching:** content responses are immutable, a snapshot's until its end, so a browser that
+  fetched a URL before this feature was deployed keeps showing its raw text. Adding any query
+  string, such as `?view`, makes a new URL.
 - **Libraries:** rendering uses markdown-it-py, mdit-py-plugins and Pygments, which are this
   service's only libraries. They're pinned with hashes in `requirements.txt` and installed in
   `/opt/zab-files/venv`. Without them, files stay plain text and the service logs
@@ -129,7 +172,7 @@ its fingerprint with the EC2 console output obtained using the authenticated AWS
 
 ```bash
 files_aws ec2 get-console-output --instance-id "$FILES_INSTANCE" --latest --query Output --output text
-ssh "ubuntu@$FILES_IP"
+ssh -o GlobalKnownHostsFile=/dev/null "ubuntu@$FILES_IP"
 ```
 
 Find `BEGIN SSH HOST KEY FINGERPRINTS` in the output; retry if cloud-init has not
@@ -151,8 +194,8 @@ copy only committed source files (no working-tree credentials or admin rosters).
 `Caddyfile` names `files.mathagents.org`: the `sed` installs it with your `<host>` in its place.
 
 ```bash
-git archive HEAD src/zab/__init__.py src/zab/admin/__init__.py src/zab/admin/tagcheck.py src/zab/workspace/__init__.py src/zab/workspace/denylist.py workshop/adminserver/files-host workshop/adminserver/github-known-hosts workshop/files | ssh "ubuntu@$FILES_IP" 'sudo tar -x -C /opt/zab-files'
-ssh "ubuntu@$FILES_IP"
+git archive HEAD src/zab/__init__.py src/zab/admin/__init__.py src/zab/admin/tagcheck.py src/zab/workspace/__init__.py src/zab/workspace/denylist.py workshop/adminserver/files-host workshop/adminserver/github-known-hosts workshop/files | ssh -o GlobalKnownHostsFile=/dev/null "ubuntu@$FILES_IP" 'sudo tar -x -C /opt/zab-files'
+ssh -o GlobalKnownHostsFile=/dev/null "ubuntu@$FILES_IP"
 FILES_HOST=<host>
 FILES_ORG=<org>
 sudo chmod 0755 /opt/zab-files/workshop/files/askpass.py
@@ -202,6 +245,38 @@ restart zab-files`. A host serves one organization for good: its links and its m
 repository by its name alone, which a repository of another organization may have too. Another
 organization gets a host of its own.
 
+**How long an answer's link opens** (#1595; *An answer's link ends*, above): 30 days, unless
+`zab-files.env` holds a line `ZAB_FILES_SNAPSHOT_DAYS=<days>`, from 1 to 3650. Nothing turns the
+rule off. To change it, on the host (*SSH to the files host*, below), with the number of days in
+place of `<days>`:
+
+```bash
+DAYS=<days>
+[[ $DAYS =~ ^[1-9][0-9]{0,3}$ ]] && (( DAYS <= 3650 )) &&
+  sudo sed -i '/^ZAB_FILES_SNAPSHOT_DAYS=/d' /etc/zab-files/zab-files.env &&
+  printf 'ZAB_FILES_SNAPSHOT_DAYS=%s\n' "$DAYS" | sudo tee -a /etc/zab-files/zab-files.env &&
+  sudo systemctl restart zab-files
+sleep 5; sudo journalctl -u zab-files -n 20 --no-pager -o cat | grep 'answer links end'
+# ZAB_FILES_SNAPSHOT_DAYS=<days>
+# answer links end <days> days after their snapshot
+```
+
+The participants' texts say 30 days: the quickstart, "Start here" and the agents' instructions.
+A deployment that sets another number tells its participants so. The block writes nothing for
+another value. The restart gives participants' links Caddy's 502
+for a few seconds, and the change applies to the host's answers for every snapshot at once,
+older ones included. A copy a browser cached before keeps the freshness it was given, a
+`max-age` of what the setting then left, so a shorter setting recalls none. A line
+the server refuses (`0`, a sign, a word, a leading zero, more than 3650) stops it at its start,
+with status 78 and `not a number of days: ZAB_FILES_SNAPSHOT_DAYS='…'` in its journal, and it
+isn't restarted: correct the line, then restart it. An update (*Updating a running server*)
+reads the same file, so with such a line its staged server doesn't start, and the update is
+refused before its switch, the running service untouched. The helper's journal on the host
+(`sudo journalctl -u zab-files-update -n 30 --no-pager`) says `the staged server doesn't answer
+files.css: it says "not a number of days: ZAB_FILES_SNAPSHOT_DAYS='…': …"` (#1599; a helper from
+before that says no more than `doesn't answer files.css`); in Zulip, `!upgrade-files` ends
+`refused` and names that journal.
+
 With `admin off`, `systemctl reload caddy` fails because reload needs the admin API;
 use `systemctl restart caddy` as above. The curl retries allow time for initial ACME issuance. The root URL should return **404**. Caddy obtains and renews the certificate for
 the configured hostname ([automatic HTTPS](https://caddyserver.com/docs/automatic-https)).
@@ -226,7 +301,9 @@ show the 80 and 443 lines alone. Nothing needs port 22 until the next SSH step.
 On your laptop, choose a **private scratch repository in `<org>`** that you can push
 to (existing, and readable by the token). Best a dedicated one, used for nothing else, such as
 `<org>/zab-files-scratch`: the in-band update's bootstrap (below) needs one anyway, since the
-host itself then holds a key that writes to it, and that one is never a participant's. For
+host itself then holds a key that writes to it, and that one is never a participant's. Make
+that one with the bootstrap's block, *The scratch repository, in B* (below), before this check:
+it takes a repository that is there already only as it makes it. For
 this check alone, which you push from your laptop with your own key, your own participant
 repository, if you have one
 (`<org>/<your slug>`), is a fine one too: this script creates no remote branch and changes
@@ -306,7 +383,15 @@ turn's files here. Check one real file link from a completed bot turn, after the
   queue refusals log the repo and reason, never the SHA. They return retryable
   404s; cached files remain usable.
 - Cached tips prune on the next successful fetch for an unknown SHA. Deleted
-  remote refs and cached browser content are not revoked immediately.
+  remote refs and cached browser content are not revoked immediately. `zab share --revoke` of
+  an answer's link (#1596) relies on it: it deletes the turn refs at the link's commit on
+  GitHub, then requests `/<repo>/<random 40 hex>/`, an unknown SHA, whose fetch prunes them,
+  and the link answers 404 from then on. Within a failed fetch's 60 seconds that fetch is
+  deferred, and the link opens until the next one.
+- **What one repository's fetch or folder listing takes isn't bounded** (decided Dec 23, #1599; the
+  figures are in `docs/DECISIONS.md`). A fetch reads whole each commit at a ref it brings, so enough
+  very large ones would pass the unit's `MemoryMax=1G`, and a listing is as long as its folder. Only
+  someone who can push to a participant's repository can make either.
 - **Deleted and transferred repositories** (#714). A request for a snapshot already mirrored
   never asks GitHub, so the service checks: every hour, the first time 5 minutes after it
   starts, it looks up each mirrored repository with the REST API and its token, read afresh
@@ -334,17 +419,28 @@ turn's files here. Check one real file link from a completed bot turn, after the
 
   **Removing one mirror at once,** say for a deletion request (ORGANIZERS §5.9), or one a check
   kept (`kept …`, above): on the host (*SSH to the files host*, below), with the repository's
-  name as in its links. It is safe while the service runs. Run it once the repository is deleted
+  name as in its links. **In a path typed by hand the name is in lower case,** as the host's
+  directories have it: `purge` takes `Alice` for `alice`, but `ls` says `No such file or directory`
+  of `Alice.git` whatever is left.
+  It is safe while the service runs. Run it once the repository is deleted
   or transferred: before that, the next request for one of its snapshots fetches the repository
   again. Its outcome goes to the journal too (`journalctl -t zab-files`), and sudo's own log
   records the command (`journalctl _COMM=sudo`). Then check that a link of it answers `Not
-  found`.
+  found`, which doesn't say that every file is gone from the disk. When some couldn't be deleted,
+  `purge`'s line ends with `; still on the disk: <paths>`, and it exits 1 (#1606): they are in
+  `<repo>.git.gone`, which no link reaches, or still in `<repo>.git`. Run it again, which tries
+  both again (its line may then begin `no mirror of <repo>`), until it names nothing. A
+  `<repo>.git` may also be a new mirror, which a request made meanwhile while the repository is
+  on GitHub. It exits 1 too when it can't look: `whether a mirror of <repo> is left isn't known:
+  <why>`. For a deletion request, look with the last command here too: both must be missing.
 
   ```bash
   sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/python \
     /opt/zab-files/workshop/files/server.py purge <repo>
   # mirror removed repo=<repo>: purged by hand
   # removed mirror of <repo>     (or this line alone: no mirror of <repo>)
+  sudo ls -d /var/cache/zab-files/<repo>.git /var/cache/zab-files/<repo>.git.gone
+  # ls: cannot access '…': No such file or directory     (once for each of the two)
   ```
 - At most 32 handler threads, eight blob responses and two concurrent fetches.
   Fetch/lock/cooldown waits do not consume response slots. Admission waits up
@@ -361,8 +457,14 @@ turn's files here. Check one real file link from a completed bot turn, after the
   A write failure closes the partial response; it never appends a second 404.
   Git gets SIGTERM after 30 seconds and a 5-second grace before group SIGKILL;
   stale Git lock files older than 35 seconds are cleaned before the next fetch.
-  Automatic GC stays attached. The maximum blob is 32 MiB (larger returns 404).
-  There is no cache eviction: check `df -h /var/cache/zab-files` regularly.
+  Automatic GC stays attached. The maximum blob is 32 MiB (larger returns 404). A commit read
+  before a response slot, for a snapshot's date or a share's limit, is 256 KiB at most, its
+  header read first, and its parents are never read: a larger one, or a tag at its ref, returns
+  404 for a snapshot and ends a share at once (*An answer's link ends*, *For a time*). The date
+  and the limit are kept in memory for the last 4,096 commits read, about a megabyte, and read
+  again after a restart (#1599, #1600). Whether a commit is served is never kept: each request
+  reads the refs and the record of revocations.
+  The mirrors are never evicted: check `df -h /var/cache/zab-files` regularly.
 - Troubleshoot with `sudo journalctl -u zab-files -u caddy --since '10 minutes ago'`.
   Failed GitHub fetches identify the repo, exit code and first stderr line with
   known token formats and SHA strings scrubbed. HTTP errors still return 404;
@@ -391,6 +493,57 @@ Offline validation from the repository root:
 `uv run pytest tests/workshop/files -q`. These tests use local `file://` bare
 repositories; the production command has no remote URL override.
 
+## Library updates
+
+Ubuntu 24.04's unattended-upgrades runs once a day, and needrestart then restarts every service
+that maps a library the upgrade replaced (#1186). On this host that could cut an update: the
+update helper's run (`zab-files-update`, about 12 minutes for an update), or `zab-files` during
+the checks after a switch, which a restart could fail, and the update roll back.
+
+- **needrestart's drop-in.** `/etc/needrestart/conf.d/zab.conf`, root's 0644, from
+  `workshop/adminserver/files-host/needrestart.conf`: needrestart restarts no unit of the files
+  service (`zab-files`, `zab-files-update`, the staged server, a first install), and every other
+  one as before, a direct-mode waker's (`zab-waker`) included, which takes no update up itself.
+  - **Who installs it:** the in-band update's bootstrap, from the running release's copy (its
+    step 5), and before its first install too, from the release it installs, so that
+    needrestart cuts none of that install's units. The helper can't: its sandbox, fixed at the
+    bootstrap, writes no file of `/etc` but the units'.
+  - **Who removes it:** the bootstrap's block, whenever the running release has no
+    `needrestart.conf` (after a first install that left the release before running, say), and
+    the update by hand's *Rollback*. A release without the file takes no update up itself, and
+    with the drop-in nothing would restart `zab-files`.
+  - **A host bootstrapped before** a release with the file keeps none: needrestart may then
+    restart `zab-files` and the helper's run itself after the daily upgrade, which matters only
+    for an update under way at that moment. `apt-daily-upgrade.timer` starts the upgrade
+    between 06:00 and about 07:00 of the host's clock, UTC on Ubuntu's EC2 images, and it runs
+    some minutes. After a boot that missed it, it starts within the boot's first hour
+    (`Persistent=true`, and the timer's 60-minute random delay applies to that catch-up too).
+    An update takes about 12 minutes. So on such a host, don't apply an `!upgrade-files` from
+    05:45 to 07:30 of its clock, nor in the first 90 minutes after a boot unless the upgrade
+    has run since: `sudo journalctl -b -u apt-daily-upgrade.service | grep -c Finished` prints
+    1 or more then. An update cut all the same is put right by the helper's next run, which
+    recovers a cut switch or rolls it back.
+- **`zab-files` takes an update up itself.** Every 10 minutes it reads its own mappings
+  (`/proc/self/maps`) as needrestart's library check reads a process's. Once its interpreter, or
+  a file it maps executable, was replaced since it started, it waits for a quiet moment: no
+  update under way (the helper's status names no run in progress, and no switch or rollback is
+  marked). Then it stops taking requests, lets those in flight end, about a minute at most
+  under full load (30 seconds once it takes no more), and exits
+  with 75 (EX_TEMPFAIL). systemd starts it again 5 seconds later (`Restart=on-failure`), on the
+  new files: Caddy answers 502 for those seconds. Its journal says why, `library update:
+  /usr/lib/…/libssl.so.3 was replaced since the start: the server restarts`
+  (`sudo journalctl -u zab-files | grep 'library update'`). A switch restarts it anyway.
+- **A restart loop can't come of it:** the mappings needrestart leaves out (temporary files,
+  JIT code, devices) are left out here too, and the service restarts at most once an hour for
+  the same files (`/var/lib/zab-files/refreshed.json` keeps the last restart's), saying so
+  once.
+- **`zab-files-update`** is a new process at each run, every minute, so the next run after an
+  upgrade runs on the new files. A run under way, an update's included, keeps what it loaded
+  until it ends.
+- **Why the service looks at itself:** the helper's sandbox hides other users' processes
+  (`ProtectProc=invisible`) and keeps no `CAP_SYS_PTRACE`, so it can read none of `zab-files`'
+  mappings, nor could needrestart run there; a process may always read its own.
+
 ## Share links
 
 `zab share PATH…` on a VM (SPEC §10.7, #710) commits only those files or folders, with a random
@@ -411,10 +564,43 @@ first: without the ID (no token, no answer from GitHub) the share isn't taken, a
 answers 503, which `zab share` retries. A repository made again under the name, with a share of
 the same name, takes nothing from one kept. So a share keeps working after its VM ends, after
 the workshop, and after its repository is deleted or transferred, which removes only the mirror
-(*Operations and bounds*): until it is revoked. **The share store is not backed up.** A host
+(*Operations and bounds*): until it is revoked, or, made for a time, until its end (*For a
+time*, below). **The share store is not backed up.** A host
 lost, or the store discarded, loses every share whose repository is gone; and with the record
 of revocations gone too, every share revoked by hand whose ref is still on GitHub comes back
 with its next request, as does every other share whose ref is still there.
+
+**For a time** (#1595). `zab share --days N PATH…`, which the agent runs when the participant
+asks for a time limit, writes a line `Days: N` (1 to 3650) in the share's commit's message,
+beside its nonce. The server reads it with the commit's date, once, and serves the share until N
+days after that date, as it serves an answer's snapshot for `ZAB_FILES_SNAPSHOT_DAYS` (*An answer's
+link ends*, above): its responses carry `Expires: <its end>`, a `max-age` of the seconds left
+and `must-revalidate`. From then on every URL of the share answers 410, with a page of its own: the share link
+has ended, and to get a link again, ask the participant for a new share link; it says nothing
+of where the files are, since a share outlives its repository. A message with two such lines,
+or one out of range, ends the share at once. So does a share whose commit is over 256 KiB, or
+anything but a commit at its ref, whose message the server then doesn't read: `zab share`
+refuses a message over 128 KiB, so no share it makes comes
+near that, and only one pushed by hand loses its link. `zab share --live` makes no version with
+a limit; a live ref pushed by hand at a share made for a time leads to that share, and so to its
+410 from its end on (#1600). A revocation still answers the plain
+404, before anything else. A share
+without the line is served until it is revoked, whatever its commit's date, and `shares` (*By
+hand*, below) shows the end of one with it, after its date: `…+00:00, ends 2027-01-18T16:40:12+00:00`,
+or `ends after 9999-12-31T23:59:59+00:00` for an end past the year 9999; for a share over
+256 KiB, `(over 256 KiB, or not a commit: not read)` in place of its date.
+- **Old and new together.** `zab share --days` gives its link only when its first opening
+  answers with that `Expires`, the share's end. A server before #1595 sends none, and would
+  serve the share until it is revoked, so the share is withdrawn, no link is given, and the run
+  says to share without `--days` only if the participant agrees; that server's copy, whose
+  link nobody has, goes at its next check. A VM's `zab share` before #1595 has no `--days`. So update this host first
+  (`!upgrade-files`), then roll the release out to the VMs.
+- **A rollback** to a release before #1595, by hand (*Rollback*, below), serves a share made
+  for a time until it is revoked. Before one, list them, `server.py shares`' lines with `, ends `
+  (*By hand*, below), and revoke each with `server.py unshare <repo> '<its link>'`. The helper's
+  own rollback puts back the release that ran before its update: from the first update after
+  this release's on, that one ends shares too; during the update that installs this release,
+  no VM makes a share for a time yet, when the VMs get the release after this host.
 
 **Revoked** (bounds): a share is looked up by the GitHub ID recorded with it
 (`/repositories/<id>`, which follows a rename and never names a new repository that took the
@@ -422,16 +608,143 @@ name). When that repository exists and has no share ref at the share's commit (`
 of its name now), the share is revoked: its ref deleted from the store, its objects pruned, and
 its commit recorded in the store's `zab-revoked`, so that no later fetch takes it again.
 - `zab share --revoke` deletes the ref on GitHub, then asks the server to check that share at
-  once (`POST /_zab/recheck/<repo>/<sha>`; each share once every 10 seconds, 120 checks an hour
-  in all, at most 30 of them for one repository, so that the holder of one link can't spend the
-  others' revocations), so its link answers 404 within seconds. The check answers `revoked` or `kept`, or a
-  503 when GitHub doesn't say (no token, no answer, the limit): never `kept` for a share it
-  couldn't decide.
+  once (`POST /_zab/recheck/<repo>/<sha>`, each share once every 10 seconds), so its link
+  answers 404 within seconds. The check lists the repository's refs first (`git ls-remote`, no
+  API call, 3,600 listings an hour in all). A share whose ref is listed is `kept`, at no other
+  cost, so someone holding the link and asking every 10 seconds spends nothing that its owner's
+  revocation needs (#1219), while the repository's listings last (*Limits*, below). When the ref is gone, every share and live link of the repository is
+  checked by its ID, on the **revocations' budget**: 120 an hour in all, at most 30 of them for
+  one repository, so that the holder of one link can't spend the others'. Refs that can't be
+  listed (a renamed repository, or the hour's listings spent) are checked the same way on the
+  **rechecks' budget**, also 120 an hour in all and 30 for one repository. The check answers
+  `revoked` or `kept`, or a 503 when GitHub doesn't say (no token, no answer, a limit): never
+  `kept` for a share it couldn't decide.
 - The hourly check (*Operations and bounds*) checks every share too: a ref deleted any other way
-  goes within about 65 minutes, or once GitHub answers again.
+  goes within about 65 minutes, or once GitHub answers again. It also deletes again the store's
+  ref of a share or link recorded revoked whose deletion failed, a lock left in the store say,
+  whatever GitHub has (#1287): revoked, it was never served, but its files stayed on disk. A
+  repository whose store can't be checked (a lock of another user's, say) is logged, `share check
+  failed repo=<repo>: …`, and the others are checked all the same (#1606).
 - A repository that is gone, or transferred to another owner, revokes nothing; nor does a
   failure, an outage or a bad token, as for the mirrors.
-- A browser that has opened a share keeps it: content responses are immutable for a year.
+- A browser that has opened a share keeps it: a share's content responses are immutable for a
+  year.
+- A revoked share's URL answers 404 at once, without the fetch an unknown commit's request
+  makes, so `zab share --revoke`'s probes of a live link's versions no longer wait out the
+  repository's 5 seconds between fetches each (#1287).
+- **An answer's link** (#1596) isn't a share, and has no recheck: `zab share --revoke <its
+  link>` deletes the turn refs at its commit on GitHub, and `--revoke-answers` every turn ref of
+  the repository; the next fetch of the mirror prunes them (*Operations and bounds*), and the
+  snapshot then answers the plain 404, as a revoked share does. The repository's share links
+  and live links are unchanged. The agent's tool leaves no record here: a turn ref pushed again
+  at the same commit would be served again. A deployer's `unshare-answer` or `unshare-answers`
+  (*By hand*, below) does record the commit, as a revoked share's is recorded, and its 404 then
+  holds whatever names the commit.
+- **The record**, `zab-revoked` in the repository's share store, holds a commit or a live link's
+  token on each line (#1608). Whatever adds to it, a check or a command by hand, writes it
+  whole, under the store's lock: its keys and the new ones go to a file of their own in the
+  store, which then replaces the record, with its mode (0600 for a new one). Before the
+  command says `revoked`, the system is asked to write all of it to the disk: that file, the
+  replacement, and the entry of a store made for it (`os.sync()`, #1606). A disk that fails at
+  that moment is reported by the kernel's log (`journalctl -k`), not by the command. So a write cut
+  short, by a full disk or a kill, leaves the record as it was, and revokes nothing: a command
+  by hand, unless killed, says so (`not revoked: …: its record can't be read or written (a full
+  disk, say): try again once it can`), a recheck
+  answers 503, and the hourly check says so in the journal (`share check: <n> of repo=<repo> not
+  revoked: …`) and tries again at its next run. A deployer's three commands (*By hand*, below)
+  run as another user than the owner of the mirrors and the share stores, root included, are
+  refused, exit 2, before anything is opened or made (`nothing revoked: the mirrors or the share
+  stores are another user's: run it as the files service's user, with sudo -u zab-files`), since a lock, a store or a record of that user's the service couldn't open at the
+  mode it makes them, 0600 (#1606). The record is read as
+  before, its words split at whitespace: a word that is no commit or token, which an append cut
+  short before #1608 could leave, or one with a byte that is no ASCII, revokes nothing, and
+  every other word still holds; the next write leaves it out, and puts each key on a line of its
+  own. No record at all is no revocation, as in every repository before its first.
+- **A record that is there and can't be read** (its permissions, an I/O error, a link that leads
+  nowhere, anything but a plain file) stops its repository, since a revoked link would open again
+  (#1606): every share, answer and live link of that repository answers 503, `Retry-After: 300`,
+  revoked or not, until the record can be read. The other repositories' links are served. The
+  journal says so once for each cause, `record of revocations unreadable repo=<repo>: <why>: its
+  links answer 503 until it can be read`, and once when it reads again, for 256 repositories at most
+  at a time: past them a repository is refused with no line of its own. The hourly check's line
+  ends with `; not checked, record unreadable: <repos>`. A deployer's commands revoke nothing
+  there, exit 1, with the cause. Look at it with `sudo ls -ld
+  /var/lib/zab-files/shares/<repo>.git/zab-revoked`: it is a file of `zab-files`'s, mode 0600.
+  Where that is right and the record still can't be read, a directory above it refuses: `sudo namei
+  -l` with the same path prints a line for each, with its mode and owner. Only when the file's line
+  begins with `-`, a plain file, with the wrong owner or mode, `sudo chown -h
+  zab-files:zab-files` of it, then `sudo -u zab-files chmod 600` of it, put it right, at the next
+  request. When it begins with anything else (`l`, a link; `d`; `p`), change nothing: root's
+  `chown` or `chmod` of a link changes the file it leads to. A link to a file that can be read
+  refuses nothing: the host reads that file as the record. **Once the record reads again, have the
+  host fetch the repository:** open `https://<host>/<repo>/<40 hex digits of your own>/`, a commit
+  nobody has, which answers `Not found`. A participant's `zab share --revoke` of an answer's link
+  asks the host for that fetch, which it refused meanwhile, so an answer revoked then opens again
+  until the next one; step 3 of *Removing a version for good* (*Live links*, below) says how to
+  look that it is gone from the mirror. A share or a live link revoked meanwhile opens again until
+  the next hourly check that reaches GitHub. **Don't remove the record, nor put an empty
+  one in its place:** every link revoked there would open again, an answer's at once, a share's or a live link's while its ref is
+  on GitHub. When it is lost for good, leave it as it is, and its repository refused: no procedure
+  is written to serve that repository again, since each link once revoked there would have to be
+  found first. Open an issue if you need one, with no link in it. **A record that is gone, or empty,
+  refuses nothing,** and no line says so: where a repair of the disk, or a copy of the store to
+  another, left it so, rename an empty one, then `sudo -u zab-files mkdir
+  /var/lib/zab-files/shares/<repo>.git/zab-revoked` has the repository refused again, from the next
+  request on, with no restart. The record's loss touches nothing on GitHub.
+- **Another part of a store that can't be read** (#1606). git takes a directory of refs that can't
+  be listed for an empty one, so a prune would delete the files of every share kept there. While
+  one can't be, or a ref's own file can't be read, or the store's `packed-refs` is empty, which git
+  never leaves it, no revocation in that repository deletes a file;
+  a link it revokes stops all the same. The journal says `share refs unreadable repo=<repo>: <why>:
+  no file of a revoked link is deleted until they can be read`, and the hourly check deletes those
+  files once every ref can be read. With `refs/zab/shares` closed, the shares there don't open: each answers `Not found`, or
+  `This link has ended` when an earlier prune packed its ref. `shares` and `unshare` don't find
+  the first kind, a live link's versions too: `unshare` says so, exits 1, and is to be run again
+  after the repair. One whose ref is deleted on GitHub meanwhile opens again after the repair,
+  until the next hourly check: put the directory right before a deletion request. Meanwhile a
+  recheck answers 503 for a link it can't find, and once it has revoked what it could find:
+  `zab share --revoke` then says that the server couldn't check the link. A live link whose
+  current version is revoked, or can't be found, doesn't move to a newer one until every ref can
+  be read.
+
+  An empty `packed-refs` (0 bytes: a failing disk, say) has lost the refs that it held. A share
+  still on GitHub is taken again when its link is opened, and a live link at the next hourly check;
+  any other answers `Not found`, its files still there. Leave that file as it is, and run no git
+  command by hand in that store: once the file is gone or written again, the next prune deletes the
+  files of the shares not taken again. **To revoke a share there meanwhile, open its link first:**
+  one still on GitHub is taken again, and `unshare` with its link then revokes it, and exits 1 since
+  its files stay. Before that it says `no such share`, and the next one to open the link brings the
+  share back. No procedure is written to put the lost refs back: open an issue if you need one, with
+  no link in it, for the links of a repository gone from GitHub, say, or for files to be deleted.
+
+  When `zab-share-ids` or `zab-share-names` can't be read, no share of the repository is taken,
+  and a new one's link answers 503, since writing the file would lose the other shares' entries.
+  With the wrong owner or mode, it is put right as the record is (above). One damaged for good, or
+  that the disk can't read, is renamed, `sudo -u zab-files mv
+  /var/lib/zab-files/shares/<repo>.git/zab-share-ids{,.old}` say: the next share taken writes a new
+  one, without the entries of those before it. Neither needs a restart. **Without its name in
+  `zab-share-names`, a live link's version stays open when `unshare` revokes the link,** exit 0:
+  revoke it by its own link, on its line in `shares <repo>` (its name there is `?`), or every share
+  of the repository with `all`. The hourly check gives only the link its name back, never a version.
+  Without `zab-share-ids` the hourly check also revokes nothing in that repository, and its line
+  ends with `; not checked, record unreadable: <repo> (zab-share-ids: <why>)`. `(zab-share-ids: a
+  share without its ID)` says that the file was deleted, or lost lines, since no share is taken
+  before its ID is written there. Such a share still opens, and the check never revokes it; nor
+  does a participant's `zab share --revoke`, which says that the file server couldn't check it, or
+  still served it, until its next check: that check won't revoke it either. `unshare` does (*By
+  hand*, below), by the share's link, or `all` for every share of the repository, and the line
+  stops once no such share is left. The participant's agent can then share the files again, under
+  a new link. A live link that has lost its ID with its share's stays at that version till then.
+
+  When the directory of the stores itself can't be listed, the hourly check checks nothing, and
+  its line ends with `; not checked, record unreadable: every repository (their directory:
+  <why>)`. To look for what can't be read, which prints nothing when all is well (from `/`, since
+  `find` complains of a directory of yours that `zab-files` can't enter; `-L`, since a link
+  among the refs is followed, by git as by the service):
+
+  ```bash
+  cd / && sudo -u zab-files find -L /var/lib/zab-files/shares \( ! -readable -o -type d ! -executable -o -name packed-refs -empty \)
+  ```
 
 **By hand** (a deployer, on the host, *SSH to the files host* below), for an organizer's
 request, after `!retire` or once the repository is gone. List a repository's shares, or every
@@ -456,7 +769,98 @@ sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/pyth
 ```
 
 It exits 1, with `not revoked: <name> (…) of <repo>: <why>`, for a share it didn't revoke (the
-store busy for 35 seconds: try again). Its outcome goes to the journal too, without the commit.
+store busy for 35 seconds, or its record or the store itself not to be written, on a full disk
+say: *The record*, above), and goes on to the others. Its outcome goes to the journal too, without the commit.
+A git lock in the store created more than 35 seconds ago, which only a killed process leaves,
+is removed first.
+A share revoked whose ref git still couldn't delete, a newer lock's say, is never served, but
+its files stay on disk: the command exits 1 then too, with `<name> (…) of <repo>: its ref
+couldn't be deleted, so its files stay on disk, never served, until the hourly check deletes
+them; …` (#1287). For a deletion request, run `shares <repo>` a minute later: while it lists
+that share or live link, run `unshare <repo> '<its link>'` again (by its link, which still
+matches it once the rest is gone; a name may not); once `shares` no longer lists it, its ref is
+gone. The prune that follows a revocation then removes the share's commit, and its files that
+no other share or link of the store holds, unless that prune failed. `sudo -u zab-files git -C
+/var/lib/zab-files/shares/<repo>.git cat-file -e <sha>`, with the share's commit, and the
+repository's name in lower case (git exits non-zero for a directory that isn't there too: `fatal:
+cannot change to …`), exits non-zero
+once the commit is gone; a file that another share holds too stays, as that share's. To prune by
+hand, first run the `find` above (*Another part of a store that can't be read*), which must print
+nothing: git would delete the files of every share whose ref it can't list. Then hold the store's
+lock, as the service does, so that no share being taken meanwhile loses its objects: `sudo -u
+zab-files flock /var/lib/zab-files/shares/<repo>.git/zab-store-flock git -C
+/var/lib/zab-files/shares/<repo>.git gc --prune=now`.
+
+**An answer's link** (#1596), after the VM has ended, has commands of its own.
+`unshare-answer <repo> '<link>'` revokes the answer that the link opens, with every other link of
+that answer: the whole link as it was posted, `https://<host>/<repo>/<commit>/…`, or its commit
+alone, the 40 hex digits that follow `/<repo>/` in it. A link to a source file's line ends in
+`#L<line>`, which may stay. Anything else is refused, exit 2, before
+anything is read: another repository's link, a live link, a link with a query (`?…`), another
+fragment (`#…`), a port, `..`, or a second run of 40 hex digits in it, or one with a quote or a
+blank around it (#1606). For a link of the repository's own that is refused so, give its commit. The
+command isn't told the host's own name, so it doesn't compare it. `unshare-answers <repo>` revokes every answer the
+files host has fetched for the repository, the tips of its mirror's `refs/zab/turns/*` when it
+reads them (one that the service fetches as the command runs may be left out: run it again),
+less a tag or anything else but a commit of 256 KiB at most, which is no answer's link
+(*An answer's link ends*): neither command records one. Each
+commit is recorded in the share store's `zab-revoked`, the store made for it if the repository
+has none (a directory with its lock and that record alone; the service makes it a bare
+repository too when it takes its first share there), and nothing is
+deleted: not the turn refs, which stay in the mirror and on GitHub, and nothing on GitHub, since
+the command pushes nothing. Every request for the commit, under any of its paths, then answers
+the plain 404 at once, even after it is pushed again under another ref. A commit the store
+keeps as a share, or as a live link's version, is no answer here: `unshare-answer` refuses it
+and names `unshare`, and `unshare-answers` leaves it out and says how many.
+
+```bash
+sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/python \
+  /opt/zab-files/workshop/files/server.py unshare-answer <repo> '<link, or its commit>'
+# answer revoked repo=<repo>: revoked by hand
+# revoked answer (<commit's first 12>) of <repo>
+sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/python \
+  /opt/zab-files/workshop/files/server.py unshare-answers <repo>
+# answer revoked repo=<repo>: revoked by hand     (once for each answer not recorded before)
+# revoked <n> answers of <repo>
+```
+
+An answer the host hasn't fetched isn't there to revoke: `no such answer of <repo>: the files
+host has fetched none at that commit`, exit 1, and nothing is recorded. Opening its link once
+makes the host fetch the repository's answers, within its limits (*Operations and bounds*); then
+run the command again. Either command exits 1, with `not revoked: answer (…) of <repo>: <why>`
+(`answers of <repo>` for the second), when the store is busy for 35 seconds (try again), its
+record can't be written, or the mirror or the store can't be read, and nothing is recorded. Run as
+another user than `zab-files`, root included, either command is refused, exit 2 (*The record*,
+above). Its outcome goes to the journal too,
+without the commit: `unshare-answer: revoked answer of <repo>`, `unshare-answers: revoked <n>
+answers of <repo>`.
+
+**A repository that was renamed** has a mirror and a share store here for each name that its links
+carry: run a command of this section, `shares` included, once under each name it has had. Where
+another repository has an old name now, its links are in the same store, and `all`, a name or
+`unshare-answers` would revoke them too: revoke a share or an answer there by its link. A live
+link's link also revokes the versions of the other repository's live link of the same name, if it
+has one; its participant's agent can then run `zab share --live` again.
+
+**A rollback** of the host to a release without these two commands, by hand (*Rollback*, below) or
+the helper's own, opens such an answer again while its turn ref is on GitHub or in the mirror:
+that release reads the record for shares alone (#1606). A release before #1686 also opens the
+revoked links of a repository whose record can't be read, where this one answers 503. Before one by
+hand, or once one has happened, for each answer revoked: delete on GitHub every `refs/zab/turns/*`
+at its commit (`git
+ls-remote` of the repository lists each with its commit; the bridge makes one for an answer, and
+someone may have pushed another by hand), since one that is left opens it. Then have the host
+fetch the repository, as in step 3 of *Removing a version for good* (*Live links*, below), and
+look that the mirror has none left:
+
+```bash
+sudo -u zab-files git -C /var/cache/zab-files/<repo>.git \
+  for-each-ref --format='%(refname)' --points-at <the answer's commit> refs/zab/turns/
+# (nothing)
+```
+
+A ref that it prints is still on GitHub, or that fetch failed or was put off: delete it there if
+it is, and open such a link again after a minute.
 
 ## Live links
 
@@ -484,34 +888,113 @@ moves only to a share on GitHub now, never to another commit, and only while the
 under the name, looked up at each move, is the one it was first taken from: a repository made
 again under the name can't move it, not even to a share of the old one that the store keeps.
 
-**A move** is taken when `zab share --live` asks, right after its share opens:
-`POST /_zab/recheck/<repo>/live/<token>`. That fetches the mirror and moves the link, with one
-lookup of the repository on GitHub. When the fetched mirror no longer has the link's ref, it is
-a revocation instead: every share and live link of the repository is checked with GitHub, as
-the hourly check does. It answers `live` (moved, or where GitHub's ref names already),
-`revoked`, or `kept` (left where it was: a target refused, or the repository gone); 404 when
-neither the store nor the mirror knows the token, and then fetches and asks nothing; 503 past a
-limit, when GitHub doesn't say, or when the fetch fails; 400 for a malformed token.
+**A move** is taken at the new share's first opening (#1112). `zab share --live` pushes the
+share, then the live ref at it, then opens the share. The server, which doesn't hold that share
+yet, fetches the mirror, and under the same fetch takes the share and moves each live link whose
+ref now names it, with one lookup of the repository on GitHub for them all. Only the share's
+owner knows its commit before the link leads there, so only the owner's opening moves a link.
+Opening a version the store already holds, as anyone with the link can, fetches and moves
+nothing. When the repository's ID can't be read, the opening answers 503 and takes nothing, and
+the run's retry fetches and moves again. The run moves the live ref only from where it read it,
+so a concurrent run's update is never overwritten. A run that never gets the opening's 200 puts
+the live ref back where it was, or deletes a first run's, only while it still names its share,
+and asks the recheck, before it withdraws the share (#1219): the opening may have moved the link
+all the same, and the recheck takes it back (*A move cut short*, below). When another run has
+moved the ref on since, the share is kept, since that run may put the link back to it; so is it
+when the move's answer was lost, since the move may land yet. A move that GitHub refused for its
+lease landed nothing, and its share goes.
 
-**Limits.** A move doesn't spend the share rechecks' budget, which revokes: each token moves at
-most once every 10 seconds, each repository 4 times a minute, and 1,200 moves an hour in all,
-each one fetch and one API call, well within the token's 5,000 calls an hour. A revocation
-spends the rechecks' budget, 120 an hour, at most 30 of them for one repository. Past the
-moves' limits, a live recheck makes only that revocation's check, which can revoke the link and
-never moves it. So participants updating their dashboards, or someone holding a link and asking
-every 10 seconds, can't block a revocation elsewhere.
+**A move cut short** (#1219). The opening takes the share, then points each link at it. A
+failure between the two, or between two links (a lock's timeout, a restart), leaves a link on
+the version before, or a first run's link nowhere, and the run's retried opening serves the
+share the server now holds, without a move. So does a live ref put back where it was after an
+opening whose answer never came, which may have moved the link: the bridge's `zab share --live`
+does that from #1219's client half (#1284). The next recheck, anyone's, finishes such a move.
+A first run's link, which the store doesn't hold yet, has its repository's ID recorded in
+`zab-share-ids` before its share is taken, so that its recheck finishes the move even once the
+mirror, the one place that named its token, is discarded, as it may be while the service is
+stopped; the hourly check then makes that mirror again and takes the link (#1287). A link so
+recorded whose ref the fetch shows gone, as a failed run deletes it, is revoked then, as a held
+link whose ref is gone.
+That happens only when GitHub's ref names a share the server already holds, which only the
+owner's opening takes. It runs under the repository's gate, after a fresh fetch, so a listing
+taken before the owner pushed and opened a newer version never moves the link back. The
+repository is looked up on GitHub, as at any move, and the finish spends the rechecks' budget
+(below), since a link that can't move (another repository under the name) is asked about again
+at each recheck.
 
-So a move is visible within seconds of the run, about the time of one fetch. A move that wasn't
-announced, and a first run whose own recheck failed, are taken at the hourly check, which also
-revokes a link whose ref is gone; an error in one repository there leaves the others' checked.
-The share the link left keeps working, at its own URL, until it is revoked.
+**The recheck**, `POST /_zab/recheck/<repo>/live/<token>`, which the run asks after the opening
+and `zab share --revoke` after deleting the link, lists the repository's refs on GitHub (`git
+ls-remote`, no API call). While the link's ref is there it answers `live` when the server's link
+names the share the ref names, or `kept` when not (that share not opened yet), and asks nothing
+more, unless the server already holds that share under a ref it follows
+(`refs/zab/shares/<name>`, not a nested one: #1287): then it finishes the move first (above), with
+a fetch and one API call (Codex round 1 on #1282). When the ref is gone, every share and live
+link of the repository is checked with GitHub, as the hourly check does, and the answer is
+`revoked`. It answers 404 when neither the store, with its record of a first run's link not
+taken yet (above), nor the mirror knows the token, and then asks nothing, or when only those do
+and GitHub no longer has its ref; 503 past a limit, when
+GitHub doesn't say, or when git can't read the server's own copy just then; 400 for a malformed
+token. A renamed repository's refs can't be listed under the old name, so its recheck checks the
+shares by their ID, as for a gone ref.
+
+**Limits.** A move takes no recheck, so no limit of the rechecks' holds it up. Every recheck, a
+share's or a live link's, lists the refs at most once every 10 seconds for each share or token,
+3,600 times an hour in all, and 900 of those for one repository (#1287). Those caps count the
+listing each recheck makes first; a check by ID, when a ref is gone or can't be listed, lists
+again on its own budget, below (Codex round 4 on #1332). While the ref is listed, it spends
+nothing more, unless it
+finishes a move or tries to. A revocation, a recheck that finds the ref gone, spends the
+**revocations' budget**: 120 an hour in all, at most 30 of them for one repository (#1219). Only
+the owner can delete a ref, and the revocation takes every share of the repository whose ref is
+gone, so their later rechecks answer 404 and spend nothing. Someone holding a share or live link
+and asking its rechecks every 10 seconds therefore spends none of that budget, and no API call
+but a finish's, and nothing of what the owner's moves at their opening, or revocations, need
+while the refs can be listed; an opening may still wait, 35 seconds at most, for a finish that
+holds the repository's gate (Codex round 6 on #1282), and a finish that makes a discarded mirror
+again spends one of the 60 new mirrors' fetches a minute, which every request that makes one
+shares (Codex round 7 on #1282). The **rechecks' budget**, also 120 an
+hour and 30 for one repository, is left to rechecks whose refs can't be listed and to moves
+finished at the recheck, tried ones included. Residual:
+- A link whose ref names a share the server holds but can't move it to (another repository
+  under the name pushed that ref) spends that budget, a fetch and an API call at each recheck,
+  and can so hold up the finish of another move cut short in its repository until the hourly
+  check (Codex round 4 on #1282).
+- Someone holding one live link knows its token and, from its redirects, each version's
+  commit: with ten versions, eleven keys, a recheck of each every 10 seconds spends its
+  repository's 900 listings in about 14 minutes (#1287 caps them; before, it spent the hour's
+  3,600 for every repository in about 55). That repository's live recheck then answers 503,
+  which `zab share --revoke` asks alone for 11 seconds, past a token's 10, then each version's
+  own recheck too, the link's current target first. A share's recheck is checked by its
+  repository's ID on the rechecks' budget, whose 30 for that repository the same person can
+  spend too; that repository's revocations then wait for the hourly check. The caps bound what
+  one repository takes, a quarter of either hour's budget; they reserve nothing for the others,
+  so floods in four repositories, or lighter ones in more, still spend the 3,600 listings or the
+  120 rechecks for every repository (Codex round 1 on #1332).
+- A renamed repository's refs can't be listed under its old name, so every recheck of its links,
+  a holder's and the owner's revocation alike, spends the rechecks' budget, which a holder can
+  spend first; the revocation then waits for the hourly check (Codex round 2 on #1280).
+- Once a new repository has the name of one that is gone, rechecks of the gone one's links find
+  their refs gone, and so spend that name's revocations. Each answers `kept`: a gone repository
+  revokes nothing.
+- A recheck's `kept` comes from the listing of the repository's name now; tying each listing to
+  the recorded ID would cost an API call a recheck. A repository renamed, with a new one under
+  its old name that holds the same share's commit, keeps that share served after the renamed
+  one deletes its ref, until the hourly check, which checks by ID. Pushing that commit takes
+  read access to the renamed repository (Codex round 1 on #1280).
+
+So a move is visible within seconds of the run, about the time of one fetch. A move taken some
+other way, such as one an older server's opening left to its recheck, is taken at the hourly
+check, which also revokes a link whose ref is gone. An error in one repository there leaves the
+others' checked. The share the link left keeps working, at its own URL, until it is revoked.
 
 **Revoked.** `zab share --revoke NAME` deletes the live ref and every `live.<NAME>.…` share on
 GitHub, then asks the recheck above: the link, and the versions it led to, answer 404 at once.
 A revoked token is recorded in `zab-revoked` and never taken again. By hand, on the host,
 `shares` lists live links too, one line each, `<repo>  <name>  live  /<repo>/live/<token>/
 /<repo>/<sha>/`; and `unshare <repo> <NAME>`, or the live link, or the token, revokes it with its
-shares at once:
+shares at once, a link recorded but not held yet (*A move cut short*) included, which `shares`
+doesn't list and `all` takes too:
 
 ```bash
 sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/python \
@@ -520,6 +1003,64 @@ sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/pyth
 # revoked live link <name> of <repo>
 # revoked live.<name>.<time> (<sha's first 12>) of <repo>
 ```
+
+Like any share the server hasn't taken yet, the version of a recorded link whose move was cut
+before its share was taken isn't revoked by `unshare`, which revokes only the link then: while
+its ref is on GitHub, a request for its own URL takes it, and so may the hourly check through
+another token of the link that names the same version, though never through the token revoked
+(#1287; Codex round 4 on #1332). `unshare <repo> <NAME>` revokes every token of the name that
+the store holds or has recorded, or that the mirror names, as the last fetch left it (#1386), by the
+store's name where the store knows the link: one whose name the store has lost, as after a
+rollback, is `?` in `shares` until the next move or hourly check, and its link, its token or
+`all` revokes it (#1606), but until then only `all` revokes its versions with it: each that
+`shares` still lists is revoked by its own link. That check gives only the link its name back: a
+version that is itself `?` in `shares`, its name lost with `zab-share-names` (*Share links*,
+above), stays open after it too when `unshare` revokes the live link: revoke it by its own link, or
+with `all`. When git can't read the mirror, or the mirror is a
+folder without its `HEAD`, as a stop while it was being made leaves one, it says so, revokes the
+others, and exits 1. Then, while the repository is on GitHub, run `server.py purge <repo>`
+(*Operations and bounds*), have the host fetch the repository again (step 3 of *Removing a
+version for good*, below), and run `unshare` again. A token pushed since
+that fetch isn't there to revoke, nor is one that only GitHub names because the mirror is gone:
+`unshare` doesn't say so. Deleting the version's share refs on GitHub keeps any check whose fetch comes after it from
+taking it. A check or request that fetched just before may still take it, from the mirror it
+fetched, and a slow check does so more than a minute later (#1386).
+
+**Removing a version for good,** as for a deletion request, while its repository is still on
+GitHub. In this order (#1386):
+1. **On GitHub, delete every ref at the version's commit,** which `git ls-remote` of the
+   repository lists: each `refs/zab/shares/*` (a version pushed under a second name has two, and
+   the host takes it through any; Codex round 4 on #1373), and each `refs/zab/turns/*`, which
+   someone may have pushed there by hand, and which opens the version's URL as an answer's; and
+   each `refs/zab/live/*`, a live link that still leads to the version, which then ends (to keep
+   the link, have `zab share --live` run again first, which moves it to a new version).
+2. **On the host, `sudo systemctl restart zab-files`** (participants' links answer 502 for a few
+   seconds). It ends every check and request that fetched before step 1.
+3. **Have the host fetch the repository, which drops those refs from its mirror:** open
+   `https://<host>/<repo>/<40 hex digits of your own>/`, a commit nobody has, which answers `Not
+   found`. Then, on the host, `sudo -u zab-files git -C /var/cache/zab-files/<repo>.git
+   for-each-ref --points-at <the version's commit>` must print nothing. If it prints a ref, that
+   fetch failed or was put off: open such a link again after a minute.
+4. **`shares <repo>`,** on the host, until no line of it names the version's commit. If a live
+   link's line does (`<repo>  <name>  live  …`), the store still keeps that link, and the
+   version's files with it. A link deleted in step 1: run `unshare <repo> '<the live link>'`,
+   which revokes it and every version made for it. A link you keep: the hourly check moves it, so
+   look again after that. If a share's line does, run `unshare <repo> '<its link>'`,
+   which also records the commit, so that nothing takes it again.
+
+The prune after step 4's `unshare` takes the version's files out of the store, unless it failed
+or another share holds them: *By hand* (*Share links*, above) has the command that says whether
+the commit is gone, `cat-file -e`, and the prune to run by hand. They are still on the host's
+disk: the mirror has the version's objects too, which no URL reaches, until a gc of git's own drops them, at no set time, or
+until `server.py purge <repo>`, run after step 3, removes the mirror: its line names what it couldn't
+delete, and it exits 1 then (*Operations and bounds*). The next request that fetches makes the mirror again from GitHub, without them (#1599), but for a
+file that another version, share or answer still on GitHub holds too, which comes back with it and
+opens by that one's link: to be rid of the file, remove each of those.
+
+The version's URL then answers `Not found`. That answer alone, without these steps, is a spot
+check, since a read of the store that fails, a git that times out say, answers the same (Codex
+round 3 on #1373). Once the repository is deleted, `unshare <repo> all` revokes every share and
+live link the host still keeps of it.
 
 **Upgrading to live links.** A host updated with *Updating a running server* (below) serves
 them from its restart: the first fetch of each mirror after it takes `refs/zab/live/*`, and no
@@ -695,11 +1236,13 @@ such a rule by hand, and look, before you connect.
 **Connect** as `ubuntu`, with your own key, and never forward your agent or X11:
 
 ```bash
-ssh -o ForwardAgent=no -o ForwardX11=no ubuntu@<host>
+ssh -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ForwardX11=no ubuntu@<host>
 ```
 
-Your `known_hosts` has the host's key from your earlier logins. If ssh asks you to confirm one,
-answer only after comparing its `ED25519` fingerprint with the one those logins accepted
+Your `known_hosts` has the host's key from your earlier logins. Every login on this page has
+`-o GlobalKnownHostsFile=/dev/null`: without it, ssh would take a key from your machine's
+`/etc/ssh/ssh_known_hosts` too. If ssh asks you to confirm one, answer only after comparing its
+`ED25519` fingerprint with the one those logins accepted
 (`ssh-keygen -l -F <the host's address>`) or with the console's (§2).
 
 ## Updating a running server
@@ -737,10 +1280,22 @@ sudo systemctl disable --now zab-files-update.timer &&
   finished: step 1 would remove the `.old` it may need, and its recovery, once its timer runs
   again, would roll this route's release back, or, a rollback out of its tries, leave the host
   broken as it is. `sudo systemctl enable --now zab-files-update.timer`, and open an issue with
-  what `ls -d /opt/zab-files*` and `sudo ls /var/lib/zab-files-update` print. No `idle`
-  (systemctl's `Failed to …` instead): the timer may not be stopped; open an issue with that
-  line. `idle` and neither word (sudo's own line instead): nothing was asked; find out why sudo
-  fails.
+  what `ls -d /opt/zab-files*` and `sudo ls /var/lib/zab-files-update` print; unless `pending`
+  is a `switch-pending` alone beside `/opt/zab-files` and `/opt/zab-files.new`, with no
+  `/opt/zab-files.old`: a switch cut before its renames, or put back, that the helper's runs
+  haven't finished (#1363). With the timer on again, its next run removes the marker once
+  `zab-files` answers (a helper from before #1336, such as 0.2.25's, removes it without asking:
+  step 1's `systemctl is-active zab-files caddy` then says whether it runs). Where the marker
+  stays, that run's line says why (`sudo journalctl -u zab-files-update -n 30 --no-pager`):
+  - a line about the service alone: **`broken`**'s *A line about the service alone* (below);
+  - the disk's own error (`Read-only file system`, `No space left on device`), at the marker's
+    removal or before it, at the helper's lock say: **`broken`**'s *Paste again first* and its
+    bullet on a try's count (below);
+  - anything else: the issue, as above.
+
+  Then this chain again. No `idle` (systemctl's `Failed to …` instead): the timer may not be
+  stopped; open an issue with that line. `idle` and neither word (sudo's own line instead):
+  nothing was asked; find out why sudo fails.
 
 For the deployer, who runs every step. It deploys a reviewed commit of `workshop/files`, with the zab
 denylist it imports, to the files host, and never leaves it without a working service. It works
@@ -803,12 +1358,14 @@ URL='<a snapshot link to a Markdown or source file>'
   selftest you push yourself with your own key, your own participant repository, `<your slug>`,
   is a fine one too: the selftest only adds a ref
   under `refs/zab/turns/selftest/`. It creates no branch and changes no existing ref.
-- **The snapshot link** is any answer of one of your own bots that links a Markdown or source
-  file on your host, `https://<host>/…`. Copy the link from Zulip. It is a capability: keep it in
-  this terminal. **A host that has served no bot turn yet** has the snapshot §4's selftest left,
-  with a `README.md`: `https://<host>/<scratch>/<its commit>/README.md`, its commit the first
-  field of the line that `git ls-remote "git@github.com:$FILES_ORG/<scratch>.git"
-  'refs/zab/turns/selftest/*'` prints. Run that alone: ssh may ask for your key's passphrase.
+- **The snapshot link** is an answer's of one of your own bots, from the last 29 days, that links
+  a Markdown or source file on your host, `https://<host>/…`. An older one answers 410 once the
+  host runs #1595 (*An answer's link ends*; fewer days with a shorter `ZAB_FILES_SNAPSHOT_DAYS`,
+  §3), which step 7 would take for a failure. Copy the link from Zulip. It is a capability: keep
+  it in this terminal. **Without such an answer,** run §4's selftest first: it leaves a snapshot
+  with a `README.md`, `https://<host>/<scratch>/<its commit>/README.md`, its commit the first
+  field of the line that `git ls-remote "git@github.com:$FILES_ORG/<scratch>.git" '<the ref its
+  last line names>'` prints. Run that alone: ssh may ask for your key's passphrase.
 
 #### 0.2 The checkout
 
@@ -939,8 +1496,8 @@ port 22, such as `-1` (all traffic) or a port range around 22, means someone cha
 ### 1. Log in, with the tunnel (A)
 
 ```bash
-ssh -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=no -o ExitOnForwardFailure=yes \
-  -L 8081:127.0.0.1:8081 ubuntu@<host>
+ssh -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ForwardX11=no \
+  -o ClearAllForwardings=no -o ExitOnForwardFailure=yes -L 8081:127.0.0.1:8081 ubuntu@<host>
 ```
 
 `-L` forwards the laptop's port 8081 to step 5's staged server, as long as this session lasts.
@@ -1008,19 +1565,26 @@ ls -d /opt/zab-files*
 ### 2. `python3-venv` (A)
 
 ```bash
-sudo apt-get update -q
-sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
-  apt-get install -y -q -o DPkg::Lock::Timeout=300 python3-venv
+sudo apt-get update -q &&
+  sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+  apt-get install -y -q --no-remove -o Dpkg::Options::=--force-confold \
+  -o DPkg::Lock::Timeout=300 python3-venv
 dpkg-query -W -f='${Status}\n' python3-venv
 # install ok installed
 ```
 
 `NEEDRESTART_MODE=l` makes needrestart list the services to restart, and restart none:
 `zab-files` keeps running on what it loaded until step 6, even if apt upgrades `python3.12`
-with it (`python3.12-venv` needs the same version). `apt-get update` stops at once while another
-apt holds the lists' lock (`Could not get lock …/lists/lock`): run it again once that apt has
-ended. The install waits up to 300 s for dpkg's, which unattended-upgrades holds while it
-installs.
+with it (`python3.12-venv` needs the same version). `--no-remove` makes apt stop, with nothing
+installed, where the install would remove a package (`-y` alone would remove one that isn't
+essential), and `--force-confold` keeps a configuration file changed on the host where a package
+brings a new one, with no prompt (`DEBIAN_FRONTEND=noninteractive` doesn't cover dpkg's).
+`apt-get update` stops at once while another apt holds the lists' lock (`Could not get lock
+…/lists/lock`), and then the install doesn't run, on lists that may be old: run the block again
+once that apt has ended. An update that only warns of a source out of reach (`W: Some index
+files failed to download`) exits 0, and the install runs on the lists apt kept. The install
+waits up to 300 s for dpkg's locks, which unattended-upgrades holds while it installs. It is the
+bootstrap block's own command, as a test pins.
 
 ### 3. Stage the code (B, then A)
 
@@ -1031,7 +1595,7 @@ fails if `/opt/zab-files.new` exists, and then nothing is extracted:
 git -C ~/zab-files-update archive HEAD src/zab/__init__.py src/zab/admin/__init__.py \
     src/zab/admin/tagcheck.py src/zab/workspace/__init__.py src/zab/workspace/denylist.py \
     workshop/adminserver/files-host workshop/adminserver/github-known-hosts workshop/files |
-  ssh -o ForwardAgent=no -o ForwardX11=no ubuntu@"$FILES_HOST" \
+  ssh -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ForwardX11=no ubuntu@"$FILES_HOST" \
     "sudo mkdir -m 0755 /opt/zab-files.new && sudo tar -x -C /opt/zab-files.new &&
      echo $(git -C ~/zab-files-update rev-parse HEAD) | sudo tee /opt/zab-files.new/REVISION"
 # the commit's full ID
@@ -1432,6 +1996,12 @@ sleep 330; sudo journalctl -u zab-files --since '10 min ago' --no-pager -o cat |
   once; the line names them.
 - **`not found` above 0, with `removed …`:** those repositories are gone on GitHub, and their
   mirrors with them.
+- **`; not checked, record unreadable: <repos>`,** at the end of the share check's line: the links
+  of those repositories answer 503 (#1606). *The record* (*Share links*) says how to put each right.
+  `every repository (their directory: <why>)` is the stores' own directory, which can't be listed,
+  and `<repo> (zab-share-ids: <why>)` a repository whose links still open, but of which the check
+  revokes none, or, at `a share without its ID`, every one but such a share: *Another part of a
+  store that can't be read*, there too.
 
 For each of the first three, stop and check the token's repository access (§3: all
 repositories, Contents read-only) before purging anything; then purge by hand those the line
@@ -1467,18 +2037,23 @@ helper's next run, in its own unit, writes `ready` with what runs now: the relea
 commit and `files_tree` as the tree records them. A tree updated by hand has no `FILES_TREE`,
 so `!version` says `· unknown` until the next in-band update; a release put back keeps its
 own. But a run that finds a request served, a replayed one that a killed apply left, ends
-before it says `ready`, and the status would stay missing. So the status is moved only when
-the request's URL, from `update.toml`, answers `404`, none served; at any other answer,
-nothing is moved, and the timer stays off. After a route that changed nothing (a stop at step
-1, a failed step 4 or 5, a switch's cut undone), the status stays as it is: a `broken` one is
-what has the helper's next run check the service.
+before it says `ready`, and the status would stay missing. A replay needs a request the helper
+took before, so root says first whether it ever took one (`taken.jsonl`), as *After an update
+by hand* asks (#1164). Where it took none, the status is moved at any answer of the request's
+URL, from `update.toml`, but a `2xx`: with no request read, the helper's next run writes
+`ready` all the same, while any `2xx` is a body it takes for a request. Where it took one,
+only at `404`, none served; at any other answer, nothing is moved, and the timer stays off.
+At `200`, a request served, nothing is moved either way. After
+a route that changed nothing (a stop at step 1, a failed step 4 or 5, a switch's cut undone),
+the status stays as it is: a `broken` one is what has the helper's next run check the service.
 
 ```bash
-U=$(sudo sed -n 's/^request = "\(.*\)"$/\1/p' /etc/zab-files/update.toml) && [ -n "$U" ] &&
-  { A=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 20 "$U") || A=000; } &&
-  case $A in
-    404) sudo sh -c 'test ! -e /var/lib/zab-files-update/status/status.json || mv -f /var/lib/zab-files-update/status/status.json /var/lib/zab-files-update/status/status.json.before-hand' && echo "moved aside" ;;
-    200) echo "stopped: a request is served at $U" ;;
+LEDGER=$(sudo sh -c 'if test -s /var/lib/zab-files-update/taken.jsonl; then echo "requests taken"; else echo "none taken"; fi') &&
+  U=$(sudo sed -n 's/^request = "\(.*\)"$/\1/p' /etc/zab-files/update.toml) && [ -n "$U" ] &&
+  { A=$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 30 "$U") || [[ $A == 2[0-9][0-9] ]] || A=000; } &&
+  case "$LEDGER:$A" in
+    *:200) echo "stopped: a request is served at $U" ;;
+    *:404 | "none taken":[!2]*) sudo sh -c 'test ! -e /var/lib/zab-files-update/status/status.json || mv -f /var/lib/zab-files-update/status/status.json /var/lib/zab-files-update/status/status.json.before-hand' && echo "moved aside" ;;
     *) echo "stopped: $U answered $A, neither a request nor none (000: no answer)" ;;
   esac
 # moved aside
@@ -1487,26 +2062,34 @@ U=$(sudo sed -n 's/^request = "\(.*\)"$/\1/p' /etc/zab-files/update.toml) && [ -
 - `moved aside`: go on.
 - `stopped: a request is served at …`: nothing was moved; **not** the timer's block below,
   which stays off. The request says whose it is: `curl -s --noproxy '*' <that URL>` prints
-  it, with its `expires` and `nonce`. `expires` not past: an apply at work, which withdraws
-  it at its end, within 20 minutes. Past: one an apply that was killed left, which nothing
-  but the next apply withdraws. Withdraw it on the admin server as an apply withdraws its
-  own: by its nonce, under the request directory's lock, as `zab-admin`, whose the directory
+  it, with its `expires` and `nonce`. Note both. `expires` not past: an apply at work, which
+  withdraws it at its end, within 20 minutes; or one that was killed after it published the
+  request (a `kill -9` withdraws nothing), which stays served. Either way, wait until
+  `expires`, at most 25 minutes after the request was published, then run this block again
+  until it says `moved aside`. A request still served then is the one a killed apply left
+  only where `curl` prints the nonce you noted; another nonce is a new apply's, at work
+  (Codex on #1297): note its own, and wait for its `expires` in turn. Past, with the nonce you
+  noted: one an apply that was killed left, which nothing but the next apply withdraws.
+  Withdraw it on the admin server as an apply withdraws its own: by the nonce you noted, whose
+  `expires` is past, under the request directory's lock, as `zab-admin`, whose the directory
   is (ADMIN §1.3), so that a request an apply has put there since is kept:
 
   ```bash
-  sudo -u zab-admin flock /var/lib/zab-files-request/.lock /usr/bin/python3 -I -c 'import json, os, sys; p = "/var/lib/zab-files-request/request.json"; os.path.exists(p) or sys.exit("none served: withdrawn already"); f = json.load(open(p)); f.get("nonce") == sys.argv[1] or sys.exit("another request, kept"); os.unlink(p); print("withdrawn")' <its nonce>
+  sudo -u zab-admin flock /var/lib/zab-files-request/.lock /usr/bin/python3 -I -c 'import json, os, sys; p = "/var/lib/zab-files-request/request.json"; os.path.exists(p) or sys.exit("none served: withdrawn already"); f = json.load(open(p)); f.get("nonce") == sys.argv[1] or sys.exit("another request, kept"); os.unlink(p); print("withdrawn")' <the nonce you noted>
   # withdrawn
   ```
 
   `none served: withdrawn already`: an apply has withdrawn it since. Then this block again, on
-  the files host, until it says `moved aside`.
-- `stopped: … answered …, neither a request nor none`: nothing was moved, and the timer stays
-  off: the helper couldn't tell either. Find out why the admin server doesn't answer (its
-  Caddy, the network), then this block again.
-- No line of the block's: nothing was moved (`update.toml` couldn't be read, has no `request`
-  line, or sudo failed: the line above says which, or there is no line at all). The timer
-  stays off: open an issue with that line, or with what `sudo grep -c '^request = '
-  /etc/zab-files/update.toml` says.
+  the files host, until it says `moved aside`. `another request, kept`: the one served now is a
+  new apply's, and nothing was withdrawn: note its nonce, and wait for its `expires` as above.
+- `stopped: … answered …, neither a request nor none`: on a host whose helper took requests
+  before, or at a `2xx` other than `200`, nothing was moved, and the timer stays off: the
+  helper couldn't tell either. Find out why the admin server answers so (its Caddy, the
+  network), then this block again.
+- No line of the block's: nothing was moved (root couldn't say whether the helper took a
+  request, `update.toml` couldn't be read or has no `request` line, or sudo failed: the line
+  above says which, or there is no line at all). The timer stays off: open an issue with that
+  line, or with what `sudo grep -c '^request = ' /etc/zab-files/update.toml` says.
 
 **Then, whichever way this route ends** (step 7, a failed step 4 or 5, step 6 stopped before
 its renames, *Rollback*, a chain put right as *Rollback*'s last paragraph says, a stop at step
@@ -1589,7 +2172,12 @@ below uses them), step 0.5 on the network you share with an agent machine, then 
 then log in, in A, as step 1 begins, and on a host bootstrapped already, the chain of *On a
 host bootstrapped already* (above), which must say `idle` and `none`. Not the rest of step 1:
 its last block removes `/opt/zab-files.old`, which is what this puts back. In **A**, one chain
-puts the previous code and its unit back, and restarts; it prints `stopped` if a command fails:
+puts the previous code and its unit back, and restarts; it prints `stopped` if a command fails.
+Weeks after the update, 0.1's snapshot link may have ended, and answers 410 where B's check
+expects 200: give `URL=` a link from the last 29 days, as 0.1 says (#1599). Before a rollback to a
+release without #1743, run the `find` of *Another part of a store that can't be read* (*Share
+links*, above): while it prints a path, that release's next prune in that store can delete the
+files of shares that nobody revoked.
 
 ```bash
 test -f /opt/zab-files.old/zab-files.service.installed && test ! -e /opt/zab-files.failed &&
@@ -1603,6 +2191,15 @@ test -f /opt/zab-files.old/zab-files.service.installed && test ! -e /opt/zab-fil
 # active
 grep '^ExecStart=' /etc/systemd/system/zab-files.service
 # step 1's line: ExecStart=/opt/zab-files/venv/bin/python /opt/zab-files/workshop/files/server.py
+```
+
+Then, still in **A**, needrestart's drop-in (*Library updates*) comes out if the release put back
+has none, since that release takes no library update up itself; it prints the drop-in's path,
+or `no drop-in`:
+
+```bash
+test -f /opt/zab-files/workshop/adminserver/files-host/needrestart.conf || sudo rm -f /etc/needrestart/conf.d/zab.conf
+ls /etc/needrestart/conf.d/zab.conf 2>/dev/null || echo "no drop-in"
 ```
 
 The rollback puts back the release before the running one, which is in `/opt/zab-files.old`: the
@@ -1624,7 +2221,7 @@ since ssh may ask for your key's passphrase. The service logs neither SHAs nor t
 file before you send it:
 
 ```bash
-ssh -o ForwardAgent=no -o ForwardX11=no ubuntu@"$FILES_HOST" \
+ssh -o GlobalKnownHostsFile=/dev/null -o ForwardAgent=no -o ForwardX11=no ubuntu@"$FILES_HOST" \
   "sudo journalctl -u zab-files -u zab-files-staged --since '2 hours ago' --no-pager" > ~/zab-files-update.log
 ```
 
@@ -1719,12 +2316,13 @@ the helper*, below).
   the host serves, used for nothing else, such as `<org>/zab-files-scratch`. **Never a
   participant's repository,** nor any other that holds work: the block gives the host a deploy
   key with write access to it, and a deploy key's write access is to the whole repository, its
-  branches included, not to `refs/zab/` alone. The host's token must read it (§3);
+  branches included, not to `refs/zab/` alone. The host's token must read it (§3). *The
+  scratch repository*, below, makes it from B and checks first that `gh` can (#1181);
 - you hold the dedicated key (BOOTSTRAP §2.1) and know its fingerprint:
   `ssh-keygen -lf ~/.ssh/zab-deployer.pub` prints it, `SHA256:…`;
 - in A, **a fresh login as `ubuntu` with that key**, never inside tmux or screen, nor after
-  `sudo -i`: `ssh -o IdentitiesOnly=yes -o ForwardAgent=no -o ServerAliveInterval=30 -i
-  ~/.ssh/zab-deployer ubuntu@<host>`.
+  `sudo -i`: `ssh -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o ForwardAgent=no
+  -o ServerAliveInterval=30 -i ~/.ssh/zab-deployer ubuntu@<host>`.
   The block checks this session's key, from sshd's own log line for this very connection, before
   it removes every other key from `authorized_keys`, so that the key that logged in logs in
   again. The keepalive is for a host without the helper, where the block is quiet for minutes
@@ -1732,6 +2330,76 @@ the helper*, below).
 - a test files host has a name as production does, `<its public address, dashed>.sslip.io` (as
   `203-0-113-5.sslip.io`), so that Caddy gets its certificate and the helper's selftest reaches
   it by `https`, as on production.
+
+**The scratch repository, in B** (#1181). `gh`, signed in on the laptop, must be able to make
+a private repository in the organization and be admin on it: the block below makes it and turns
+off its Actions, and the bootstrap's first paste ends with a deploy key to add to it, which only
+an admin of the repository can do, then list. So the block checks that first, before it changes
+anything: `gh`'s account is an active owner of the organization (its membership's role reads
+`admin`), or the repository is there already with that account admin on it. Otherwise it stops
+and names both ways out: sign `gh` in as an owner (`gh auth login`), or have an owner make the
+repository as this block does (the `gh repo create` line it prints) and grant this account
+Admin on it. A repository that is there already isn't made again, and is taken only as this
+block makes it, before anything is changed in it: its description is the block's, it has one
+branch, no tag and one commit, whose tree is one `README.md` of at most 200 bytes, holding the
+repository's name, its description, or both, and nothing else. So a mistyped `SCRATCH` that
+names a participant's repository, or any other that holds work, stops there, its description
+and file names not shown, with nothing changed in it. Set its first two lines, `SCRATCH` as
+for the bootstrap's block (such as `zab-files-scratch`), then paste it whole:
+
+```bash
+FILES_ORG=<org>
+SCRATCH=<a private repository in that organization, by its name alone>
+( set -euo pipefail
+  LC_ALL=C  # bash's own patterns below take ASCII letters and digits alone, whatever the login's locale
+  export GH_HOST=github.com  # the host pushes to github.com, whatever host gh would ask
+  stop() { echo "stopped: $*"; exit 1; }
+  [[ $FILES_ORG =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ ]] || stop "FILES_ORG='$FILES_ORG'"
+  [[ $SCRATCH =~ ^[A-Za-z0-9_.-]{1,100}$ && $SCRATCH != . && $SCRATCH != .. ]] || stop "SCRATCH='$SCRATCH'"
+  KEPT="zab: the files host's selftest pushes here"
+  MAKE="gh repo create $FILES_ORG/$SCRATCH --private --add-readme --description \"$KEPT\""
+  ME=$(gh api user --jq .login) && [ -n "$ME" ] || stop "gh is signed in as nobody: gh auth login"
+  ROLE=$(gh api "orgs/$FILES_ORG/memberships/$ME" --jq '.role + " " + .state' 2>/dev/null) || ROLE=none
+  ADMIN=$(gh api "repos/$FILES_ORG/$SCRATCH" --jq .permissions.admin 2>/dev/null) || ADMIN=none
+  [ "$ROLE" = "admin active" ] || [ "$ADMIN" = true ] ||
+    stop "gh's account $ME can't make $FILES_ORG/$SCRATCH, nor is it admin on it (its role in $FILES_ORG: $ROLE). Either sign gh in as an owner of $FILES_ORG (gh auth login), or have an owner make it ($MAKE) and grant $ME Admin on it; then paste this again. Nothing was changed"
+  echo "ok: gh's account $ME is $([ "$ROLE" = "admin active" ] && echo "an owner of $FILES_ORG" || echo "admin on $FILES_ORG/$SCRATCH")"
+  MADE=
+  if [ "$ADMIN" = none ]; then
+    gh repo create "$FILES_ORG/$SCRATCH" --private --add-readme --description "$KEPT" >/dev/null ||
+      stop "$FILES_ORG/$SCRATCH can't be made (gh's line above)"
+    MADE=1 && echo "made: $FILES_ORG/$SCRATCH"
+  fi
+  VIS=$(gh repo view "$FILES_ORG/$SCRATCH" --json visibility --jq .visibility) && [ "$VIS" = PRIVATE ] ||
+    stop "$FILES_ORG/$SCRATCH is ${VIS:-not read}: the selftest refuses a public repository"
+  [ -n "$MADE" ] || {  # there already: taken only as this block makes it
+    R="repos/$FILES_ORG/$SCRATCH"
+    WHAT=$(gh repo view "$FILES_ORG/$SCRATCH" --json description --jq .description) || WHAT='?'
+    BRANCHES=$(gh api "$R/branches" --jq length) || BRANCHES='?'
+    TAGS=$(gh api "$R/tags" --jq length) || TAGS='?'
+    COMMITS=$(gh api "$R/commits?per_page=2" --jq length) || COMMITS='?'
+    ROOT=$(gh api "$R/commits?per_page=1" --jq '.[0].commit.tree.sha') &&
+      FILES=$(gh api "$R/git/trees/$ROOT" --jq '[.tree[] | "\(.path) \(.type) \(.mode) \(.size)"] | join(", ")') || FILES='?'
+    SMALL=no MORE='?'
+    [[ $FILES =~ ^README\.md\ blob\ 100644\ ([1-9][0-9]{0,2})$ ]] && [ "${BASH_REMATCH[1]}" -le 200 ] && SMALL=yes
+    [ $SMALL = yes ] && TEXT=$(gh api "$R/contents/README.md" --jq .content | base64 -d) &&
+      MORE=$(printf '%s\n' "$TEXT" | tr -d '\r' | awk -v t="# $SCRATCH" -v k="$KEPT" '$0 == t || $0 == k { h++; next } $0 != "" { n++ } END { print n + 0, (h > 0) }') || MORE='?'
+    [ "$WHAT|$BRANCHES|$TAGS|$COMMITS|$SMALL|$MORE" = "$KEPT|1|0|1|yes|0 1" ] || {
+      SAID=
+      [ "$WHAT" = "$KEPT" ] || SAID+="another description, or none read; "
+      [ $SMALL = yes ] || SAID+="a tree other than one README.md of 1 to 200 bytes, or none read; "
+      [ $SMALL = no ] || [ "$MORE" = "0 1" ] || SAID+="a README that holds more than its name and description, or neither, or none read; "
+      stop "$FILES_ORG/$SCRATCH was there already, and isn't as this block makes it: ${SAID}$BRANCHES branches, $TAGS tags and $COMMITS commits on its default branch, where 1, 0 and 1 are asked. Its description and file names aren't shown: it may hold someone's work. Nothing was changed in it"
+    }
+  }
+  gh api -X PUT "repos/$FILES_ORG/$SCRATCH/actions/permissions" -F enabled=false >/dev/null &&
+    [ "$(gh api "repos/$FILES_ORG/$SCRATCH/actions/permissions" --jq .enabled)" = false ] ||
+    stop "Actions aren't off in $FILES_ORG/$SCRATCH"
+  echo "ok: $FILES_ORG/$SCRATCH is private, and its Actions are off" )
+# ok: gh's account <you> is an owner of <org>
+# made: <org>/<scratch>
+# ok: <org>/<scratch> is private, and its Actions are off
+```
 
 **The admin server may be offline during the bootstrap,** and need not name this host yet (its
 `files_host_url`). A first install reads no request: the deployer names the release.
@@ -1741,17 +2409,31 @@ server serves then: with an `!upgrade-files` approved meanwhile, step 7 is that 
 7 minutes, and the status the block prints after it is that plan's, with the release it
 installed. The block then asks `REQUEST_URL` itself, to say whether it answers. With no request
 read (none served, or no answer), the helper's first run still says `ready`, or `done` after a
-first install. Run again later, the status keeps the last plan's end
+first install. While the admin server doesn't serve `REQUEST_URL` (stopped, say), every run of
+the timer's, a minute or so apart, fails with one line that says why, `zab-files-update: the
+request's URL answered …` (an HTTP error other than 404, or `malformed HTTP`), `… can't be
+read: …` or `… took over 30 s`, beside systemd's own lines for a failed run: nothing is to be
+put right, and the first run once it answers reads requests again (#1360). Lines that go on
+while that server runs are `REQUEST_URL`'s, or its Caddy's, to put right, as step 7's
+`warning: …` says; and a success that is no request, as an HTML page or an empty 204, is said
+otherwise (`zab-files-update: unread: the request is not JSON`, say), and stops step 7 before
+that warning (Codex rounds 1 and 2 on #1373). Run again later, the status keeps the last plan's end
 (`refused`, `rolled back: …`, `done`…), which the block takes as well, after a run that worked
 or failed only to read its request: never after one that failed otherwise, whose status may be
 the run before's. For that run, the block stops the timer, and waits up to a minute for a run of
-the timer's under way to end; it starts the timer again whatever happens.
+the timer's under way to end; it starts the timer again whatever happens. On a host bootstrapped
+already it stops the timer before step 3 too, and on any host it waits there for a run under
+way or queued, so that no update reads step 4's files as they are rewritten, or switches the
+release that steps 5 and 6 read (#1164).
 
 **The bootstrap: one block.** Set its first eight lines, then paste it whole in A. It runs in a
 subshell, so `stopped: …` ends the block, never your session. It checks every value, as strictly
 as the helper does, before it changes anything, and stops at the first step that fails, before
 anything after it changes. It can run again: a step that is done already says `ok` and changes
-nothing, Caddy included.
+nothing, Caddy included. Caddy's step is done once Caddy has served `files.css` after a restart
+with the release's Caddyfile: a paste cut after that file is in place and before then (a lost
+connection, Ctrl-C) leaves `/etc/caddy/Caddyfile.restart-pending` beside it, and the next paste
+restarts Caddy and checks it, as the cut one would have (#1167).
 - `FILES_HOST`: the host's name, `<host>`.
 - `SCRATCH`: that dedicated scratch repository, by its name alone. The host pushes there with
   a key of its own, which the block makes.
@@ -1765,14 +2447,14 @@ nothing, Caddy included.
   `first.py` before it changes anything. A host that has the helper keeps what it runs; the
   block checks the name's form there, and no more. A bootstrapped host caught in one of its
   own updates installs nothing either: between the helper's two renames the block stops at
-  once; at any other point it writes the same values, and the running release's units (the
-  new release's, after its switch), and stops at step 7, a minute later, if that update still
-  runs. So paste only while none runs: `systemctl show -p ActiveState --value
-  zab-files-update.service` says `inactive` or `failed`; while it says `activating`, wait (an
-  update's checks run minutes after its switch, and a paste then could install the new
-  release's Caddyfile under a check that rolls the release back). And no `!upgrade-files` is
-  approved while the block is pasted on a host bootstrapped already: one approved between that
-  check and the paste's steps 5 and 6 would start such an update under it.
+  once; at any other point it stops the timer and waits up to a minute for that update to end,
+  before step 3 writes anything, and stops there if it still runs, with nothing from step 3 on
+  changed (#1164): paste again once it has ended (an update takes about 7 minutes, its checks
+  running minutes after its switch). From that stop on, no run of the timer's starts before
+  step 7's own, so a request approved just before the paste, or during it, is taken at step 7
+  (*Requests are read from step 7 on*, above), never under steps 4 to 6, which could rewrite
+  the files it verifies with, or install the new release's Caddyfile under a check that then
+  rolls the release back. Nothing is to be checked, or held back, by hand before a paste.
 - `PUBLIC_REPO`: the public zab repository's HTTPS address, which the host fetches releases from
   anonymously (README's install line).
 - `ALLOWED`: the maintainer's line of SECURITY.md, as below. The host verifies every release
@@ -1815,6 +2497,30 @@ ALLOWED='drew@math.mit.edu namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA
       [[ $half =~ $one ]] ||
       stop "zab-files-selftest can't derive the selftest's public key from its private one ($R/etc/zab-files/selftest/id_ed25519), as ssh-keygen's line above says, or sudo failed: no key to add was printed"
     PUB="${BASH_REMATCH[1]} zab-files-selftest@$FILES_HOST"
+  }
+  # A run of the helper's under way ended, within a minute: its unit inactive or failed, with no
+  # job pending, as a start the timer queued behind network-online.target is (no answer: not).
+  # Both in one answer of systemd's, as the timer's below (Codex on #1297): a oneshot's start
+  # job stays through activating, so two reads were safe here, and one keeps them alike.
+  # systemd prints the two in its own order, ActiveState then Job, whatever the order of the
+  # -p options (systemd 255.4: #1305's trial 0), and both reads' patterns take that order. Were
+  # it ever to change, neither would match: the timer left running, and this wait never ending,
+  # so the paste stops after a minute, rather than go on wrong: before step 3, with nothing
+  # written, on a host with the helper's units; on a first install, at step 7's wait, its timer
+  # then enabled, as every way out from step 7 leaves it, and the status not checked
+  idle() {
+    for i in {1..61}; do
+      [ "$i" -le 60 ] || stop "a run of zab-files-update.service is still under way after a minute: paste again once it ends (systemctl status zab-files-update)"
+      NOW=$(systemctl show -p ActiveState -p Job zab-files-update.service) || NOW=
+      case $NOW in $'ActiveState=inactive\nJob=' | $'ActiveState=failed\nJob=') break ;; esac
+      sleep 1
+    done
+  }
+  # The helper's timer stopped, then its run waited for. Its callers set first the clean-up that
+  # starts the timer again on every way out
+  quiet() {
+    sudo systemctl stop zab-files-update.timer
+    idle
   }
   # One paste at a time: this block's own lock, from before it looks at anything until it ends.
   # In ubuntu's own ~/.ssh, and 0600: no other account can open the file, which is all that
@@ -1970,20 +2676,51 @@ ALLOWED='drew@math.mit.edu namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA
     /usr/bin/python3 -I -B -S "$W/copy/workshop/adminserver/files-host/first.py" --floor "$R/opt/zab-files" ||
       stop "no first install of $RELEASE is made here, as the line above says: nothing was changed"
     # python3-venv, which the install's venv needs: where dpkg-query doesn't say it is
-    # installed, from the distribution's archive, as the update by hand's step 2 installs it.
+    # installed, with the update by hand's step 2's own command: from the host's APT sources,
+    # or a package left unpacked there, which apt configures. The line says that apt-get
+    # installed it, and no more: neither source is checked.
     # Only now that the tag and the floor hold: a refusal before changes nothing. needrestart
-    # restarts nothing (zab-files keeps what it loaded), and the lock timeout waits out
-    # unattended-upgrades. Then asked again: apt-get's exit alone is not taken for it. By the
-    # package's own state, whatever its selection (a held one is `hold ok installed`)
+    # restarts nothing (zab-files keeps what it loaded); apt removes no package (--no-remove:
+    # it stops instead) and keeps a configuration file changed here (--force-confold), with no
+    # prompt. The install waits up to 300 s for dpkg's locks, which unattended-upgrades holds
+    # while it installs; `apt-get update` waits for none, and stops at once while another apt
+    # holds the lists' lock, before anything is installed. Then asked again: apt-get's exit
+    # alone is not taken for it. By the package's own state, whatever its selection (a held one
+    # is `hold ok installed`)
     VENV=$(dpkg-query -W -f='${db:Status-Status}' python3-venv 2>/dev/null) && [ "$VENV" = installed ] || {
       { sudo apt-get update -q && sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
-          apt-get install -y -q -o DPkg::Lock::Timeout=300 python3-venv; } ||
+          apt-get install -y -q --no-remove -o Dpkg::Options::=--force-confold \
+          -o DPkg::Lock::Timeout=300 python3-venv; } ||
         stop "python3-venv isn't installed, and apt-get couldn't install it, as its lines above say: the first install hasn't started; paste again once apt works"
       VENV=$(dpkg-query -W -f='${db:Status-Status}' python3-venv 2>/dev/null) && [ "$VENV" = installed ] ||
         stop "python3-venv isn't installed, though apt-get ended well: the first install hasn't started; dpkg-query -W python3-venv says what is there"
-      echo "ok: python3-venv, installed from the distribution's archive"
+      echo "ok: python3-venv, installed with apt-get"
     }
   fi
+  # Before anything here is written (#1164): the helper's timer stopped where it runs (on a
+  # host bootstrapped already, or disabled, as a `disable --now` cut midway leaves it), or its
+  # start is pending (a job queued behind its dependencies, as at a boot: the stop cancels it,
+  # and the way out starts it); and
+  # wherever its units are, a run of the helper's at work or queued waited for, as at step 7.
+  # An update the timer started, for a request approved just before the paste, would read step
+  # 4's files while they are rewritten, and switch the release that steps 5 and 6 read; one
+  # that a paste cut at step 7 left at work runs with the timer never enabled. From that stop
+  # on, every way out starts the timer again, enabled or not as it was; a timer that was
+  # stopped stays so until step 7, whoever stopped it. A host whose units step 5 never
+  # installed (its timer's state empty: a first install's, or a paste's that stopped before
+  # step 5) has no run to stop or wait for. Its state and its job in one answer, as idle's
+  STOPPED=
+  ENABLED=$(systemctl show -p UnitFileState --value zab-files-update.timer) &&
+    TIMER=$(systemctl show -p ActiveState -p Job zab-files-update.timer) ||
+    stop "systemctl can't say whether the helper's timer is enabled, or runs: nothing from step 3 on was changed; paste again"
+  case $TIMER in $'ActiveState=active\n'* | *$'\nJob='[0-9]*)
+    STOPPED=1
+    trap 'sudo systemctl start zab-files-update.timer >/dev/null 2>&1 || true' EXIT
+    trap 'exit 1' INT TERM HUP
+    sudo systemctl stop zab-files-update.timer
+    ;;
+  esac
+  [ -z "$ENABLED" ] || idle
   # 3. the selftest's user and group, and its deploy key, made here: its private half stays
   getent passwd zab-files-selftest >/dev/null || {
     [ $? = 2 ] || stop "getent can't say whether zab-files-selftest exists (its exit is 2 for no such user)"
@@ -2029,8 +2766,19 @@ ALLOWED='drew@math.mit.edu namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA
     # line runs. The unit, which systemd started outside this session, goes on to its end with
     # $C, under $T, never $W. A paste while it runs stops at step 1, having changed nothing;
     # the paste after that end goes through first.py again
+    # needrestart restarts none of the install's units meanwhile (*Library updates*): the
+    # drop-in, from the copy root runs, where that release has one; kept after it only if the
+    # release that runs then has one
+    [ ! -f "$C/workshop/adminserver/files-host/needrestart.conf" ] ||
+      sudo install -D -m 0644 "$C/workshop/adminserver/files-host/needrestart.conf" "$R/etc/needrestart/conf.d/zab.conf"
     RC=0
     sudo /usr/bin/python3 -I -B -S "$C/workshop/adminserver/files-host/first.py" "$RELEASE" "$OBJ" || RC=$?
+    # ...but never while its unit may still run (first.py may return 1 before it ends), nor when
+    # systemctl can't say: step 1's question, the unit gone or failed
+    AT=$(systemctl show -p ActiveState --value zab-files-first-install.service) &&
+      LOADED=$(systemctl show -p LoadState --value zab-files-first-install.service) &&
+      case $AT:$LOADED in failed:* | inactive:not-found) true ;; *) false ;; esac &&
+      sudo sh -c 'test -f "$1" || rm -f "$2"' sh "$H/needrestart.conf" "$R/etc/needrestart/conf.d/zab.conf" || :
     if [ "$RC" = 3 ]; then  # the key can't push yet: nothing was tried, and its own copy goes
       sudo rm -rf "$C"
       pubkey
@@ -2054,13 +2802,34 @@ ALLOWED='drew@math.mit.edu namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA
     sudo systemctl daemon-reload && sudo systemctl restart zab-files && sleep 5
     systemctl is-active --quiet zab-files || stop "zab-files didn't restart: journalctl -u zab-files"
   fi
+  # needrestart restarts no zab unit, which would cut an update (*Library updates*): its drop-in,
+  # from the running release's copy, where that release has one
+  if asked test -f "$H/needrestart.conf"; then
+    sudo install -D -m 0644 "$H/needrestart.conf" "$R/etc/needrestart/conf.d/zab.conf"
+  else  # nor does that release take an update up itself: needrestart restarts it, as before
+    sudo rm -f "$R/etc/needrestart/conf.d/zab.conf"
+    echo "note: the running release has no needrestart.conf, which this block installs from a release that has one (*Library updates*)"
+  fi
   echo "ok: the units, and zab-files.service is the release's privileged copy"
-  # 6. Caddy's file with the status path: kept, validated, restarted, checked, put back on failure
+  # 6. Caddy's file with the status path: kept, validated, restarted, checked, put back on failure.
+  # A mark, $CF.restart-pending, is there from before the new file is put in place until Caddy
+  # has restarted with it and served files.css (#1167): a paste cut between the two leaves the
+  # release's file under a Caddy that runs the one before, and the next paste restarts and
+  # checks it as this one would have, rather than taking the file on disk for what Caddy runs
   CF=$R/etc/caddy/Caddyfile
   NEW=$(mktemp)
-  trap 'rm -f "$NEW"; sudo rm -f "$CF.new"' EXIT
+  # The clean-up's choice to start the timer again is made here, never in the trap: with
+  # bash 5.2, a trap run as a hangup ends the shell takes the status of the command the hangup
+  # cut for its first command's. A test there could start a timer this paste never stopped, and
+  # under set -e a first command alone would end the trap: it is a `|| …` list, or the only one
+  # (#1374)
+  if [ -n "$STOPPED" ]; then
+    trap 'sudo systemctl start zab-files-update.timer >/dev/null 2>&1 || true; rm -f "$NEW"; sudo rm -f "$CF.new"' EXIT
+  else
+    trap 'rm -f "$NEW" || :; sudo rm -f "$CF.new"' EXIT
+  fi
   sed "s/^files\.mathagents\.org {/$FILES_HOST {/" "$R/opt/zab-files/workshop/files/Caddyfile" >"$NEW"
-  if asked cmp -s "$NEW" "$CF"; then
+  if asked cmp -s "$NEW" "$CF" && ! asked test -e "$CF.restart-pending"; then
     # the file on disk proves no service: files.css is asked for here too, as after a change
     curl -fsS --max-time 20 --retry 5 --retry-all-errors --retry-delay 2 -o /dev/null "$U/_zab/static/files.css" ||
       stop "Caddy runs the release's Caddyfile already, but $U/_zab/static/files.css doesn't answer: zab-files or Caddy is down (systemctl status zab-files caddy; sudo journalctl -u zab-files -n 30); nothing after step 5 changed"
@@ -2071,8 +2840,9 @@ ALLOWED='drew@math.mit.edu namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA
     # the first run's copy is the original: a rerun keeps it
     asked test -e "$CF.before-bootstrap" || sudo cp -p "$CF" "$CF.before-bootstrap" ||
       stop "$CF can't be kept: nothing changed"
-    # by a rename in its directory: $CF is never missing nor half written
-    { sudo install -m 0644 "$NEW" "$CF.new" && sudo mv -f "$CF.new" "$CF"; } ||
+    # the mark, then the file, by a rename in its directory: $CF is never missing nor half
+    # written, nor the release's with no mark until Caddy has served files.css with it
+    { sudo touch "$CF.restart-pending" && sudo install -m 0644 "$NEW" "$CF.new" && sudo mv -f "$CF.new" "$CF"; } ||
       stop "$CF can't be replaced; it is as it was, or else: sudo cp -p $CF.before-bootstrap $CF"
     # restart, never reload: with `admin off`, a reload fails (§2)
     if ! { sudo systemctl restart caddy && systemctl is-active --quiet caddy &&
@@ -2083,24 +2853,20 @@ ALLOWED='drew@math.mit.edu namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA
         stop "Caddy didn't serve files.css with the new Caddyfile, nor restart with the old one, which is back: journalctl -u caddy"
       stop "Caddy didn't serve files.css with the new Caddyfile: the old one is back (journalctl -u caddy)"
     fi
+    sudo rm -f "$CF.restart-pending"
     echo "ok: Caddy runs the release's Caddyfile, and serves files.css"
   fi
   # 7. the timer, and one run now, which says `ready` (with no request read), or, run again,
   # keeps the last plan's end (`refused`, `rolled back: …`, `done`…); checked at its URL. A
   # status is taken after this step's own run alone: one that worked, or that failed only to
   # read its request (no answer from the admin server: still ready), never a run before's: the
-  # timer stops, and a run of its under way ends, before that start. On every way out from
-  # here, a `stopped:` included, the timer runs again
+  # timer stops, and a run of its under way ends, before that start (before step 3 already,
+  # on a host bootstrapped before). On every way out from here, a `stopped:` included, the
+  # timer runs again
   sudo systemctl daemon-reload
   trap 'sudo systemctl enable --now zab-files-update.timer >/dev/null 2>&1 || true; rm -f "$NEW"; sudo rm -f "$CF.new"' EXIT
   trap 'exit 1' INT TERM HUP
-  sudo systemctl stop zab-files-update.timer
-  for i in {1..61}; do
-    [ "$i" -le 60 ] || stop "a run of zab-files-update.service is still under way after a minute: paste again once it ends (systemctl status zab-files-update)"
-    STATE=$(systemctl show -p ActiveState --value zab-files-update.service) || STATE=  # no answer: not ended
-    case $STATE in inactive|failed) break ;; esac
-    sleep 1
-  done
+  quiet
   BEFORE=$(systemctl show -p InvocationID --value zab-files-update.service) ||
     stop "systemctl can't name zab-files-update.service's last run: paste again"
   UNREAD=
@@ -2149,7 +2915,21 @@ ALLOWED='drew@math.mit.edu namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA
 ```
 
 On a host that has the helper, it prints these lines. `Created symlink …` is systemctl's own,
-at the timer's first enable alone; a paste after the first says `already` of Caddy:
+at the timer's first enable alone; a paste after the first says `already` of Caddy, unless a
+paste before it was cut between Caddy's new file and its check (`Caddyfile.restart-pending`,
+above). A paste while systemd itself re-executes, as an unattended upgrade may make it just
+after a boot, may also print systemctl's own `Failed to get properties: Message recipient
+disconnected from message bus without replying`, from any of the block's `systemctl show`
+reads (#1305's trials), and each read then goes on as the block has it. In the wait for a run
+of the helper's, the read counts as failed, so the wait goes on, as at any read that fails. The
+read after `first.py` only leaves needrestart's drop-in as it is, which step 5, or a later
+paste, settles. The others stop the paste, each with its own line (#1369): step 1's,
+`systemctl can't say whether a first install is at work: nothing was changed; paste again`;
+the timer's before step 3, `systemctl can't say whether the helper's timer is enabled, or runs:
+nothing from step 3 on was changed; paste again`; step 7's, `systemctl can't name
+zab-files-update.service's last run: paste again`, or, after a run of the helper's that
+failed, `zab-files-update.service failed, and not for its request's URL: journalctl -u
+zab-files-update`:
 
 ```text
 ok: the values, and the running release has the helper
@@ -2185,11 +2965,14 @@ SECURITY.md's line.
   switch's renames leaves (with no mark, the block stops before), it is root's `first.py` that
   answers, after it has put the release back. Anything else is a `stopped: …`, with nothing
   changed.
-- **`python3-venv`,** which the install's venv needs: where it is missing, the block installs
-  it then, as root, from the distribution's archive, as the update by hand's step 2 does, and
-  says `ok: python3-venv, installed from the distribution's archive` after apt's own lines.
-  needrestart restarts nothing: `zab-files` keeps running on what it loaded, even if apt
-  upgrades `python3.12` with it. A host that has it, as one updated by hand has, prints
+- **`python3-venv`,** which the install's venv needs: where it is missing, the block installs it
+  then, as root, with apt-get, by the update by hand's step 2's own command, and says `ok:
+  python3-venv, installed with apt-get` after apt's own lines: that the package is installed
+  now, and not where it came from (the host's sources, or a package left unpacked on the host,
+  which apt only configures), which nothing checks. needrestart restarts nothing: `zab-files`
+  keeps running on what it loaded, even if apt upgrades `python3.12` with it. apt removes no
+  package (`--no-remove` stops it first) and keeps a configuration file changed on the host
+  (`--force-confold`), as step 2 does. A host that has it, as one updated by hand has, prints
   nothing for it.
 - **The selftest's deploy key, once.** After steps 3 and 4, the block takes that release's
   helper alone from the verified tag into a directory of this paste's own under
@@ -2284,8 +3067,11 @@ systemctl's own, at the timer's first enable alone.
 
 - **`stopped: python3-venv isn't installed, and apt-get couldn't install it …`**: apt's lines
   above it say why. `apt-get update` stops at once while another apt holds the lists' lock; the
-  install waits up to 300 s for dpkg's. Or an archive out of reach, a full disk. The first
+  install waits up to 300 s for dpkg's. Or a source out of reach, a full disk. The first
   install hasn't started, and nothing else changed but what apt did: paste again once it works.
+  Where apt says `Packages need to be removed but remove is disabled.`, it installed nothing,
+  since the install would have removed a package (`--no-remove`): stop, and open an issue with
+  apt's lines.
   **`… though apt-get ended well`**: `dpkg-query -W python3-venv` says what is there; stop, and
   open an issue with it.
 - **`stopped: the fetch of … failed, or took over 300 s`**, **`… a lightweight tag …`**,
@@ -2357,8 +3143,11 @@ systemctl's own, at the timer's first enable alone.
 - **`stopped: this host has the update helper's units already, and /opt/zab-files holds no
   helper now …`**: a host that was bootstrapped, caught while an update of the helper's own is
   between its two renames, under way or cut. Nothing was changed, and no first install is made
-  there: the helper's next run puts the release back, within a minute by its timer. Paste again
-  after it.
+  there: the helper's next run puts the release back, within a minute by its timer where one
+  runs. Where `systemctl is-active zab-files-update.timer` says anything but `active`, no timer
+  starts it, as after a first paste cut in its step 7 before the timer was started (a power
+  loss, say): start that run as the line says (*The timer, after a cut*, below; #1369). Paste
+  again after it.
 - **`stopped: /opt/zab-files is no directory …`**: the same, on a host that was never
   bootstrapped: an update by hand between its renames. Finish it, or put the release back
   (*Rollback*, above: its last paragraph), then paste again. Nothing was changed.
@@ -2367,7 +3156,13 @@ systemctl's own, at the timer's first enable alone.
   on a guess, and nothing after that step changed: paste again.
 - **`stopped: another paste of this block is at work on this host …`**: the block holds a lock
   of its own from its first line to its last, so a second paste, from another login, never
-  runs beside it. Nothing was changed. Wait for the other one to end, then paste again.
+  runs beside it. Nothing was changed. Wait for the other one to end, then paste again. Where
+  no other paste is at work, a paste ended with Ctrl-C may have left its shell running, rarely:
+  bash 5.2 hangs when the Ctrl-C lands in the few instructions where it starts waiting for a
+  command it just started (#1388; BOOTSTRAP's *A `deploy.sh` that doesn't end after a Ctrl-C*).
+  That shell keeps the lock, uses a whole CPU, and only SIGKILL ends it. `ps -o
+  pid,pcpu,etime,args -u ubuntu` lists it, a `-bash` (a pasted block's subshell) whose `%CPU`
+  climbs toward 100 from one listing to the next; `kill -9 <that PID>`, then paste again.
 - **`stopped: a first install is at work on this host …`**: a paste whose connection was lost,
   or that was ended with Ctrl-C, started that install, which goes on by itself in its unit
   (*A lost connection ends no install*, above). Nothing was changed. Follow it with the
@@ -2377,7 +3172,10 @@ systemctl's own, at the timer's first enable alone.
 - **`stopped: this session logged in with …`**: log out, log in afresh as `ubuntu` with
   `-o IdentitiesOnly=yes -i ~/.ssh/zab-deployer`, and paste again. Nothing was changed.
 - **`stopped: Caddy didn't serve files.css …`**: the old Caddyfile is back, and Caddy restarted
-  with it. Nothing after step 6 changed.
+  with it. Nothing after step 6 changed. `Caddyfile.restart-pending` stays: the next paste
+  installs the release's file again, restarts Caddy and checks it. Where the old one couldn't be
+  put back (`… can't be put back: sudo cp -p …`), the release's file stays with its mark, and the
+  next paste restarts Caddy with it and checks it again, whether or not that `cp` ran.
 - **`stopped: Caddy runs the release's Caddyfile already, but … doesn't answer`**: on a paste
   after the first, the Caddyfile is the release's, and `zab-files` or Caddy is down. The line
   names the commands that say which, and why. Nothing after step 5 changed: paste again once
@@ -2389,8 +3187,10 @@ systemctl's own, at the timer's first enable alone.
   zab-files-update -n 30` says why; paste again once it is put right. Nothing after step 7
   changed.
 - **`stopped: a run of zab-files-update.service is still under way after a minute`**: a run
-  the timer started, an update, say, which takes about 7 minutes. The timer runs again; paste
-  again once `systemctl is-active zab-files-update.service` says `inactive` or `failed`.
+  of the helper's, an update, say, which takes about 7 minutes. Before step 3, with nothing
+  from step 3 on changed, the timer is as it was when the paste began: running again if it
+  ran, stopped if it was stopped. At step 7, the clean-up enables and starts it. Paste again in
+  a few minutes: a paste while that run goes on stops here again, and changes nothing more.
 - **`warning: <REQUEST_URL> answers …`**: the helper can't read its requests there, so no
   `!upgrade-files` would reach it. Find out why before you close port 22: a mistyped
   `REQUEST_URL` (paste the block again with the right one: step 4 rewrites `update.toml`), or
@@ -2398,9 +3198,157 @@ systemctl's own, at the timer's first enable alone.
 - **Any other `stopped: …`** names what failed. The steps before it are done; paste again once
   it is fixed.
 
-**`broken`.** The helper couldn't put the release before back, or couldn't tell where a switch
-stopped. `first.py`'s line says which, a second one names this paragraph, and the status says
-`broken`. `zab-files` may not be serving.
+**The timer, after a cut** (#1138). The block stops the helper's timer before its own run of the
+helper (before step 3 on a host bootstrapped already, at step 7 otherwise), and enables and
+starts it right after that run, at step 7 (`enable --now`). In between, every way out of the
+block puts it back, a `stopped:`, a lost connection and Ctrl-C included: the block's clean-up
+does, as its shell exits. From step 7 on it enables and starts it. Before step 7 it starts
+again a timer that was running when the paste began, enabled or not as it was (one that ran
+though disabled, as a hand route's `disable --now` cut midway leaves it, stays disabled), and
+leaves stopped one that was stopped, until a paste reaches step 7. Only a cut in between that no clean-up
+runs after (a `kill -9` of the block's shell, the host's power lost), or a sudo that fails inside
+the clean-up, leaves the timer stopped. A stopped timer starts no run of the helper, so an
+`!upgrade-files` approved meanwhile isn't read until it runs again; a run already started, step
+7's own, goes on to its end while the host stays up. The timer is still enabled then where a
+paste before enabled it, and a reboot starts it; on a first paste it was never enabled. A paste
+of the block again puts both right, at its step 7. One cut it doesn't: a power loss in the
+middle of step 7's own run, where that run was an update (a request approved meanwhile). Its
+switch or its rollback may be left half done, which the helper's next run puts right before
+anything else, and on a first paste no timer starts that run after the boot. A paste before it
+stops short of step 7: at step 1 (`stopped: this host has the update helper's units already,
+and /opt/zab-files holds no helper now …`), between the switch's renames, or at step 6
+(`stopped: Caddy runs the release's Caddyfile already, but … doesn't answer`), where the new
+release didn't start. So after a power loss during step 7, start that run first, in A, with the
+command step 1's line names, then paste again:
+
+```bash
+sudo systemctl start zab-files-update.service; systemctl show -p ActiveState --value zab-files-update.service
+# inactive
+# or, where that run failed, systemd's own two lines first, then failed:
+# Job for zab-files-update.service failed because the control process exited with error code.
+# See "systemctl status zab-files-update.service" and "journalctl -xeu zab-files-update.service" for details.
+# failed
+```
+
+At `failed`, `sudo journalctl -u zab-files-update -n 30 --no-pager` says why.
+
+At `failed`, the helper's status says whether that run could put the release right:
+
+```bash
+sudo grep -o '"phase": "[^"]*"' /var/lib/zab-files-update/status/status.json
+# "phase": "broken", or another phase
+```
+
+At `"phase": "broken"` (a rollback that couldn't put the release before back, or `the rollback
+failed …`), a paste can't finish either: it stops at step 6 while the release doesn't serve.
+The helper tries its rollback three times in all, one try a run, and on a first paste no timer
+starts those runs. Start each yourself, in A, and read its lines, its phase, and the helper's
+markers before the run and after it: `switch-pending`, and `rollback-pending`, whose
+`"attempts"` is the count of tries. Start the next while that count rises, and once more after
+a run that counted none (#1295): stop once a run leaves the markers as it found them and says
+what the run before it said. A line that counts no try comes back the same at every run, which
+never reaches `the rollback failed 3 times`. The block reads the run's lines by its unit and the
+moment it started, to the microsecond, not by its `InvocationID`: with the timer off, as on a
+first paste, systemd forgets that of a run that ended well, and a read by it finds nothing
+(#1376).
+
+```bash
+sudo grep -H . /var/lib/zab-files-update/switch-pending /var/lib/zab-files-update/rollback-pending
+SINCE=$(date -u '+%Y-%m-%d %H:%M:%S.%6N UTC'); sudo systemctl start zab-files-update.service
+sudo journalctl -u zab-files-update --since "$SINCE" -o cat --no-pager | grep '^zab-files-update: '
+sudo grep -o '"phase": "[^"]*"' /var/lib/zab-files-update/status/status.json
+sudo grep -H . /var/lib/zab-files-update/switch-pending /var/lib/zab-files-update/rollback-pending
+# /var/lib/zab-files-update/switch-pending:{"version": 1, "step": "renames"}
+# /var/lib/zab-files-update/rollback-pending:{"version": 1, "check": "<check>", "attempts": 1}
+# zab-files-update: <plan>: a rollback cut before it was done was finished
+# "phase": "rolled back: <check>"
+# grep: /var/lib/zab-files-update/switch-pending: No such file or directory
+# grep: /var/lib/zab-files-update/rollback-pending: No such file or directory
+```
+
+- **That, or another phase than `broken`:** the release before is back, and serves. Paste
+  again. At `"phase": "rolled back: cut"`, whatever lines the journal showed, a helper from
+  before #1376, such as 0.2.25's, may have left `zab-files` down. Some of its runs that put a
+  cut switch's or rollback's release back start or restart `zab-files` without asking it to
+  answer, so one that exits at once (78) stays down (#1376); and before #1336, its run after
+  one that put a cut switch back and failed to sync it (#1305's Codex) starts nothing, so a
+  `zab-files` down and not retrying then (one that exited 78, or was stopped) stays down. One
+  that only found no release at a boot comes back by itself: its unit retries every 5 seconds
+  (#1363's review). A later helper that puts a release back itself starts it, or restarts it, and
+  has it answer, or says `broken`; at this phase, no later run checks a service that an earlier
+  helper left down (#1441). So first, whichever release runs, `sudo systemctl start zab-files &&
+  sleep 5 && systemctl is-active zab-files`, which must say `active`; it leaves a running one as
+  it is.
+- **`zab-files-update: the rollback failed 3 times: left for break-glass SSH`:** no try is left.
+  **`broken`**'s *By hand, after `the rollback failed 3 times` alone* (below), not its "Paste
+  again first"; then paste again.
+- **`"phase": "broken"`, its count one more after the run than before it** (no `rollback-pending`
+  before it counts as 0), after systemd's own `Job for zab-files-update.service failed …` and a
+  line such as `zab-files-update: the rollback failed: …` or `… the release put back didn't
+  restart`: that try failed, and counted. This block again, for the next; unless that line
+  names the disk's own error (`No space left on device`, `Read-only file system`). Then the
+  helper could write the count, and a write after it failed: the rollback's rename in `/opt`,
+  its unit in `/etc/systemd/system`, or the removal of its markers in
+  `/var/lib/zab-files-update` (#1305's Codex), as the line names it where it can. Each try
+  spends one of the three until that disk is put right. **`broken`**'s *Paste again first*, its
+  bullet on a try's count (below), and run the block no more until the disk is put right.
+- **`"phase": "broken"`, and no count rose:** that run counted no try. This block once more,
+  unless that run left the markers as it found them and said what the run before it said: a run
+  that counts nothing either puts right what the one before left, or says the same again
+  (#1305's Codex). The one before may have made a step and then failed to sync its directory
+  (`zab-files-update: OSError: …`): a cut switch put back, whose marker the next run removes
+  once `zab-files` answers (where it doesn't, that run says the service's own line, and the
+  run after it the same, which this list's first entry below takes), or a marker removed, after
+  which the next run checks the service and says `ready` (`… the directories are whole, and
+  zab-files passed its checks`); or a rollback may have written its first count, 0, and then
+  failed to write the next. Once a run says the same again, run the
+  block no more, and go by its line:
+  - about the service alone (`zab-files-update: the release before is back in place, but
+    zab-files doesn't start`, `the unit: not active`, `files.css: no answer`, `the journal:
+    …`): no rollback is pending. **`broken`**'s *A line about the service alone* (below) puts
+    the service right; then paste again.
+  - with the disk's own error (`No space left on device`, `Read-only file system`): a disk
+    refused that run before any count. That is `/var`'s, where the count itself couldn't be
+    written, or another, as `/opt`'s refuses a switch's rename put back (`OSError: …
+    '/opt/zab-files.old' -> '/opt/zab-files'`, #1305's Codex); the line names the file where
+    it can. **`broken`**'s *Paste again first*, its bullet on a try's count (below), whose
+    checks cover `/var`, `/opt` and `/etc`, and run the block no more until the disk is put
+    right.
+  - any other, such as `… is of version …, not 1`, `… don't say which of its steps it made`,
+    `… is missing, and no cut switch or rollback explains it` or `… has no saved unit: nothing
+    to roll back to`: **`broken`**'s *Anything else: stop, and change nothing* (below).
+
+At another phase than `broken` after the first run's `failed`, its journal's lines say why it
+failed. Where they say `zab-files-update: the request's URL …` alone (the admin server offline,
+which step 7 takes as it is), or `zab-files-update: another run of the helper holds its lock`
+(which the paste waits for), nothing is to be put right: paste again. Otherwise put right what
+they name, then paste again.
+
+For the timer alone, instead of a paste again, in A: this asks systemd, starts the timer where
+it is enabled and stopped, and says any other answer as it is:
+
+```bash
+TIMER="$(systemctl is-enabled zab-files-update.timer 2>&1):$(systemctl is-active zab-files-update.timer 2>&1)"
+case $TIMER in
+  enabled:active) echo "the timer runs" ;;
+  enabled:inactive | enabled:failed) sudo systemctl start zab-files-update.timer && systemctl is-active zab-files-update.timer ;;
+  disabled:inactive | not-found:inactive) echo "the timer isn't enabled: paste the block again" ;;
+  *) echo "stopped: systemd says $TIMER (is-enabled:is-active): nothing was started" ;;
+esac
+# the timer runs    (or: active, where it has just started it)
+```
+
+At `stopped:`, systemd's own words say why it couldn't answer (a `Failed to connect to bus`, say);
+nothing was changed. Find out why before anything else.
+
+Where step 7 ends with systemctl's own line, `Failed to enable …`, and no `ok: the timer, …`
+after it, the timer may be stopped as well: put right what systemctl's line names, then paste
+again.
+
+**`broken`.** The helper couldn't put the release before back, or put it back and found its
+service not answering (#1376), or couldn't tell where a switch stopped. `first.py`'s line says
+which, a second one names this paragraph, and the status says `broken`. `zab-files` may not be
+serving.
 
 **Paste again first.** At its next run the helper puts right what it can, before anything
 else, and nothing of this is done by hand:
@@ -2411,14 +3359,69 @@ else, and nothing of this is done by hand:
   …`, `the release put back didn't restart`). It gets three tries in all, the first in the run
   that began it. The paste after the third changes nothing, and says `the rollback failed 3
   times: left for break-glass SSH`.
+- a try counts only once the helper has written its count, before it moves anything:
+  `sudo cat /var/lib/zab-files-update/rollback-pending; echo` shows it, `"attempts": n`. Where
+  `/var` is on a full or read-only disk, that write fails, so the tries never reach the third:
+  every paste, and every run of the helper's timer, fails again. The sign is the disk's own
+  error, `No space left on device` or `Read-only file system`, with the same `attempts` after
+  each paste, wherever the error shows:
+  - in two pastes' same `the rollback failed: …`;
+  - in a paste that ends before that line, at an earlier step that writes to the same disk,
+    with or without a `stopped:` after the error;
+  - on a host that has the helper, in the journal of its run at step 7, whose paste ends with
+    `stopped: zab-files-update.service failed, and not for its request's URL`: `sudo journalctl
+    -u zab-files-update -n 30 --no-pager` shows the error, in `the rollback failed: …` or in
+    another line, such as one naming the helper's lock (`/var/lib/zab-files-update/lock`),
+    which a read-only disk refuses before the rollback is reached.
+
+  Where that `sudo cat` says `No such file or directory`, there is no count: the rollback
+  couldn't start at all (`the rollback couldn't start: OSError`), and the disk's error shows
+  at the next paste, whose run tries that rollback again. The same line with the marker there
+  is a cleanup that failed after it, which the count shows as any other try. With no rollback
+  begun, a switch cut between its renames is put back by a rename in `/opt`, which a read-only
+  `/opt` refuses (`OSError: … '/opt/zab-files.old' -> '/opt/zab-files'`), with no count either.
+
+  Where `/opt` or `/etc` is on another filesystem than `/var`, and that one is full or
+  read-only, the count is written, and then the rollback's rename in `/opt` or its unit in
+  `/etc/systemd/system` fails (#1295): at each paste whose run of the helper reaches the
+  rollback, the same `the rollback failed: …` with the disk's error, but `attempts` one more
+  each time, until `the rollback failed 3 times`. Each such paste spends a try. A paste that
+  stops before that run, at a step of its own that writes to `/etc` (`/etc/zab-files`, at its
+  steps 3 and 4), shows the disk's error there with the count unchanged, as above (#1305's
+  Codex).
+
+  Then paste no more. `df -h /var/lib/zab-files-update /opt /etc/systemd/system` shows a full
+  disk, `df -i /var/lib/zab-files-update /opt /etc/systemd/system` one out of inodes (`IUse%`
+  at 100%, which gives `No space left on device` too, with space left), and `for d in
+  /var/lib/zab-files-update /opt /etc/systemd/system; do findmnt -no TARGET,OPTIONS -T "$d";
+  done` a read-only one (`ro,…`). Put that right first, then paste again: the tries count from
+  there, while any are left; after `the rollback failed 3 times`, *By hand, after `the rollback
+  failed 3 times` alone* (below). On a first paste, whose timer was never enabled, which run
+  of the helper met the disk says what comes next, once the disk is put right:
+  - **`first.py`'s, before step 5** (`sudo ls /var/lib/zab-files-update` lists
+    `first-install`, the first install's mark): just paste again. The mark sends that paste
+    through `first.py` again, whatever `/opt/zab-files` holds, and `first.py` puts right what
+    the disk refused before anything else. The helper's units aren't installed yet, so there
+    is no `zab-files-update.service` to start (`Unit zab-files-update.service not found`).
+  - **step 7's** (no `first-install` there): go back to *The timer, after a cut*'s block
+    instead, and paste again once a run of it leaves another phase than `broken`. Only a run of
+    the helper puts back what the disk refused. A paste before that run stops at step 1 (`…
+    /opt/zab-files holds no helper now …`, with the command that starts it) only where
+    `/opt/zab-files` itself is missing, a switch cut between its renames. Where the release is
+    back in `/opt` and only the saved unit in `/etc/systemd/system` was refused, or where the
+    rollback's first rename was refused, so that `/opt/zab-files` still holds the release that
+    failed, its helper whole (#1369), the paste goes on, and may stop later, at step 6 say, with
+    no word of that run: start the run first either way.
 
 **A line about the service alone, at a paste again** (`the release before is back in place,
 but zab-files doesn't start`, `the unit: not active`, `files.css: no answer`, `the journal:
-…`), with neither `rollback-pending` nor `switch-pending` in `sudo ls
-/var/lib/zab-files-update`: the directories are whole, and nothing is moved or removed. `sudo
-journalctl -u zab-files -n 30 --no-pager` says why the service doesn't run (the token, the
-organization's file, the venv). Put that right, `sudo systemctl restart zab-files`, and paste
-again.
+…`), with no `rollback-pending` in `sudo ls /var/lib/zab-files-update`, and a `switch-pending`
+there only beside `/opt/zab-files` and `/opt/zab-files.new` with no `/opt/zab-files.old` (`ls -d
+/opt/zab-files*`): a switch cut before its renames, or put back (#1376), its release in place,
+whose service hasn't answered yet, and whose marker the next run removes once it does (#1363's
+Codex). Then the directories are whole, and nothing is moved or removed. `sudo journalctl -u
+zab-files -n 30 --no-pager` says why the service doesn't run (the token, the organization's
+file, the venv). Put that right, `sudo systemctl restart zab-files`, and paste again.
 
 **By hand, after `the rollback failed 3 times` alone,** and only in one of the two states
 below. In A:
@@ -2436,8 +3439,14 @@ sudo cat /var/lib/zab-files-update/rollback-pending; echo
   on with *The release's own unit*, below.
 - **`/opt/zab-files` and `/opt/zab-files.old`, and no other;**
   `sudo test -f /opt/zab-files.old/zab-files.service.installed && echo yes` says `yes`; and
-  `sudo cat /opt/zab-files/REVISION` prints the commit of this paste's line `ok: v… is tag … of
-  commit …`: the rollback never made its first rename. `/opt/zab-files` holds the release that
+  `sudo cat /opt/zab-files/REVISION` prints the commit of the release that failed: the
+  rollback never made its first rename. Which release failed, the status says (`sudo grep -o
+  '"plan": "[^"]*"' /var/lib/zab-files-update/status/status.json`): at `"plan": ""`, a first
+  install, whose commit is this paste's line `ok: v… is tag … of commit …`; at `"plan":
+  "P-n"`, the update that `!upgrade-files` plan approved, at step 7 or a run of the timer,
+  whose commit is in that plan's line `the admin server runs v…: commit …`, in its plan
+  message (a paste on a host that has the helper prints no `ok: v… is tag` line).
+  `/opt/zab-files` holds the release that
   failed, and `.old` the one before. Put right what stopped the rename, which the tries' own
   lines named (`the rollback failed: …`: a full or read-only disk); then *Rollback*'s first
   chain (above), which makes both renames, installs the saved unit and restarts; then *The
@@ -2497,7 +3506,14 @@ sudo ls /var/lib/zab-files-update
 
 Then paste the bootstrap's block again. With the directories whole and no marker, its first
 install checks the service itself, prints `the directories are whole, and zab-files passed its
-checks`, and starts over.
+checks`, and starts over. At `"plan": "P-n"` there is no first install: the release put back
+has the helper, so the paste installs nothing, and the helper's next run, at the paste's step 7
+or by its timer, finds the same: its status then says `"phase": "ready"`.
+That update is not tried again, since the helper acts on a request once (`taken.jsonl`). Find
+why it failed first (its plan's result; `sudo journalctl -u zab-files-update -n 50
+--no-pager`): a new `!upgrade-files` is a new try of the same release, whose checks must pass,
+so it fails the same way until that cause is put right, or shown to have passed (a blip of the
+network, say).
 
 **After an update by hand.** `first.py` installs a release, or refuses: it takes for installed
 only a tree recorded as it records a release it installs (its helper there, and the tag's
@@ -2595,7 +3611,7 @@ things happened.
 
 ```bash
 FILES_HOST=<host>
-SAID=$(ssh -o IdentitiesOnly=yes -o ForwardAgent=no -o ConnectTimeout=20 -i ~/.ssh/zab-deployer ubuntu@"$FILES_HOST" true 2>&1) &&
+SAID=$(ssh -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes -o ForwardAgent=no -o ConnectTimeout=20 -i ~/.ssh/zab-deployer ubuntu@"$FILES_HOST" true 2>&1) &&
   echo ok || case $SAID in
     *"Permission denied (publickey"*) echo "refused: the host answered, and took no key of this login: $SAID" ;;
     *) echo "not confirmed: $SAID" ;;

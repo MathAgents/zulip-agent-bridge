@@ -4,9 +4,11 @@ admin client."""
 from __future__ import annotations
 
 import base64
+import json
 import os
 import pathlib
 from typing import Any
+from unittest import mock
 
 import pytest
 import zulip_provision as zp
@@ -91,6 +93,9 @@ class FakeAdmin:
             },
         ]
         self._next_id = 300
+        #: users `GET /users/{id}` knows but the bulk listing leaves out (#1093)
+        self.unlisted: list[dict[str, Any]] = []
+        self.failing: dict[int, Exception] = {}  # user id -> what `GET /users/{id}` raises
         self.fail_update = False
         self.bot_posts: dict[
             int, list[tuple[str, str, str]]
@@ -117,9 +122,12 @@ class FakeAdmin:
         self.calls.append(("GET", "bots", {}))
         return [dict(b) for b in self._bots]
 
-    def user(self, user_id):
-        self.calls.append(("GET", f"users/{user_id}", {}))
-        for u in self._users:
+    def user(self, user_id, *, profile=False):
+        self.calls.append(("GET", f"users/{user_id}", {"include_custom_profile_fields": True}
+                           if profile else {}))  # fmt: skip
+        if user_id in self.failing:  # a 5xx or a rate limit, its retries spent
+            raise self.failing[user_id]
+        for u in [*self._users, *self.unlisted]:
             if u["user_id"] == user_id:
                 return dict(u)
         raise zp.ZulipAdminError("BAD_REQUEST", 400, "No such user")
@@ -352,6 +360,8 @@ def test_match_rows_refuses_one_user_for_two_rows_and_clears_stale_ids(roster):
     assert by["alice"].user_id is None and by["eve"].user_id is None
     assert by["alice"].notes == ["Zulip user 101 matches 2 rows (alice, eve)"]
     assert by["eve"].notes == by["alice"].notes
+    assert "zulip_user_id 101 cleared" in by["eve"].warnings  # its note says why
+    assert not any("cleared" in w for slug in ("alice", "bob", "dave") for w in by[slug].warnings)
     # carol had only field claims and carried a stale id 999: cleared, not kept
     assert by["carol"].user_id is None and rows[2]["zulip_user_id"] == ""
     assert {r["github"]: r["zulip_user_id"] for r in rows} == {
@@ -841,6 +851,39 @@ def test_write_zuliprc_mode(tmp_path):
     assert isinstance(pathlib.Path(zp.OUT_DIR), pathlib.Path) and zp.OUT_DIR.name == "out"
 
 
+def test_a_key_file_is_replaced_whole(tmp_path, monkeypatch):
+    """#1489 (the review of #1756, N2): the file was emptied, then written, so a full disk, or a run
+    killed there, left the row a damaged key. The old one stays until the new one is whole, whose
+    name another run doesn't share and git ignores (Codex round 1); a run that fails leaves none; a
+    link still leads to the file; a run by root keeps its owner."""
+    path, link = tmp_path / "a" / "codex.zuliprc", tmp_path / "b" / "codex.zuliprc"
+    zp.write_zuliprc(path, "https://s", "e@s", "K" * 32)
+    before = path.read_text()
+    seen = []
+
+    def replace(new, dest):  # another run at the same moment, then an end before the rename
+        seen.append(pathlib.Path(new))
+        if len(seen) == 1:
+            zp.write_zuliprc(path, "https://s", "e@s", "L" * 32)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zp.os, "replace", replace)
+        with pytest.raises(KeyboardInterrupt):
+            zp.write_zuliprc(path, "https://s", "e@s", "L" * 32)
+    assert path.read_text() == before and list(path.parent.iterdir()) == [path]
+    assert len(set(seen)) == 2 and {p.suffix for p in seen} == {".zuliprc"}
+    link.parent.mkdir()
+    link.symlink_to(path)
+    uid, chown = os.geteuid(), mock.Mock()
+    monkeypatch.setattr(zp.os, "geteuid", lambda: uid + 1)
+    monkeypatch.setattr(zp.os, "fchown", chown)
+    zp.write_zuliprc(link, "https://s", "e@s", "M" * 32)
+    assert link.is_symlink() and "M" * 32 in path.read_text()
+    assert chown.call_args.args[1:] == (uid, path.stat().st_gid)
+    assert path.stat().st_mode & 0o777 == 0o600 and list(path.parent.iterdir()) == [path]
+
+
 def test_legacy_mixed_case_bots_and_channels_are_reused(tmp_path, roster):
     """Codex round 2 on #97: a login-only roster created `Codex · Alice` and `Alice-sandbox`;
     the derived slug `alice` must find them, not create duplicates (Zulip refuses those)."""
@@ -892,7 +935,7 @@ def test_descriptions_name_a_qualified_repository():
     assert "Tell your agents about yourself" in text
     assert "both agents will know it in new sessions" in text
     # file links go to the central file server (Drew on issue #36, Mon 04:01)
-    assert "open for anyone who has the link, and from any of them the rest of your " in text
+    assert "open for anyone who has the link, for 30 days, each only the files its " in text
     # no git terms, and no warning that can't come up in the sandbox (#709)
     for gone in ("branch", "merge", "main", "is not subscribed", "several times a day"):
         assert gone not in text, gone
@@ -909,10 +952,19 @@ def test_start_here_names_the_file_host_in_code_and_the_workshops_gift_step():
     server, no sentence about its links. The gift step is the workshop's own when it has one."""
     text = zp.start_here_text("ada", "MathAgents/ada")
     assert "Links to `files.mathagents.org` in the agents' answers" in text
-    # #710: right after it, the share link, one sentence, which ends the text
+    # #1595: an answer's link ends; #1596: it opens only what that answer linked, every file
+    # that turn changed (its diff's, those under "(n more)" too) and a page's folder, and an
+    # agent can revoke it (PR 2, D4)
+    assert (
+        "who has the link, for 30 days, each only the files its answer linked and the files "
+        "changed during that turn, and for a page in a folder, that folder; your agent can revoke "
+        "one sooner."
+    ) in text
+    assert "the rest of your repository" not in text and "list of changes" not in text
+    # #710: right after it, the share link, one sentence, which ends the text; #1595: how long
     assert text.endswith(
-        "as it was at that answer. To share one file or folder alone, ask your agent for a "
-        "share link."
+        "revoke one sooner. To share one file or folder alone, ask your agent for a share link: "
+        "it opens until it is revoked, or for the time you ask for."
     )
     other = zp.Wording(refserve_url="https://files.example.org:8443")
     assert "Links to `files.example.org:8443` in" in zp.start_here_text("ada", "x/ada", None, other)
@@ -1653,6 +1705,123 @@ def test_main_no_rebind_reports_the_row_and_fails(tmp_path, rebind_roster, monke
     assert not admin.writes() and rows_of(rebind_roster)[0]["zulip_user_id"] == "101"
 
 
+def refused_plan(tmp_path, monkeypatch, admin, roster: str, *more: str):
+    """`!provision zulip`'s dry run and apply of one plan (`--refused`): each a call."""
+    monkeypatch.setattr(zp, "ZulipAdmin", lambda *a, **k: admin)
+    (tmp_path / "roster.csv").write_text(roster)
+    (tmp_path / "admin.zuliprc").write_text(ADMIN_RC)
+    argv = ["--roster", str(tmp_path / "roster.csv"), "--zuliprc", str(tmp_path / "admin.zuliprc")]
+    argv += ["--out-dir", str(tmp_path / "out"), "--no-rebind", *more]
+    argv += ["--refused", str(tmp_path / "P-7" / "zulip-refused.json")]
+    return lambda *flags: zp.main([*argv, *flags])
+
+
+HEAD = REBIND_ROSTER.splitlines()[0] + "\n"
+OK_ROW = "dave,Dave,Kim,dave@example.org,dave/x,4,,,,\n"
+#: Each way `match_rows` refuses a row under `--no-rebind`: the rows, and why. Its fourth, one
+#: user for two rows, needs two rows with one e-mail or one ID, which `load_roster` refuses.
+BLOCKED = {
+    "ambiguous": (
+        "ann,Ann,Lee,twice@example.org,ann/x,5,,,,\n",
+        {"ann": "ambiguous: 2 users have e-mail twice@example.org"},
+    ),
+    "binding changed": (
+        "ann,Ann,Lee,impostor@example.org,ann/x,5,,,101,\n",
+        {
+            "ann": "binding changed: refused (zulip_user_id 101 kept; the roster e-mail now "
+            "matches user 105); a rebind is done by hand"
+        },
+    ),
+    "another row's user": (
+        "ann,Ann,Lee,nobody@example.org,ann/x,5,,,102,\nben,Ben,Lee,bob@example.org,ben/x,6,,,,\n",
+        {"ben": "Zulip user 102 is still recorded for ann: not bound"},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", BLOCKED)
+def test_a_plan_skips_the_rows_its_apply_refuses(tmp_path, monkeypatch, capsys, case):
+    """#1489: the dry run and the apply of one plan name the same rows as refused, each with
+    the same reason, and the other rows are provisioned: `all` isn't refused whole."""
+    rows, why = BLOCKED[case]
+    admin = FakeAdmin()
+    if case == "ambiguous":
+        admin._users += [{"user_id": u, "email": f"u{u}@org", "is_bot": False,
+                          "delivery_email": "twice@example.org"} for u in (106, 107)]  # fmt: skip
+    run = refused_plan(tmp_path, monkeypatch, admin, HEAD + rows + OK_ROW)
+    assert run("--dry-run") == 0 and not admin.writes()
+    planned = capsys.readouterr()
+    assert planned.out.splitlines()[0] == (
+        f"refused, and skipped by the apply too ({len(why)}): {', '.join(why)}"
+    )
+    assert "need attention" not in planned.err
+    file = tmp_path / "P-7" / "zulip-refused.json"
+    assert json.loads(file.read_text()) == why and file.stat().st_mode & 0o777 == 0o600
+    assert run() == 1  # done as shown; the skipped rows still need someone
+    applied = capsys.readouterr()
+    assert f"{len(why)} participant(s) need attention" in applied.err
+    for slug, reason in why.items():
+        for out in (planned.out, applied.out):
+            (line,) = [x for x in out.splitlines() if x.startswith(f"{slug} ")]
+            assert line.endswith(reason) or f"{reason}; " in line
+        assert not (tmp_path / "out" / slug).exists()
+    assert (tmp_path / "out" / "dave" / "codex.zuliprc").exists()
+
+
+def test_an_apply_never_provisions_a_row_its_plan_showed_as_refused(tmp_path, monkeypatch, capsys):
+    """#1489: refused at the plan, and no longer when it applies: skipped all the same, its
+    record as it was, bound to nobody; the other rows are done."""
+    admin = FakeAdmin()
+    admin._users.append({"user_id": 106, "email": "u106@org", "is_bot": False,
+                         "delivery_email": "BOB@example.org"})  # fmt: skip
+    rows = (
+        "ann,Ann,Lee,bob@example.org,ann/x,5,,,,\nben,Ben,Lee,impostor@example.org,ben/x,6,,,101,\n"
+    )
+    run = refused_plan(tmp_path, monkeypatch, admin, HEAD + rows + OK_ROW)
+    assert run("--dry-run") == 0
+    admin._users.pop()  # ann's address is one user's again
+    admin._users[0]["delivery_email"] = "impostor@example.org"  # and ben's is user 101's own
+    admin._users[4]["delivery_email"] = "other@example.org"
+    capsys.readouterr()
+    assert run() == 1
+    out = capsys.readouterr().out
+    assert out.count("refused in the approved plan (") == 2
+    assert "though not now: provision the row again" in out
+    assert [r["zulip_user_id"] for r in rows_of(tmp_path / "roster.csv")] == ["", "101", ""]
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["dave"]
+    words = ("· ann", "· ben", "ann-sandbox", "ben-sandbox")
+    assert admin.writes() and not any(w in repr(admin.writes()) for w in words)
+
+
+def test_a_plan_with_nothing_but_refusals_or_another_note_is_refused(tmp_path, monkeypatch, capsys):
+    """#1489: a dry run that would do nothing fails, and so does a note that is no refusal."""
+    admin = FakeAdmin()
+    run = refused_plan(tmp_path, monkeypatch, admin, REBIND_ROSTER)
+    assert run("--dry-run", "--only", "alice", "--only", "carol") == 1
+    out = capsys.readouterr()
+    assert "skipped by the apply" not in out.out and "2 participant(s) need" in out.err
+    (tmp_path / "roster.csv").write_text(REBIND_ROSTER.replace("dave@example.org", ""))
+    assert run("--dry-run") == 1
+    out = capsys.readouterr()  # the refused rows are said all the same, dave's note counted
+    assert out.out.startswith("refused, and skipped by the apply too (3): alice, carol, eve\n")
+    assert "\n1 participant(s) need attention" in out.err
+
+
+@pytest.mark.parametrize("held", [None, "", "[]", '{"alice": 1}'])
+def test_an_apply_that_cant_read_its_plans_refused_rows_does_nothing(
+    tmp_path, monkeypatch, capsys, held
+):
+    admin = FakeAdmin()
+    run = refused_plan(tmp_path, monkeypatch, admin, REBIND_ROSTER)
+    if held is not None:
+        (tmp_path / "P-7").mkdir()
+        (tmp_path / "P-7" / "zulip-refused.json").write_text(held)
+    assert run() == 1 and not admin.calls
+    assert "the plan's refused rows " in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # never without --no-rebind, nor for a deactivation
+        run("--deactivate")
+
+
 @pytest.mark.parametrize("no_rebind", [True, False])
 def test_only_never_binds_a_user_that_an_unselected_row_records(
     tmp_path, rebind_roster, monkeypatch, capsys, no_rebind
@@ -1689,3 +1858,291 @@ def test_repo_owner_names_the_repository_in_start_here(tmp_path, roster, monkeyp
     assert len(posts) == 1 and "`Harvard-Agents/notes`" in posts[0]
     with pytest.raises(SystemExit):
         zp.main([*argv, "--repo-owner", "a b; rm"])  # never reaches a message unchecked
+
+
+#: frank, synced by `roster_sync.py`: linked by his Zulip ID, his e-mail Zulip's placeholder
+UNLISTED_ROSTER = REBIND_ROSTER + "frank,Frank,Ng,user106@org.zulipchat.com,frank/x,6,,,106,\n"
+FRANK = {
+    "user_id": 106, "email": "user106@org.zulipchat.com", "delivery_email": None,
+    "full_name": "Frank Ng", "is_bot": False, "is_active": True, "profile_data": {},
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("unlisted", "said", "bound"),
+    [
+        (FRANK, "read from GET /users/106", True),
+        ({**FRANK, "is_active": False}, "read from GET /users/106", False),  # deactivated
+        ({**FRANK, "is_bot": True}, "read from GET /users/106", False),
+        (None, "nor in GET /users/106 (BAD_REQUEST)", False),  # a 404, as Zulip answers it
+    ],
+    ids=["active human", "deactivated", "bot", "no such user"],
+)
+def test_no_rebind_reads_a_recorded_user_the_listing_leaves_out(
+    tmp_path, monkeypatch, capsys, unlisted, said, bound
+):
+    """#1093: the bulk `GET /users` leaves out frank, whose row a sync made, linked by his ID.
+    `--no-rebind --only frank` reads him from `GET /users/106`, one request, said on one line
+    with no address, and binds him, his bots and his sandbox made, when he is an active human.
+    A deactivated user, a bot or no such user is refused as before, with no crash."""
+    admin = FakeAdmin()
+    admin.unlisted = [unlisted] if unlisted else []
+    monkeypatch.setattr(zp, "ZulipAdmin", lambda *a, **k: admin)
+    roster = tmp_path / "roster.csv"
+    roster.write_text(UNLISTED_ROSTER)
+    rc = tmp_path / "admin.zuliprc"
+    rc.write_text(ADMIN_RC)
+    argv = ["--roster", str(roster), "--zuliprc", str(rc), "--out-dir", str(tmp_path / "o")]
+    assert zp.main([*argv, "--no-rebind", "--only", "frank"]) == (0 if bound else 1)
+    out = capsys.readouterr()
+    (line,) = [x for x in out.err.splitlines() if x.startswith("user 106: not in GET /users")]
+    assert said in line and "@" not in line
+    assert [c for c in admin.calls if c[1] == "users/106"] == [
+        ("GET", "users/106", {"include_custom_profile_fields": True})
+    ]
+    frank = next(r for r in rows_of(roster) if r["github"] == "frank")
+    assert frank["zulip_user_id"] == "106"  # kept, bound or refused
+    if bound:
+        assert "binding changed" not in out.out
+        assert sorted(p.name for p in (tmp_path / "o" / "frank").iterdir()) == [
+            "claude.zuliprc", "codex.zuliprc",
+        ]  # fmt: skip
+        create = next(c for c in admin.calls if c[1] == "channels/create")
+        assert create[2]["name"] == "frank-sandbox" and create[2]["subscribers"][0] == 106
+    else:
+        assert "binding changed: refused (zulip_user_id 106 kept" in out.out
+        assert not admin.writes()
+
+
+def test_organizers_quote_each_outcome_of_the_lookup(capsys):
+    """#1218 (Codex on #1206): ORGANIZERS §4.1 quotes each line `unlisted_users` prints, the
+    third, Zulip's "no such user", included, as it prints them, the ID as `<id>`."""
+    admin = FakeAdmin()
+    admin.unlisted = [FRANK]
+    rows = [{"github": "frank", "zulip_user_id": "106"}, {"github": "gus", "zulip_user_id": "107"}]
+    zp.unlisted_users(admin, rows, admin.users())
+    said = capsys.readouterr().err.splitlines()
+    assert len(said) == 2
+    doc = (pathlib.Path(__file__).resolve().parents[2] / "docs" / "ORGANIZERS.md").read_text()
+    section = doc.split("### 4.1 ", 1)[1].split("\n### ", 1)[0]
+    for line in said:
+        uid = line.split(":")[0].removeprefix("user ")
+        assert f"`{line.replace(uid, '<id>')}`" in section, line
+
+
+#: alice records 401 and bob 402, neither in the bulk listing; alice's roster e-mail is now
+#: 402's (#1218)
+TWO_UNLISTED = """github,first_name,last_name,email,repo,github_id,host,ip,zulip_user_id,notes
+alice,Alice,Smith,new@example.org,alice/thesis,1,,,401,
+bob,Bob,Jones,bob2@example.org,sandbox,2,,,402,
+"""
+
+
+def test_an_only_run_reads_the_other_rows_unlisted_users_too(tmp_path, monkeypatch, capsys):
+    """#1218 (Codex on #1206): `--no-rebind --only alice` read alice's recorded user alone, so
+    with her e-mail now bob's user 402, both left out of the listing, it linked her by 401,
+    where a whole run refuses the row (binding changed). It reads the other rows' recorded
+    users too, and refuses her as a whole run does; only her row is written."""
+    admin = FakeAdmin()
+    admin.unlisted = [
+        {**FRANK, "user_id": 401, "email": "u401@org", "delivery_email": "old@example.org"},
+        {**FRANK, "user_id": 402, "email": "u402@org", "delivery_email": "new@example.org"},
+    ]
+    monkeypatch.setattr(zp, "ZulipAdmin", lambda *a, **k: admin)
+    roster = tmp_path / "roster.csv"
+    roster.write_text(TWO_UNLISTED)
+    rc = tmp_path / "admin.zuliprc"
+    rc.write_text(ADMIN_RC)
+    argv = ["--roster", str(roster), "--zuliprc", str(rc), "--out-dir", str(tmp_path / "o")]
+    assert zp.main([*argv, "--no-rebind", "--only", "alice"]) == 1
+    out = capsys.readouterr()
+    assert "binding changed: refused (zulip_user_id 401 kept; the roster e-mail now matches " \
+        "user 402)" in out.out  # fmt: skip
+    assert [c[1] for c in admin.calls if c[1] in ("users/401", "users/402")] == [
+        "users/401", "users/402",
+    ]  # fmt: skip
+    assert not admin.writes()
+    assert [(r["github"], r["zulip_user_id"]) for r in rows_of(roster)] == [
+        ("alice", "401"), ("bob", "402"),
+    ]  # fmt: skip
+    assert zp.main([*argv, "--no-rebind"]) == 1  # a whole run: the same refusal
+    whole = capsys.readouterr().out
+    assert "zulip_user_id 401 kept; the roster e-mail now matches user 402" in whole
+
+
+def test_a_failed_read_of_a_recorded_user_fails_the_run(tmp_path):
+    """Review of #1206, B2: a 503 on `GET /users/106` is no "no such user": the run
+    fails, as a failed `GET /users` does, before any write."""
+    admin = FakeAdmin()
+    admin.failing = {106: zp.ZulipAdminError("HTTP_ERROR", 503)}
+    roster = tmp_path / "roster.csv"
+    roster.write_text(UNLISTED_ROSTER)
+    rows = rows_of(roster)
+    with pytest.raises(zp.ZulipAdminError, match="HTTP 503"):
+        zp.provision(rows[-1:], admin, out_dir=tmp_path / "o", dry_run=False,
+                     regenerate=False, no_rebind=True)  # fmt: skip
+    assert not admin.writes()
+
+
+def rebind_frank(tmp_path, monkeypatch, admin, email: str = "user106@org.zulipchat.com"):
+    """A rebind by hand of frank's row, without `--no-rebind` (ADMIN §2.5), his roster e-mail
+    `email`, and no row recording user 102: the call, which takes more flags, and the roster."""
+    monkeypatch.setattr(zp, "ZulipAdmin", lambda *a, **k: admin)
+    roster = tmp_path / "roster.csv"
+    text = UNLISTED_ROSTER.replace(",102,", ",,")
+    roster.write_text(text.replace("user106@org.zulipchat.com", email))
+    rc = tmp_path / "admin.zuliprc"
+    rc.write_text(ADMIN_RC)
+    argv = ["--roster", str(roster), "--zuliprc", str(rc), "--out-dir", str(tmp_path / "o")]
+    return lambda *flags: zp.main([*argv, "--only", "frank", *flags]), roster
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["listed", "left out"])
+@pytest.mark.parametrize(
+    ("user", "email", "uid"),
+    [
+        (FRANK, FRANK["email"], "106"),  # his: kept
+        (FRANK, "new@example.org", ""),  # the deployer's new e-mail, of nobody on Zulip yet
+        (FRANK, "bob@example.org", "102"),  # the deployer's new e-mail, of user 102: a rebind
+        ({**FRANK, "is_active": False}, FRANK["email"], ""),
+        (None, FRANK["email"], ""),  # Zulip's "no such user"
+    ],
+    ids=["his", "nobody's", "another's", "deactivated", "no such user"],
+)
+def test_a_rebind_by_hand_decides_a_left_out_user_as_a_listed_one(
+    tmp_path, monkeypatch, capsys, user, email, uid, listed
+):
+    """#1449, line 3: without `--no-rebind`, a row lost its recorded ID when the bulk `GET /users`
+    left its user out. That user is read alone, and the row decided as with the user listed:
+    the ID stays when that user is active and the key sees the roster's e-mail as theirs."""
+    admin = FakeAdmin()
+    (admin._users if listed else admin.unlisted).extend([user] if user else [])
+    run, roster = rebind_frank(tmp_path, monkeypatch, admin, email)
+    before = roster.read_bytes()
+    assert run("--dry-run") == 0
+    out = capsys.readouterr()
+    row = next(x for x in out.out.splitlines() if x.startswith("frank "))
+    assert row.split()[1:4] == ([uid, "e-mail", "joined"] if uid else ["-", "-", "not"])
+    cleared = "warning: zulip_user_id 106 cleared: no active user this key sees has the roster " \
+        "e-mail (they may hide it)"  # fmt: skip
+    assert (cleared in row) == (uid == "")  # `not on Zulip` alone didn't say so (7993147172, N2)
+    lines = [x for x in out.err.splitlines() if x.startswith("user 106: not in GET /users")]
+    assert len(lines) == (0 if listed and user else 1) and not any("@" in x for x in lines)
+    assert not admin.writes() and roster.read_bytes() == before
+    assert run() == 0
+    assert {r["github"]: r["zulip_user_id"] for r in rows_of(roster)}["frank"] == uid
+
+
+def test_a_rebind_by_hand_whose_read_fails_changes_nothing(tmp_path, monkeypatch):
+    """#1449: a 503 on `GET /users/106` is no "no such user": nothing is written, the roster
+    included."""
+    admin = FakeAdmin()
+    admin.failing = {106: zp.ZulipAdminError("HTTP_ERROR", 503)}
+    run, roster = rebind_frank(tmp_path, monkeypatch, admin)
+    before = roster.read_bytes()
+    with pytest.raises(zp.ZulipAdminError, match="HTTP 503"):
+        run()
+    assert not admin.writes() and roster.read_bytes() == before
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["listed", "left out"])
+def test_a_rebind_by_hand_to_a_user_another_row_records(tmp_path, monkeypatch, capsys, listed):
+    """#1449: bob's user 402 has alice's new e-mail. With `--only alice` she is refused, listed or
+    left out, never `not on Zulip` with an invitation of an address that has an account. A run of
+    the whole roster decides both rows by e-mail alone: 402 moves to her row, and bob's, whose
+    e-mail nobody has, loses it."""
+    admin = FakeAdmin()
+    (admin._users if listed else admin.unlisted).append(
+        {**FRANK, "user_id": 402, "email": "u402@org", "delivery_email": "new@example.org"}
+    )
+    monkeypatch.setattr(zp, "ZulipAdmin", lambda *a, **k: admin)
+    roster = tmp_path / "roster.csv"
+    roster.write_text(TWO_UNLISTED)
+    rc = tmp_path / "admin.zuliprc"
+    rc.write_text(ADMIN_RC)
+    argv = ["--roster", str(roster), "--zuliprc", str(rc), "--out-dir", str(tmp_path / "o")]
+    assert zp.main([*argv, "--only", "alice"]) == 1
+    out = capsys.readouterr().out
+    assert "Zulip user 402 is still recorded for bob: not bound" in out
+    assert "not on Zulip" not in out and not admin.writes()
+    roster.write_text(TWO_UNLISTED)
+    assert zp.main(argv) == 0
+    assert "warning: zulip_user_id changed from 401 to 402" in capsys.readouterr().out
+    assert [(r["github"], r["zulip_user_id"]) for r in rows_of(roster)] == [
+        ("alice", "402"), ("bob", ""),
+    ]  # fmt: skip
+
+
+# --------------------------------------------- what still admits a row's e-mail (#1459)
+
+#: alice records 101 while 105 has her address (refused); frank, with a VM, binds 103 now;
+#: gina binds 104 now too, but has no VM
+CLOSING_ROSTER = """github,first_name,last_name,email,repo,github_id,host,ip,zulip_user_id,notes
+alice,Alice,Smith,impostor@example.org,alice/thesis,1,,192.0.2.1,101,
+frank,Frank,Ito,c1@example.org,frank/x,6,,192.0.2.6,,
+gina,Gina,Ruiz,c2@example.org,gina/x,7,,,,
+"""
+ORGANIZERS = pathlib.Path(__file__).resolve().parents[2] / "docs" / "ORGANIZERS.md"
+
+
+def closing_run(tmp_path, monkeypatch, capsys, *, apply: bool) -> str:
+    """zulip_provision.py's run of CLOSING_ROSTER under `--no-rebind`, a dry run unless `apply`:
+    what it prints after its table."""
+    admin = FakeAdmin()
+    monkeypatch.setattr(zp, "ZulipAdmin", lambda *a, **k: admin)
+    roster, rc = tmp_path / "roster.csv", tmp_path / "admin.zuliprc"
+    roster.write_text(CLOSING_ROSTER)
+    rc.write_text(ADMIN_RC)
+    argv = ["--roster", str(roster), "--zuliprc", str(rc), "--out-dir", str(tmp_path / "o")]
+    dry = () if apply else ("--dry-run",)
+    assert zp.main([*argv, "--no-rebind", *dry]) == 1  # alice needs attention
+    return capsys.readouterr().out.split("\n\n", 1)[1]
+
+
+def test_the_lines_say_what_still_admits_a_rows_e_mail(tmp_path, monkeypatch, capsys):
+    """#1459, facts only: a row refused because another user has its e-mail now names the row,
+    the recorded ID and the other user's, and that its bots and waker admit that user until
+    the row is pushed again. An apply names the rows it bound that have a VM (frank, not gina);
+    a dry run, refused or not, binds nobody, so names none (Codex round 1 on #1477)."""
+    refused = (
+        "alice: Zulip user 105 has the roster e-mail now, not the recorded user 101. Until the "
+        "row's next rollout and next !waker on, user 105 may still drive its agents and wake its VM"
+    )
+    after = closing_run(tmp_path, monkeypatch, capsys, apply=True).splitlines()
+    assert after == [
+        refused,
+        "newly bound, with a VM: frank. Until each row's next rollout and next !waker on, its bots "
+        "and waker may still admit whoever holds its roster e-mail",
+    ]
+    assert closing_run(tmp_path, monkeypatch, capsys, apply=False).splitlines() == [refused]
+
+
+def test_organizers_quotes_the_lines_as_printed():
+    """ORGANIZERS §3.3 quotes the refused row's line, and §3.8 step 5 the `newly bound, with a
+    VM:` line, each as `zulip_provision.py` prints it for its own example."""
+    doc = ORGANIZERS.read_text()
+    held = doc.split("### 3.3 ", 1)[1].split("\n### ", 1)[0]
+    morning = doc.split("### 3.8 ", 1)[1].split("\n### ", 1)[0]
+    line = zp.refused_line(zp.Report(slug="alice", user_id=101, holder=105))
+    assert f"`{line.replace('105', '<other id>').replace('101', '<id>')}`" in held, line
+    line = zp.bound_line(["alice", "bob"])
+    assert f"`{line}`" in morning, line
+    assert zp.bound_line([]) is None
+
+
+def test_the_upgrade_check_quotes_the_refusal_as_printed(tmp_path):
+    """upgrades.md's 0.2.27 check before `!upgrade-server` (#1459's review, C4) reads the
+    refusal of a row whose e-mail another user has now, as `match_rows` writes it. Where the
+    tree has the runbooks: a private file, which the public tree leaves out (#773; export.py's
+    DROP), so the exported suite skips it (Codex on #1477, 7607582585)."""
+    runbooks = ORGANIZERS.parent / "runbooks" / "upgrades.md"
+    if not runbooks.exists():
+        pytest.skip("docs/runbooks/ is private: the exported tree has none")
+    roster = tmp_path / "roster.csv"
+    roster.write_text(CLOSING_ROSTER)
+    report = zp.match_rows(rows_of(roster), FakeAdmin().users(), 7, no_rebind=True)[0]
+    note = report.notes[0].split(";", 2)
+    quoted = f"{note[0]};{note[1]}".replace("105", "<other id>").replace("101", "<id>")
+    upgrades = runbooks.read_text()
+    section = " ".join(upgrades.split("\n## 0.2.27\n", 1)[1].split("\n## ", 1)[0].split())
+    assert f"`{quoted}`" in section, quoted

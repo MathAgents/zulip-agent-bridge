@@ -7,6 +7,7 @@ The routers share one store, as the VM's bridges do (`zab run`); `route` compute
 own tests below cover."""
 
 import json
+import logging
 import time
 
 import pytest
@@ -346,6 +347,47 @@ async def test_the_dm_command_sets_the_vms_rule_and_status_shows_it(bridge):
     (answer,) = await ask("!unmentioned all")
     assert answer.startswith("Set to `all`, but it has no effect while `bridge.multi_party` is")
     assert (await ask("!unmentioned"))[0].startswith("`all` is set, but it has no effect")
+
+
+async def test_a_hand_edited_rule_is_refused_logged_and_the_default_applies(bridge, caplog):
+    """#1370: the VM's rule as only a hand edit of the store keeps it, TEXT that isn't UTF-8,
+    not JSON, or JSON that isn't a rule, `null` too, is refused, logged, and the default applies
+    (`bridge.unmentioned`). Before, the first two failed each read of it, so the bridge skipped
+    every message in a topic without a mention, the DM `!status` and `!unmentioned`, and
+    `!session`. A DM `!unmentioned all` sets the rule again."""
+    caplog.set_level(logging.WARNING, "zab.store")
+    b, fake, backend = bridge
+    b.config.bridge.unmentioned = "last"
+
+    async def ask(text):
+        before = max(fake.messages, default=0)
+        await dm(b, text)
+        return [m["content"] for mid, m in fake.messages.items() if mid > before]
+
+    await user_message(b, fake, "@**Test Bot** hello")  # a session, its turn running
+    # the bytes cast to TEXT that isn't UTF-8; JSON `null` is logged too (Codex round 1 on #1394)
+    for edit in (b'"\xff"', "not json", '"both"', "null"):
+        b.store.set("unmentioned", "all")
+        with b.store.transaction():
+            b.store.db.execute("UPDATE kv SET value = CAST(? AS TEXT) WHERE key = ?",
+                               (edit, "unmentioned"))  # fmt: skip
+        caplog.clear()
+        b.store._refused.clear()  # as in a new process: one line per key in each (#1427)
+        assert b.last()  # the default, `last`
+        assert (await ask("!status"))[0].endswith(" · without a mention: `last`")
+        assert await ask("!unmentioned") == [unmentioned.EXPLAIN["last"]]
+        await user_message(b, fake, "!session")
+        details = fake.messages[max(fake.messages)]["content"]
+        assert "(`!unmentioned last`, set in a direct message)" in details
+        steered = backend.steer.await_count
+        await user_message(b, fake, "and this, without a mention")
+        assert backend.steer.await_count == steered + 1, edit  # routed, not skipped
+        # one line, however often it was read (#1628), and no bot's: the rule is the VM's
+        (line,) = caplog.records
+        assert line.getMessage().startswith("Stored unmentioned unreadable ("), edit
+        assert line.bot is None
+    assert await ask("!unmentioned all") == ["Done. " + unmentioned.EXPLAIN["all"]]
+    assert rule(b.store, "last") == "all"
 
 
 def test_the_rule_survives_a_restart_and_overrides_the_config(tmp_path):

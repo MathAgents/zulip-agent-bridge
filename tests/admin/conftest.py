@@ -3,13 +3,17 @@ organizers, and the `[global]` bot (docs/ADMIN.md §2.1)."""
 
 import re
 
+import httpx
 import pytest
 
+from zab.admin import ghtoken
 from zab.admin.actions import TARGETS, Action, Fleet, Layout, Row, build
 from zab.admin.approvals import Approvals
 from zab.admin.config import RELEASE_PATTERNS, parse_admin_config
 from zab.admin.grammar import Command, Context, Roster, parse
 from zab.admin.plans import Plan, PlanStore
+
+from .botkit import fake_wheel
 
 CONFIG = parse_admin_config(
     """\
@@ -74,6 +78,21 @@ OTHER = Fleet(TEST, (Row("erin", "203.0.113.5", "us-east-1"),), (), PRODUCTION, 
 HASH = "3f9a2c" + "5" * 58
 
 
+#: What GitHub says of every test's stand-in token (`ghtoken.read`, #1238).
+GITHUB_EXPIRY = "2027-05-31 00:00:00 UTC"
+
+
+@pytest.fixture(autouse=True)
+def _github_offline(monkeypatch):
+    """`!version` and the token's look read the GitHub token's expiry from GitHub (#1238): a
+    stand-in answers here, never the network. `test_admin_ghtoken` gives its own."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={ghtoken.HEADER: GITHUB_EXPIRY})
+
+    monkeypatch.setattr(ghtoken, "transport", httpx.MockTransport(answer))
+
+
 class Clock:
     def __init__(self) -> None:
         self.now = 1_800_000_000.0
@@ -100,7 +119,7 @@ def store(tmp_path, clock):
 def wheels(tmp_path):
     """A layout whose wheels directory holds v0.2.2's, for `!rollout`."""
     (tmp_path / "wheels").mkdir()
-    (tmp_path / "wheels" / "zulip_agent_bridge-0.2.2-py3-none-any.whl").write_bytes(b"wheel")
+    fake_wheel(tmp_path / "wheels" / "zulip_agent_bridge-0.2.2-py3-none-any.whl")
     return Layout(wheels=str(tmp_path / "wheels"))
 
 

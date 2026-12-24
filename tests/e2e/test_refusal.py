@@ -13,23 +13,28 @@ from e2e.harness.refusal import Refused
 from e2e.harness.zulip_user import topic_narrow
 from e2e.test_harness_zulip import BOT, TESTER, Zulip, user
 from e2e.test_recorder import inner_pytest
+from zab.core import presentation as view
 
 LIMIT = "exceeded retry limit, last status: 429 Too Many Requests"
 #: The bridge's two forms: a turn's answer (`publish_completion`) and a side question's
-TURN = f"(no final message)\n\n⚠️ **Bridge** (not Codex): network: {LIMIT}"
-SIDE = f"⚠️ **Bridge** (not Codex): Codex couldn't answer (network): {LIMIT}"
+NOTE = view.bridge_note("codex", view.failure("network", LIMIT))
+TURN = f"(no final message)\n\n{NOTE}"
+SIDE = view.bridge_note("codex", view.side_failure("codex", "network", LIMIT))
 
 
 def test_the_bridges_refusal_lines_and_nothing_else():
-    assert refusal.refusal(TURN) == f"⚠️ **Bridge** (not Codex): network: {LIMIT}"
+    assert refusal.refusal(TURN) == NOTE
     assert refusal.refusal(SIDE) == SIDE
-    with_id = f"⚠️ **Bridge** (not Codex): network: {LIMIT}, request id: x"
+    with_id = f"{NOTE}, request id: x"
     assert refusal.refusal(with_id) == with_id
     assert refusal.refusal(f"⚠️ **Bridge** (not Claude): {LIMIT}") is None  # Codex's only
     assert refusal.refusal(f"The log said `{LIMIT}`.") is None  # an agent's words
-    assert refusal.refusal("⚠️ **Bridge** (not Codex): network: stream disconnected") is None
+    dropped = view.failure("network", "stream disconnected")
+    assert refusal.refusal(view.bridge_note("codex", dropped)) is None
+    old = f"⚠️ **Bridge** (not Codex): network: {LIMIT}"  # a release before #1565, still named
+    assert refusal.refusal(old) == old
     # the note in mid-line, as an agent's sentence quoting it has it: no refusal (review N3)
-    assert refusal.refusal(f"The bridge said ⚠️ **Bridge** (not Codex): network: {LIMIT}") is None
+    assert refusal.refusal(f"The bridge said {NOTE}") is None
 
 
 async def test_a_wait_raises_the_refusal_at_once_and_only_its_bots():

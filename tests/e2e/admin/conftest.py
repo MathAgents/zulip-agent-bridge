@@ -22,8 +22,10 @@ import pytest
 
 from e2e.admin.harness import rig as rigs
 from e2e.admin.harness.setup import Rigged
-from e2e.conftest import noted, record
+from e2e.conftest import left_behind, noted, record
+from e2e.harness.cleanup import Leftover
 from e2e.harness.recorder import Recorder
+from e2e.harness.report import masked as masked  # the scenarios' notes take it from here
 
 _RECORDER = Recorder(
     titles={n: title for n, (_, title, _) in rigs.SCENARIOS.items()},
@@ -58,6 +60,10 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
     number = _number(item)
     if number is not None and item.get_closest_marker("admin_e2e"):
         record(_RECORDER, number, item.name, rep)
+        # a clean-up's failure: a run problem, the scenario's own failure kept (#1171)
+        if call.excinfo is not None and isinstance(call.excinfo.value, Leftover):
+            label = rigs.SCENARIOS[number][0]
+            left_behind(_RECORDER, item.session, number, call.excinfo.value, label)
     return rep
 
 

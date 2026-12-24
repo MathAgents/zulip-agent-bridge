@@ -28,6 +28,7 @@ async def test_doctor_checks_permissions_and_exact_allowlist(tmp_path, monkeypat
     rc.write_text("decoy")
     rc.chmod(0o600)
     fake = FakeZulip()
+    fake.unlisted.append(member(123, "user123@example.org"))  # Zulip knows the allowed user
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
     monkeypatch.setattr(doctor.ZulipClient, "from_zuliprc", lambda _: client)
     config = Config(
@@ -68,6 +69,8 @@ async def allowlist_of(tmp_path, monkeypatch, bot_config, members=(), owner=2):
     rc.chmod(0o600)
     fake = FakeZulip()
     fake.members.extend(members)
+    # the allowed IDs are users Zulip knows, which `GET /users/{id}` reads (review of #1509, N3)
+    fake.unlisted.extend(member(uid, f"user{uid}@example.org") for uid in bot_config[0])
     fake.user["bot_owner_id"] = owner
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
     monkeypatch.setattr(doctor.ZulipClient, "from_zuliprc", lambda _: client)
@@ -133,6 +136,17 @@ async def test_nobody_allowed_through_the_checks(tmp_path, monkeypatch):
     assert check.ok and check.detail == "123"
 
 
+async def test_a_bound_rows_id_alone_passes_without_reading_the_users(tmp_path, monkeypatch):
+    """#1459: a bound row's config holds its Zulip ID alone. The check passes on that ID, as
+    before, and reads no user list: another member who holds the roster's address now is not
+    admitted, and shows nowhere in the detail."""
+    check, asked = await allowlist_of(
+        tmp_path, monkeypatch, ([101], []), [member(202, "alice@example.org")]
+    )
+    assert check.ok and check.detail == "101"
+    assert "users" not in asked and "users/101" in asked
+
+
 def test_the_allowlist_check_tells_waiting_from_nobody():
     """#401: IDs pass as before; e-mails only is pending (`ALLOWLIST_PENDING`); nothing at all,
     no owner either, is a hard failure with its own detail."""
@@ -157,6 +171,29 @@ def test_warning_does_not_fail_m0_command(monkeypatch, capsys):
     monkeypatch.setattr(doctor, "checks", checks)
     assert doctor.main([]) == 0
     assert "WARN" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("approval", ["on-request", "never"])
+async def test_a_config_that_has_codex_ask_fails_the_doctor(tmp_path, monkeypatch, approval):
+    """#1520: no session that takes it starts (SPEC §7.6): a failure, with what to write."""
+    ready = asyncio.Event()
+    ready.set()
+    stub = SimpleNamespace(
+        ready=ready, start=AsyncMock(), close=AsyncMock(), doctor=AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(doctor, "make_backend", lambda *_: stub)
+    backend = BackendConfig(kind="codex", defaults={"approval": approval})
+    render = RenderConfig()
+    config = Config(tmp_path / "c.toml", BridgeConfig(), [], {"codex": backend}, [], render)
+    found = [c for c in await doctor.checks(config) if c.name == "codex approval"]
+    if approval == "never":
+        assert not found
+        return
+    assert not found[0].ok and found[0].detail == (
+        "zab no longer lets Codex ask before it runs commands, so new Codex sessions that take one "
+        'of these are refused: backends.codex.defaults.approval = "on-request"; write approval = '
+        '"never", or take the setting out'
+    )
 
 
 async def test_malformed_credentials_never_expose_contents(tmp_path):

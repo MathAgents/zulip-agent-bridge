@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import shutil
@@ -15,6 +16,7 @@ import idle_stop as idle
 import pytest
 
 from zab.core.store import Store
+from zab.tools import sentinel
 
 NOW = 1_800_000_000.0
 MONO = 500_000.0  # the monotonic clock's now, in seconds (`ActiveEnterTimestampMonotonic`)
@@ -279,6 +281,141 @@ def test_a_message_held_for_a_busy_session_is_activity(db):
     assert idle.read_db(str(db)) == {"running": [], "last": NOW - 30}
 
 
+#: Each time the timer path reads (`read_db`'s newest activity), edited in after a message
+#: taken a minute ago, as the review of #1354 found it (N4): the value, beside the column's.
+EDITS = {
+    "handled_at": "INSERT INTO inbound(message_id, bot, disposition, handled_at)"
+    " VALUES (2, 'b', 'turn', ?)",
+    "received_at": "INSERT INTO held VALUES (3, 's', 'Alice', 'hi', ?)",
+    "started_at": "INSERT INTO turns(session_id, trigger_msg_ids, state, started_at)"
+    " VALUES ('s', '[]', 'completed', ?)",
+    "ended_at": "INSERT INTO turns(session_id, trigger_msg_ids, state, started_at, ended_at)"
+    " VALUES ('s', '[]', 'completed', 0, ?)",
+}
+UNKNOWN = "cannot read zab's newest activity (not a finite time)"
+FUTURE = "zab's newest activity is dated more than a day in the future"
+
+
+@pytest.mark.parametrize(
+    ("value", "said", "as_root"),
+    [
+        ("nan", UNKNOWN, UNKNOWN),  # text: SQLite's max puts it above every number
+        ("-inf", UNKNOWN, UNKNOWN),  # `float` of these two read a VM in use as idle
+        ("inf", UNKNOWN, UNKNOWN),
+        ("", UNKNOWN, UNKNOWN),
+        ("1_700_000_000", UNKNOWN, UNKNOWN),  # a past time to `float`, text to SQLite
+        (b"\x00", UNKNOWN, "cannot read zab's database ("),  # the child's JSON can't hold it
+        (math.inf, UNKNOWN, UNKNOWN),
+        ("1e400", UNKNOWN, UNKNOWN),  # a REAL column's affinity makes it inf
+        (-math.inf, "zab active 1 min ago", "zab active 1 min ago"),  # below the message's
+        (1e308, FUTURE, FUTURE),  # finite, and in the future (#1387)
+        (NOW + 86400 * 3650, FUTURE, FUTURE),
+    ],
+)
+def test_a_time_edited_into_the_store_never_hides_activity(tmp_path, proc, value, said, as_root):
+    """#1371: the timer path read the store's newest time with `float`, so a `handled_at` edited
+    to `'nan'` or `'-inf'` (text, which SQLite's `max` puts above every number) hid a message
+    taken a minute ago, and the VM read as idle. It reads it as `zab status` does (#1354): a
+    time that isn't a finite number is unknown, which holds the VM, with the reason named. In
+    each column the path reads, as this user and as root (through the agent's child, whose
+    answer is JSON)."""
+
+    def child(argv, **kwargs):  # read_db_as_agent's child, run here
+        if argv[-2:-1] != ["--read-db"]:
+            return FakeRun()(argv, **kwargs)
+        try:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(idle.read_db(argv[-1])), "")
+        except TypeError as exc:
+            return subprocess.CompletedProcess(argv, 1, "", f"TypeError: {exc}")
+
+    for column, sql in EDITS.items():
+        store = Store(tmp_path / column)
+        store.db.close()
+        db = tmp_path / column / "zab.db"
+        add_rows(db, handled=NOW - 60, turn_started=NOW - 7200, turn_ended=NOW - 7100)
+        con = sqlite3.connect(db)
+        con.execute(sql, (value,))
+        con.commit()
+        con.close()
+        for euid, want in ((1000, said), (0, as_root)):
+            got = idle.gather(
+                str(db), child, proc=str(proc), now=NOW, euid=euid,
+                login=str(tmp_path / "login"), hold=str(tmp_path / "hold"),
+                jobs_unknown=str(tmp_path / "jobs-unknown"), monotonic=MONO,
+                config=str(tmp_path / "config.toml"), job_seen=str(tmp_path / "job-seen"),
+            )  # fmt: skip
+            reasons = idle.hold_reasons(got, 15, 0.5)
+            assert any(r.startswith(want) for r in reasons), (column, euid, reasons)
+
+
+def test_an_activity_in_the_future_holds_and_is_said_to_be(tmp_path, proc, db):
+    """#1387: it held as "zab active 0 min ago", which hid the clock set back, or the edited
+    store, behind it. It still holds until the timeout after it: it may hide a message taken a
+    minute ago. One less than a minute ahead was taken in while this tick read its facts."""
+    dated = "zab's newest activity is dated {} in the future"
+    for ahead, said in ((5, "zab active 0 min ago"), (59, "zab active 0 min ago"),
+                        (60, dated.format("1 min")), (86400, dated.format("1440 min")),
+                        (86460, FUTURE), (0, "zab active 0 min ago"),
+                        (-840, "zab active 14 min ago")):  # fmt: skip
+        assert idle.hold_reasons(facts(last_activity=NOW + ahead), 15, 0.5) == [said], ahead
+    assert idle.hold_reasons(facts(last_activity=NOW - 900), 15, 0.5) == []
+    add_rows(db, handled=NOW + 2520)
+    run = FakeRun()
+    run_main(tmp_path, proc, db, run)
+    assert not run.powered_off
+    assert f"stay up: {dated.format('42 min')}\n" in (tmp_path / "idle.log").read_text()
+
+
+@pytest.mark.parametrize("pgid", [2**31, 2**63 - 1, 1, 0, -1, -(2**31), "nan", 4242.5])
+def test_a_process_group_that_cant_be_one_holds_and_is_named(tmp_path, proc, db, pgid):
+    """#1387: `os.killpg` raises `OverflowError` from 2^31 on, which ended every tick before its
+    verdict: the VM never stopped, and nothing said why. Such a turn can't be shown to be gone,
+    so it counts, is never checked (`killpg(1, 0)` asks about every process), and is named."""
+    add_rows(db, turn_started=NOW - 7000, running=True, pgid=pgid)
+    run, checked = FakeRun(), []
+    assert run_main(tmp_path, proc, db, run, alive=lambda p: checked.append(p) or False) == 0
+    assert not run.powered_off and not checked
+    assert (
+        "stay up: staying up only for a claude turn whose process group can't be checked "
+        "(possibly stale: check with `zab status`)\n"
+    ) in (tmp_path / "idle.log").read_text()
+    # with the bridge down it holds nothing, as any Claude row
+    down = idle.count_running([row(pgid=pgid)], NOW, FakeRun(zab="failed"))
+    assert down == (0, ["a claude row with the bridge down"], [])
+
+
+def test_the_process_groups_that_can_be_one_are_checked():
+    """The bounds of `_group`, the largest with the real `killpg`: no such group exists."""
+    assert idle.count_running([row(pgid=2**31 - 1)], NOW, FakeRun())[0] == 0
+    checked: list[int] = []
+    rows = [row(pgid=2), row(pgid=2**31 - 1), row(pgid=None)]
+    got = idle.count_running(rows, NOW, FakeRun(), alive=lambda p: checked.append(p) or True)
+    assert got == (3, [], []) and checked == [2, 2**31 - 1]
+
+
+def test_group_alive_sends_signal_0_and_nothing_else(monkeypatch):
+    """The one call a value of the store reaches as root: it only asks (review of #1653, N2)."""
+    sent: list[tuple[int, int]] = []
+    for error, alive in ((None, True), (PermissionError, True), (ProcessLookupError, False)):
+
+        def killpg(pgid, sig, error=error):
+            sent.append((pgid, sig))
+            if error:
+                raise error
+
+        monkeypatch.setattr(idle.os, "killpg", killpg)
+        assert idle.group_alive(4242) is alive
+    assert sent == [(4242, 0)] * 3
+
+
+def test_a_running_turns_start_that_isnt_a_time_has_no_age():
+    """#1371: a `started_at` that isn't a finite number makes no row a suspect (age decides
+    nothing but that); an `-inf` one, before, gave it an infinite age, whose hours failed."""
+    for started in (-math.inf, "nan", "-inf"):
+        old = row("codex", started=started, state="detached")
+        assert idle.count_running([old], NOW, FakeRun()) == (1, [], [])
+
+
 def test_read_db_sees_a_running_turn(db):
     add_rows(db, handled=NOW - 900, turn_started=NOW - 800, running=True, backend="codex", pgid=7)
     con = sqlite3.connect(db)
@@ -444,6 +581,21 @@ def test_dry_run_never_powers_off(tmp_path, proc, db):
     assert "dry run: not powering off" in (tmp_path / "idle.log").read_text()
 
 
+def test_a_dry_run_changes_no_record(tmp_path, proc, db):
+    """Review of #1653, N5: a dry run with someone logged in, as over SSH, touched the login
+    record, and so restarted the grace after a logout. It writes its verdict alone: the log and
+    the last one."""
+    before = {p.name for p in tmp_path.iterdir()}
+    run = FakeRun(who="ubuntu pts/0 2026-10-11 12:00\n", jobs=JOB_LINES)
+    run_main(tmp_path, proc, db, run, "--dry-run")
+    assert {p.name for p in tmp_path.iterdir()} - before == {"idle.log", "last"}
+    login = tmp_path / "login"
+    login.touch()
+    os.utime(login, (NOW - 180, NOW - 180))
+    run_main(tmp_path, proc, db, run, "--dry-run")
+    assert login.stat().st_mtime == NOW - 180
+
+
 def test_a_failed_poweroff_is_an_error(tmp_path, proc, db):
     assert run_main(tmp_path, proc, db, FakeRun(poweroff=1)) == 1
 
@@ -475,6 +627,7 @@ def test_a_rollout_hold_keeps_the_vm_up_until_it_expires(tmp_path, proc, db):
     add_rows(db, handled=NOW - 3600)
     hold = tmp_path / "hold"
     hold.write_text(f"{int(NOW + 600)}\n")
+    os.utime(hold, (NOW, NOW))
     run = FakeRun()
     run_main(tmp_path, proc, db, run)
     assert not run.powered_off and "held by a rollout until" in (tmp_path / "idle.log").read_text()
@@ -489,6 +642,77 @@ def test_an_unreadable_hold_counts_for_an_hour_from_its_mtime(tmp_path):
     os.utime(hold, (NOW - 600, NOW - 600))
     assert idle.read_hold(str(hold)) == NOW - 600 + 3600
     assert idle.read_hold(str(tmp_path / "none")) is None
+
+
+HOUR, DAY = NOW + 3600, NOW + 86400  # an unreadable hold's expiry, and the longest
+
+
+@pytest.mark.parametrize(
+    ("text", "expiry"),
+    [
+        (b"", HOUR),  # cut between `tee`'s open and its write
+        (b"\n", HOUR),
+        (b"garbage", HOUR),
+        (b"\xff\xfe", HOUR),  # not text: the sentinel's read of it raised
+        (b"nan", HOUR),  # `now < nan`: no hold, for both
+        (b"-inf", HOUR),
+        (b"inf", HOUR),  # a hold for good; idle stop then failed on printing it
+        (b"9" * 400, HOUR),  # inf to `float`
+        (b"1e308", DAY),
+        (f"{NOW + 1e9:.0f}\n".encode(), DAY),
+        (f"{NOW + 86401:.0f}\n".encode(), DAY),
+        (f"{NOW + 86399:.0f}\n".encode(), NOW + 86399),
+        (f"{NOW + 3600:.0f}\n".encode(), HOUR),  # as every script writes it
+        (f"{NOW:.0f}\n".encode(), NOW),
+        (f"{NOW - 1:.0f}\n".encode(), NOW - 1),
+        (f"{NOW + 60:.0f} more\n{NOW + 600:.0f}\n".encode(), NOW + 60),  # the first word alone
+        (b"18000", 18000.0),  # digits cut off: long past
+        (b"0", 0.0),
+        (b"-5", -5.0),
+    ],
+)
+def test_the_hold_is_read_alike_by_idle_stop_and_the_sentinel(tmp_path, text, expiry):
+    """#1387: two readers of one file, which share no code (idle stop runs without zab's
+    package). A hold that one honours and the other doesn't lets `!restart` start a bridge that a
+    rollout stopped, or powers the VM off under the rollout."""
+    hold = tmp_path / "hold"
+    hold.write_bytes(text)
+    os.utime(hold, (NOW, NOW))
+    assert idle.read_hold(str(hold)) == expiry
+    assert sentinel.hold_until(str(hold)) == expiry
+    for now in (NOW - 1, NOW, HOUR - 1, HOUR, DAY - 1, DAY):
+        held = idle.hold_reasons(facts(now=now, last_activity=None, hold_until=expiry), 15, 0.5)
+        assert bool(held) is sentinel.held(now, str(hold)) is (now < expiry)
+
+
+def test_the_two_readers_agree_on_a_hold_that_is_no_plain_file(tmp_path, monkeypatch):
+    """None, a directory, a link to one, a dangling link, and one whose mtime doesn't read."""
+    plain, folder, link, gone = (tmp_path / n for n in ("plain", "folder", "link", "gone"))
+    plain.write_text(f"{NOW + 60:.0f}\n")
+    folder.mkdir()
+    for path in (plain, folder):
+        os.utime(path, (NOW, NOW))
+    link.symlink_to(plain)
+    gone.symlink_to(tmp_path / "none")
+    blocked = plain / "hold"  # every read and stat of it fails, not as missing
+    for path, expiry in ((tmp_path / "none", None), (folder, HOUR), (link, NOW + 60),
+                         (gone, None), (blocked, None)):  # fmt: skip
+        assert idle.read_hold(str(path)) == sentinel.hold_until(str(path)) == expiry, path
+
+    def no_stat(*args, **kwargs):
+        raise PermissionError
+
+    # Codex on #1653: an expiry read just before the file was removed, with no mtime to bound
+    # it, counted without the cap, and `1e308` then ended the tick
+    texts = iter([plain.read_text(), plain.read_text(), "1e308", "1e308"])
+    with monkeypatch.context() as m:
+        m.setattr(sentinel.Path, "read_text", lambda self: next(texts))
+        m.setattr(sentinel.Path, "stat", no_stat)
+        m.setattr(idle, "read_mtime", lambda path: None)
+        for _ in range(2):
+            assert idle.read_hold("x") is sentinel.hold_until("x") is None
+    assert (idle.HOLD, idle.HOLD_UNREAD_S, idle.HOLD_MAX_S) == (
+        sentinel.HOLD, sentinel.HOLD_UNREAD_S, sentinel.HOLD_MAX_S)  # fmt: skip
 
 
 # ------------------------------------------------------------------- the read user (#507)
@@ -1016,6 +1240,11 @@ def test_since_when_the_jobs_are_unknown_is_recorded_once(tmp_path):
     assert idle.unknown_since(path, NOW, False) is None  # nothing to remove: no error
     (tmp_path / "jobs-unknown").write_text("garbage\n")
     assert idle.unknown_since(path, NOW + 5, True) == NOW + 5  # unreadable: from now
+    for text in ("-inf", "nan"):  # no time: `-inf` ended the jobs' hold at once (#1371)
+        (tmp_path / "jobs-unknown").write_text(f"{text}\n")
+        assert idle.unknown_since(path, NOW + 9, True, write=False) == NOW + 9, text
+        assert idle.unknown_since(path, NOW + 9, True) == NOW + 9, text
+        assert (tmp_path / "jobs-unknown").read_text() == f"{NOW + 9:.0f}\n"
     blocked = str(tmp_path / "missing-dir" / "jobs-unknown")
     assert idle.unknown_since(blocked, NOW, True) == NOW  # a write that fails holds from now
 
@@ -1137,8 +1366,85 @@ def test_a_spare_keeps_idle_stops_other_rules(tmp_path, proc, changes, who, why)
 def test_a_spare_keeps_the_hold(tmp_path, proc):
     """The hold push_config.py writes covers a spare being adopted (#715)."""
     (tmp_path / "hold").write_text(f"{NOW + 600:.0f}\n")
+    os.utime(tmp_path / "hold", (NOW, NOW))
     run, spare_log = FakeRun(), tmp_path / "spare.log"
     none = tmp_path / "none.db"
     run_main(tmp_path, proc, none, run, "--spare", minutes="10", spare_log=str(spare_log))
     assert not run.powered_off
     assert "held by a rollout until" in spare_log.read_text()
+
+
+# --------------------------------------------------- idle for a rollout of idle VMs (#996)
+
+
+def idle_facts(**changes) -> dict:
+    """`use_facts`'s answer from an idle VM, zab last active 11 minutes ago, but for `changes`."""
+    out = {"now": NOW, "uptime": 300.0, "turns": 0, "activity": NOW - 660, "jobs": 0,
+           "logins": [], "load": 0.05, "hold": None}  # fmt: skip
+    return {**out, **changes}
+
+
+@pytest.mark.parametrize(
+    ("changes", "reasons"),
+    [
+        ({}, []),
+        ({"activity": None, "hold": NOW - 1}, []),  # no activity ever; a hold that expired
+        ({"turns": 1}, ["1 turn(s) running"]),
+        ({"jobs": 2}, ["2 background job(s) running"]),
+        ({"logins": ["ubuntu@pts/0"]}, ["logged in: ubuntu@pts/0"]),
+        ({"activity": NOW - 540}, ["zab active 9 min ago"]),  # within the 10 minutes, not boot's
+        ({"activity": NOW + 59}, ["zab active 0 min ago"]),
+        ({"activity": NOW + 2520}, ["zab's newest activity is dated 42 min in the future"]),
+        ({"activity": 10**300}, [FUTURE]),
+        ({"load": 0.5}, ["load 0.50"]),
+        ({"hold": NOW + 600}, [idle.HELD]),
+        ({"load": None, "hold": "x"}, ["load unknown", "its hold unknown"]),
+        ({"turns": None, "now": None}, ["its time unknown", "turns unknown"]),
+        # Codex round 1 on #1058: a hold that can't be read, a negative load, and numbers too
+        # large for a float, from the VM's own answer, are unknown, never idle or an error
+        ({"hold": "unknown"}, ["its hold unknown"]),
+        ({"load": -1}, ["load unknown"]),
+        ({"load": 10**309, "hold": 10**309}, ["load unknown", "its hold unknown"]),
+        ({"now": 10**309}, ["its time unknown"]),
+        ({"load": 1200.0}, ["load >= 999.00"]),  # past the cap: said as at least it (round 2)
+    ],
+)
+def test_not_idle_names_each_reason(changes, reasons):
+    """Idle stop's rules over the last N minutes (design §4 of #996), each one a reason; the
+    uptime isn't one: a VM up 5 minutes, its zab last active before its boot, is idle."""
+    assert idle.not_idle(idle_facts(**changes), 10) == reasons
+    assert idle.not_idle(None, 10) == [idle.USE_UNREAD]
+
+
+def test_use_facts_reads_the_load_and_the_hold(proc, tmp_path):
+    """The 5-minute load, and the hold's expiry: null without one, as idle stop reads it."""
+    hold, config = tmp_path / "hold", str(tmp_path / "none.toml")
+    got = idle.use_facts(FakeRun(), str(proc), now=NOW, pid=1, monotonic=MONO, config=config,
+                         hold=str(hold))  # fmt: skip
+    assert got["load"] == 0.05 and got["hold"] is None and idle.not_idle(got, 10) == []
+    hold.write_text(f"{NOW + 600:.0f}\n")
+    os.utime(hold, (NOW, NOW))
+    (proc / "loadavg").write_text("2.00 1.25 1.00 4/300 4242\n")
+    got = idle.use_facts(FakeRun(), str(proc), now=NOW, pid=1, monotonic=MONO, config=config,
+                         hold=str(hold))  # fmt: skip
+    assert got["load"] == 1.25 and got["hold"] == NOW + 600
+    assert idle.not_idle(got, 10) == ["load 1.25", idle.HELD]
+    hold.write_bytes(b"\xff\xfe")  # not text: unreadable, an hour from its mtime (review N2)
+    got = idle.use_facts(FakeRun(), str(proc), now=NOW, pid=1, monotonic=MONO, config=config,
+                         hold=str(hold))  # fmt: skip
+    assert got["hold"] == hold.stat().st_mtime + 3600
+
+
+def test_a_hold_whose_expiry_and_mtime_dont_read_is_unknown(tmp_path, monkeypatch):
+    """Codex round 1 on #1058: `read_hold` gives None when neither the hold's text nor its mtime
+    reads; `use_facts` keeps that None for a hold that isn't there alone."""
+    assert idle.hold_fact(str(tmp_path / "none")) is None
+    blocked = tmp_path / "a-file" / "hold"  # every read and stat of it fails, not as missing
+    (tmp_path / "a-file").write_text("")
+    assert idle.read_hold(str(blocked)) is None
+    assert idle.hold_fact(str(blocked)) == idle.HOLD_UNKNOWN == "unknown"
+    there = tmp_path / "hold"
+    there.write_bytes(b"\xff")  # there, not text, and its mtime unread
+    monkeypatch.setattr(idle, "read_mtime", lambda path: None)
+    assert idle.hold_fact(str(there)) == idle.HOLD_UNKNOWN
+    assert idle.not_idle(idle_facts(hold=idle.hold_fact(str(there))), 10) == ["its hold unknown"]

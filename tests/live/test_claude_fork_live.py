@@ -58,12 +58,16 @@ async def test_fork_works_in_its_own_worktree_and_keeps_the_history(tmp_path):
             binary=os.getenv("ZAB_CLAUDE_BINARY", "claude"),
             accounts={"test": str(ACCOUNT)},
             default_account="test",
-            defaults=SessionSettings(model="haiku", approval="bypassPermissions"),
+            defaults=SessionSettings(model="haiku"),
         ),
     )
     await backend.start()
     try:
-        parent = await backend.create_session(SessionSpec(cwd=str(parent_cwd), name="fork-live"))
+        # the mode in the spec, as the core gives it: the backend adds none (#1704)
+        mode = SessionSettings(approval="bypassPermissions")
+        parent = await backend.create_session(
+            SessionSpec(cwd=str(parent_cwd), name="fork-live", settings=mode)
+        )
         done = await turn(
             backend,
             parent.native_id,

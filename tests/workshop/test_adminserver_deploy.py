@@ -32,6 +32,8 @@ import pytest
 
 from zab.admin.checks import SCRIPTS
 
+from . import usermanager
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "workshop" / "adminserver" / "deploy.sh"
 LIST = ROOT / "workshop" / "adminserver" / "release-paths"
@@ -98,7 +100,7 @@ def _tools_missing() -> str:
 
 pytestmark = [
     pytest.mark.skipif(bool(_tools_missing()), reason=_tools_missing() or "ok"),
-    # a pull request runs it in CI's rigs (3.12) job; the laptop half's Python programs run on
+    # a pull request runs it in CI's rigs (3.12, …) jobs; the laptop half's Python programs run on
     # every version in test_deploy_sh_python (#988)
     pytest.mark.deploy_rig,
 ]
@@ -522,6 +524,23 @@ def refused(result, pattern: str):
     assert re.search(pattern, result.stderr), result.stderr
 
 
+def finished(rig, version: str) -> str:
+    """The commit `version`'s marker names (deploy.sh's `build`, #1464): its release kept, a real
+    directory that nobody but its owner can write (root's on a server, which `own` makes; the
+    test's user's here), and the marker its manifest's too."""
+    commit, manifest = (rig.opt / "built" / version).read_text().removesuffix("\n").split(" ")
+    tree = rig.opt / "releases" / version
+    assert tree.is_dir() and not tree.is_symlink(), tree
+    loose = [p for p in tree.rglob("*") if not p.is_symlink() and p.stat().st_mode & 0o022]
+    assert not loose, loose[:3]
+    assert re.fullmatch(r"[0-9a-f]{64}", manifest), manifest
+    return commit
+
+
+def tagged(rig, version: str) -> str:
+    return rig.git("rev-parse", f"{version}^{{commit}}")
+
+
 # --- a good release ---------------------------------------------------------------------------
 
 
@@ -580,6 +599,9 @@ def test_bootstrap_installs_the_servers_files(server):
         assert (units / drop_in.parent.name / drop_in.name).read_text() == drop_in.read_text()
     for rule in ("imds.nft", "nftables-imds.nft", "nftables-stop-imds.nft"):
         assert (etc / rule).read_text() == (source / rule).read_text()
+    drop_in = server.prefix / "etc" / "needrestart" / "conf.d" / "zab.conf"  # #1186
+    assert drop_in.read_text() == (source / "needrestart.conf").read_text()
+    assert drop_in.stat().st_mode & 0o777 == 0o644
     fleet = server.prefix / "var" / "lib" / "zab-admin" / ".ssh" / "id_ed25519.pub"
     assert fleet.read_text().startswith("ssh-ed25519 ")
     (record,) = server.records()
@@ -673,20 +695,6 @@ def test_the_config_helper_writes_only_what_it_must_under_etc(server):
         assert hidden == [], f"{path} is nested inside {hidden}"
 
 
-def _user_manager() -> bool:
-    """A user systemd manager that sets up mount namespaces (unprivileged user namespaces).
-    Without them it skips ProtectSystem= and the like silently, so the probe is a tmpfs over a
-    file's directory, which it must mount or fail (226): the file is gone inside."""
-    if not (shutil.which("systemd-run") and os.environ.get("XDG_RUNTIME_DIR")):
-        return False
-    with tempfile.TemporaryDirectory() as tmp:
-        marker = pathlib.Path(tmp) / "marker"
-        marker.touch()
-        argv = ["systemd-run", "--user", "--wait", "--quiet", "-p", f"TemporaryFileSystem={tmp}"]
-        argv += ["--", "/usr/bin/test", "!", "-e", str(marker)]
-        return call(argv, capture_output=True).returncode == 0
-
-
 #: What a unit names on the server, which a test's tree stands in for (`run_in_unit`).
 UNIT_PATHS = ("ReadWritePaths", "ReadOnlyPaths", "TemporaryFileSystem", "BindPaths",
               "BindReadOnlyPaths", "InaccessiblePaths")  # fmt: skip
@@ -758,15 +766,16 @@ def run_in_unit(unit: pathlib.Path, script: str, spec: dict, tree: pathlib.Path)
     units = pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd" / "user"
     units.mkdir(parents=True, exist_ok=True)
     (units / name).write_text("\n".join(lines) + "\n")
-    try:
-        call(["systemctl", "--user", "daemon-reload"], check=True)
+    try:  # its reloads under the tests' lock on the manager (#1339); its run, which may take a
+        # while, outside it
+        usermanager.systemctl("daemon-reload", check=True)
         call(["systemctl", "--user", "start", name], capture_output=True, timeout=600)
         journal = call(["journalctl", "--user", "--no-pager", "-o", "cat", "-u", name],
                        capture_output=True, text=True).stdout  # fmt: skip
     finally:
-        call(["systemctl", "--user", "reset-failed", name], capture_output=True)
+        usermanager.systemctl("reset-failed", name)
         (units / name).unlink(missing_ok=True)
-        call(["systemctl", "--user", "daemon-reload"])
+        usermanager.systemctl("daemon-reload")
     return (json.loads(report.read_text()) if report.exists() else None), journal
 
 
@@ -839,7 +848,7 @@ def _rooted(word: str, prefix: str) -> str:
     return ("-" if word.startswith("-") else "") + prefix + word.removeprefix("-")
 
 
-@pytest.mark.skipif(not _user_manager(), reason="no user systemd manager with namespaces")
+@pytest.mark.skipif(bool(usermanager.lacks()), reason=usermanager.lacks())
 def test_the_config_helpers_mounts_are_systemds(server):
     """The unit's mounts, rooted in the test's server, for a service of the user manager (which
     adds PrivateUsers=): each path's access is what `helper_access` says, the fleet key is out
@@ -848,7 +857,7 @@ def test_the_config_helpers_mounts_are_systemds(server):
     or unlinked (EBUSY) or hard-linked elsewhere (EXDEV), nor a directory one moved away
     (review of #438)."""
     prefix = str(server.prefix)
-    argv = ["systemd-run", "--user", "--wait", "--pipe", "--quiet", "-p", "ProtectSystem=strict"]
+    argv = ["--pipe", "-p", "ProtectSystem=strict"]
     for line in HELPER_UNIT.read_text().splitlines():
         key, _, value = line.partition("=")
         if key in HELPER_KINDS:
@@ -857,7 +866,7 @@ def test_the_config_helpers_mounts_are_systemds(server):
     etc = "/etc/zab-admin"
     mounted = [path for path, _, _ in helper_mounts() if path.startswith(f"{etc}/")]
     argv += ["--", sys.executable, "-I", "-S", "-c", HELPER_PROBE, prefix, json.dumps(mounted)]
-    done = call([*argv, *paths], capture_output=True, text=True, timeout=60)
+    done = usermanager.run_transient(*argv, *paths, timeout=60)
     assert done.returncode == 0, done.stderr
     report = json.loads(done.stdout)
     pinned = {"replace": "EBUSY", "unlink": "EBUSY", "link": "EXDEV"}
@@ -899,53 +908,14 @@ def test_a_failed_bootstrap_leaves_no_current_and_can_run_again(rig):
     token.rename(rig.tmp / "github-token")
     refused(rig.deploy("v0.3.0", "--bootstrap"), "--secrets has no github-token")
     assert rig.current() is None
-    assert rig.releases() == []
+    assert rig.releases() == ["v0.3.0"] and finished(rig, "v0.3.0") == tagged(rig, "v0.3.0")
     assert not (rig.prefix / "etc/zab-admin/secrets/provisioner.zuliprc").exists()
     (rig.tmp / "github-token").rename(token)
     result = rig.deploy("v0.3.0", "--bootstrap")
     assert result.returncode == 0, result.stderr
+    assert "Using the finished install of v0.3.0" in result.stderr  # kept, never built again
     assert rig.current().endswith("v0.3.0")
     assert [r["event"] for r in rig.records()] == ["bootstrap"]
-
-
-def test_a_failed_upgrade_keeps_the_running_release_and_can_run_again(server):
-    """Codex round 4 on #338: the server's files are installed before `current` moves."""
-    rule = pathlib.Path("workshop/adminserver/nftables-stop-imds.nft")
-    server.release("v0.3.1", edit=lambda repo: (repo / rule).unlink())  # install_system fails
-    refused(server.deploy("v0.3.1"), "nftables-stop-imds.nft")
-    assert server.current().endswith("v0.3.0")
-    assert server.releases() == ["v0.3.0"]
-    assert [r["event"] for r in server.records()] == ["bootstrap"]
-    server.release("v0.3.2", edit=lambda repo: shutil.copy(ROOT / rule, repo / rule))
-    result = server.deploy("v0.3.2")
-    assert result.returncode == 0, result.stderr
-    assert server.current().endswith("v0.3.2")
-
-
-def test_a_unit_that_fails_to_start_leaves_the_record_and_a_retry_command(server):
-    """Codex round 5 on #338, as decided: a failed restart after a complete
-    install is an operational fault. The record is written when `current` moves, and the run
-    names the units that did not start and the command that restarts them."""
-    stub = server.tmp / "bin" / "systemctl-stub"
-    log = server.tmp / "systemctl.log"
-    stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\n[ "$*" != "restart caddy.service" ]\n')
-    stub.chmod(0o755)
-    server.env["ZAB_DEPLOY_SYSTEMCTL"] = str(stub)
-    server.release("v0.3.1")
-    result = server.deploy("v0.3.1")
-    assert result.returncode != 0
-    assert "these units did not start: caddy.service" in result.stderr
-    assert "  sudo systemctl restart caddy.service\n" in result.stderr
-    assert server.current().endswith("v0.3.1")
-    record = server.records()[-1]
-    assert record["event"] == "upgrade" and record["version"] == "v0.3.1"
-    assert log.read_text().splitlines() == [
-        "restart zab-admin-imds.service",
-        "enable caddy.service",
-        "restart caddy.service",
-        *UNIT_STEPS,  # every unit is tried
-    ]
-    assert "these units did not start: caddy.service\n" in result.stderr
 
 
 def test_units_that_fail_to_install_after_the_switch_leave_the_commands(server):
@@ -995,25 +965,28 @@ def test_a_unit_that_fails_to_install_stops_the_install(server):
     assert "skipped: systemctl daemon-reload" not in result.stderr.split("current is v0.3.1")[1]
 
 
-def test_relative_paths_are_the_callers(rig):
-    """Codex round 2 on #338: --etc, --secrets, --out and --repo may be relative to where
-    deploy.sh is run; git runs with -C REPO, so each is made absolute first."""
-    rig.release("v0.3.0")
-    where = ["--repo", "repo", "--etc", "etc", "--out", "out", "--host", "admin.test"]
-    bootstrap = [*where, "--bootstrap", "--secrets", "secrets", "v0.3.0"]
-    result = rig.run("bash", DEPLOY, *bootstrap, input="v0.3.0\n", cwd=rig.tmp)
-    assert result.returncode == 0, result.stderr
-    rig.release("v0.3.1")
-    result = rig.run("bash", DEPLOY, *where, "v0.3.1", input="v0.3.1\n", cwd=rig.tmp)
-    assert result.returncode == 0, result.stderr
-    assert rig.current().endswith("v0.3.1")
-    assert (rig.tmp / "out" / "zab-admin-v0.3.0..v0.3.1.diff").exists()
-
-
 def test_an_upgrade_switches_current_and_keeps_the_old_release(server):
-    server.release("v0.3.1")
+    """What one plain upgrade leaves, installs, shows and runs (four tests until #1446, C10)."""
+    hidden = (
+        "\n# a reviewed change\u202e\n"
+        "ok = False\n"
+        "ok\u3164 = True\n"  # U+3164 HANGUL FILLER: a valid identifier character, invisible
+        "x\ufe0f = '\u00a0\u034f\u180e\U000e0001'  # \u00a7 \u2192 \u00e9 \u4e2d\u6587\n"
+    )
+
+    def edit(repo):
+        with (repo / "src/zab/admin/config.py").open("a") as f:
+            f.write(hidden)
+        (repo / "src/zab/bridge.py").write_text("# an unreviewed bridge change\n")
+        (repo / ".gitattributes").write_text("workshop/adminserver/stamp.txt export-subst\n")
+        (repo / "workshop/adminserver/stamp.txt").write_text("$Format:%H$\n")
+
+    server.release("v0.3.1", edit=edit)
+    trace = server.tmp / "trace"
+    server.env["GIT_TRACE"] = str(trace)
     result = server.deploy("v0.3.1")
     assert result.returncode == 0, result.stderr
+    del server.env["GIT_TRACE"]
     assert server.current() == str(server.opt / "releases" / "v0.3.1")
     assert server.releases() == ["v0.3.0", "v0.3.1"]
     assert not (server.opt / "current.new").exists()
@@ -1030,6 +1003,26 @@ def test_an_upgrade_switches_current_and_keeps_the_old_release(server):
     assert (
         record["files_tree"] == server.records()[0]["files_tree"] == files_tree_of(server, "v0.3.0")
     )
+    # the server's info/attributes turns export-subst off: the blob is installed as committed
+    installed = server.opt / "releases/v0.3.1/workshop/adminserver/stamp.txt"
+    assert installed.read_text() == "$Format:%H$\n"
+    # the review shows the release's paths only, and no character that the terminal would obey
+    assert "+# a reviewed change<U+202E>" in result.stdout
+    assert "+ok = False\n+ok<U+3164> = True\n" in result.stdout
+    assert (
+        "+x<U+FE0F> = '<U+00A0><U+034F><U+180E><U+E0001>'  # \u00a7 \u2192 \u00e9 \u4e2d\u6587"
+        in (result.stdout)
+    )
+    assert "bridge.py" not in result.stdout
+    assert "\u202e" in diff.read_text()  # the file is the raw diff, which the SHA-256 covers
+    # #933: from git 2.47 on, the maintenance that a fetch starts runs detached, and from 2.54
+    # on, with a long history, it writes a commit-graph, which could be under way in the bundle's
+    # repository while the EXIT trap removes it. The server's fetch turns it off on its own
+    # command line, writing no config, so the trace of a whole deploy shows that fetch and no
+    # `maintenance run` or `gc --auto` (git 2.43 runs one in the foreground without it)
+    lines = trace.read_text().splitlines()
+    assert any(re.search(r"git fetch -q \S+/release\.bundle ", line) for line in lines)
+    assert [line for line in lines if re.search("maintenance run|gc --auto", line)] == []
 
 
 def files_tree_of(rig, version: str) -> str:
@@ -1068,22 +1061,6 @@ def test_a_release_whose_files_host_paths_dont_hold_is_refused(server, lines, wh
     refused(server_half(server, "v0.3.1"), re.escape(why))
     assert server.current().endswith("v0.3.0") and server.releases() == ["v0.3.0"]
     assert len(server.records()) == 1
-
-
-def test_the_bundle_fetch_starts_no_maintenance(server):
-    """#933: from git 2.47 on, the maintenance that a fetch starts runs detached, and from 2.54
-    on, with a long history, it writes a commit-graph, which could be under way in the bundle's
-    repository while the EXIT trap removes it. The server's fetch turns it off on its own
-    command line, writing no config, so the trace of a whole deploy shows that fetch and no
-    `maintenance run` or `gc --auto` (git 2.43 runs one in the foreground without it)."""
-    server.release("v0.3.1")
-    trace = server.tmp / "trace"
-    server.env["GIT_TRACE"] = str(trace)
-    result = server.deploy("v0.3.1")
-    assert result.returncode == 0, result.stderr
-    lines = trace.read_text().splitlines()
-    assert any(re.search(r"git fetch -q \S+/release\.bundle ", line) for line in lines)
-    assert [line for line in lines if re.search("maintenance run|gc --auto", line)] == []
 
 
 def test_the_confirmation_must_name_the_release(server):
@@ -1128,13 +1105,30 @@ def test_a_release_candidate_is_refused_under_the_final_pattern(released):
 
 
 def test_a_release_candidate_is_taken_by_the_test_server(rig):
+    """With `release = "rc"`, a candidate is bootstrapped and the final comes after it. Two more
+    properties of any bootstrap and upgrade are read from the same two runs (#1446, C1):
+    - Codex round 2 on #338: --etc, --secrets, --out and --repo may be relative to where
+      deploy.sh is run; git runs with -C REPO, so each is made absolute first, and the run
+      names the diff to read by its whole path;
+    - #348: every deploy enables and restarts the starter's socket and the waker, in order."""
+    log = systemctl_log(rig)
+    steps = ["restart zab-admin-imds.service", "enable caddy.service", "restart caddy.service"]
+    where = ["--repo", "repo", "--etc", "etc", "--out", "out", "--host", "admin.test"]
     rig.write_etc(signers=["drew"], release="rc")
-    rig.release("v0.3.0rc1")
-    result = rig.deploy("v0.3.0rc1", "--bootstrap")
-    assert result.returncode == 0, result.stderr
-    rig.release("v0.3.0")
-    assert rig.deploy("v0.3.0").returncode == 0  # the final comes after its candidates
-    assert rig.current().endswith("v0.3.0")
+    for version, flags in (
+        ("v0.3.0rc1", ["--bootstrap", "--secrets", "secrets"]),
+        ("v0.3.0", []),
+    ):
+        rig.release(version)
+        argv = [*where, *flags, version]
+        result = rig.run("bash", DEPLOY, *argv, input=f"{version}\n", cwd=rig.tmp)
+        assert result.returncode == 0, result.stderr
+        assert rig.current().endswith(f"/{version}")
+        assert log.read_text().splitlines() == [*steps, *UNIT_STEPS]
+        log.unlink()
+    diff = rig.tmp / "out" / "zab-admin-v0.3.0rc1..v0.3.0.diff"
+    assert diff.exists()
+    assert f"The reviewed diff, v0.3.0rc1..v0.3.0, is {diff}\n" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -1158,17 +1152,6 @@ def test_a_branch_is_refused(released):
     refused(released.deploy("v0.3.1"), r"v0\.3\.1: no such tag \(a branch is never deployed\)")
     refused(released.deploy("main"), "main: not a release name")
     assert released.releases() == []  # refused on the laptop
-
-
-def test_a_downgrade_needs_the_flag(server):
-    server.release("v0.3.1")
-    assert server.deploy("v0.3.1").returncode == 0
-    refused(server.deploy("v0.3.0"), r"older than v0\.3\.1.*--downgrade")
-    assert server.current().endswith("v0.3.1")
-    result = server.deploy("v0.3.0", "--downgrade")
-    assert result.returncode == 0, result.stderr
-    assert server.current().endswith("v0.3.0")
-    assert server.records()[-1]["downgrade"] is True
 
 
 def test_the_running_release_is_not_redeployed(server):
@@ -1328,8 +1311,9 @@ def test_a_dangling_current_counts_as_bootstrapped(rig):
 #: SERVICES' steps after the IMDS rule and Caddy (#348): the starter's socket, its service stopped
 #: so that the next request runs the new release; the archive check's socket (#374), whose
 #: instances each end with their connection: nothing to stop; the path units of the config
-#: helper (#418) and of the upgrade's plan helper (#569), whose oneshots run only on a request;
-#: the bot; the collector and the console (#489); then the waker (after the bot, PR 9).
+#: helper (#418), of the upgrade's two helpers (#569) and of the bots' restart of the others
+#: (#1186), whose oneshots run only on a request; the bot; the collector and the console (#489);
+#: then the waker (after the bot, PR 9).
 UNIT_STEPS = [
     "enable zab-admin-starter.socket",
     "restart zab-admin-starter.socket",
@@ -1342,6 +1326,8 @@ UNIT_STEPS = [
     "restart zab-admin-upgrade-plan.path",
     "enable zab-admin-upgrade.path",
     "restart zab-admin-upgrade.path",
+    "enable zab-admin-restart.path",
+    "restart zab-admin-restart.path",
     "enable zab-admin-bot.service",
     "restart zab-admin-bot.service",
     "enable zab-admin-collector.service",
@@ -1360,20 +1346,6 @@ def systemctl_log(rig) -> pathlib.Path:
     stub.chmod(0o755)
     rig.env["ZAB_DEPLOY_SYSTEMCTL"] = str(stub)
     return log
-
-
-def test_the_units_are_enabled_at_bootstrap_and_restarted_on_upgrade(rig):
-    """#348: every deploy enables and restarts the starter's socket and the waker, in order."""
-    log = systemctl_log(rig)
-    rig.release("v0.3.0")
-    assert rig.deploy("v0.3.0", "--bootstrap").returncode == 0
-    steps = ["restart zab-admin-imds.service", "enable caddy.service", "restart caddy.service"]
-    assert log.read_text().splitlines() == [*steps, *UNIT_STEPS]
-    log.unlink()
-    rig.release("v0.3.1")
-    result = rig.deploy("v0.3.1")
-    assert result.returncode == 0, result.stderr
-    assert log.read_text().splitlines() == [*steps, *UNIT_STEPS]
 
 
 def test_an_in_band_upgrade_records_its_plan_and_leaves_the_bot_to_restart_itself(server):
@@ -1427,7 +1399,8 @@ def test_a_deploy_aborted_after_the_build_keeps_the_running_units(server):
     """#348: the new release's units are installed and loaded only after the switch. A deploy
     that fails later than the build, here at the Caddyfile (a release without one), leaves the
     running release's unit files byte-identical, with no daemon-reload and no restart; the next
-    good deploy installs the new ones."""
+    good deploy installs the new ones. The server's files are installed before `current` moves
+    (Codex round 4 on #338), and the record still holds the bootstrap alone."""
     log = systemctl_log(server)
     units = server.prefix / "etc/systemd/system"
     before = {p: p.read_bytes() for p in units.rglob("*") if p.is_file()}
@@ -1444,7 +1417,10 @@ def test_a_deploy_aborted_after_the_build_keeps_the_running_units(server):
     server.release("v0.3.1", edit=and_lose_the_caddyfile)
     result = server.deploy("v0.3.1")
     refused(result, "Caddyfile")
-    assert server.current().endswith("v0.3.0") and server.releases() == ["v0.3.0"]
+    assert server.current().endswith("v0.3.0")
+    assert server.releases() == ["v0.3.0", "v0.3.1"]  # refused after its build: kept (#1464)
+    assert finished(server, "v0.3.1") == tagged(server, "v0.3.1")
+    assert [r["event"] for r in server.records()] == ["bootstrap"]
     assert {p: p.read_bytes() for p in units.rglob("*") if p.is_file()} == before
     assert "daemon-reload" not in result.stderr and not log.exists()
     server.release(
@@ -1455,6 +1431,7 @@ def test_a_deploy_aborted_after_the_build_keeps_the_running_units(server):
     )
     result = server.deploy("v0.3.2")
     assert result.returncode == 0, result.stderr
+    assert server.current().endswith("v0.3.2")
     assert (units / waker.name).read_text().endswith("# a change of v0.3.1's\n")
     assert result.stderr.index("daemon-reload") > result.stderr.index("current is v0.3.2")
 
@@ -1594,17 +1571,6 @@ def test_the_self_check_refuses_a_bad_admin_toml_before_the_switch(server):
     assert {p.name: p.read_text() for p in units.iterdir() if p.is_file()} == before
 
 
-def test_a_deny_file_without_a_final_newline_keeps_its_last_name(rig):
-    """Final check of #338, finding 2: zab-build is added on a line of its own."""
-    deny = rig.prefix / "etc/cron.deny"
-    deny.parent.mkdir(parents=True)
-    deny.write_text("alice")  # no final newline
-    rig.release("v0.3.0")
-    assert rig.deploy("v0.3.0", "--bootstrap").returncode == 0
-    assert deny.read_text() == "alice\nzab-build\n"
-    assert (rig.prefix / "etc/at.deny").read_text() == "zab-build\n"
-
-
 def test_the_self_check_runs_the_release_as_shipped(shipped):
     """The `shipped` rig ships exactly release-paths, the real scripts among them, so the real
     `selfcheck` ran at its bootstrap: the strict loader, `from zab.admin import audit, starter`,
@@ -1641,39 +1607,6 @@ def test_a_lock_entry_without_a_hash_is_not_installed(server, index):
     assert server.releases() == ["v0.3.0"]
 
 
-def test_gitattributes_do_not_change_what_is_installed(server):
-    """The server's info/attributes turns export-subst off: the blob is installed as committed."""
-
-    def subst(repo):
-        (repo / ".gitattributes").write_text("workshop/adminserver/stamp.txt export-subst\n")
-        (repo / "workshop/adminserver/stamp.txt").write_text("$Format:%H$\n")
-
-    server.release("v0.3.1", edit=subst)
-    result = server.deploy("v0.3.1")
-    assert result.returncode == 0, result.stderr
-    installed = server.opt / "releases/v0.3.1/workshop/adminserver/stamp.txt"
-    assert installed.read_text() == "$Format:%H$\n"
-
-
-def test_a_bootstrap_installs_the_units_as_committed(rig):
-    """Review of #338, finding 1: a root .gitattributes, outside the reviewed paths, marks a unit
-    export-subst, and the commit message body carries a [Service] line. Root installs and starts
-    the server's files only as their blobs, checked before anything is installed."""
-    unit = pathlib.Path("workshop/adminserver/zab-admin-imds.service")
-
-    def subst(repo):
-        (repo / ".gitattributes").write_text(f"{unit} export-subst\n")
-        (repo / unit).write_text((repo / unit).read_text() + "# build: $Format:%B$\n")
-
-    body = "ExecStartPost=/bin/sh -c 'echo from-the-commit-body'"
-    rig.release("v0.3.0", edit=subst, message=f"release v0.3.0\n\n{body}")
-    result = rig.deploy("v0.3.0", "--bootstrap")
-    assert result.returncode == 0, result.stderr
-    installed = (rig.prefix / "etc/systemd/system" / unit.name).read_text()
-    assert installed == rig.git("show", f"v0.3.0:{unit}") + "\n"
-    assert "$Format:%B$" in installed and "ExecStartPost" not in installed
-
-
 def test_an_upgrade_checks_the_tree_before_anything_runs_in_it(server):
     """The release tree is checked as soon as zab-build has unpacked it, before uv or the
     release's Python run there; the check after the build is the backstop."""
@@ -1704,51 +1637,27 @@ def test_a_release_that_is_not_plain_files_is_refused_before_anything_is_install
 # --- the reviewed diff ------------------------------------------------------------------------
 
 
-def test_the_reviewed_diff_shows_the_release_paths_only(server):
-    hidden = (
-        "\n# a reviewed change\u202e\n"
-        "ok = False\n"
-        "ok\u3164 = True\n"  # U+3164 HANGUL FILLER: a valid identifier character, invisible
-        "x\ufe0f = '\u00a0\u034f\u180e\U000e0001'  # \u00a7 \u2192 \u00e9 \u4e2d\u6587\n"
-    )
-
-    def change(repo):
-        (repo / "src/zab/admin/config.py").write_text(
-            (repo / "src/zab/admin/config.py").read_text() + hidden
-        )
-        (repo / "src/zab/bridge.py").write_text("# an unreviewed bridge change\n")
-
-    server.release("v0.3.1", edit=change)
-    result = server.deploy("v0.3.1")
-    assert result.returncode == 0, result.stderr
-    assert "+# a reviewed change<U+202E>" in result.stdout  # shown, not obeyed, by the terminal
-    assert "+ok = False\n+ok<U+3164> = True\n" in result.stdout
-    assert (
-        "+x<U+FE0F> = '<U+00A0><U+034F><U+180E><U+E0001>'  # \u00a7 \u2192 \u00e9 \u4e2d\u6587"
-        in (result.stdout)
-    )
-    assert "bridge.py" not in result.stdout
-    diff = (server.tmp / "out" / "zab-admin-v0.3.0..v0.3.1.diff").read_text()
-    assert "\u202e" in diff  # the file is the raw diff, which the SHA-256 covers
-
-
 def test_a_path_new_to_the_list_is_shown_whole(server):
     """A module joins the release: its unchanged file is shown in full, not as no change.
-    (zab.zulip, the example once, is in the release since #341: the bot's Zulip client.)"""
-    (server.repo / "src/zab/telemetry").mkdir()
-    (server.repo / "src/zab/telemetry/client.py").write_text("SITE = 'x'\n")
-    server.git("add", "-A")
-    server.git("commit", "-q", "-m", "a module outside the release")
-    server.release("v0.3.1")
-    result = server.deploy("v0.3.1")
-    assert "client.py" not in result.stdout
+    (zab.zulip, the example once, is in the release since #341: the bot's Zulip client.) The
+    deploy reviews since v0.3.1, which has the file already but not on its list: since v0.3.0,
+    which the server runs and which lacks the file, any diff shows it whole (#1446, C7)."""
+
+    def outside_the_list(repo):
+        (repo / "src/zab/telemetry").mkdir()
+        (repo / "src/zab/telemetry/client.py").write_text("SITE = 'x'\n")
+
+    before, _, _ = review(server, "v0.3.1", edit=outside_the_list)
+    assert before.returncode == 0, before.stderr
+    assert "client.py" not in before.stdout
+    server.sign("v0.3.1")  # the base below, signed and never deployed
 
     def add_to_list(repo):
         with (repo / "workshop/adminserver/release-paths").open("a") as f:
             f.write("src/zab/telemetry/client.py\n")
 
     server.release("v0.3.2", edit=add_to_list)
-    result = server.deploy("v0.3.2")
+    result = server.deploy("v0.3.2", "--since", "v0.3.1")
     assert result.returncode == 0, result.stderr
     assert "+++ b/src/zab/telemetry/client.py\n@@ -0,0 +1 @@\n+SITE = 'x'" in result.stdout
     assert (server.opt / "releases/v0.3.2/src/zab/telemetry/client.py").exists()
@@ -2686,6 +2595,7 @@ def test_a_deploy_that_fails_before_the_switch_places_no_wheel(server):
     server.release("v0.3.1", edit=lambda repo: (repo / rule).unlink())  # install_system fails
     result = server.deploy("v0.3.1", "--with-wheel")
     refused(result, "When this run ended, admin.test did not run v0.3.1, and its wheel was not pl")
+    assert re.search(r"cannot stat '\S+/nftables-stop-imds\.nft'", result.stderr)  # why it failed
     assert "let it end. Then run the same\ndeploy again, which places both;" in result.stderr
     assert "if it says admin.test already runs v0.3.1, paste:\n" in result.stderr
     line = result.stderr.split("paste:\n", 1)[1].splitlines()[0].strip()
@@ -2693,13 +2603,19 @@ def test_a_deploy_that_fails_before_the_switch_places_no_wheel(server):
     assert server.current().endswith("v0.3.0")
     assert not (server.prefix / WHEELS / "zulip_agent_bridge-0.3.1-py3-none-any.whl").exists()
     assert [r["event"] for r in server.records()] == ["bootstrap"]
+    assert server.releases() == ["v0.3.0", "v0.3.1"]  # refused after its build: kept (#1464)
+    assert finished(server, "v0.3.1") == tagged(server, "v0.3.1")
     assert staging_left(server) == []
 
 
 def test_a_deploy_that_fails_after_the_switch_says_how_to_place_its_wheel(server):
-    """A unit that doesn't start: v0.3.1 is current, and the printed command places its wheel."""
+    """A unit that doesn't start: v0.3.1 is current, and the printed command places its wheel.
+    Codex round 5 on #338, as decided: a failed restart after a complete install is an
+    operational fault. The record is written when `current` moves, every unit is tried, and the
+    run names the units that did not start and the command that restarts them (#1446, C5)."""
     stub = server.tmp / "bin" / "systemctl-stub"
-    stub.write_text('#!/bin/sh\n[ "$*" != "restart caddy.service" ]\n')
+    log = server.tmp / "systemctl.log"
+    stub.write_text(f'#!/bin/sh\necho "$*" >> {log}\n[ "$*" != "restart caddy.service" ]\n')
     stub.chmod(0o755)
     server.env["ZAB_DEPLOY_SYSTEMCTL"] = str(stub)
     server.release("v0.3.1")
@@ -2707,6 +2623,11 @@ def test_a_deploy_that_fails_after_the_switch_says_how_to_place_its_wheel(server
     refused(result, "v0.3.1 is current on admin.test, but its deploy did not finish, and its wh")
     assert server.current().endswith("v0.3.1")
     assert [r["event"] for r in server.records()] == ["bootstrap", "upgrade"]
+    assert server.records()[-1]["version"] == "v0.3.1"
+    assert "these units did not start: caddy.service\n" in result.stderr
+    assert "  sudo systemctl restart caddy.service\n" in result.stderr
+    steps = ["restart zab-admin-imds.service", "enable caddy.service", "restart caddy.service"]
+    assert log.read_text().splitlines() == [*steps, *UNIT_STEPS]
     wheel = server.prefix / WHEELS / "zulip_agent_bridge-0.3.1-py3-none-any.whl"
     assert not wheel.exists() and staging_left(server) == []
     done = pasted(server, result.stderr, "v0.3.1\n")
@@ -2721,7 +2642,7 @@ def test_a_good_deploy_whose_wheel_is_refused_says_it_is_deployed(server):
     other.write_bytes(b"not this build\n")
     result = server.deploy("v0.3.1", "--with-wheel")
     refused(result, "is there with other content")
-    deployed = "v0.3.1 is deployed on admin.test; only its wheel, zulip_agent_bridge-0.3.1-py3-"
+    deployed = "v0.3.1 is deployed on admin.test; its wheel, zulip_agent_bridge-0.3.1-py3-none-"
     assert deployed in result.stderr and "paste:\n" in result.stderr
     assert server.current().endswith("v0.3.1")
     assert [r["event"] for r in server.records()] == ["bootstrap", "upgrade"]
@@ -2729,18 +2650,49 @@ def test_a_good_deploy_whose_wheel_is_refused_says_it_is_deployed(server):
     assert pasted(server, result.stderr, "v0.3.1\n").returncode != 0  # still the other bytes
 
 
-def test_the_reviewed_diff_is_deployed_without_a_second_paging(server):
+def test_a_wheel_whose_record_fails_is_not_placed_and_the_paste_places_it(server):
+    """#1462 items 3 and 24 (#1456's review, N4). The wheel's own run records the wheel before
+    it places it, and here its record fails (`deploys.jsonl` made read-only during the deploy's
+    restart, after the deploy's own record). The run stops before the rename: the server says
+    the wheel was not placed and to run the same `--wheel` again, and gives no line to run by
+    hand; the laptop's line after it says to paste. Once the cause is fixed, the paste records
+    the wheel and places it. Before, the wheel was placed first and then its record failed,
+    and the paste found it there and recorded nothing: `!rollout` took it unchecked. The
+    laptop's line names no line of the server's to run first, since no release's server half
+    prints one for a wheel (#1462 item 30)."""
+    records = server.opt / "deploys.jsonl"
+    stub = server.tmp / "bin" / "systemctl-stub"
+    stub.write_text(f'#!/bin/sh\nchmod 0444 "{records}"\n')
+    stub.chmod(0o755)
+    server.env["ZAB_DEPLOY_SYSTEMCTL"] = str(stub)
     server.release("v0.3.1")
-    sha = reviewed_sha256(server, "v0.3.1", since="v0.3.0")
-    result = server.deploy("v0.3.1", "--expect-diff-sha256", sha)
-    assert result.returncode == 0, result.stderr
-    assert "zab admin release review" not in result.stdout  # written, not shown
-    assert (
-        "zab admin release review"
-        in (server.tmp / "out/zab-admin-v0.3.0..v0.3.1.review").read_text()
+    result = server.deploy("v0.3.1", "--with-wheel")
+    name = "zulip_agent_bridge-0.3.1-py3-none-any.whl"
+    unplaced = (
+        f"deploy.sh: {name} was not placed: its record, the SHA-256 that !rollout takes for "
+        "v0.3.1's fleet wheel, failed (above). Once its cause is fixed, run the same deploy.sh "
+        "--wheel, or !upgrade-server, again: it records the wheel, then places it\n"
     )
-    assert "It is the diff you reviewed (--expect-diff-sha256)" in result.stderr
-    assert server.records()[-1]["diff_sha256"] == sha
+    laptop = (
+        f"v0.3.1 is deployed on admin.test; its wheel, {name}, may not be placed, or be "
+        "recorded and not placed, which !rollout refuses as no wheel. The command below "
+        "places it, or says it is already there. Once any cause above is fixed, paste:\n"
+    )
+    refused(result, "paste:")
+    assert unplaced in result.stderr and laptop in result.stderr, result.stderr
+    assert result.stderr.index(unplaced) < result.stderr.index(laptop)
+    wheel = server.prefix / WHEELS / name
+    assert [r["event"] for r in server.records()] == ["bootstrap", "upgrade"]  # no wheel's
+    for line in ("add it on the server", "sudo chmod", "is placed for !rollout"):
+        assert line not in result.stderr, result.stderr
+    assert not wheel.exists()
+    del server.env["ZAB_DEPLOY_SYSTEMCTL"]
+    records.chmod(0o644)  # the cause fixed
+    done = pasted(server, result.stderr, "v0.3.1\n")
+    assert done.returncode == 0, done.stderr
+    assert f"Placed {name} for !rollout: SHA-256 " in done.stderr, done.stderr
+    assert server.records()[-1]["event"] == "wheel"
+    assert server.records()[-1]["sha256"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
 
 
 def test_another_diff_than_the_reviewed_one_is_refused_before_the_prompt(server):
@@ -2757,7 +2709,8 @@ def test_another_diff_than_the_reviewed_one_is_refused_before_the_prompt(server)
 
 
 def test_the_expected_diff_runs_from_since_when_given(server):
-    """--since's base, whatever the server runs: the record names it."""
+    """--since's base, whatever the server runs: the record names it. The diff reviewed is
+    written, and not shown a second time (#1446, C6)."""
     server.release("v0.3.1")
     server.release("v0.3.2")
     sha = reviewed_sha256(server, "v0.3.2", since="v0.3.1")  # the server runs v0.3.0
@@ -2765,10 +2718,31 @@ def test_the_expected_diff_runs_from_since_when_given(server):
     assert result.returncode == 0, result.stderr
     record = server.records()[-1]
     assert (record["from"], record["base"], record["diff_sha256"]) == ("v0.3.0", "v0.3.1", sha)
+    title = "zab admin release review"
+    assert title not in result.stdout  # written, not shown
+    assert title in (server.tmp / "out/zab-admin-v0.3.1..v0.3.2.review").read_text()
+    assert "It is the diff you reviewed (--expect-diff-sha256)" in result.stderr
 
 
 def test_a_bootstrap_takes_both_options(rig):
-    rig.release("v0.3.0")
+    """--expect-diff-sha256 and --with-wheel, on a server and a release prepared for two more
+    properties of any bootstrap (#1446, C2):
+    - final check of #338, finding 2: zab-build is added to a cron.deny with no final newline on
+      a line of its own;
+    - review of #338, finding 1: a root .gitattributes, outside the reviewed paths, marks a unit
+      export-subst, and the commit message body carries a [Service] line. Root installs and
+      starts the server's files only as their blobs, checked before anything is installed."""
+    deny = rig.prefix / "etc/cron.deny"
+    deny.parent.mkdir(parents=True)
+    deny.write_text("alice")  # no final newline
+    unit = pathlib.Path("workshop/adminserver/zab-admin-imds.service")
+
+    def subst(repo):
+        (repo / ".gitattributes").write_text(f"{unit} export-subst\n")
+        (repo / unit).write_text((repo / unit).read_text() + "# build: $Format:%B$\n")
+
+    body = "ExecStartPost=/bin/sh -c 'echo from-the-commit-body'"
+    rig.release("v0.3.0", edit=subst, message=f"release v0.3.0\n\n{body}")
     sha = reviewed_sha256(rig, "v0.3.0")  # from the empty tree, as BOOTSTRAP §9 reviews it
     result = rig.deploy("v0.3.0", "--bootstrap", "--expect-diff-sha256", sha, "--with-wheel")
     assert result.returncode == 0, result.stderr
@@ -2776,6 +2750,11 @@ def test_a_bootstrap_takes_both_options(rig):
     assert rig.records()[0]["diff_sha256"] == sha
     assert (rig.prefix / WHEELS / "zulip_agent_bridge-0.3.0-py3-none-any.whl").exists()
     assert staging_left(rig) == []
+    assert deny.read_text() == "alice\nzab-build\n"
+    assert (rig.prefix / "etc/at.deny").read_text() == "zab-build\n"
+    installed = (rig.prefix / "etc/systemd/system" / unit.name).read_text()
+    assert installed == rig.git("show", f"v0.3.0:{unit}") + "\n"
+    assert "$Format:%B$" in installed and "ExecStartPost" not in installed
 
 
 @pytest.mark.parametrize(
@@ -2870,6 +2849,7 @@ def test_base_signers_take_the_retired_key_for_the_base(server):
     sha = re.search(r"SHA-256 ([0-9a-f]{64}); release tree", review.stderr).group(1)
     result = server.deploy("v0.3.1", "--base-signers", retired, "--expect-diff-sha256", sha)
     assert result.returncode == 0, result.stderr
+    assert "zab admin release review" not in result.stdout  # not shown again, without --since too
     record = server.records()[-1]
     assert (record["event"], record["base"], record["diff_sha256"]) == ("upgrade", "v0.3.0", sha)
     assert server.current().endswith("v0.3.1")

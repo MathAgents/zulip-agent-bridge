@@ -40,10 +40,11 @@ import re
 
 import pytest
 
-from e2e.admin.conftest import DONE
-from e2e.admin.harness import upgrade
+from e2e.admin.conftest import DONE, masked
+from e2e.admin.harness import hold, upgrade
 from e2e.admin.harness.chat import Refused, whole
-from e2e.admin.harness.release import Releases, next_version, older_version
+from e2e.admin.harness.release import Releases, kept_releases, next_version, older_version
+from e2e.admin.harness.server import NotRead
 from e2e.admin.test_scenarios_2_bot import ready, restart, talk
 
 DEPLOYS = "/opt/zab-admin/deploys.jsonl"
@@ -73,7 +74,8 @@ async def test_upgrade_server_in_band(scenario, admin_rig, rigged, server, teste
         f"the rig's public repository has no tag of the running {running}: A10 deploys it from"
         " its public commit (#958), and A10b runs after A10"
     )
-    good = next_version(rel.base_version(rigged.commit), running)
+    kept = kept_releases(server)  # never built again: past every one (#1464)
+    good = next_version(rel.base_version(rigged.commit), running, kept)
     admins = talk(tester, rigged, "global", f"e2e-A10b-{nonce}")
     rig_toml = (admin_rig.etc / "admin.toml").read_text(encoding="utf-8")
     upgrade.deploy_key(server, repo, token)
@@ -99,8 +101,11 @@ async def test_upgrade_server_in_band(scenario, admin_rig, rigged, server, teste
         # review of #902, N3: a run that failed after the plan took `good` leaves the server's
         # copy of it, which the next run's tag of that name, at another commit, would meet as a
         # moved tag; the server's own release keeps its own
-        if server.running() != good:
-            server.run(["sudo", "git", "-C", TAKEN, "tag", "-d", good], check=False)
+        try:
+            if server.running() != good:
+                server.run(["sudo", "git", "-C", TAKEN, "tag", "-d", good], check=False)
+        except NotRead as exc:  # unknown: the tag stays, and the rest is still put back
+            scenario.notes.append(f"{good}'s tag left on the server: {masked(str(exc))}")
         server.install_etc("admin.toml", rig_toml)
         server.bot("restart")
         await ready(admins)
@@ -205,6 +210,15 @@ async def _cases(scenario, rel, admin_rig, rigged, server, tester, admins, where
     else:
         active = server.bot("is-active").stdout.strip() or "absent"
         pytest.fail(f"!version never showed {good}+{commit[:12]} (zab-admin-bot.service: {active})")
+    # #1337: the hold's files as the in-band restart's start left them, before any other restart
+    found = hold.state(server)
+    assert found.answer == {"version": 1, "id": "", "held": False} and found.answer_live, found
+    assert found.capable is True and found.request is None, found
+    check = server.as_admin(hold.PYTHON, "-I", "-m", "zab.admin", "bot", "--check")
+    assert check.ok and re.fullmatch(r"bot check: OK \([0-9]+ bots\)", check.stdout.strip()), (
+        check.stdout[-300:]
+    )
+    scenario.notes.append(f"after the in-band restart: no hold, `{check.stdout.strip()}`")
 
     last = json.loads(server.read(DEPLOYS).splitlines()[-1])
     assert (last["event"], last["version"], last["commit"]) == ("upgrade", good, commit), last
@@ -224,7 +238,7 @@ async def _cases(scenario, rel, admin_rig, rigged, server, tester, admins, where
     wheel = f"zulip_agent_bridge-{good[1:]}-py3-none-any.whl"
     assert server.run(["sudo", "test", "-f", f"{WHEELS}/{wheel}"], check=False).ok, f"no {wheel}"
     # the server's build is the laptop's, byte for byte: `--wheel` builds it here and finds the
-    # server's the same (`place_wheel`'s `cmp`), or refuses it as "there with other content"
+    # server's the same (`place_wheel`), or refuses it as "there with other content"
     script = tmp_path / "deploy-good.sh"
     script.write_text(rel.public_git("show", f"{commit}:workshop/adminserver/deploy.sh") + "\n")
     placed = rel.deploy(script, good, "--wheel", out=tmp_path, repo=rel.public)

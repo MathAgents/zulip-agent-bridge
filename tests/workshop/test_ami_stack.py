@@ -265,7 +265,7 @@ def run_macaulay2_step(tmp_path: Path, tamper: str = "", tarball: bool = False, 
     )
     run = subprocess.run(  # noqa: S603 - build.sh's own step
         ["bash", "-c", stubs + step],  # noqa: S607
-        env={"PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path)},
+        env={"PATH": "/usr/bin:/bin", "SCRATCH": str(tmp_path)},
         capture_output=True,
         text=True,
     )

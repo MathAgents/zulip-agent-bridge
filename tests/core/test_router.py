@@ -1,6 +1,6 @@
 import pytest
 
-from zab.core.router import Router
+from zab.core.router import RESTART_DM, Router
 from zab.core.store import Store
 
 pytestmark = pytest.mark.integration
@@ -69,6 +69,8 @@ def test_initial_routing(routing, text, flags, action):
         ("@**codex dev-gpt** `!Status`", "command", "!status"),
         ("!File Results/T.csv", "command", "!file Results/T.csv"),
         ("!Login", "reply", "Send !login to me in a direct message."),
+        ("!restart codex", "reply", RESTART_DM),  # the sentinel's, in a DM (#1061)
+        ("@**codex dev-gpt** !restart", "reply", RESTART_DM),
         ("`!x` is not a command here", "deliver", "`!x` is not a command here"),
     ],
 )

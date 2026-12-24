@@ -41,6 +41,9 @@ OCT9 = ADMIN / "tools-nt-agents-2026-v3.json"
 TEMPLATE = ADMIN.parent / "ami" / "files" / "agent-instructions.md"
 #: The image's own list, from which new images write theirs (#474)
 TOOLS_TOML = ADMIN.parent / "ami" / "files" / "tools.toml"
+#: The script's own `IMAGE_SOURCE`, read at import, before the autouse fixture replaces it in
+#: this process: a run of the script by path reads this one
+HOST_IMAGE_SOURCE = tm.IMAGE_SOURCE
 
 
 def listing(tmp_path, *tools, **top) -> pathlib.Path:
@@ -288,6 +291,8 @@ def test_an_images_own_list_is_never_replaced(tmp_path, kind):
 def test_the_script_runs_as_the_rollout_runs_it(tmp_path):
     """`sudo /usr/bin/python3 tools_list.py install LIST` by path, here with --dest; a list
     that isn't schema 1 is an error, with nothing written."""
+    if os.path.lexists(HOST_IMAGE_SOURCE):  # a workshop image: the script installs nothing
+        pytest.skip(f"{HOST_IMAGE_SOURCE} is on this host (#1539)")
     dest = tmp_path / "out" / "tools.json"
     src = listing(tmp_path, {"name": "A", "requires": []})
 

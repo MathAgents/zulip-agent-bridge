@@ -5,15 +5,23 @@
 reused, and every change is only printed, with the placeholder its caller passed (`dry=`) standing
 in for AWS's answer. `Aws` wraps boto3's EC2 and IAM clients: a change is sent only for test
 infrastructure (resources tagged `zab-role=test`, IAM `zab-test-*`), whatever its caller passed: an
-EC2 resource created carries `zab-role=test`; any other EC2 change names the resource it acts on
-(`guarded=`, as EC2 described it), which must carry that tag and be the very resource the call
-names; an instance terminated or unprotected, an Elastic IP released and a volume deleted (`ENDS`)
-carry a test workshop's tag (`workshop=zab-admin-e2e*`, never #263's `zab-test`) and no `zab-admin`
-tag (the server's), and a volume deleted is `available`; a network interface deleted is A13's
-detached probe (`PROBE_ENI_TAGS`, no `workshop` tag), and `available`; an IAM name starts with
-`zab-test-`, and every policy document put passes `check_policy` (EC2 only, scoped to
-`zab-role=test`, every deny there). Secrets never reach the log: a parameter named in `HIDDEN` is
-shown as its length only. The scenarios read AWS through `ReadOnly`, which refuses changes.
+EC2 resource created, by one of the rig's own creating calls (`CREATED`), carries `zab-role=test`
+in the call's `TagSpecifications`, which no other call may carry; any other EC2 change names the
+resource it acts on (`guarded=`, as EC2 described it), which must carry that tag and be the very
+resource the call names; an instance terminated or unprotected, an Elastic IP released and a volume
+deleted (`ENDS`) carry a test workshop's tag (`workshop=zab-admin-e2e*`, never #263's `zab-test`)
+and no `zab-admin` tag (the server's), and a volume deleted is `available`, but for one case: the
+rig's own server, unprotected and terminated by `run.py --fresh-server` (`replacing=True`,
+`AwsRig.replace_server`; #1468), which must carry every one of the rig's server tags and no
+`workshop` or `participant` tag, and nothing else may be sent with `replacing`; a network interface
+deleted is A13's detached probe (`PROBE_ENI_TAGS`, no `workshop` tag), and `available`; an Elastic
+IP taken off its VM is a test workshop's, by its own association (`disassociate_address`, A36's),
+and one released is named by its allocation ID alone; an IAM name starts with `zab-test-`, and
+every policy document put passes `check_policy` (EC2 only, scoped to `zab-role=test`, every deny
+there). Secrets never reach the log: a parameter named in `HIDDEN` is shown as its length only. The
+scenarios read AWS through `ReadOnly`, which refuses changes; but A36's release of an Elastic IP
+while its VM is stopped, which no script of the release makes (#917), goes through `Aws`
+(`harness/rekey.release`).
 """
 
 from __future__ import annotations
@@ -23,7 +31,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from e2e.admin.harness.rig import PROBE_ENI_TAGS, SCOPE, TEST_ROLE, WORKSHOPS
+from e2e.admin.harness.rig import PROBE_ENI_TAGS, SCOPE, SERVER_TAGS, TEST_ROLE, WORKSHOPS
 
 #: Parameters never printed: shown as `<N chars>`.
 HIDDEN = frozenset({"PolicyDocument", "AssumeRolePolicyDocument", "api_key", "key", "content"})
@@ -31,6 +39,13 @@ READ_PREFIXES = ("describe_", "get_", "list_")
 #: The changes that end a resource (with lifting an instance's termination protection): only
 #: of a test workshop's fleet (`TEST_WORKSHOPS`), never of the server (`zab-admin`).
 ENDS = frozenset({"terminate_instances", "release_address", "delete_volume"})
+#: The EC2 changes that create a resource, each with the type whose tags it must send: the only
+#: ones that may carry `TagSpecifications`, which name no resource the gate could check (#1411).
+CREATED = {
+    "create_security_group": "security-group",
+    "run_instances": "instance",
+    "create_network_interface": "network-interface",
+}
 TEST_WORKSHOPS = frozenset(ws.name for ws in WORKSHOPS)
 #: The parameters that name the resource an EC2 change acts on.
 SENT_IDS = (
@@ -240,17 +255,73 @@ def require_test(resource: Mapping[str, Any], *, what: str = "") -> None:
         raise NotTestInfrastructure(f"{name} is not tagged zab-role=test: left alone")
 
 
-def _check_change(service: str, op: str, params: Mapping[str, Any], guarded: Any) -> None:
-    if service == "ec2" and "TagSpecifications" not in params:
+def _off_its_vm(params: Mapping[str, Any], guarded: Mapping[str, Any]) -> None:
+    """`disassociate_address` names an association, not a resource: only the one of the address
+    described (`guarded`, an Elastic IP), a test workshop's, never the server's; an address
+    with no association has none to name (#1411)."""
+    own, tags = guarded.get("AllocationId"), tags_of(guarded)
+    if not own or "zab-admin" in tags or tags.get("workshop") not in TEST_WORKSHOPS:
+        raise NotTestInfrastructure(f"{own or '?'} is not a test workshop's Elastic IP: left on")
+    held, sent = guarded.get("AssociationId"), params.get("AssociationId")
+    if not held or set(params) != {"AssociationId"} or sent != held:
+        raise NotTestInfrastructure(f"disassociate_address names {sent}, not {own}'s association")
+
+
+#: The only changes sent with `replacing`, each with exactly these parameters.
+REPLACING = {
+    "terminate_instances": {"InstanceIds"},
+    "modify_instance_attribute": {"InstanceId", "DisableApiTermination"},
+}
+
+
+def rig_server(resource: Mapping[str, Any]) -> bool:
+    """`resource`, as EC2 described it, is the rig's server: an instance with every tag of the
+    rig's server and no fleet tag (`workshop`, `participant`). The one test of `--fresh-server`
+    (#1468), here and in `AwsRig.replace_server`."""
+    tags = tags_of(resource)
+    if not resource.get("InstanceId") or {"workshop", "participant"} & set(tags):
+        return False
+    return all(tags.get(k) == v for k, v in SERVER_TAGS.items())
+
+
+def _the_rig_server(op: str, guarded: Mapping[str, Any], unprotect: bool) -> None:
+    """A change sent with `replacing` (`--fresh-server`, #1468): only the server's own
+    unprotect or terminate, of the rig's server (`rig_server`)."""
+    if op == "modify_instance_attribute" and not unprotect:
+        raise NotTestInfrastructure(f"{op}: no change of a server's replacement")
+    if not rig_server(guarded):
+        own = guarded.get("InstanceId") or "?"
+        raise NotTestInfrastructure(f"{own} is not the rig's server: never replaced")
+
+
+def _check_change(
+    service: str, op: str, params: Mapping[str, Any], guarded: Any, replacing: bool = False
+) -> None:
+    if replacing and (service != "ec2" or REPLACING.get(op) != set(params)):
+        raise NotTestInfrastructure(f"{service} {op}: no change of a server's replacement")
+    if service == "ec2" and "TagSpecifications" in params:
+        specs = params["TagSpecifications"] or []
+        if op not in CREATED:
+            raise NotTestInfrastructure(f"{op} creates nothing the rig makes: no TagSpecifications")
+        if CREATED[op] not in {spec.get("ResourceType") for spec in specs}:
+            raise NotTestInfrastructure(f"{CREATED[op]} created without zab-role=test")
+    elif service == "ec2":
         if guarded is None:
             raise NotTestInfrastructure("an EC2 change names no resource it checked")
         require_test(guarded)
+        if op == "disassociate_address":  # A36: a test workshop's address, off its VM
+            _off_its_vm(params, guarded)
+            return
         own = next((str(guarded[k]) for k in OWN_ID if guarded.get(k)), None)
         sent = {str(v) for key in SENT_IDS if key in params for v in _listed(params[key])}
         if not sent or sent != {own}:
             raise NotTestInfrastructure(f"{op} names {sorted(sent)}; {own} was checked")
+        if op == "release_address" and set(params) != {"AllocationId"}:  # #1411
+            raise NotTestInfrastructure(f"{op} names {sorted(params)}: {own} by its ID alone")
         unprotect = (params.get("DisableApiTermination") or {}).get("Value") is False
-        if op in ENDS or unprotect:
+        if replacing:
+            _the_rig_server(op, guarded, unprotect)
+        elif op in ENDS or unprotect:
             tags = tags_of(guarded)
             if "zab-admin" in tags:
                 raise NotTestInfrastructure(f"{own} is the admin server's: never {op}")
@@ -285,19 +356,25 @@ class Aws:
     def __init__(self, gate: Gate, ec2: Any, iam: Any) -> None:
         self.gate, self.clients = gate, {"ec2": ec2, "iam": iam}
 
-    def ec2(self, op: str, dry: Any = None, guarded: Any = None, **params: Any) -> Any:
-        return self._call("ec2", op, dry, guarded, params)
+    def ec2(
+        self, op: str, dry: Any = None, guarded: Any = None, replacing: bool = False, **params: Any
+    ) -> Any:
+        """`replacing`: the rig's server unprotected or terminated for `--fresh-server`, the
+        one change the gate lets end an instance tagged `zab-admin` (`_the_rig_server`)."""
+        return self._call("ec2", op, dry, guarded, params, replacing)
 
     def iam(self, op: str, dry: Any = None, **params: Any) -> Any:
         return self._call("iam", op, dry, None, params)
 
-    def _call(self, service: str, op: str, dry: Any, guarded: Any, params: dict) -> Any:
+    def _call(
+        self, service: str, op: str, dry: Any, guarded: Any, params: dict, replacing: bool = False
+    ) -> Any:
         what = f"{service} {op} {shown(params)}".rstrip()
         client = self.clients[service]
-        if op.startswith(READ_PREFIXES):
+        if op.startswith(READ_PREFIXES) and not replacing:
             self.gate.read(what)
             return getattr(client, op)(**params)
-        _check_change(service, op, params, guarded)
+        _check_change(service, op, params, guarded, replacing)
         if not self.gate.write(what):
             return {} if dry is None else dry
         return getattr(client, op)(**params)

@@ -50,6 +50,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -101,6 +102,9 @@ BOOT_ID = "/proc/sys/kernel/random/boot_id"
 #: `final_sync.py` write its expiry (epoch seconds, `admin_common.IDLE_HOLD_ON_CMD`, mode 0644)
 #: around their work, which may stop the bridge on purpose (`--lean-reclaim`, `--restart-codex`).
 HOLD = "/run/zab-idle-stop.hold"
+#: How long a hold counts from its mtime: one that can't be read, and any at most (`hold_until`);
+#: idle stop's `HOLD_UNREAD_S` and `HOLD_MAX_S`.
+HOLD_UNREAD_S, HOLD_MAX_S = 3600, 24 * 3600
 HELD = (
     "⏸ Nothing was restarted: your organizers are working on this VM (a rollout or a sync), "
     "and may have stopped your bridge on purpose. It comes back when they finish."
@@ -116,6 +120,9 @@ RESTARTING_BRIDGE = (
     "🔄 Restarting your bridge: running turns will be interrupted; background jobs keep running."
 )
 CODEX_BACK = "✅ Codex is running again; background jobs keep running."
+#: `!restart codex` beside a unit file that can't be read (`read_codex_units`): no file's name,
+#: since the VM's agent can put anything under one
+CODEX_UNREAD = "a `codex-app-server` unit file on this VM can't be read"
 
 #: `(argv, timeout) -> (exit code, stdout)`, a fixed argument list, never a shell string.
 Runner = Callable[[Sequence[str], float], Awaitable[tuple[int, str]]]
@@ -159,23 +166,34 @@ def command_text(
 
 
 def held(now: float, path: str = HOLD) -> bool:
-    """Whether the organizers' hold is on: its expiry is to come. An unreadable one counts for an
-    hour from its mtime, as for idle stop (`idle_stop.read_hold`)."""
+    """Whether the organizers' hold is on: its expiry (`hold_until`) is to come."""
+    until = hold_until(path)
+    return until is not None and now < until
+
+
+def hold_until(path: str) -> float | None:
+    """The hold's expiry, by idle stop's rule (`idle_stop.read_hold`, which can't import this; a
+    test runs both over the same files, #1387): one that can't be read, or isn't a finite number,
+    is an hour from the file's mtime, and none is more than a day from it. None: no hold,
+    one removed between the read and the stat, or no mtime to read."""
     hold = Path(path)
     try:
         text = hold.read_text()
     except FileNotFoundError:
-        return False
-    except OSError:
+        return None
+    except (OSError, UnicodeDecodeError):
         text = ""
+    try:
+        mtime = hold.stat().st_mtime
+    except OSError:
+        return None
     try:
         until = float(text.split()[0])
     except (ValueError, IndexError):
-        try:
-            until = hold.stat().st_mtime + 3600
-        except OSError:
-            return False
-    return now < until
+        until = math.nan
+    if not math.isfinite(until):
+        return mtime + HOLD_UNREAD_S
+    return min(until, mtime + HOLD_MAX_S)
 
 
 def heartbeat_path(state_dir: str | Path, bot: str) -> Path:
@@ -347,15 +365,28 @@ def restart_unanswered() -> str:
     return f"Nothing was restarted: `!restart` isn't available on this VM yet. {running}."
 
 
-def codex_units(unit_dir: Path | None = None) -> list[str]:
-    """The installed `codex-app-server*.service` units, as `zab service install` wrote them."""
-    from zab.commands.service import managed_units, unit_directory
+def read_codex_units(unit_dir: Path | None = None) -> tuple[list[str], bool]:
+    """The installed `codex-app-server*.service` units, as `zab service install` wrote them, and
+    whether another's file, or their directory, couldn't be read, so that it may be one too: it
+    hides none of the others (#1648)."""
+    from zab.commands.service import DAEMON_UNITS, unit_directory, unit_text
 
-    try:
-        found = managed_units(unit_dir or unit_directory())
+    directory = unit_dir or unit_directory()
+    try:  # `Path.glob` would pass over a directory it may not list
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return [], False
     except OSError:
-        return []
-    return [p.name for p in found if p.name.startswith("codex-app-server")]
+        return [], True
+    found, unread = [], False
+    for name in names:
+        if name.startswith(DAEMON_UNITS) and name.endswith(".service"):
+            try:
+                if unit_text(directory / name) is not None:
+                    found.append(name)
+            except OSError:
+                unread = True
+    return found, unread
 
 
 def age_text(seconds: float) -> str:
@@ -393,7 +424,7 @@ class Sentinel:
         collect: Callable[..., vmstat.VmStat] = vmstat.collect,
         now: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-        units: Callable[[], list[str]] = codex_units,
+        units: Callable[[], tuple[list[str], bool]] = read_codex_units,
         hold: str = HOLD,
     ) -> None:
         self.config = config
@@ -765,9 +796,10 @@ class Sentinel:
         )
 
     async def restart_codex(self, uid: int) -> None:
-        units = self.units()
+        units, unread = self.units()
         if not units:
-            await self.tell(uid, "This VM has no Codex daemon to restart.")
+            why = CODEX_UNREAD if unread else "this VM has no Codex daemon that zab manages"
+            await self.tell(uid, f"Nothing was restarted: {why}.")
             return
         if held(self.now(), self.hold):
             await self.tell(uid, HELD_CODEX)
@@ -781,13 +813,14 @@ class Sentinel:
         await self.tell(uid, "🔄 Restarting Codex: its running turns will be interrupted.")
         code = await self.restart(units, block=True)
         states = [await self.unit_state(u) for u in units]
+        rest = f"\n⚠️ {CODEX_UNREAD}: a daemon of that unit was not restarted." if unread else ""
         if code == 0 and all(s == "active" for s in states):
-            await self.tell(uid, CODEX_BACK)
+            await self.tell(uid, CODEX_BACK + rest)
         else:
             await self.tell(
                 uid,
                 f"⚠️ Codex did not come back (exit {code}; {', '.join(states)}). "
-                "Ask in your workshop's channel.",
+                f"Ask in your workshop's channel.{rest}",
             )
 
 

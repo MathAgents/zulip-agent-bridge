@@ -8,9 +8,17 @@
 
 Standalone script (boto3 is not a zab dependency), run by the admin bot or a deployer with AWS
 credentials; agents run it only for test infrastructure, with `--tag zab-role=test` among the
-scope tags. Idempotent: a row whose `participant` tag already has a live
-instance in this workshop is not launched again (its Elastic IP is reconciled instead). The
-address EC2 shows on a row's VM is cleared from any other row that kept it: EC2 can give an
+scope tags. **No Elastic IP** (#917): a new VM gets an address AWS assigns
+(`AssociatePublicIpAddress`), which changes at each start and costs nothing while it is
+stopped, and the row records its instance ID in `instance`, by which every script finds it,
+and the address it has now in `ip`. Idempotent: a row whose `participant` tag already has a live
+instance in this workshop is not launched again; its address is read (an Elastic IP's, for a VM
+launched before #917, which keeps it; none is allocated or associated any more), and its
+`instance` recorded when the row has none and no address either, or names it already. A row
+without an `instance` but with an `ip`, launched before, is left to `scan_hosts.py --rekey`,
+which moves its host key's pin with it. The
+address EC2 shows on a row's VM is cleared from any other row that kept it and has no
+`instance`: EC2 can give an
 Elastic IP released with one VM to the next, and two rows with one `ip` stop every admin script
 (#604). A row at an existing spare's address is only reported: a spare handed over by hand
 (ORGANIZERS §7.2, "A broken VM") gives the row that address and leaves the VM tagged as the spare.
@@ -37,12 +45,12 @@ summary name: a new VM's disk is whole within minutes, not block by block on fir
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
-import json
 import pathlib
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -55,16 +63,23 @@ from aws_common import (
     add_tag_argument,
     column_snapshot,
     console_host_keys,
+    either_rows,
+    error_line,
     has_participant,
     init_rate_params,
     init_rate_text,
+    instance_of,
     is_spare,
+    is_spare_name,
     only_slugs,
+    owner_problem,
     parse_cidr,
     parse_public_key,
     parse_tags,
     participants,
+    public_address,
     read_roster,
+    read_spares,
     render_user_data,
     save_roster_changes,
     scope_label,
@@ -75,6 +90,7 @@ from aws_common import (
     ssh_config_snippet,
     stale_ip_rows,
     tag_list,
+    tags_of,
     validate_security_group,
     wait_for_ssh,
     write_spares,
@@ -138,7 +154,18 @@ def instance_params(row: dict[str, str], opts: argparse.Namespace) -> dict[str, 
         # explicit, although it is EBS's default: idle stop powers the VM off from inside, and
         # that must stop it, never terminate it (issue #207)
         "InstanceInitiatedShutdownBehavior": "stop",
-        "SecurityGroupIds": [opts.security_group_id],
+        # an address AWS assigns, never an Elastic IP (#917): no quota, and nothing to pay while
+        # the VM is stopped; it changes at each start. Asked for whatever the subnet's default,
+        # so the group and the subnet go with the interface
+        "NetworkInterfaces": [
+            {
+                "DeviceIndex": 0,
+                "AssociatePublicIpAddress": True,
+                "DeleteOnTermination": True,
+                "Groups": [opts.security_group_id],
+                **({"SubnetId": opts.subnet_id} if getattr(opts, "subnet_id", None) else {}),
+            }
+        ],
         "TagSpecifications": [
             {"ResourceType": "instance", "Tags": tag_list(tags)},
             {"ResourceType": "volume", "Tags": tag_list(tags)},
@@ -148,41 +175,68 @@ def instance_params(row: dict[str, str], opts: argparse.Namespace) -> dict[str, 
         params["DisableApiTermination"] = True  # kept VMs: teardown.py skips them (protect.py)
     if opts.key_name:
         params["KeyName"] = opts.key_name
-    if getattr(opts, "subnet_id", None):
-        params["SubnetId"] = opts.subnet_id
     return params
 
 
-def ensure_elastic_ip(
+def elastic_ip(
+    ec2: Any, name: str, inst: dict[str, Any], *, workshop: Tag, recorded: str = ""
+) -> str:
+    """The VM's tagged Elastic IP, attached to it (a VM launched before #917), or ""; `recorded`,
+    the row's, when it is one of several. Read only: none is allocated or associated any more
+    (#917)."""
+    addresses = _participants(ec2.find_addresses(lookup_tags(name, workshop)))
+    attached = [str(a["PublicIp"]) for a in addresses if a.get("InstanceId") == inst["InstanceId"]]
+    return recorded if recorded in attached else next(iter(attached), "")
+
+
+def free_addresses(ec2: Any, workshop: Tag, region: str) -> list[str]:
+    """The scope's Elastic IPs tagged as a participant's or a spare's that are on nothing
+    (#1405), one line each: a run from before #917 that died between allocating and associating,
+    or a release that failed, left it, and it costs money until it is released. By its ID, which
+    names that address alone: a teardown of its slug would end that slug's VM too. Nothing here
+    puts it on a VM again. A read that fails is said, and never fails the launch."""
+    try:
+        found = _participants(ec2.find_addresses(scope_tags(workshop)))
+    except Exception as exc:  # botocore: no permission, throttled
+        return [f"free Elastic IPs: not read ({error_line(exc)})"]
+    return [
+        f"free Elastic IP {a.get('PublicIp')}, tagged participant={tags_of(a)['participant']}, on "
+        "no VM: it costs money until a deployer releases it: aws ec2 release-address --region "
+        f"{region} --allocation-id {a.get('AllocationId')}"
+        for a in found
+        if not any(a.get(k) for k in ("InstanceId", "NetworkInterfaceId", "AssociationId"))
+    ]
+
+
+#: How long launch.py waits, after EC2 says a new VM runs, for a read of its scope to show the
+#: VM with its public address (#917; Codex round 1 on #1327: EC2's reads lag its writes), and
+#: the pause between two reads.
+ADDRESS_WAIT_S, ADDRESS_POLL_S = 120.0, 5.0
+
+
+def assigned_address(
     ec2: Any,
     name: str,
     instance_id: str,
     *,
     workshop: Tag,
-    dry_run: bool = False,
-    log: Callable[[str], None] = print,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> str:
-    """The participant's tagged Elastic IP on this instance, reconciled on every run.
-
-    Reuses an address already associated with the instance, associates one that was allocated
-    but never attached (a previous run died in between), or allocates a new one. Only addresses
-    carrying this workshop's tag are considered. Returns the public IP, or "" in a dry run that
-    would have to allocate.
-    """
-    addresses = _participants(ec2.find_addresses(lookup_tags(name, workshop)))
-    attached = [a for a in addresses if a.get("InstanceId") == instance_id]
-    if attached:
-        return str(attached[0]["PublicIp"])
-    free = [a for a in addresses if not a.get("InstanceId")]
-    if dry_run:
-        what = f"associate {free[0]['AllocationId']}" if free else "allocate and associate"
-        log(f"[{name}] would {what} an Elastic IP")
-        return str(free[0]["PublicIp"]) if free else ""
-    if free:
-        allocation = free[0]["AllocationId"]
-    else:
-        allocation = ec2.allocate_address(tag_list(participant_tags(name, workshop)))
-    return str(ec2.associate_address(allocation, instance_id))
+    """The public address AWS assigned the new VM `instance_id` at its launch (#917), read
+    until a read of its scope shows it, for `ADDRESS_WAIT_S`; RuntimeError after."""
+    deadline = clock() + ADDRESS_WAIT_S
+    while True:
+        ran = [i for i in ec2.find_instances(lookup_tags(name, workshop), LIVE_STATES)
+               if i.get("InstanceId") == instance_id]  # fmt: skip
+        if ip := public_address(ran[0]) if ran else "":
+            return ip
+        if clock() >= deadline:
+            raise RuntimeError(
+                f"{instance_id} runs, but EC2 shows no public address for it after "
+                f"{ADDRESS_WAIT_S:.0f} s"
+            )
+        sleep(ADDRESS_POLL_S)
 
 
 @dataclass
@@ -210,6 +264,7 @@ class Summary:
     held: dict[str, str] = field(default_factory=dict)  # row -> what to check, left alone
     # row -> the stale ip cleared, which the write clears only if the file still has it (Codex)
     cleared: dict[str, str] = field(default_factory=dict)
+    free: list[str] = field(default_factory=list)  # `free_addresses`'s lines (#1405)
     init_rate: int = INIT_RATE  # `--init-rate` (#1007), named when anything was launched
 
     def text(self) -> str:
@@ -234,13 +289,16 @@ class Summary:
         lines += [f"  host keys {n}: {what}" for n, what in self.host_keys.items()]
         lines += [f"  stale ip {n}: {why}" for n, why in self.stale.items()]
         lines += [f"  check {n}: {why}" for n, why in self.held.items()]
+        lines += [f"  {line}" for line in self.free]
         if self.admin_key_missed:
-            vms = ", ".join(f"{n} ({ip or '?'})" for n, ip in self.admin_key_missed.items())
+            vms = ", ".join(f"{n} ({ip or 'stopped: start it, then read its address'})"
+                            for n, ip in self.admin_key_missed.items())  # fmt: skip
             lines.append(
                 f"  WARNING --admin-key applies at first boot only; these VMs existed and may not "
-                f"have it (unless an earlier run gave it): {vms}. Append it by hand if needed: "
-                "ssh ubuntu@<ip> "
-                "'cat >> ~/.ssh/authorized_keys' < key.pub (or relaunch the VM)"
+                f"have it (unless an earlier run gave it): {vms}. Append it by hand if needed, "
+                "with a key that the VM has: the login of ORGANIZERS §7.1, 'Over SSH by hand' "
+                "(a spare's: §7.2, step 0), with 'cat >> ~/.ssh/authorized_keys' < key.pub as its "
+                "command (or relaunch the VM)"
             )
         lines += [f"  FAILED {n}: {why}" for n, why in self.failed.items()]
         return "\n".join(lines)
@@ -284,12 +342,13 @@ def launch(
     workshop = workshop_of(opts)
     only = set(only_slugs(getattr(opts, "only", None)))
     pending: list[tuple[dict[str, str], str, bool]] = []
+    either = either_rows(rows)  # whatever `--only` says, and before any row changes
     for row in participants(rows) + list(spares or []):
         name = slug_of(row)
         if only and name not in only:
             continue
         try:
-            instance_id = _launch_one(row, ec2, opts, workshop, summary, ssh_ready, log)
+            instance_id = _launch_one(row, either, ec2, opts, workshop, summary, ssh_ready, log)
         except Exception as exc:  # one row must never take the others down
             summary.failed[name] = f"{type(exc).__name__}: {exc}"
             log(f"[{name}] ERROR: {type(exc).__name__}: {exc}")
@@ -327,7 +386,12 @@ def _forget_stale(
     reported: a spare handed over by hand (ORGANIZERS §7.2, "A broken VM") keeps its spare's tag,
     and the row that holds its address is the participant's (review of #606)."""
     ip = summary.addresses.get(name, "")
-    for other in stale_ip_rows(rows, name, ip):
+    owner = next((r for r in rows if slug_of(r) == name), {})
+    # a row named by its Elastic IP: no other row may keep that address, not even one named by
+    # its instance (`check_duplicates`; Codex round 3 on #1327). A spare is no row: its address
+    # is a cache to a row named by its instance (the review of #1327, N2)
+    every = not is_spare_name(name) and not instance_of(owner)
+    for other in stale_ip_rows(rows, name, ip, every=every):
         why = f"its ip {ip} is on {name}'s VM now (released with its own, given again): cleared"
         summary.stale[slug_of(other)] = why
         summary.cleared[slug_of(other)] = ip
@@ -404,6 +468,7 @@ def collect_host_keys(
 
 def _launch_one(
     row: dict[str, str],
+    either: dict[str, str],
     ec2: Any,
     opts: argparse.Namespace,
     workshop: Tag,
@@ -412,22 +477,42 @@ def _launch_one(
     log: Callable[[str], None],
 ) -> tuple[str, bool] | None:
     """Launch or reconcile one row; returns (instance id, launched now) when its host keys are
-    still to be read from the console, else None."""
+    still to be read from the console, else None. `either`: `either_rows`, not launched."""
     name = slug_of(row)
     # `host` is `ws-<slug>` as of the run that wrote it: a different slug now (a slug edited in
     # the roster, or a corrected login in a roster whose slug comes from the login) leaves the
     # old VM running, to be torn down separately (PM follow-up on #53)
     old = row.get("host", "")[len("ws-") :] if row.get("host", "").startswith("ws-") else ""
-    if old and old.lower() != name and not is_spare(row):  # same VM in another case: reused
+    # same VM in another case: reused; one that is another row's slug is no name to tear down
+    if old and old.lower() != name and not is_spare(row) and name not in either:
         summary.old_vms[name] = old
         log(f"[{name}] the previous name {old!r} may still have a VM; teardown.py --only {old}")
     region = getattr(opts, "region", None)
     recorded = (row.get("region") or "").strip()
     if region and recorded and recorded != region:
         # launch.py sees instances only in --region: a row launched elsewhere would get a second
-        # VM here (PM follow-up on #36, Sun 13:45). Left alone, not a failure.
-        summary.other_region[name] = f"its VM is in {recorded}; rerun with --region {recorded}"
+        # VM here (PM follow-up on #36, Sun 13:45). Left alone, not a failure. A row with no VM
+        # (no `ip`, no `instance`) is told so, never "its VM is in" (#1550). The run there is
+        # still the way on: it launches one never launched, and for one whose `host` is kept,
+        # finds its VM by its tag if it still runs, or, with `ws-<slug>`, says what to clear once
+        # it is gone, which nothing here can tell (Codex round 3 on #1555)
+        if instance_of(row) or (row.get("ip") or "").strip():
+            why = f"its VM is in {recorded}; rerun with --region {recorded}"
+        elif (row.get("host") or "").strip():
+            why = (
+                f"no VM in the roster, its host kept, recorded for {recorded}; rerun with "
+                f"--region {recorded}"
+            )
+        else:
+            why = (
+                f"no VM in the roster yet, recorded for {recorded}; rerun with --region {recorded}"
+            )
+        summary.other_region[name] = why
         log(f"[{name}] recorded in {recorded}, not {region}: left alone")
+        return None
+    if why := either.get(name):
+        summary.failed[name] = why
+        log(f"[{name}] FAILED: {why}")
         return None
     existing = _participants(ec2.find_instances(lookup_tags(name, workshop), LIVE_STATES))
     tagged = name
@@ -448,6 +533,7 @@ def _launch_one(
         region
         and not existing
         and not is_spare(row)
+        and not instance_of(row)  # the row names its VM: `_named_elsewhere` (#1405)
         and row.get("host", "").lower() == f"ws-{name}"
     ):
         # The roster says ws-<slug> exists (`host`), but it is not in this region: launched
@@ -461,17 +547,46 @@ def _launch_one(
         log(f"[{name}] host ws-{name} recorded, no VM in {region}: left alone")
         return None
     if existing:
-        inst = existing[0]
+        named = instance_of(row)
+        inst = next((i for i in existing if i["InstanceId"] == named), existing[0])
+        iid = str(inst["InstanceId"])
+        if named and named != iid:  # a VM handed over by hand (ORGANIZERS §7.2), say: #917
+            own = f"{iid} is tagged participant={tagged}"
+            return _named_elsewhere(row, named, ec2, workshop, summary, log, region, own)
+        # a row named by its Elastic IP (launched before #917) whose VM has none any more: its
+        # address now is AWS's, another at each start, never its identity; a failed row, so that
+        # the bot's chain scans nothing at the address it kept (Codex rounds 2 and 3 on #1327).
+        # So does one whose VM has another Elastic IP (the maintainer's Q34 on #1405): a broken VM
+        # replaced by hand keeps the row's tag, and the row would be pointed back at it.
+        # The row's VM by its instance from now on, by hand, its key scanned again. An address
+        # cleared earlier in this run (`_forget_stale`: another row's VM has it) counts, so that
+        # the order of the rows decides nothing (Codex round 2 on #1731)
+        kept = row.get("ip") or summary.cleared.get(name, "")
+        attached = elastic_ip(ec2, tagged, inst, workshop=workshop, recorded=kept)
+        if not is_spare(row) and not named and kept and kept != attached:
+            why = f"its Elastic IP {kept} is no longer on its VM {iid}: left alone; put {iid}"
+            if attached:
+                why = (
+                    f"its Elastic IP is {kept}, but {iid}, tagged participant={tagged}, has "
+                    f"{attached}: left alone; check which VM is its own (a broken one replaced by "
+                    "hand keeps the tag), and put that VM's ID"
+                )
+            why += " in its `instance`, then scan_hosts.py with --region and --scope-tag"
+            summary.failed[name] = why
+            log(f"[{name}] FAILED: {why}")
+            return None
         if is_spare(row):  # spares are not in the roster: `spares.json` needs the instance
-            row["instance_id"] = str(inst["InstanceId"])
+            row["instance_id"] = iid
+        elif named or not row.get("ip"):  # #917: by its instance from now; one by its Elastic
+            row["instance"] = iid  # IP has its key pinned there: `scan_hosts.py --rekey`
         row["host"] = f"ws-{tagged}"
         if region:
             row["region"] = region
-        ip = ensure_elastic_ip(
-            ec2, tagged, inst["InstanceId"], workshop=workshop, dry_run=opts.dry_run, log=log
-        )
+        # where it answers: its Elastic IP, kept stopped or not; else AWS's, at its latest start,
+        # "" while it is stopped
+        ip = attached or public_address(inst)
         row["ip"] = ip or row.get("ip", "")
-        if ip and not opts.dry_run:  # in a dry run, a free address isn't associated yet
+        if ip and not opts.dry_run:
             # an existing spare's address may be a row's rightly (`_forget_stale`)
             (summary.spare_addresses if is_spare(row) else summary.addresses)[name] = ip
         summary.existing.append(name)
@@ -480,10 +595,14 @@ def _launch_one(
             f"ip {ip or '?'}; not launching"
         )
         if getattr(opts, "admin_keys", None):
-            summary.admin_key_missed[name] = row.get("ip", "")  # keys change at first boot only
+            # keys change at first boot only; where it answers now, "" while it is stopped: never
+            # the address it had, which AWS may have given another VM (Codex round 5 on #1327)
+            summary.admin_key_missed[name] = ip
         if row.get("host_keys") and not is_spare(row):
             return None
         return (str(inst["InstanceId"]), False)
+    if named := instance_of(row):  # no VM carries its slug, but the row names one (#917)
+        return _named_elsewhere(row, named, ec2, workshop, summary, log, region)
     if getattr(opts, "root_gb", None) is None:  # read once, at the first VM to launch
         opts.root_gb = root_gb(ec2, opts.ami, log)
     params = instance_params(row, opts)
@@ -494,7 +613,7 @@ def _launch_one(
             f"tags={[t['Value'] for t in params['TagSpecifications'][0]['Tags']]} "
             f"volume initialization {rate}"
         )
-        log(f"[{name}] would allocate and associate an Elastic IP, then wait for SSH")
+        log(f"[{name}] would wait for the address AWS assigns it (no Elastic IP), then for SSH")
         # nothing is recorded for a VM that does not exist: a saved `host` would make the next
         # real run take the row for one launched elsewhere (codex round 1 on #103)
         summary.launched.append(name)
@@ -502,19 +621,65 @@ def _launch_one(
     instance_id = ec2.run_instance(**params)
     if is_spare(row):
         row["instance_id"] = instance_id
+    else:
+        row["instance"] = instance_id  # #917: its identity, recorded at once, as its region
     row["host_keys"] = ""  # a previous VM's keys must never vouch for this one
     if region:
         row["region"] = region  # recorded at once: a later failure must not hide the VM's region
     log(f"[{name}] launched {instance_id}, volume initialization {rate}; waiting for it to run")
     ec2.wait_running(instance_id)
-    ip = ensure_elastic_ip(ec2, name, instance_id, workshop=workshop, log=log)
     row["host"] = f"ws-{name}"
+    ip = assigned_address(ec2, name, instance_id, workshop=workshop)  # AWS's (#917)
     row["ip"] = ip
     summary.addresses[name] = ip
     summary.launched.append(name)
     log(f"[{name}] {ip}; waiting for SSH")
     log(f"[{name}] ssh {'ready' if ssh_ready(ip) else 'NOT reachable yet; check later'}")
     return (instance_id, True)
+
+
+def _named_elsewhere(
+    row: dict[str, str], named: str, ec2: Any, workshop: Tag, summary: Summary,
+    log: Callable[[str], None], region: str | None, own: str = "",
+) -> None:  # fmt: skip
+    """A row whose `instance` names a VM that carries no tag of its own (Codex round 9 on
+    #1327): never a new VM over it, nor any cell of the row changed. A live VM of the scope by
+    that ID with a spare's tag, handed over by hand (ORGANIZERS §7.2), is the row's: left alone
+    and reported (`held`). Another participant's VM fails the row (#1405: no hand-over leaves
+    that tag), and so does an ID of none (terminated, mistyped, another region's or scope's),
+    until the operator clears the row's cells for a new VM. `own`: the live VM that does carry
+    the row's tag, a broken one replaced by hand say. Main has the same path in `ip`
+    form: a row at a spare's Elastic IP, its `host` empty, got a new VM and lost that address,
+    and the spare, with the participant's work, was offered again."""
+    name = slug_of(row)
+    live = _participants(ec2.find_instances(scope_tags(workshop), LIVE_STATES))
+    inst = next((i for i in live if i.get("InstanceId") == named), None)
+    if inst is None:
+        why = (
+            f"its instance {named} is no live VM of the workshop's scope"
+            + f" in {region}" * bool(region)
+            + ": left alone, no new VM; if it is in another region, run launch.py there; if it is "
+            "gone, clear the row's `host`, `ip` and `instance`, and the next run "
+            + (f"takes the VM it has ({own})" if own else "launches one")
+        )
+    else:
+        tag = tags_of(inst).get("participant", "")
+        wrong = owner_problem(name, inst, host=row.get("host", ""))
+        if not wrong or tag.lower() == name:  # its slug in another case: launched before slugs
+            why = (
+                f"its instance {named} is a live VM tagged participant={tag} (a hand-over by "
+                f"hand?), and {own or f'no VM is tagged {name}'}: left alone, no new VM"
+            )
+            summary.held[name] = f"{why}; check"
+            log(f"[{name}] {why}")
+            return None
+        why = (
+            f"its instance {named} is a live VM {wrong}: left alone, no new VM; correct the wrong "
+            "one, its `instance` in the roster or that VM's tag" + f" ({own})" * bool(own)
+        )
+    summary.failed[name] = why
+    log(f"[{name}] FAILED: {why}")
+    return None
 
 
 def _participants(instances: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -616,13 +781,23 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         print(f"--init-rate: {INIT_RATES}, got {opts.init_rate}", file=sys.stderr)
         return 1
+    spares_file = pathlib.Path(opts.spares_file) if opts.spares_file else SPARES_FILE
+    try:
+        if opts.spares:  # before any launch, which this file alone would record (#1406)
+            read_spares(spares_file)
+    except ValueError as exc:
+        print(f"refusing to launch: {exc}: it holds every spare's record; repair it, or put back a "
+              "copy", file=sys.stderr)  # fmt: skip
+        return 1
     try:
         opts.admin_keys = [parse_public_key(_read(path), path) for path in opts.admin_key]
     except (OSError, ValueError) as exc:
         print(f"--admin-key: {exc}", file=sys.stderr)
         return 1
     try:
-        rows = read_roster(opts.roster)  # refuses bad or reserved slugs before any AWS call
+        # refuses bad or reserved slugs before any AWS call; two rows at one `ip` are this run's
+        # to mend (`_forget_stale`), as every other script's refusal says (`STALE_IP`)
+        rows = read_roster(opts.roster, ips=False)
     except ValueError as exc:
         print(f"roster: {exc}", file=sys.stderr)
         return 1
@@ -638,7 +813,6 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    spares_file = pathlib.Path(opts.spares_file) if opts.spares_file else SPARES_FILE
     ec2 = _DryRunEc2(opts.region) if opts.dry_run else Ec2(opts.region)
     try:
         check_security_group(ec2, opts.security_group_id, ssh_from=opts.ssh_from)
@@ -656,15 +830,78 @@ def main(argv: list[str] | None = None) -> int:
         # write the roster meanwhile (PM on issue #36, Mon 22:30)
         # a stale ip only while the file still has it: a spare handed over meanwhile stays
         expect = {slug: {"ip": ip} for slug, ip in summary.cleared.items()}
-        saved = save_roster_changes(opts.roster, rows, before, script="launch.py", expect=expect)
-        if not opts.dry_run:
-            names = record_spares(spares, spares_file, opts.region, scope_label(scope))
+        # a row this run gave an instance, only while the file has the row as the run read it:
+        # a spare handed over to it meanwhile, its instance and ip, stays (Codex round 5 on
+        # #1327), and the row fails, said
+        now = {slug_of(r): r for r in participants(rows)}
+        guard: dict[str, dict[str, str]] = {}
+        for slug, cells in before.items():
+            if (row := now.get(slug)) is None:
+                continue
+            was = {c: (cells.get(c) or "").strip() for c in ("instance", "ip")}
+            if instance_of(row) != was["instance"]:
+                guard[slug] = was
+            elif was["instance"] and (row.get("ip") or "").strip() != was["ip"]:
+                # its VM's address refreshed: only while the file still names that VM, never
+                # onto a row a teardown cleared meanwhile, which the address alone would name
+                # (Codex round 6 on #1327)
+                guard[slug] = {"instance": was["instance"]}
+        refused: list[str] = []
+        # a dry run (the bot's plan) records nothing, an existing VM's `instance` above all,
+        # which every script would reach it by before the approval (Codex round 1 on #1327)
+        # nor an instance that another row names by then, given it by hand meanwhile: one VM,
+        # one row (Codex on #1327's round 7 head; the review's N7)
+        saved = opts.dry_run or save_roster_changes(
+            opts.roster, rows, before, script="launch.py", expect=expect, guard=guard,
+            refused=refused, unique=("instance",),
+        )  # fmt: skip
+        taken: dict[str, str] = {}  # which row names each instance now, to say why
+        if refused:
+            with contextlib.suppress(OSError, ValueError):
+                now_read = read_roster(opts.roster, ips=False)
+                taken = {instance_of(r): slug_of(r) for r in now_read}
+        for slug in refused:
+            row = now[slug]
+            if (other := taken.get(instance_of(row), slug)) != slug:  # `unique`
+                summary.failed[slug] = (
+                    f"its VM {instance_of(row)} is {other}'s in the roster by now (a hand-over by "
+                    "hand?): not recorded; check which row should name it"
+                )
+                continue
+            what = f"its VM {instance_of(row)}" + (
+                f"'s address {row.get('ip', '')}" if "ip" not in guard.get(slug, {}) else ""
+            )
+            summary.failed[slug] = (
+                f"its row changed in the roster meanwhile (a hand-over? a teardown?): {what} not "
+                "recorded; check which VM the row should name"
+            )
+        try:
+            names = [] if opts.dry_run else record_spares(
+                spares, spares_file, opts.region, scope_label(scope), rows=rows, held=summary.held
+            )  # fmt: skip
             if names:
-                print(f"spares {', '.join(names)}: address and host keys in {spares_file}")
-    print("\n# ~/.ssh/config")
+                print(f"spares {', '.join(names)}: recorded in {spares_file}")
+        except (OSError, ValueError) as exc:  # it read before the launch
+            summary.failed["spares.json"] = (
+                f"NOT written: {exc}; repair it, then rerun launch.py with the same flags, which "
+                "records the spares again"
+            )
+    print("\n# ~/.ssh/config: HostName is each VM's address now; one without an Elastic IP gets")
+    print("# another at each start (#917), its key pinned under its instance (HostKeyAlias)")
+    # only an address read in this run, or an Elastic IP: never the one a VM without one had,
+    # which AWS may have given another (Codex round 6 on #1327)
+    read = {**summary.addresses, **summary.spare_addresses}
     for row in participants(rows) + spares:
-        if row.get("ip"):
+        slug, iid = slug_of(row), instance_of(row) or str(row.get("instance_id") or "")
+        if slug in summary.failed:  # its VM not the row's for certain (Codex round 7 on #1327)
+            print(f"# ws-{slug}: failed in this run, no block (see FAILED below)")
+        elif read.get(slug):
+            print(ssh_config_snippet({**row, "ip": read[slug]}))
+        elif row.get("ip") and not iid:  # named by its Elastic IP, launched before #917
             print(ssh_config_snippet(row))
+        elif iid:
+            print(f"# ws-{slug} ({iid}): no address read in this run (stopped, or a dry run)")
+    summary.free = free_addresses(ec2, scope, opts.region)
     print(summary.text())
     if not saved:
         # again, last: the first warning is some 200 lines up, above a summary that may well say
@@ -679,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
 
 #: The roster columns launch.py writes (workshop/admin/README.md §4): only their changes are
 #: written back.
-OWN_COLUMNS = ("host", "ip", "region", "host_keys")
+OWN_COLUMNS = ("host", "ip", "instance", "region", "host_keys")
 
 
 #: The spares' addresses and host-key fingerprints, kept for a hand-over days later (ORGANIZERS
@@ -698,32 +935,63 @@ def record_spares(
     region: str,
     workshop: str,
     log: Callable[[str], None] = print,
+    rows: Sequence[dict[str, str]] = (),
+    held: dict[str, str] | None = None,
 ) -> list[str]:
-    """Merge every spare with an address into `path` (0600, written atomically); the keys.
+    """Merge every spare this run launched or found into `path` (0600, written atomically); the
+    keys. One stopped without an Elastic IP has no address now: it is recorded by its
+    `instance_id`, with the address its entry has for that instance, or none (#1406). A file
+    that doesn't read is a ValueError, and is left as it is.
 
     For the same instance, an entry keeps its other fields (#611 in #607): `adopted_by`, the
     mark of a spare handed over by hand (ORGANIZERS §7.2), and its host keys once its console no
-    longer shows them; a new instance gets a new entry. Another entry of the scope and region at
-    an address recorded here, with another instance, is dropped (#607, as #606 clears a roster
-    row's): EC2 gave that address to this spare once it was released with that one's VM, which
-    `fleet.read_spares` would then offer as a second spare at one address."""
-    known = [s for s in spares if s.get("ip")]
+    longer shows them; a new instance gets a new entry. Another entry at the same address is no
+    longer dropped (#607 did, for a recycled Elastic IP): a spare is found by its `instance_id`
+    since #917, never at an address, and a stopped spare without an Elastic IP keeps the address
+    it had, which AWS may give another spare; `teardown.py --spares-file` drops an entry whose
+    instance it terminated. The same spare at another address than its entry's (an Elastic IP
+    lost) keeps its entry while a roster row (of `rows`, named by its address) holds the address
+    recorded, unless their fingerprints differ for certain: that row was handed it by hand
+    (ORGANIZERS §7.2), which `adopt_spare.py` and `power.py --spares` check at that address. The
+    row is reported in `held`."""
+    known = [s for s in spares if s.get("ip") or s.get("instance_id")]
     if not known:
         return []
-    data: dict[str, Any] = {}
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:
-            data = {}
-    if not isinstance(data, dict):
-        data = {}
+    data = read_spares(path)
     now = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     keys = []
     for spare in known:
-        key = f"{workshop}/{region}/{slug_of(spare)}"
+        key, ip = f"{workshop}/{region}/{slug_of(spare)}", spare.get("ip") or ""
+        old = data[key] if isinstance(data.get(key), dict) else {}
+        if not ip and old and not old.get("instance_id"):  # from before #154
+            log(f"spares.json: {key} left as it is: it names no instance, and the spare has no "
+                "address now")  # fmt: skip
+            continue
+        if holders := _handed_over_at(data.get(key), spare, list(rows)):
+            was = data[key]["ip"]
+            for other in holders:
+                why = (
+                    f"holds {slug_of(spare)}'s address {was} as spares.json records it, with "
+                    f"fingerprints that can't tell it from the spare's, which runs at "
+                    f"{spare['ip']} now: a hand-over by hand (ORGANIZERS §7.2)? Its entry is "
+                    "kept; check"
+                )
+                if held is not None:
+                    held[slug_of(other)] = why
+                log(f"[{slug_of(other)}] {why}")
+            continue
         keys.append(key)
-        old = data.get(key) if isinstance(data.get(key), dict) else {}
+        # an entry from before #154, with no `instance_id`, at the address EC2 shows on this
+        # spare now: another spare's of old, whose address this one has (#607's cleanup, for
+        # those alone; Codex round 6 on #1327). An entry with an instance stays: found by it.
+        for other in [
+            k for k, e in data.items()
+            if ip and k != key and k.startswith(f"{workshop}/{region}/") and isinstance(e, dict)
+            and not e.get("instance_id") and e.get("ip") == ip
+        ]:  # fmt: skip
+            log(f"spares.json: {other} removed (no instance, at {ip}: "
+                f"{slug_of(spare)}'s now)")  # fmt: skip
+            del data[other]
         # a spare whose console no longer shows the block keeps what an earlier run read, but
         # only for the same instance: a replacement can reuse the tagged Elastic IP, and its
         # keys are never the old VM's (codex on #154)
@@ -734,20 +1002,34 @@ def record_spares(
             "workshop": workshop,
             "region": region,
             "instance_id": spare.get("instance_id", ""),
-            "ip": spare["ip"],
+            "ip": ip or (old.get("ip") or "" if same_vm else ""),
             "host_keys": spare.get("host_keys") or (old.get("host_keys", "") if same_vm else ""),
             "updated": now,
         }
-    for key in keys:
-        entry, prefix = data[key], key.rsplit("/", 1)[0] + "/"
-        for other in [k for k, e in data.items() if k != key and k.startswith(prefix)]:
-            was = data[other] if isinstance(data[other], dict) else {}
-            if was.get("ip") == entry["ip"] and was.get("instance_id") != entry["instance_id"]:
-                log(f"spares.json: {other} dropped: its address {entry['ip']} is {key}'s now")
-                del data[other]
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     write_spares(path, data)
     return keys
+
+
+def _handed_over_at(
+    old: Any, spare: dict[str, str], rows: list[dict[str, str]]
+) -> list[dict[str, str]]:
+    """The rows named by the address `old`, the spare's entry, records for the same instance,
+    which the spare no longer has, unless a row's and the entry's fingerprints differ for
+    certain (`adopt_spare.refuse_handed_over`'s rule): a spare handed over by hand before #917
+    at its Elastic IP, lost since (Codex round 8 on #1327)."""
+    if not isinstance(old, dict) or not spare.get("instance_id") or not spare.get("ip"):
+        return []
+    was = str(old.get("ip") or "")
+    if old.get("instance_id") != spare["instance_id"] or not was or was == spare["ip"]:
+        return []
+    printed = set(str(old.get("host_keys") or spare.get("host_keys") or "").split())
+    out = []
+    for row in stale_ip_rows(rows, slug_of(spare), was):
+        theirs = set((row.get("host_keys") or "").split())
+        if not (printed and theirs and not printed & theirs):
+            out.append(row)
+    return out
 
 
 def _read(path: str) -> str:

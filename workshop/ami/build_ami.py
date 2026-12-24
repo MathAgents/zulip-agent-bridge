@@ -5,7 +5,8 @@
         [--magma-dir /opt/magma --magma-passfile <licence file>] \\
         [--magma-licence-setup <your licence setup script>] [--with-sage] \\
         [--ssh-public-key ~/.ssh/id_ed25519.pub] [--deps-release OWNER/REPO@TAG] \\
-        [--codex-version X.Y.Z --codex-sha256 <its package's sha256>] [--smoke] [--dry-run]
+        [--codex-version X.Y.Z --codex-sha256 <its package's sha256>] \\
+        [--claude-version X.Y.Z --claude-sha256 <its binary's sha256>] [--smoke] [--dry-run]
     uv run --with boto3 python workshop/ami/build_ami.py --profile P --account-id ACCOUNT \\
         --region REGION --tag zab-build=ami --smoke-only ami-…
 
@@ -28,6 +29,7 @@ Standalone script (boto3 is not a zab dependency); tests drive it with fakes for
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shlex
@@ -40,7 +42,7 @@ import tempfile
 import threading
 import time
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -67,6 +69,10 @@ AMI_FILES = HERE / "files"  # instructions, smoke sources, comparator-run (build
 #: needs its own, `--codex-sha256`, passed as CODEX_PKG_SHA256
 CODEX_VERSION = PINS.codex
 CODEX_PACKAGE = "codex-package-x86_64-unknown-linux-musl.tar.gz"  # build.sh's asset
+#: Where a Claude Code release's sha256 is published: build.sh checks the installed binary
+#: against the pin's, `PINS.claude_sha256`; any other `--claude-version` needs its own,
+#: `--claude-sha256`, passed as CLAUDE_SHA256 (#1328)
+CLAUDE_MANIFEST = "https://downloads.claude.ai/claude-code-releases/{version}/manifest.json"
 
 
 def scope_tags(opts: argparse.Namespace) -> dict[str, str]:
@@ -111,6 +117,12 @@ FINAL_CLEANUP = (
     " && sudo test ! -e /root/.ssh/authorized_keys"
 )
 SAFETY_SHUTDOWN_MIN = {"zab-ami-builder": 240, "zab-ami-smoke": 90}
+#: How long the host-key check waits for cloud-init's fingerprints on an instance's console, and
+#: how often it reads it: 61 reads, 15 s apart, so about 15 minutes, plus the reads' own time, as
+#: long as launch.py's `HOST_KEY_WAIT_S` and the admin rig's wait, since a console that never
+#: shows them stops the build; the first read that shows them ends the wait (#1445)
+HOST_KEY_WAIT_S = 900
+HOST_KEY_EVERY_S = 15
 #: How long to wait for the image: v1 (about 25 GB) took minutes, v2 (TeX, Lean with Mathlib,
 #: about 45 GB) was still pending after the old 30 minutes, so the build stopped short of its
 #: smoke test while AWS went on creating the image (Sat Oct 3). 75 minutes, well inside the
@@ -118,8 +130,41 @@ SAFETY_SHUTDOWN_MIN = {"zab-ami-builder": 240, "zab-ami-smoke": 90}
 IMAGE_WAIT = {"Delay": 30, "MaxAttempts": 150}
 
 
-class Interrupted(Exception):
-    """SIGTERM or SIGHUP: raised into `main`'s handler so that cleanup runs (PM review on #56)."""
+class Interrupted(BaseException):
+    """SIGINT, SIGTERM or SIGHUP: raised into `main`'s handler so that cleanup runs (PM review on
+    #56). No `Exception`, as KeyboardInterrupt is none: botocore turns any `Exception` raised during
+    a request into its own HTTPClientError, which its standard retry mode then retries, so that
+    the stop was lost, or taken for a failure (Codex round 2 on #1693)."""
+
+
+class Stop:
+    """`main`'s signal handler. The first signal stops the build and no later one cuts its cleanup
+    short: one sent to the whole process group (Ctrl-C) comes twice under `uv run`, which passes
+    it on (#1445). One that comes while a resource is created (`creating`) waits until it is
+    registered: AWS may have made it already, and the cleanup would not know of it (Codex round 1
+    on #1693)."""
+
+    SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def __init__(self) -> None:
+        self.held, self.name = False, ""
+
+    def __call__(self, signum: int, _frame: Any) -> None:
+        for sig in self.SIGNALS:
+            signal.signal(sig, signal.SIG_IGN)
+        self.name = signal.Signals(signum).name
+        if not self.held:
+            raise Interrupted(self.name)
+
+    @contextlib.contextmanager
+    def creating(self) -> Iterator[None]:
+        self.held = True
+        try:
+            yield
+        finally:
+            self.held = False
+            if self.name:
+                raise Interrupted(self.name)
 
 
 #: Magma, when the image has it (`$MAGMA`): the deployer's licence setup, where the image has one,
@@ -174,13 +219,35 @@ codex_bins="$codex_bins"' "$1/codex-package.json" | { n=0; while IFS= read -r f;
 codex_bins="$codex_bins"' test -f "$1/$f" && test -x "$1/$f" || exit 1; n=$((n + 1)); done'
 codex_bins="$codex_bins"'; test "$n" -gt 0; }'
 check as_agent bash -c "$codex_bins" _ "/home/agent/.local/lib/codex-$CODEX_VERSION"
+# Claude Code is the binary of the pin, or of --claude-sha256, checked before claude runs here:
+# build.sh's CLAUDE_PINNED, the same lines (#1328; Codex round 1 on #1393)
+CLAUDE_PINNED='bin=; IFS= read -r -d "" bin < <(readlink -ez ~/.local/bin/claude)
+want=$(readlink -e ~)/.local/share/claude/versions/$1
+[ -n "$bin" ] && [ "$bin" = "$want" ] && [ -f "$bin" ] \
+  || { echo "~/.local/bin/claude is ${bin:-missing}, not versions/$1" >&2; exit 1; }
+[ -x "$bin" ] || { echo "$bin is not executable" >&2; exit 1; }
+sum=$(sha256sum <"$bin") && sum=${sum%% *}
+[ "$sum" = "$2" ] || { echo "$bin: SHA-256 $sum, not the pinned $2" >&2; exit 1; }'
+# a mismatch ends it here: no claude below runs a refused binary (Codex round 2, #1393); its
+# reason goes to stdout, the log's, just above the FAIL line (Codex round 5 on #1393)
+if ! as_agent /usr/bin/env PATH=/usr/bin:/bin /bin/bash -c "$CLAUDE_PINNED" _ "$CLAUDE_VERSION" \
+  "$CLAUDE_SHA256" 2>&1; then
+  echo "FAIL claude isn't the binary of $CLAUDE_SHA256 (above), and no claude check runs"
+  echo "SMOKE-RESULT 1"
+  exit 1
+fi
+echo "ok   claude $CLAUDE_VERSION is the binary of $CLAUDE_SHA256"
 check as_agent bash -c "claude --version | grep -q '$CLAUDE_VERSION'"
 check as_agent zab --version
 check as_agent /home/agent/venv/bin/python -c "import cypari2"
 check sudo -u agent sudo -n true
 check as_agent grep -q '^check_for_update_on_startup = false' /home/agent/.codex/config.toml
 check as_agent grep -q '^\[mcp_servers\.lmfdb\]' /home/agent/.codex/config.toml
-check as_agent bash -c "claude doctor </dev/null 2>&1 | grep -q 'Auto-updates: disabled'"
+# #1413, as build.sh's: updates off by DISABLE_UPDATES, and a native install's configuration
+doctor=$(as_agent claude doctor </dev/null 2>&1) || true
+check grep -qxF 'Auto-updates: disabled (set by env: DISABLE_UPDATES)' <<<"$doctor"
+check grep -qxF 'Config install method: native' <<<"$doctor"
+check bash -c '! grep -i "install method is"' <<<"$doctor"
 check as_agent bash -c "claude mcp get lmfdb 2>/dev/null | grep -q 'mcp.lmfdb.org'"
 check bash -c 'grep -Eq "^[0-9a-f]{32}$" /etc/machine-id'
 check bash -c 'test "$(cat /etc/machine-id)" != "$BUILDER_MACHINE_ID"'
@@ -199,12 +266,6 @@ host='h=$(dirname "$(readlink -f ~/.local/bin/codex)")/codex-code-mode-host'
 check as_agent bash -c "$host"' && test -x "$h" && "$h" --help'
 check as_agent grep -q '^\[mcp_servers\.lean-lsp\]' /home/agent/.codex/config.toml
 check as_agent bash -c "claude mcp get lean-lsp 2>/dev/null | grep -q 'Status: .*Connected'"
-lean4='.[] | select(.id == "lean4@lean4-skills" and .enabled)'
-check as_agent bash -c "claude plugin list --json </dev/null 2>/dev/null | jq -e '$lean4'"
-if as_agent bash -c 'timeout 60 codex plugin list </dev/null 2>&1 | grep -q lean4@lean4-skills'
-then echo "ok   codex plugin lean4@lean4-skills"
-else echo "WARN codex plugin lean4@lean4-skills (best effort, see build.sh)"
-fi
 check as_agent bash -lc 'command -v lean && command -v lake && command -v comparator-run'
 check as_agent bash -ic 'command -v lean && command -v lake' </dev/null
 check as_agent test -s /home/agent/.claude/CLAUDE.md
@@ -230,8 +291,10 @@ check as_lean bash -c "$cmp && timeout 300 comparator-run config.json"
 # in a network namespace of its own, so with no network at all: Lake fetches nothing, and
 # ~/.cache/mathlib is as it was (gone from images since #997), so nothing ran Mathlib's cache.
 # The scratch project goes at the exit, passed or not: its link first, never what it points to.
+# The trap's first command stands alone, as in build.sh's (#1374, #1388).
 fresh='had=$(ls -d ~/.cache/mathlib 2>/dev/null); t=$(mktemp -d) || exit 1'
-fresh="$fresh"'; end() { cd / && rm -f "$t/fresh/.lake/packages" && rm -rf "$t"; }; trap end EXIT'
+fresh="$fresh"'; end() { cd / || :; rm -f "$t/fresh/.lake/packages" && rm -rf "$t"; }'
+fresh="$fresh"'; trap end EXIT'
 fresh="$fresh"'; lean-project "$t/fresh" && cd "$t/fresh" && timeout 900 lake build'
 fresh="$fresh"' && test "$(ls -d ~/.cache/mathlib 2>/dev/null)" = "$had"'
 start=$SECONDS
@@ -458,6 +521,8 @@ def build_knobs(opts: argparse.Namespace, remote: dict[str, str]) -> dict[str, s
     }
     if getattr(opts, "codex_sha256", None):  # else build.sh checks against its pin's
         knobs["CODEX_PKG_SHA256"] = opts.codex_sha256
+    if getattr(opts, "claude_sha256", None):  # likewise (#1328)
+        knobs["CLAUDE_SHA256"] = opts.claude_sha256
     knobs.update(remote)
     if opts.with_sage:
         knobs["WITH_SAGE"] = "1"
@@ -590,7 +655,11 @@ class Ec2:
         return str(res["Reservations"][0]["Instances"][0].get("PublicIpAddress", ""))
 
     def console_output(self, instance_id: str) -> str:
-        return str(self._ec2.get_console_output(InstanceId=instance_id).get("Output") or "")
+        """The latest console output, as `aws_common`'s: without `Latest=True` a Nitro instance's
+        buffered output stays empty, and the host-key check had nothing to compare (#1445;
+        DECISIONS' verification log, 2026-10-05)."""
+        res = self._ec2.get_console_output(InstanceId=instance_id, Latest=True)
+        return str(res.get("Output") or "")
 
     def create_image(
         self, instance_id: str, name: str, description: str, tags: dict[str, str]
@@ -620,32 +689,64 @@ class Ec2:
 # -------------------------------------------------------------------------------------- SSH
 
 
-class Ssh:
-    """ssh/scp as argv lists against a dedicated known_hosts (no `~/.ssh` state).
+@dataclass(frozen=True)
+class Host:
+    """An instance the build opens sessions to: its address, and its ID, which its verified key
+    is pinned under (`HostKeyAlias`, as admin_common's `ssh_options`; #1445)."""
 
-    The host key is pinned before the first connection: `pin_host_key` scans it, stores it, and
-    returns its fingerprint for the console check; every ssh/scp then runs with
-    `StrictHostKeyChecking=yes`, so the key that was verified is the only one ever trusted
-    (codex round 3 on PR #56).
+    ip: str
+    instance: str
+
+    def __post_init__(self) -> None:
+        if not re.fullmatch(r"i-[0-9a-f]+", self.instance):  # a known_hosts name, an -o value
+            raise ValueError(f"not an instance ID to pin a host key under: {self.instance[:40]!r}")
+
+
+class Ssh:
+    """ssh/scp as argv lists against a dedicated known_hosts and no ssh config file (no `~/.ssh`
+    state).
+
+    The host key is pinned before the first connection: `pin_host_key` scans it, stores it under
+    the instance's ID, and returns its fingerprint for the console check; every ssh/scp to that
+    instance then runs with `HostKeyAlias=<its ID>`, `StrictHostKeyChecking=yes`, this file
+    alone and `-F /dev/null`, so its sessions accept the key verified for it and no other,
+    whatever address it has: not the builder's at the smoke instance's address, should AWS give
+    it the builder's (codex round 3 on PR #56; #1445; Codex round 2 on #1499).
     """
 
     def __init__(self, key_file: str | None, known_hosts: str, log: Callable[[str], None]) -> None:
+        if any(c in known_hosts for c in '"\r\n'):  # `_opts` quotes it, as admin_common's
+            raise ValueError("known_hosts path must not contain quotes or newlines")
         self.known_hosts = known_hosts
         self.log = log
         self.identity = ["-i", key_file] if key_file else []
 
-    def _opts(self) -> list[str]:
+    def _opts(self, host: Host) -> list[str]:
         return [
+            # no config file, neither ~/.ssh/config nor the system's: only these options apply,
+            # so none can add a source of trusted keys (KnownHostsCommand, VerifyHostKeyDNS…),
+            # a proxy or an identity (Codex round 2 on #1499)
+            "-F",
+            "/dev/null",
             *SSH_OPTS,
             "-o",
-            f"UserKnownHostsFile={self.known_hosts}",
+            # quoted: ssh splits the value at spaces, and would read other files' keys (#1445)
+            f'UserKnownHostsFile="{self.known_hosts}"',
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            f"HostKeyAlias={host.instance}",
+            "-o",
+            "CheckHostIP=no",  # no record by address consulted or written (admin_common's)
             "-o",
             "StrictHostKeyChecking=yes",
+            "-o",
+            "UpdateHostKeys=no",  # the verified key alone, as admin_common's (review of #1322)
             *self.identity,
         ]
 
-    def _argv(self, ip: str, command: str) -> list[str]:
-        return ["ssh", *self._opts(), f"ubuntu@{ip}", command]
+    def _argv(self, host: Host, command: str) -> list[str]:
+        return ["ssh", *self._opts(host), f"ubuntu@{host.ip}", command]
 
     @staticmethod
     def wait_port(ip: str, timeout_s: float = 300.0) -> bool:
@@ -659,13 +760,15 @@ class Ssh:
                 time.sleep(5.0)
         return False
 
-    def pin_host_key(self, ip: str, *, every_s: float = 5.0, for_s: float = 120.0) -> str:
-        """Scan the host's ed25519 key into known_hosts; returns its `SHA256:…` fingerprint.
+    def pin_host_key(self, host: Host, *, every_s: float = 5.0, for_s: float = 120.0) -> str:
+        """Scan the host's ed25519 key into known_hosts, under its instance's ID; returns its
+        `SHA256:…` fingerprint.
 
         A fresh instance's port 22 can accept before its host key is served (its first boot
         still generating the keys, #953), so a scan that finds none is tried again every
         `every_s` seconds, for up to `for_s`, before the build stops, saying how long it
         tried."""
+        ip = host.ip
         began, tries, why = time.monotonic(), 0, ""
         while True:
             tries += 1
@@ -690,7 +793,7 @@ class Ssh:
                     f"({tries} tries, {every_s:.0f} s apart){last}"
                 )
             time.sleep(every_s)
-        keyed = lines[0] + "\n"
+        keyed = f"{host.instance} {lines[0].split(None, 1)[-1]}\n"  # the scan's, by ID, not IP
         fp = subprocess.run(
             ["ssh-keygen", "-lf", "-"],  # noqa: S607
             input=keyed,
@@ -705,20 +808,20 @@ class Ssh:
             f.write(keyed)
         return m.group(0)
 
-    def wait_ready(self, ip: str, timeout_s: float = 300.0) -> bool:
+    def wait_ready(self, host: Host, timeout_s: float = 300.0) -> bool:
         """True once a (strictly checked) ssh session runs `true`."""
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            res = self.run(ip, "true", timeout_s=30, check=False)
+            res = self.run(host, "true", timeout_s=30, check=False)
             if res.returncode == 0:
                 return True
             time.sleep(5.0)
         return False
 
     def run(
-        self, ip: str, command: str, *, timeout_s: float = 3600.0, check: bool = True
+        self, host: Host, command: str, *, timeout_s: float = 3600.0, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
-        argv = self._argv(ip, command)
+        argv = self._argv(host, command)
         res = subprocess.run(  # noqa: S603
             argv, capture_output=True, text=True, timeout=timeout_s, stdin=subprocess.DEVNULL
         )
@@ -728,7 +831,7 @@ class Ssh:
             )
         return res
 
-    def stream(self, ip: str, command: str, timeout_s: float = 7200.0) -> int:
+    def stream(self, host: Host, command: str, timeout_s: float = 7200.0) -> int:
         """Run with the output streamed to our log (the long build), under a real deadline.
 
         The output is pumped by a thread, so the deadline holds even while the remote side is
@@ -736,7 +839,7 @@ class Ssh:
         the ssh process is killed and reaped, and `TimeoutExpired` propagates so that cleanup runs.
         """
         proc = subprocess.Popen(  # noqa: S603
-            self._argv(ip, command),
+            self._argv(host, command),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -761,12 +864,12 @@ class Ssh:
         finally:
             reader.join(timeout=5)
 
-    def _scp_argv(self, ip: str, local: str, remote: str) -> list[str]:
-        return ["scp", "-q", *self._opts(), local, f"ubuntu@{ip}:{remote}"]
+    def _scp_argv(self, host: Host, local: str, remote: str) -> list[str]:
+        return ["scp", "-q", *self._opts(host), local, f"ubuntu@{host.ip}:{remote}"]
 
-    def copy(self, ip: str, local: str, remote: str) -> None:
+    def copy(self, host: Host, local: str, remote: str) -> None:
         subprocess.run(  # noqa: S603
-            self._scp_argv(ip, local, remote), check=True, timeout=3600, stdin=subprocess.DEVNULL
+            self._scp_argv(host, local, remote), check=True, timeout=3600, stdin=subprocess.DEVNULL
         )
 
 
@@ -780,18 +883,35 @@ class Resources:
     security_group: str = ""
     key_pair: str = ""
     instances: list[str] = field(default_factory=list)
+    #: around each creation and its registration here: `Stop.creating`
+    creating: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
 
 
 def cleanup(ec2: Any, res: Resources, log: Callable[[str], None]) -> None:
-    """Terminate instances, then delete the key pair and the group (retried: the group is busy
-    until the instances are gone). Never raises past a failed step: the rest is still tried."""
+    """Terminate instances, then delete the key pair and the group. The first and the last are
+    retried: EC2 may not know a new instance's ID at once, and the group is busy until the
+    instances are gone. The wait for them, up to 10 minutes, is made once, not at each try (#1445).
+    Never raises past a failed step: the rest is still tried."""
     if res.instances:
-        log(f"terminating {', '.join(res.instances)}")
-        try:
-            ec2.terminate(res.instances)
-            ec2.wait_terminated(res.instances)
-        except Exception as exc:
-            log(f"WARNING terminate failed: {type(exc).__name__}: {exc}")
+        ids, accepted = ", ".join(res.instances), False
+        log(f"terminating {ids}")
+        for attempt in range(12):
+            try:
+                ec2.terminate(res.instances)
+                accepted = True
+                break
+            except Exception as exc:
+                if attempt == 11:
+                    log(f"WARNING terminate {ids} yourself: {type(exc).__name__}: {exc}")
+                else:
+                    time.sleep(10)
+        if accepted:
+            time.sleep(10)  # botocore's waiter gives up at once on one still shown as `pending`
+            try:
+                ec2.wait_terminated(res.instances)
+            except Exception as exc:
+                why = f"{type(exc).__name__}: {exc}"
+                log(f"WARNING AWS accepted the end of {ids}; check that it came: {why}")
         res.instances = []
     if res.key_pair:
         try:
@@ -814,13 +934,15 @@ def cleanup(ec2: Any, res: Resources, log: Callable[[str], None]) -> None:
         res.security_group = ""
 
 
-def verify_host_key(
-    ec2: Any, instance_id: str, pinned: str, log: Callable[[str], None], tries: int = 20
-) -> None:
+def verify_host_key(ec2: Any, instance_id: str, pinned: str, log: Callable[[str], None]) -> None:
     """Compare the pinned host key's fingerprint with the ones cloud-init printed to the instance
-    console; the console lags by minutes, so wait for it, and warn (first contact only) if it
-    never shows. A mismatch raises before any ssh session is opened."""
-    for _ in range(tries):
+    console, which prints them about a minute after ssh answers (DECISIONS' verification log,
+    2026-10-05): read `HOST_KEY_WAIT_S // HOST_KEY_EVERY_S + 1` times, `HOST_KEY_EVERY_S` apart
+    (61 reads, 15 s apart: about 15 minutes, plus the reads' own time), the first read that
+    shows them ending the wait. A key the console didn't print, or a console that never shows
+    them, raises before any ssh session is opened: no key is trusted on first contact (#1445)."""
+    reads = HOST_KEY_WAIT_S // HOST_KEY_EVERY_S + 1  # the first at once, the last at the end
+    for n in range(1, reads + 1):
         printed = console_fingerprints(ec2.console_output(instance_id))
         if printed:
             if pinned not in printed:
@@ -829,8 +951,13 @@ def verify_host_key(
                 )
             log(f"host key {pinned} matches the console output")
             return
-        time.sleep(15)
-    log(f"WARNING console output never showed fingerprints; trusting {pinned} on first contact")
+        if n < reads:
+            time.sleep(HOST_KEY_EVERY_S)
+    raise RuntimeError(
+        f"the console of {instance_id} showed no host key fingerprints in {reads} reads,"
+        f" {HOST_KEY_EVERY_S} s apart: its scanned key {pinned} is unchecked, so no ssh session is"
+        " opened"
+    )
 
 
 def prepare(ec2: Any, opts: argparse.Namespace, res: Resources, log: Callable[[str], None]) -> None:
@@ -853,13 +980,15 @@ def prepare(ec2: Any, opts: argparse.Namespace, res: Resources, log: Callable[[s
         opts.subnet_id = ec2.public_subnet(vpc)
     else:
         vpc = ec2.default_vpc()
-    res.security_group = ec2.create_security_group(f"zab-ami-builder-{stamp}", vpc, tags)
+    with res.creating():
+        res.security_group = ec2.create_security_group(f"zab-ami-builder-{stamp}", vpc, tags)
     ec2.authorize_ssh(res.security_group, cidr)  # registered above first: cleanup finds it
     log(f"security group {res.security_group} in {vpc}: SSH from {cidr} only")
     if opts.subnet_id:
         log(f"subnet {opts.subnet_id}")
     public_key = Path(opts.ssh_public_key).expanduser().read_bytes()
-    res.key_pair = ec2.import_key_pair(f"zab-ami-builder-{stamp}", public_key, tags)
+    with res.creating():
+        res.key_pair = ec2.import_key_pair(f"zab-ami-builder-{stamp}", public_key, tags)
     log(f"key pair {res.key_pair} from {opts.ssh_public_key}")
 
 
@@ -871,31 +1000,34 @@ def launch(
     image: str,
     name: str,
     log: Callable[[str], None],
-) -> tuple[str, str, str]:
-    """One instance from `image`, registered for cleanup; returns (id, ip, host fingerprint)
-    once its host key is pinned and verified and a strict ssh session works. Its root is the
-    fleet's, or the image's own where that is larger, as launch.py's: `--smoke-only` of an image
-    built before #998, on 100 GB (Codex round 1 on #1004)."""
+) -> tuple[str, Host, str]:
+    """One instance from `image`, registered for cleanup; returns (id, the `Host` every session
+    to it goes to, host fingerprint) once its host key is pinned under its ID and verified and a
+    strict ssh session works. Its root is the fleet's, or the image's own where that is larger,
+    as launch.py's: `--smoke-only` of an image built before #998, on 100 GB (Codex round 1 on
+    #1004)."""
     size = ec2.image_root_gb(image)
     root = max(ROOT_GB, size or 0)
     if root > ROOT_GB:
         log(f"{name}: {image}'s root is {root} GB, so the instance's is too, not {ROOT_GB} GB")
     params = instance_params(opts, image, res.security_group, res.key_pair, name, root)
-    instance = ec2.run_instance(**params)
-    res.instances.append(instance)
+    with res.creating():
+        instance = ec2.run_instance(**params)
+        res.instances.append(instance)
     log(f"{name}: {instance} launched; waiting")
     ec2.wait_running(instance)
     ip = ec2.public_ip(instance)
     if not ip or not ssh.wait_port(ip):
         raise RuntimeError(f"{instance} ({ip or 'no public ip'}) never answered on port 22")
-    pinned = ssh.pin_host_key(ip)
+    host = Host(ip, instance)
+    pinned = ssh.pin_host_key(host)
     verify_host_key(ec2, instance, pinned, log)
-    if not ssh.wait_ready(ip):
+    if not ssh.wait_ready(host):
         raise RuntimeError(f"{instance} ({ip}) accepts no ssh session with the pinned key")
     minutes = SAFETY_SHUTDOWN_MIN.get(name, 120)
-    ssh.run(ip, f"sudo shutdown -h +{minutes}")  # terminates the instance (see instance_params)
+    ssh.run(host, f"sudo shutdown -h +{minutes}")  # terminates the instance (see instance_params)
     log(f"{name}: safety shutdown in {minutes} min unless cancelled")
-    return instance, ip, pinned
+    return instance, host, pinned
 
 
 def build(
@@ -906,43 +1038,43 @@ def build(
         raise RuntimeError(f"an image named {opts.name!r} already exists; pass another --name")
     base = opts.base_ami or ec2.latest_ubuntu_image()
     log(f"base image {base}")
-    instance, ip, pinned = launch(ec2, ssh, opts, res, base, "zab-ami-builder", log)
+    instance, host, pinned = launch(ec2, ssh, opts, res, base, "zab-ami-builder", log)
     identity = {
-        "BUILDER_MACHINE_ID": ssh.run(ip, "cat /etc/machine-id").stdout.strip(),
+        "BUILDER_MACHINE_ID": ssh.run(host, "cat /etc/machine-id").stdout.strip(),
         "BUILDER_HOST_FP": pinned,
     }
     remote: dict[str, str] = {}
-    ssh.copy(ip, str(BUILD_SH), "build.sh")
+    ssh.copy(host, str(BUILD_SH), "build.sh")
     with tempfile.TemporaryDirectory() as tmp:
-        ssh.copy(ip, files_tarball(os.path.join(tmp, "ami-files.tar.gz")), "ami-files.tar.gz")
+        ssh.copy(host, files_tarball(os.path.join(tmp, "ami-files.tar.gz")), "ami-files.tar.gz")
     remote["AMI_FILES"] = "/home/ubuntu/ami-files.tar.gz"
     for kind in m2_debs.SETS:  # main() fetched and checked them before any AWS call
         if getattr(opts, kind.attr, None):
-            ssh.copy(ip, getattr(opts, kind.attr), kind.tarball)
+            ssh.copy(host, getattr(opts, kind.attr), kind.tarball)
             remote[kind.knob] = f"/home/ubuntu/{kind.tarball}"
     if opts.zab_wheel:
-        ssh.copy(ip, opts.zab_wheel, Path(opts.zab_wheel).name)
+        ssh.copy(host, opts.zab_wheel, Path(opts.zab_wheel).name)
         remote["ZAB_WHEEL"] = f"/home/ubuntu/{Path(opts.zab_wheel).name}"
     if opts.magma_dir:
         with tempfile.TemporaryDirectory() as tmp:
             tarball = magma_tarball(opts.magma_dir, os.path.join(tmp, "magma.tar.gz"))
             size_mib = os.path.getsize(tarball) // 2**20
             log(f"copying the Magma tree ({size_mib} MiB, no licence files)")
-            ssh.copy(ip, tarball, "magma.tar.gz")
-        ssh.copy(ip, opts.magma_passfile, "magmapassfile")
-        ssh.run(ip, "chmod 0600 magmapassfile")
+            ssh.copy(host, tarball, "magma.tar.gz")
+        ssh.copy(host, opts.magma_passfile, "magmapassfile")
+        ssh.run(host, "chmod 0600 magmapassfile")
         remote.update(
             MAGMA_TARBALL="/home/ubuntu/magma.tar.gz", MAGMA_PASSFILE="/home/ubuntu/magmapassfile"
         )
         if opts.magma_licence_setup:  # passed through; main() read only its #!
-            ssh.copy(ip, opts.magma_licence_setup, "magma-licence-setup")
-            ssh.run(ip, "chmod 0700 magma-licence-setup")
+            ssh.copy(host, opts.magma_licence_setup, "magma-licence-setup")
+            ssh.run(host, "chmod 0700 magma-licence-setup")
             remote["MAGMA_LICENCE_SETUP"] = "/home/ubuntu/magma-licence-setup"
     log("running build.sh (this takes a while; PARI, conda and Magma are the slow parts)")
-    code = ssh.stream(ip, env_command(build_knobs(opts, remote), "bash build.sh"))
+    code = ssh.stream(host, env_command(build_knobs(opts, remote), "bash build.sh"))
     if code != 0:
         raise RuntimeError(f"build.sh exited {code}; the builder {instance} is being terminated")
-    ssh.run(ip, FINAL_CLEANUP)  # checked: no image from a builder that still holds the files
+    ssh.run(host, FINAL_CLEANUP)  # checked: no image from a builder that still holds the files
     log("builder cleaned: copied files, licence and both authorized_keys removed")
     log(f"creating image {opts.name}")
     ami = ec2.create_image(
@@ -967,7 +1099,7 @@ def smoke(
     log: Callable[[str], None],
 ) -> bool:
     """One instance from the AMI: the smoke-test checks, a reboot, the Magma checks again."""
-    _instance, ip, _pinned = launch(ec2, ssh, opts, res, ami, "zab-ami-smoke", log)
+    _instance, host, _pinned = launch(ec2, ssh, opts, res, ami, "zab-ami-smoke", log)
     env = {
         "PARI_VERSION": opts.pari_version,
         "CODEX_VERSION": opts.codex_version,
@@ -978,34 +1110,48 @@ def smoke(
     }
     if getattr(opts, "codex_sha256", None):  # the hash build.sh recorded beside the package
         env["CODEX_PKG_SHA256"] = opts.codex_sha256
+    # the one build.sh checked (#1328), --smoke-only's too: main() wants another version's (#1413)
+    env["CLAUDE_SHA256"] = getattr(opts, "claude_sha256", None) or PINS.claude_sha256
     if opts.smoke_warm:  # what a fleet VM's first boot does, here in the foreground and timed
         warm = f'start=$SECONDS; {WARM_VOLUME}; echo "time warm-up: $((SECONDS - start)) s"'
-        log(ssh.run(ip, "sudo bash -c " + shlex.quote(warm), check=False).stdout.rstrip())
-    out = ssh.run(ip, heredoc(env, SMOKE_SCRIPT), check=False)
+        log(ssh.run(host, "sudo bash -c " + shlex.quote(warm), check=False).stdout.rstrip())
+    out = ssh.run(host, heredoc(env, SMOKE_SCRIPT), check=False)
     log(out.stdout.rstrip())
-    ok = "SMOKE-RESULT 0" in out.stdout
-    boot_before = ssh.run(ip, "uptime -s").stdout.strip()
+    ok = smoke_passed(out)
+    boot_before = ssh.run(host, "uptime -s").stdout.strip()
     log("rebooting the smoke instance")
-    ssh.run(ip, "sudo systemctl reboot", check=False, timeout_s=60)
+    ssh.run(host, "sudo systemctl reboot", check=False, timeout_s=60)
     time.sleep(20)
-    if not ssh.wait_ready(ip):
+    if not ssh.wait_ready(host):
         log("FAIL the smoke instance did not come back after the reboot")
         return False
-    ssh.run(ip, "sudo shutdown -h +60", check=False)  # the reboot dropped the first safety net
+    ssh.run(host, "sudo shutdown -h +60", check=False)  # the reboot dropped the first safety net
     env["BOOT_BEFORE"] = boot_before
-    out = ssh.run(ip, heredoc(env, REBOOT_SCRIPT), check=False)
+    out = ssh.run(host, heredoc(env, REBOOT_SCRIPT), check=False)
     log(out.stdout.rstrip())
-    return ok and "SMOKE-RESULT 0" in out.stdout
+    return ok and smoke_passed(out)
+
+
+def smoke_passed(out: subprocess.CompletedProcess[str]) -> bool:
+    """A smoke script's verdict: it exited 0 and its last line is `SMOKE-RESULT 0`, not merely
+    somewhere in its output, which since #1413 holds the Claude guard's reason, a path the image
+    names (Codex round 2 on #1432)."""
+    lines = out.stdout.rstrip("\n").split("\n")
+    return out.returncode == 0 and lines[-1] == "SMOKE-RESULT 0"
 
 
 def keep_running(res: Resources, log: Callable[[str], None]) -> None:
     """`--keep`: leave the current instance(s) for inspection; the group and key pair stay too,
-    since the instance cannot be reached without them (terminate, then delete them yourself)."""
+    since the instance cannot be reached without them (terminate, then delete them yourself).
+    Its safety shutdown may never have been set (`launch`'s first ssh session sets it), or be
+    cancelled (`FINAL_CLEANUP`) or dropped (the smoke test's reboot), so the line promises none
+    (#1445)."""
     if not res.instances:
         return
     log(
         f"--keep: leaving {res.instances} running with {res.security_group} and {res.key_pair} "
-        "(terminate the instance, then delete the group and key pair yourself)"
+        "(terminate the instance, then delete the group and key pair yourself: it may "
+        "have no safety shutdown pending, and then runs, and is billed, until you do)"
     )
     res.instances = []
     res.security_group = ""
@@ -1074,11 +1220,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--name", help="the image's name, such as zab-workshop-YYYYMMDD (required to build)"
     )
-    parser.add_argument("--instance-type", default="m7a.xlarge", help="the builder's type")
+    parser.add_argument(
+        "--instance-type",
+        default="m7a.xlarge",
+        help="the builder's type, a Nitro-based one (the host-key check reads the latest console)",
+    )
     parser.add_argument(
         "--smoke-instance-type",
         default="m7a.2xlarge",
-        help="the smoke instance's type: the fleet's (DECISIONS D23)",
+        help="the smoke instance's type: the fleet's (DECISIONS D23), a Nitro-based one",
     )
     parser.add_argument("--base-ami", help="builder image (default: latest Ubuntu 24.04 amd64)")
     parser.add_argument("--vpc-id", help="default: the default VPC (a public subnet of it is used)")
@@ -1096,6 +1246,14 @@ def main(argv: list[str] | None = None) -> int:
         f' any release but {CODEX_VERSION}, whose hash build.sh pins (README.md, "Build")',
     )
     parser.add_argument("--claude-version", default=PINS.claude)
+    parser.add_argument(
+        "--claude-sha256",
+        metavar="SHA256",
+        help="the sha256 of --claude-version's linux-x64 binary, 64 lowercase hex, which build.sh"
+        f" and the smoke tests check the installed one against: required with any release but"
+        f" {PINS.claude}, whose"
+        ' hash src/zab/pins.py pins (README.md, "Build")',
+    )
     parser.add_argument(
         "--zab-tag", help="the release to install; required without --zab-wheel (else its version)"
     )
@@ -1150,7 +1308,9 @@ def main(argv: list[str] | None = None) -> int:
         "--assume-sage", action="store_true", help="--smoke-only: the image has Sage"
     )
     parser.add_argument(
-        "--keep", action="store_true", help="keep the builder/smoke instance on failure"
+        "--keep",
+        action="store_true",
+        help="keep the builder/smoke instance on failure, not when a signal stops the build",
     )
     parser.add_argument(
         "--tag",
@@ -1186,6 +1346,20 @@ def main(argv: list[str] | None = None) -> int:
             f"--codex-version {opts.codex_version} needs --codex-sha256, the sha256 of its"
             f" package, which build.sh checks the download against ({CODEX_VERSION}'s is the"
             f" only one it pins): {url}",
+            file=sys.stderr,
+        )
+        return 2
+    if opts.claude_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", opts.claude_sha256):
+        print("--claude-sha256 must be a sha256, 64 lowercase hex digits", file=sys.stderr)
+        return 2
+    if opts.claude_version != PINS.claude and not opts.claude_sha256:  # --smoke-only's too (#1413)
+        print(
+            f"--claude-version {opts.claude_version} needs --claude-sha256, the sha256 of its"
+            " linux-x64 binary, which build.sh and the smoke tests check the installed one against"
+            f' ({PINS.claude}\'s is the only one it pins): `.platforms["linux-x64"].checksum` of'
+            f" {CLAUDE_MANIFEST.format(version=opts.claude_version)}, which"
+            f" workshop/ami/claude_pin.py {opts.claude_version} prints once it checked the"
+            " manifest's signature",
             file=sys.stderr,
         )
         return 2
@@ -1265,14 +1439,12 @@ def main(argv: list[str] | None = None) -> int:
     fd, known_hosts = tempfile.mkstemp(prefix="zab-ami-known-hosts.")
     os.close(fd)
     ssh = Ssh(opts.ssh_key_file, known_hosts, log)
-    res = Resources()
     ok = True
-
-    def interrupted(signum: int, _frame: Any) -> None:
-        raise Interrupted(signal.Signals(signum).name)
-
-    previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    stop = Stop()
+    res = Resources(creating=stop.creating)
+    previous = {sig: signal.signal(sig, stop) for sig in Stop.SIGNALS}
     try:
+        log(f"to stop this build, and end its instance: kill {os.getpid()}")
         prepare(ec2, opts, res, log)
         if opts.smoke_only:
             ami, identity = opts.smoke_only, {"BUILDER_MACHINE_ID": "", "BUILDER_HOST_FP": ""}
@@ -1288,16 +1460,21 @@ def main(argv: list[str] | None = None) -> int:
             print("smoke test " + ("passed" if ok else "FAILED"))
             if not ok and opts.keep:
                 keep_running(res, log)  # a failed check is what --keep is for (codex round 6)
-    except Exception as exc:
+    except (Exception, Interrupted) as exc:
         log(f"ERROR {type(exc).__name__}: {exc}")
         ok = False
-        if opts.keep:
+        if opts.keep and not isinstance(exc, Interrupted):  # a stopped build leaves nothing
             keep_running(res, log)
     finally:
-        # a second SIGTERM/SIGHUP must not cut the cleanup short (PM note on #56)
+        # a signal during the cleanup of a failed build must not cut it short (PM note on #56)
         for sig in previous:
             signal.signal(sig, signal.SIG_IGN)
-        cleanup(ec2, res, log)
+
+        def last(msg: str) -> None:  # a group's signal ends `| tee` too: no log, still a cleanup
+            with contextlib.suppress(OSError):
+                log(msg)
+
+        cleanup(ec2, res, last)
         os.unlink(known_hosts)
         for sig, handler in previous.items():
             signal.signal(sig, handler)

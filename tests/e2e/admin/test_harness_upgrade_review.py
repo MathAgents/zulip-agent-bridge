@@ -21,6 +21,7 @@ from zab.admin import upgradehelper as uh
 
 needs_tools = pytest.mark.skipif(bool(_tools_missing()), reason=_tools_missing() or "ok")
 COMMIT = "c" * 40
+N = len(upgrade.SHOWN)  # HIDDEN's lines, which a review shows as +N or -N
 
 
 class Here:
@@ -45,9 +46,12 @@ def test_hidden_holds_each_class_and_the_helper_shows_it_as_shown():
     assert b"\0" not in upgrade.HIDDEN
     assert upgrade.HIDDEN.count(b"\n") == len(upgrade.SHOWN) and upgrade.HIDDEN.endswith(b"\n")
     lines = upgrade.HIDDEN.split(b"\n")
-    # #963's review: C0 controls on a non-ASCII line too (N1), and encoded surrogates (B1)
+    # #963's review: C0 controls on a non-ASCII line too (N1), and encoded surrogates (B1); #975:
+    # code points above U+10FFFF, UTF-8's longer form and perl's own, beside a valid character
     assert not lines[0].isascii() and b"\r" in lines[0] and b"\x1b" in lines[0]
-    assert b"\xed\xa0\x80" in upgrade.HIDDEN and b"\xf4\x90" not in upgrade.HIDDEN
+    assert b"\xed\xa0\x80" in upgrade.HIDDEN
+    above = next(line for line in lines if line.startswith(b"Above U+10FFFF: "))
+    assert b"\xf4\x90\x80\x80" in above and b"\xfe\x82" in above and b"\xc2\xb7" in above
 
 
 @pytest.mark.parametrize("version", ["v0.2.20rc4", "v0.2.20"])
@@ -207,7 +211,7 @@ def test_a_plan_shows_the_review_of_hidden_text_as_the_deployer_has_it(helper):
     names = ("the plan's", "the deployer's")
     assert planned.encode() == theirs.encode(), upgrade.first_difference(planned, theirs, names)
     added = re.escape(upgrade.review_file("v0.3.1"))
-    assert re.search(rf"^P A +\+10 +-0 +text +{added}$", planned, re.M), planned[:900]
+    assert re.search(rf"^P A +\+{N} +-0 +text +{added}$", planned, re.M), planned[:900]
     assert "\n" + "\n".join(f"+{line}" for line in upgrade.SHOWN) + "\n" in planned
     section = upgrade.planned_changelog(found["text"], "v0.3.1")
     program = upgrade.sanitize_program(DEPLOY.read_text())
@@ -305,8 +309,8 @@ def test_a10b_again_after_a_passing_one_reviews_hidden_again(again):
     commit = again.rig.git("rev-parse", "v0.3.1^{commit}")
     planned = upgrade.planned_review(found["text"])
     added, gone = (re.escape(upgrade.review_file(v)) for v in ("v0.3.1", "v0.3.0"))
-    assert re.search(rf"^P A +\+10 +-0 +text +{added}$", planned, re.M), planned[:900]
-    assert re.search(rf"^P D +\+0 +-10 +text +{gone}$", planned, re.M), planned[:900]
+    assert re.search(rf"^P A +\+{N} +-0 +text +{added}$", planned, re.M), planned[:900]
+    assert re.search(rf"^P D +\+0 +-{N} +text +{gone}$", planned, re.M), planned[:900]
     assert "\n" + "\n".join(f"-{line}" for line in upgrade.SHOWN) + "\n" in planned
     scenario, out = SimpleNamespace(notes=[]), again.rig.tmp / "out"
     release, deploy_sh = ("v0.3.1", commit), DEPLOY.read_text()

@@ -305,11 +305,21 @@ def test_imds_only_for_the_key_holders(scenario, server):
     curl = ["curl", "-sS", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}", "-X", "PUT"]
     curl += ["-H", "X-aws-ec2-metadata-token-ttl-seconds: 60", url]
     for user, reach in (("caddy", False), ("zab-console", False), ("zab-admin", True)):
-        if not server.run(["id", "-u", user], check=False).ok:
+        there = server.run(["id", "-u", user], check=False)
+        if "no such user" in there.stderr:
             scenario.notes.append(f"{user}: not installed on this release")
             continue
+        assert there.ok, f"id -u {user}: exit {there.returncode}: {there.stderr.strip()[-200:]}"
         got = server.run(["sudo", "-u", user, *curl], check=False, timeout=30)
         reached = got.ok and got.stdout.strip() == "200"
+        # refused in curl's own words: 7, no connection (`imds.nft` rejects it), or 28, its 5 s
+        # over, and no answer's code (000: it exits 28 on a cut 200 too); not `sudo`'s 1, SSH's
+        # 255, or another answer of the service's (#1430)
+        refused = got.returncode in (7, 28) and got.stdout.strip() == "000"
+        assert reached or refused, (
+            f"IMDS as {user}, neither reached nor refused: exit {got.returncode}, "
+            f"{got.stdout.strip()}: {got.stderr.strip()[-200:]}"
+        )
         assert reached == reach, f"IMDS as {user}: exit {got.returncode}, {got.stdout.strip()}"
         scenario.notes.append(f"IMDS as {user}: {'reached' if reached else 'refused'}")
 

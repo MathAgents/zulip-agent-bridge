@@ -26,8 +26,10 @@ below are pure and tested offline; they read what `zab.admin.planning` and the r
 
 from __future__ import annotations
 
+import calendar
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +38,8 @@ from e2e.harness.zulip_user import TestUser, topic_narrow
 #: `footer(head)`: `audit #1234 · chain a1b2c3d4e5f6` (`zab.admin.reads.footer`).
 FOOTER = re.compile(r"audit #(\d+) · chain ([0-9a-f]{12})")
 PLAN_HEAD = re.compile(r"^\*\*(P-\d+)\*\* · (\S+) · `([^`]*)` · requested by ")
+#: The header's end, `expires 2026-12-09 14:12 UTC` (`planning.plan_message`, `reads.utc`)
+EXPIRES = re.compile(r"^\*\*P-\d+\*\* · .* · expires (\d{4}-\d\d-\d\d \d\d:\d\d) UTC$", re.M)
 APPROVE = re.compile(r"approve (?:with|by typing) `(!approve (P-\d+) ([0-9a-f]{6})(?: ([^`]+))?)`")
 RESULT = re.compile(r"^(✅|❌|⏱) \*\*(P-\d+)\*\* · `")
 #: Nothing to change (#708): `planning.UNCHANGED_MARK`, the plan, its command and the words.
@@ -158,6 +162,17 @@ def parse_plan(text: str, message_id: int = 0) -> Plan | None:
                 text, message_id, targets, commands)  # fmt: skip
 
 
+def expires_of(text: str) -> float | None:
+    """When a plan's header says it expires, in Unix seconds: the minute it names, a lower bound
+    on the expiry the store keeps, never an upper one, since the header is rendered before the
+    plan's posts and the store's TTL starts after them (#1462 item 13; #1457's Codex); None
+    without one."""
+    found = EXPIRES.search(text)
+    if not found:
+        return None
+    return float(calendar.timegm(time.strptime(found[1], "%Y-%m-%d %H:%M")))
+
+
 def shows(text: str, command: str) -> bool:
     """Whether `text` shows `command` exactly, ready to copy: as a code span (a plan's **Plan**
     line, a no-phrase approval message), or as the one line of a fenced code block (a phrase
@@ -262,10 +277,14 @@ def status_of(text: str) -> dict[str, dict[str, str]]:
 
 
 #: The first of a rollout plan's lines on the five settings it writes (#1147, `kept.notes`), and
-#: the starts of the others, each a line of its own.
+#: the starts of the others, each a line of its own; the second and third, where `all` leaves rows
+#: out, on what it won't make the workshop's and what it leaves there (#1559,
+#: `kept.not_passed_on`).
 SETTINGS = "**Settings** (kept since 0.2.24, #1147): "
-_SETTINGS_LINES = (SETTINGS, "**Changes:** ", "**No readable rollout on record** ",
-                   "**Not confirmed** ", "**Set back before 0.2.24:** ")  # fmt: skip
+NOT_PASSED_ON = "**Not passed on** (#1559): "
+_SETTINGS_LINES = (SETTINGS, NOT_PASSED_ON, "**A later VM is refused ", "**Changes:** ",
+                   "**No readable rollout on record** ", "**Not confirmed** ",
+                   "**Set back before 0.2.24:** ")  # fmt: skip
 
 
 def first_note(text: str) -> str:
@@ -281,6 +300,19 @@ def settings_notes(text: str) -> list[str]:
     """A plan's lines on the five settings a rollout writes (#1147), in order: none when it has
     none."""
     return [line for line in text.splitlines() if line.startswith(_SETTINGS_LINES)]
+
+
+#: The first words of `!status`'s and a rollout plan's lines on what the VMs run with (#1163,
+#: `kept.compared`, `kept.overwritten`), and the starts of the others.
+ON_THE_VMS = "**On the VMs** "
+_VM_LINES = (ON_THE_VMS, "**Not compared** ",
+             "**Unreadable, so not compared** ", "**In the config, not in effect yet:** ",
+             "**Chosen by the participant** ", "**On the VMs without a record,** ")  # fmt: skip
+
+
+def vm_notes(text: str) -> list[str]:
+    """The lines on what the VMs run with (#1163) of a `!status` answer or a plan, in order."""
+    return [line for line in text.splitlines() if line.startswith(_VM_LINES)]
 
 
 def status_rows(text: str) -> dict[str, dict[str, str]]:

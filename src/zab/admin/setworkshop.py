@@ -31,7 +31,7 @@ import json
 from zab.admin.actions import DRY_RUN, Action, ActionError, Layout, Step, _value
 from zab.admin.config import AdminConfig
 from zab.admin.grammar import Command
-from zab.admin.newworkshop import fleet_scope, run
+from zab.admin.newworkshop import fleet_scope, line_ends, run
 
 SCRIPT = "admin/set_workshop.py"
 
@@ -52,7 +52,7 @@ def build(
     ws = config.workshop(name)
     if ws is None:
         raise ActionError(
-            f"{name}: no workshop of that name on this server (`!version` lists them)"
+            "no workshop of that name on this server (`!version` lists them)"  # never it (#1158)
         )
     if not config.admins:  # as !new-workshop's: a server plan, which a global admin approves
         raise ActionError(
@@ -65,6 +65,7 @@ def build(
         raise ActionError(f"{name} has no gifts_step: nothing to remove")
     if gifts is not None and gifts == ws.gifts_step:
         raise ActionError(f"gifts_step: {name}'s is that text already: nothing to change")
+    line_ends(config_path)  # the helper's refusal, before any step (#1218)
     values = [("ami-was", ws.aws.ami)]  # what the plan reads, which the helper checks
     if ws.gifts_step is not None:
         values.append(("gifts-step-was-b64", b64(ws.gifts_step)))

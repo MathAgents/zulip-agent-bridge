@@ -4,6 +4,7 @@ name, with its stacks (#491)."""
 import asyncio
 import gc
 import hashlib
+import itertools
 import os
 import signal
 import sys
@@ -23,13 +24,30 @@ SLOW_TIMEOUT = 300
 #: After a test's timeout, the seconds its teardown gets before the process ends (#491).
 TEARDOWN_GRACE = 30
 BACKSTOP = pytest.StashKey[threading.Timer]()
+#: One name for each test's own deploy record (`_no_deploy_record`).
+_RECORDS = itertools.count()
 
 
 def pytest_report_header() -> str:
-    """The CPUs this run may use, which `-n auto` takes as its number of workers (#473)."""
+    """The CPUs this run may use, which `-n auto` takes as its number of workers (#473), and
+    their model: CI's runners of one image take 14 to 25 minutes over the same tests, by the
+    hardware they land on (#1418)."""
     affinity = getattr(os, "sched_getaffinity", None)  # Linux only
     usable = len(affinity(0)) if affinity else os.cpu_count()
-    return f"cpus: {usable} usable of {os.cpu_count()}"
+    return f"cpus: {usable} usable of {os.cpu_count()}, {_cpu_model()}"
+
+
+def _cpu_model() -> str:
+    """The first `model name` of /proc/cpuinfo, or `model unknown` where there is none."""
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                if key.strip() == "model name":
+                    return value.strip()
+    except OSError:
+        pass
+    return "model unknown"
 
 
 def pytest_make_parametrize_id(config, val, argname):
@@ -151,6 +169,20 @@ def _claude_files_in_tmp(tmp_path_factory, monkeypatch):
     base = tmp_path_factory.mktemp("claude-files")
     monkeypatch.setattr(claude, "USAGE_FILE", str(base / "claude-usage.json"))
     monkeypatch.setattr(claude, "MODEL_CHECK_DIR", str(base / "model-check"))
+
+
+@pytest.fixture(autouse=True)
+def _no_deploy_record(monkeypatch, tmp_path_factory):
+    """The admin bot checks a server wheel against deploy.sh's record (`kept.DEPLOYS`, #1364):
+    in every test, a path of its own that holds none yet, never the host's, whose `wheel` lines
+    would refuse a test's wheels of the same names (Codex round 2 on #1416). `botkit.fake_wheel`
+    records its wheels there, since one that no line names is refused (#1462). The tests of the
+    check point it at their own (`tests/workshop/test_damaged_wheels.py`), as
+    `tests/workshop/conftest.py` does push_config's."""
+    from zab.admin import kept
+
+    record = tmp_path_factory.getbasetemp() / f"deploys-{next(_RECORDS)}.jsonl"
+    monkeypatch.setattr(kept, "DEPLOYS", str(record))
 
 
 @pytest.fixture(autouse=True)

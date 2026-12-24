@@ -133,9 +133,7 @@ async def make_harness(tmp_path: Path, repo: Path) -> Harness:
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
     backend = AsyncMock()
     backend.workspace = lambda root, cwd: LocalWorkspace(root, cwd)
-    backend.capabilities = t.Capabilities(
-        steer=False, approvals=True, live_attach=True, rename=True
-    )
+    backend.capabilities = t.Capabilities(steer=False, live_attach=True, rename=True)
     backend.create_session.return_value = t.SessionInfo(
         native_id="native",
         cwd=str(repo),

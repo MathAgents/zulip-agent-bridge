@@ -30,7 +30,17 @@ from zab.admin.plans import PENDING
 from zab.admin.runner import Ran, script
 from zab.admin.scrub import Scrubber
 
-from .botkit import HARVARD, HARVARD_CH, OLGA, TESS, TEST, TEST_CH, incoming, make_site
+from .botkit import (
+    HARVARD,
+    HARVARD_CH,
+    OLGA,
+    TESS,
+    TEST,
+    TEST_CH,
+    incoming,
+    make_site,
+    record_wheel,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC_CONFIG = ROOT / "src" / "zab" / "config.py"
@@ -167,8 +177,10 @@ def site(tmp_path, monkeypatch):
     site = make_site(tmp_path)
     wheels = Path(site.paths.layout.wheels)
     wheels.mkdir()
-    with zipfile.ZipFile(wheels / "zulip_agent_bridge-0.2.4-py3-none-any.whl", "w") as whl:
+    wheel = wheels / "zulip_agent_bridge-0.2.4-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as whl:
         whl.write(SRC_CONFIG, "zab/config.py")  # all a dry run reads of the release
+    record_wheel(wheel)
     monkeypatch.setattr(POWER, "Ec2", Ec2)
     return site
 

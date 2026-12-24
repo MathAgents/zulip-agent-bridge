@@ -4,9 +4,14 @@ server's `test_remotes` on the same bare repositories, GitHub's API faked."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import os
+import shutil
 import sys
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -217,3 +222,231 @@ def test_a_live_link_revoked_on_the_server_is_made_again_as_told(rig, capsys, mo
     assert zab_share("--live", "dash", "README.md") == 0, capsys.readouterr().err
     again = capsys.readouterr().out.splitlines()[0]
     assert again != fixed and httpx.get(again, follow_redirects=True).content == b"made again\n"
+
+
+def test_a_failed_opening_leaves_the_live_link_on_the_version_before(rig, capsys, monkeypatch):
+    """#1219, item 1, against the real server: the opening moved the link, and its 200 was lost.
+    The run puts the live ref back, asks the recheck, then withdraws the share. The link goes
+    back to the version before at that recheck, which finishes the move (#1282), before any
+    hourly check; that check then revokes the share withdrawn, and the link stays. The share's own
+    URL, which the server had served, opens until then, as the run's message now says (#1287,
+    item 8)."""
+    repo, store, base, zab_share = rig
+    monkeypatch.setattr(server, "RECHECK_EVERY", 0.0)
+    assert zab_share("--live", "dash", "README.md") == 0, capsys.readouterr().err
+    out = capsys.readouterr().out.splitlines()
+    fixed, first = out[0], out[2].split()[-1]
+    (repo / "README.md").write_text("version 2\n")
+    lost = []
+
+    def lossy(method, url, timeout):
+        status = s.http_status(method, url, timeout)
+        if method == "HEAD" and "/live/" not in url:  # the opening, served: its answer lost
+            lost.append(url)
+            return 0
+        return status
+
+    monkeypatch.setattr(s, "WAIT_S", 2.0)  # one try of the opening
+    config = str(repo.parent / "config.toml")
+    assert s.main(["--live", "dash", "README.md", "--config", config], http=lossy) == 1
+    err = capsys.readouterr().err
+    assert "so it was withdrawn, and the live link dash's ref put back" in err
+    assert "this version's own URL may open until the server checks it" in err
+    assert get(lost[0]) == (200, b"version 2\n")  # the server had taken it, and moved the link
+    response = httpx.get(fixed, follow_redirects=False, timeout=10)
+    assert base + response.headers["location"] == first  # back at the run's recheck
+    store.check_all_shares(store.api())
+    assert get(lost[0])[0] == 404
+    response = httpx.get(fixed, follow_redirects=False, timeout=10)
+    assert base + response.headers["location"] == first
+
+
+def test_a_first_run_cut_at_its_link_with_its_mirror_discarded_still_moves_it(rig, capsys):
+    """#1287 (Codex round 5 on #1282), against the real server: the first run's opening took
+    its share, then the store's lock timed out at the link's ref, and the mirror, which alone
+    knew the token, was discarded meanwhile. The opening's retry serves the share held, without
+    a move; the recheck answered 404, which a run before #1284 reads as the organizers'
+    revocation and a later one follows until its time is up. It now finishes the move."""
+    repo, store, base, _ = rig
+    real, taken = store.store_lock, []
+
+    @contextmanager
+    def cut(share):
+        taken.append(share)
+        if len(taken) == 2:  # the link's, after its share's adoption
+            shutil.rmtree(store.cache / "alice.git")
+            raise server.FetchBusy("share store busy")
+        with real(share):
+            yield
+
+    store.store_lock = cut
+
+    def retried(method, url, timeout):  # the run's own retry, 3 seconds later, at once
+        status = s.http_status(method, url, timeout)
+        return s.http_status(method, url, timeout) if status == 503 else status
+
+    config = str(repo.parent / "config.toml")
+    assert s.main(["--live", "dash", "README.md", "--config", config], http=retried) == 0, (
+        capsys.readouterr().err
+    )
+    out = capsys.readouterr().out.splitlines()
+    response = httpx.get(out[0], follow_redirects=False, timeout=10)
+    assert base + response.headers["location"] == out[2].split()[-1]
+
+
+def test_a_revocation_stops_the_link_while_its_live_recheck_answers_503(rig, capsys, monkeypatch):
+    """#1219, item 3, against the real server: with the hour's listings spent, the live recheck
+    answers 503 throughout. The share rechecks, the link's current target first, stop the link
+    and its versions within the run. Local rechecks are quick, so the old order passed here
+    too; `test_a_live_recheck_at_503_throughout_leaves_the_links_target_its_time` has the timing."""
+    repo, _store, _base, zab_share = rig
+    monkeypatch.setattr(server, "RECHECK_EVERY", 0.0)
+    assert zab_share("--live", "dash", "README.md") == 0, capsys.readouterr().err
+    first = capsys.readouterr().out.splitlines()[2].split()[-1]
+    (repo / "README.md").write_text("version 2\n")
+    assert zab_share("--live", "dash", "README.md") == 0, capsys.readouterr().err
+    out = capsys.readouterr().out.splitlines()
+    fixed, second = out[0], out[2].split()[-1]
+    monkeypatch.setattr(server, "LOOKS_PER_HOUR", 0)
+    monkeypatch.setattr(s, "LIVE_FIRST_S", 0.0)  # the live recheck alone: a 3 s wait, no more
+    assert zab_share("--revoke", "dash") == 0
+    assert "the link no longer opens" in capsys.readouterr().out
+    for url in (fixed, first, second):
+        assert get(url)[0] == 404, url
+
+
+def test_a_share_for_a_time_against_the_real_server_and_one_that_ends_no_share(rig, capsys):
+    """#1595, both sides: `zab share --days 3` gets its link, as the server ends it (its
+    `Expires`), and the link answers the share's 410 page from its end; against a server that
+    reads no `Days:` line, as one before #1595, the share is withdrawn and no link given."""
+    repo, store, base, zab_share = rig
+    assert zab_share("--days", "3", "paper/main.pdf") == 0, capsys.readouterr().err
+    out = capsys.readouterr().out.splitlines()
+    assert get(out[0]) == (200, b"%PDF-1.7\n") and "for 3 days, until " in out[-1]
+    made = int(run_git(repo, "log", "-1", "--format=%ct", out[0].split("/")[4]))
+    store.clock = lambda: made + 3 * s.DAY
+    assert get(out[0]) == (410, server.ENDED_SHARE)
+    store.share_end = lambda share, sha: None  # a server that serves it until it is revoked
+    assert zab_share("--days", "3", "README.md") == 1
+    captured = capsys.readouterr()
+    assert base not in captured.out and "didn't confirm that the share ends" in captured.err
+
+
+def test_a_share_the_server_cant_read_isnt_said_to_be_revoked(rig, capsys, monkeypatch):
+    """The review of #1686, N8: part of the server's copy not to be read, its `objects` here, made
+    the link answer 404 and its recheck 503, and the run said that the link no longer opens. It
+    opened again after the repair, until the hourly check."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads a directory of mode 000")
+    _repo, store, _base, zab_share = rig
+    monkeypatch.setattr(s, "WAIT_S", 1.0)
+    assert zab_share("README.md") == 0
+    out = capsys.readouterr().out.splitlines()
+    name = out[-1].split("--revoke ")[1].split("`")[0]
+    objects = store.shares / "alice.git" / "objects"
+    objects.chmod(0)
+    try:
+        assert zab_share("--revoke", name) == 0
+        assert get(out[0])[0] == 404
+    finally:
+        objects.chmod(0o755)
+    said = capsys.readouterr().out
+    assert "the link doesn't open now, but may again until" in said and "no longer" not in said
+    assert get(out[0])[0] == 200
+
+
+def test_a_share_moved_to_a_turns_ref_as_its_deletion_fails_is_revoked(rig, capsys, monkeypatch):
+    """The review of #1674, N1, ended: the share's ref goes by someone else's hand as the push
+    fails, and its commit is at a turn's ref by then. The run goes on, and the server's recheck
+    records the commit as revoked, so that it opens under no ref again. Refusing here, as proposed,
+    would skip that recheck."""
+    _repo, store, base, zab_share = rig
+    assert zab_share("README.md") == 0
+    out = capsys.readouterr().out.splitlines()
+    link, name = out[0], out[-1].split("--revoke ")[1].split("`")[0]
+    sha, bare = link.split("/")[4], store.test_remotes / ORG / "alice.git"
+
+    async def push(*args, **kw):
+        run_git(bare, "update-ref", "refs/zab/turns/s/9", sha)
+        run_git(bare, "update-ref", "-d", f"refs/zab/shares/{name}")
+        raise TimeoutError
+
+    monkeypatch.setattr(s, "push", push)
+    assert zab_share("--revoke", name) == 0
+    assert "the link no longer opens" in capsys.readouterr().out
+    assert get(f"{base}/alice/{'9' * 40}/")[0] == 404  # which fetches the turn's ref
+    assert store.known_tip(store.cache / "alice.git", sha) and get(link)[0] == 404
+
+
+def answered(repo: Path, turn: int, *paths: str) -> str:
+    """A turn's snapshot of `paths`, published as the bridge publishes one (#1596): its sha."""
+    from workspace.conftest import real
+    from zab.workspace.local import LocalWorkspace
+
+    linked = [str(Path(real(repo)) / path) for path in paths]
+    name = f"d41a70c0-ee01-40fe-8692-a0491855d7ac/{turn}"
+    made = asyncio.run(
+        g.publish_snapshot(LocalWorkspace(str(repo)), name, github_owner=ORG, linked=linked)
+    )
+    assert made is not None
+    return made.sha
+
+
+def test_an_answers_link_and_its_root_stop_and_another_answer_stays(rig, capsys):
+    """#1596 against the real server: the revoked answer's link and its root answer 404 after
+    the run, and another answer's link still opens; then `--revoke-answers` stops that one too,
+    and a share made before stays."""
+    repo, _store, base, zab_share = rig
+    first, second = answered(repo, 1, "paper/main.pdf"), answered(repo, 2, "README.md")
+    link, other = f"{base}/alice/{first}/paper/main.pdf", f"{base}/alice/{second}/README.md"
+    assert get(link) == (200, b"%PDF-1.7\n") and get(other)[0] == 200
+    assert get(f"{base}/alice/{first}/secret.md")[0] == 404  # narrow (PR 1)
+    assert zab_share("paper/main.pdf") == 0, capsys.readouterr().err
+    shared = capsys.readouterr().out.splitlines()[0]
+    assert zab_share("--revoke", link) == 0
+    assert "of this repository: zab share has asked it for one." in capsys.readouterr().out
+    assert get(link)[0] == 404 and get(f"{base}/alice/{first}/")[0] == 404
+    assert get(other)[0] == 200
+    assert zab_share("--revoke-answers") == 0
+    assert "(1 answer): their refs are deleted on GitHub and here" in capsys.readouterr().out
+    assert get(other)[0] == 404 and get(shared) == (200, b"%PDF-1.7\n")
+
+
+def test_an_answer_the_server_cant_fetch_for_still_opens(rig, capsys, monkeypatch):
+    """#1596: a failed fetch of the repository holds the server off for 60 seconds
+    (its negative cache), so the link it already serves goes on opening after the refs are
+    deleted, and the line, the same, says only that it stops at the server's next fetch."""
+    repo, store, base, zab_share = rig
+    sha = answered(repo, 1, "README.md")
+    link = f"{base}/alice/{sha}/README.md"
+    assert get(link)[0] == 200
+    with store.history_lock:  # as after a failed fetch
+        store.failed_fetch.add("alice")
+        store.last_fetch["alice"] = time.monotonic() + 60
+    monkeypatch.setattr(s, "WAIT_S", 1.0)
+    assert zab_share("--revoke", link) == 0
+    out = capsys.readouterr().out
+    assert "stops serving them at its next fetch of this repository: zab share has asked" in out
+    assert get(link)[0] == 200 and run_git(repo, "for-each-ref", "refs/zab/turns/") == ""
+
+
+def test_revoke_answers_doesnt_confirm_a_newest_answer_the_server_never_had(
+    rig, capsys, monkeypatch
+):
+    """Codex round 1 against the real server: answer A was opened, answer B, newer, never was,
+    and a failed fetch holds the server off. B's 404 would have confirmed every answer while A
+    still opened; the line now says only that the server stops serving them at its next fetch,
+    and A still opens until then."""
+    repo, store, base, zab_share = rig
+    first = answered(repo, 1, "README.md")
+    assert get(f"{base}/alice/{first}/README.md")[0] == 200
+    answered(repo, 2, "paper/main.pdf")  # never opened
+    with store.history_lock:  # as after a failed fetch
+        store.failed_fetch.add("alice")
+        store.last_fetch["alice"] = time.monotonic() + 60
+    monkeypatch.setattr(s, "WAIT_S", 1.0)
+    assert zab_share("--revoke-answers") == 0
+    assert "(2 answers): their refs are deleted on GitHub and here, and the file server" in (
+        capsys.readouterr().out
+    )
+    assert get(f"{base}/alice/{first}/README.md")[0] == 200  # until the server's next fetch

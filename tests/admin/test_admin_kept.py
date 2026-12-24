@@ -4,17 +4,21 @@ rollout that leaves one out gives each row its own; records from before #1147 re
 applied them; `!adopt-spare` gives a spare the workshop's."""
 
 import dataclasses
+import re
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from zab.admin import kept
-from zab.admin.actions import ActionError, build
+from zab.admin import actions, kept
+from zab.admin.actions import ActionError, Fleet, Row, build
 from zab.admin.fleet import ApplyEnd, Ledger, read_fleet
 from zab.admin.grammar import Command, parse
 from zab.admin.kept import Lost, Setting
+from zab.admin.planning import NOTE_CHARS
+from zab.admin.runner import _new_vms
 
+from .botkit import fake_wheel, record_wheel
 from .test_admin_actions import CONFIG, FLEET, HARVARD, command, context, layout
 
 __all__ = ["layout"]  # the fixture, used by name
@@ -56,8 +60,9 @@ def fleet_of(ledger):
     """`FLEET` with the ledger's records, as `read_fleet` passes them."""
     state = ledger.workshop(WS)
     return dataclasses.replace(
-        FLEET, kept=state.kept, lost=state.lost, ws_kept=kept.named(state.rollout or ())
-    )
+        FLEET, kept=state.kept, lost=state.lost, ws_kept=kept.named(state.rollout or ()),
+        asked=dict(state.asked),
+    )  # fmt: skip
 
 
 def push(text, fleet, layout):
@@ -106,6 +111,7 @@ def test_a_release_without_multi_party_refuses_it_named_on(layout):
     whl = Path(layout.wheels) / "zulip_agent_bridge-0.2.2-py3-none-any.whl"
     with zipfile.ZipFile(whl, "w") as zipped:
         zipped.writestr("zab/config.py", "class BridgeConfig:\n    unmentioned: str = 'all'\n")
+    record_wheel(whl)
     refused = r"v0.2.2 can.t give `multi-party=on` \(named, or kept for alice, bob\)"
     with pytest.raises(ActionError, match=refused):
         build(command("!rollout v0.2.2 alice bob multi-party=on"), FLEET, layout=layout)
@@ -128,6 +134,7 @@ def test_a_release_without_a_key_refuses_its_named_values_before_any_step(tmp_pa
     whl = tmp_path / "old.whl"
     with zipfile.ZipFile(whl, "w") as zipped:
         zipped.writestr("zab/config.py", "class BridgeConfig:\n    multi_party: bool = True\n")
+    record_wheel(whl)
     for named in ({"unmentioned": "last"}, {"unmentioned": "all"}, {"steer": "on"}):
         with pytest.raises(ValueError, match="kept for carol"):
             kept.record({"carol": named}, "v0.2.18", str(whl))
@@ -136,16 +143,125 @@ def test_a_release_without_a_key_refuses_its_named_values_before_any_step(tmp_pa
     assert kept.defaults_of(None, "v0.1.0")["multi-party"] == "on"
 
 
-def test_adopt_spare_refuses_by_version_when_the_wheel_cant_be_read(layout):
+def test_adopt_spare_refuses_a_key_its_release_lacks_or_a_wheel_it_cant_read(layout):
     """Codex round 7 on #1153: `!adopt-spare`'s steps retag the spare before push_config could
-    refuse a key its release lacks, so a wheel that can't be read goes by the version; a
-    rollout's dry run, push_config's own, refuses first."""
+    refuse a key its release lacks, so its plan refuses it first. A wheel whose
+    `zab/config.py` can't be read at all, which push_config refuses past the retag too, is
+    refused in push_config's words, never read by the version (#1166): one without it, `cannot
+    read …`; one that doesn't open, as damaged, as push_config now refuses it too (#1335)."""
     spare = dataclasses.replace(FLEET, settings=("unmentioned=last",))  # v0.2.2: no such key
+    wheel = Path(layout.wheels) / "zulip_agent_bridge-0.2.2-py3-none-any.whl"
+    fake_wheel(wheel, lacks=("unmentioned",))  # as v0.2.2's is
     with pytest.raises(ActionError, match=r"v0.2.2 can.t give `unmentioned=last`"):
         build(command("!adopt-spare carol zab-spare-1", spare), spare, layout=layout)
+    name = r"zulip_agent_bridge-0\.2\.2-py3-none-any\.whl"
+    damaged = rf"{name} is damaged \(BadZipFile opening it\)"
+    unread = rf"cannot read zab/config\.py of the wheel {name}"
+    for unreadable, said in ((b"", damaged), (b"not a zip", damaged), (None, unread)):
+        if unreadable is None:  # no zab/config.py
+            with zipfile.ZipFile(wheel, "w") as whl:
+                whl.writestr("zab/__init__.py", "")
+        else:
+            wheel.write_bytes(unreadable)
+        record_wheel(wheel)  # placed so: its bytes are deploy.sh's
+        with pytest.raises(ActionError, match=rf"^{said}: move it aside"):
+            build(command("!adopt-spare carol zab-spare-1", FLEET), FLEET, layout=layout)
     with pytest.raises(ValueError, match="unmentioned=last"):
         kept.record({"carol": {"unmentioned": "last"}}, "v0.2.2", "/nowhere.whl", steps_first=True)
     assert kept.record({"carol": {"unmentioned": "last"}}, "v0.2.2", "/nowhere.whl")["rows"]
+
+
+def test_adopt_spare_refuses_a_wheel_whose_pins_push_config_refuses(layout):
+    """#1218 (review of #1225): push_config refuses a wheel whose `zab/pins.py` is malformed,
+    but past the spare's retag. Adoption's check reads it as it reads `zab/config.py`, and its
+    plan, and `!status`, refuse first, in push_config's words. A release with no pins, an empty
+    file or none, goes: push_config leaves the CLIs as they are."""
+    wheel = Path(layout.wheels) / "zulip_agent_bridge-0.2.2-py3-none-any.whl"
+    for pins in ("", "  \n", None):
+        fake_wheel(wheel)
+        if pins is not None:
+            with zipfile.ZipFile(wheel, "a") as whl:
+                whl.writestr("zab/pins.py", pins)
+            record_wheel(wheel)
+        assert build(command("!adopt-spare carol zab-spare-1", FLEET), FLEET, layout=layout)
+    fake_wheel(wheel)
+    with zipfile.ZipFile(wheel, "a") as whl:
+        whl.writestr("zab/pins.py", 'CODEX_VERSION = "0.169.1"\n')
+    record_wheel(wheel)
+    said = r"^the release's zab/pins\.py: has no string CODEX_PACKAGE_SHA256, CLAUDE_VERSION, "
+    with pytest.raises(ActionError, match=said):
+        build(command("!adopt-spare carol zab-spare-1", FLEET), FLEET, layout=layout)
+    assert actions.adoption_check(FLEET, layout.wheels)[0].startswith("the release's zab/pins.py")
+    # Codex round 4 on #1250: source too complex to parse, in pins.py or config.py, which
+    # raises RecursionError (a long chain) or MemoryError (deep nesting), is no exception out;
+    # since #1364 each is the release's refusal, the plan's too, never a read by the version
+    for deep in ("x = " + "1+" * 200000 + "1\n", "x = " + "-" * 200000 + "1\n"):
+        with zipfile.ZipFile(wheel, "w") as whl:
+            whl.writestr("zab/config.py", deep)
+        record_wheel(wheel)
+        with pytest.raises(ValueError) as refused:
+            kept.lacking(str(wheel))
+        assert str(refused.value) == "the release's zab/config.py: doesn't parse: too complex: " + (
+            "give the fleet a release whose zab/config.py parses"
+        )
+        fake_wheel(wheel)
+        with zipfile.ZipFile(wheel, "a") as whl:
+            whl.writestr("zab/pins.py", deep)
+        record_wheel(wheel)
+        assert kept.pins_refusal(str(wheel)) == "the release's zab/pins.py: doesn't parse: " + (
+            "too complex: give the fleet a release whose zab/pins.py parses"
+        )
+    # Codex round 3 on #1250: a wheel that doesn't open again after `lacking`'s read is refused,
+    # never passed unchecked
+    gone = str(Path(layout.wheels) / "gone.whl")
+    assert kept.pins_refusal(gone) == (
+        "gone.whl is damaged (FileNotFoundError opening it): move it aside, out of "
+        "/var/lib/zab-admin/releases/wheels/: deploy.sh places no wheel of that name"
+    )
+
+
+@pytest.mark.parametrize("damage", ["crc", "cap", "utf-8", "lzma"])
+def test_a_damaged_pins_member_is_refused_as_a_damaged_wheel(layout, damage):
+    """Codex on #1250: a bad CRC on `zab/pins.py` raised `BadZipFile`, read as no such file,
+    so the plan went on to the retag; and a read cut at the cap in the middle of a character
+    failed to decode, read as no pins, before the size was checked; and a file that isn't
+    UTF-8, which push_config reads as none but the bridge fails to import (round 2). Each is
+    refused before any step, as `lacking` refuses a damaged `zab/config.py`; so is an LZMA
+    stream that doesn't decompress (round 3), now for its method, before it is opened (#1258,
+    Codex round 1 on #1262). A damaged wheel, but for the file that isn't UTF-8, the release's,
+    which another copy of the wheel doesn't change (round 4); and the one over the cap, now
+    refused by its listed size before any read, with the remedy for each cause (#1258, Codex
+    round 2 on #1262)."""
+    wheel = Path(layout.wheels) / "zulip_agent_bridge-0.2.2-py3-none-any.whl"
+    fake_wheel(wheel)
+    cap = kept._CONFIG  # the read's cut, one byte past it, splits the é
+    pins = "#" * cap + "é\n" if damage == "cap" else 'CODEX_VERSION = "0.169.1"\n'
+    pins = pins.encode().replace(b"0.169", b"0.\xff69") if damage == "utf-8" else pins
+    method = zipfile.ZIP_LZMA if damage == "lzma" else zipfile.ZIP_STORED
+    with zipfile.ZipFile(wheel, "a", method) as whl:
+        whl.writestr("zab/pins.py", pins * (50 if damage == "lzma" else 1))
+    if damage == "lzma":  # its stream, past the member's name: `LZMAError` (Codex round 3)
+        data = bytearray(wheel.read_bytes())
+        at = data.index(b"zab/pins.py") + len("zab/pins.py")
+        data[at + 12 : at + 40] = b"\xff" * 28
+        wheel.write_bytes(bytes(data))
+    if damage == "crc":
+        data = bytearray(wheel.read_bytes())
+        at = data.index(b"CODEX_VERSION", data.index(b"zab/pins.py"))
+        data[at] = ord("X")
+        wheel.write_bytes(bytes(data))
+    record_wheel(wheel)
+    why = {"crc": "BadZipFile reading its zab/pins.py",
+           "cap": f"lists its zab/pins.py at {cap + 3} bytes, over the {cap} the bot reads",
+           "utf-8": "the release's zab/pins.py: doesn't parse: ",  # as Python (#1364)
+           "lzma": "its zab/pins.py is compressed with lzma, which no release's build uses"
+           }[damage]  # fmt: skip
+    said = actions.adoption_check(FLEET, layout.wheels)[0]
+    theirs = damage == "utf-8"  # the release's to fix (round 4)
+    first = "the release's zab/pins.py" if theirs else "zulip_agent_bridge-0.2.2-py3"
+    assert said.startswith(first) and why in said, said
+    with pytest.raises(ActionError, match=r"zab/pins\.py"):
+        build(command("!adopt-spare carol zab-spare-1", FLEET), FLEET, layout=layout)
 
 
 def test_a_release_before_raw_logs_refuses_one_named_or_kept():
@@ -185,7 +301,7 @@ def test_a_wheels_own_config_says_which_keys_it_lacks(tmp_path):
         path = tmp_path / name
         with zipfile.ZipFile(path, "w") as whl:
             whl.writestr("zab/config.py", source)
-        return str(path)
+        return str(record_wheel(path))
 
     assert kept.lacking(wheel("now.whl", config)) == frozenset()
     old = "class BridgeConfig:\n    machine: str = ''\n"
@@ -194,13 +310,40 @@ def test_a_wheels_own_config_says_which_keys_it_lacks(tmp_path):
         "multi-party": "off", "steer": "off", "unmentioned": "all",
     }  # fmt: skip
     assert kept.record({}, "v0.2.2", wheel("now2.whl", config))["defaults"] == DEFAULTS
-    (tmp_path / "stub.whl").write_bytes(b"wheel")
-    assert kept.lacking(str(tmp_path / "stub.whl")) is None
+    (tmp_path / "stub.whl").write_bytes(b"wheel")  # damaged: no guess by version (#1335)
+    record_wheel(tmp_path / "stub.whl")
+    with pytest.raises(ValueError, match=r"^stub\.whl is damaged \(BadZipFile opening it\): "):
+        kept.lacking(str(tmp_path / "stub.whl"))
     assert kept.lacking(str(tmp_path / "missing.whl")) is None
-    assert kept.lacking(wheel("bad.whl", "class (")) is None
+    with pytest.raises(ValueError, match=r"^the release's zab/config\.py: doesn't parse: "):
+        kept.lacking(wheel("bad.whl", "class ("))  # the release's, never by version (#1364)
     assert kept.defaults_of(None, "v0.2.19rc1")["unmentioned"] == "all"
     assert kept.defaults_of(None, "v0.1.2")["steer"] == "off"
     assert kept.defaults_of(None, "v0.2.0")["steer"] == "on"
+
+
+def test_a_refused_wheels_command_is_never_cut(tmp_path, monkeypatch):
+    """#1462: every refusal that ends with the command placing a wheel again fits a plan's note
+    whole (`planning.NOTE_CHARS`), under the longest words put before it (`Planning._apply`'s),
+    for a release candidate's name and the largest size a member's zip header lists."""
+    name = "zulip_agent_bridge-0.10.99rc99-py3-none-any.whl"
+    wheel = fake_wheel(tmp_path / name)
+    placed = Path(kept.DEPLOYS).read_text(encoding="utf-8")
+    monkeypatch.setattr(kept, "DEPLOYS", str(tmp_path / "deploys.jsonl"))
+    (tmp_path / "deploys.jsonl").write_text(placed.replace("sha256", "sum"), encoding="utf-8")
+    no_sum = kept.not_as_placed(str(wheel))
+    (tmp_path / "deploys.jsonl").unlink()
+    unnamed = kept.not_as_placed(str(wheel))
+    where = str(tmp_path / "deploys.jsonl")
+    said = [*(s.replace(where, "/opt/zab-admin/deploys.jsonl") for s in (no_sum, unnamed)),
+            kept.unreadable(name), kept._too_large(name, 2**32),
+            kept._damaged(name, "its SHA-256 isn't the one deploy.sh recorded as it placed it"),
+            kept._too_long(name, "zab/config.py", 2**32, "settings"),
+            kept._too_long(name, "zab/pins.py", 2**32, "pins", ", then adopt")]  # fmt: skip
+    assert "holds no SHA-256: " in no_sum and "doesn't name it: " in unnamed
+    for one in said:
+        assert one.endswith(f": {kept._again(name)}") and one.endswith(" --wheel v0.10.99rc99`")
+        assert len(f"it no longer builds: {one}") <= NOTE_CHARS, (len(one), one)
 
 
 def test_a_release_without_the_unmentioned_key_has_the_bridges_own():
@@ -301,6 +444,24 @@ def test_a_named_value_an_old_rollout_put_back_is_lost_until_shown():
     assert ledger.workshop(WS).lost == {"alice": {"steer": Lost("off", "P-1", "P-3")}}
     both(ledger, "P-5", ["v0.2.24", "alice"], ["alice"], settings=rows, shown=["alice"])
     assert ledger.workshop(WS).lost == {}
+
+
+def test_an_if_idle_rollout_confirms_no_change():
+    """Codex round 5 on #1059: `if-idle` may skip a row, whose VM keeps its values, and its plan
+    ends done all the same. What it changed stays unconfirmed, so that the next plan says the
+    row's VM may have others, never `no change`; what it kept stays as sure as it was, and the
+    fleet's release is recorded as before. A later rollout that ends done confirms them."""
+    ledger = Ledger()
+    both(ledger, "P-1", ["v0.2.24", "all"], ["alice", "bob"], settings={})
+    rows = {"alice": {"multi-party": "off"}, "bob": {"multi-party": "off"}}
+    args = ["v0.2.27", "all", "multi-party=off", "if-idle"]
+    both(ledger, "P-2", args, ["alice", "bob"], settings=rows)
+    alice = ledger.workshop(WS).kept["alice"]
+    assert alice["multi-party"] == Setting("off", True, "P-2", False)
+    assert alice["steer"] == Setting("on", False, "P-1", True)  # kept, as it was
+    assert ledger.workshop(WS).release == "v0.2.27"
+    both(ledger, "P-3", ["v0.2.27", "all"], ["alice", "bob"], settings=rows)
+    assert ledger.workshop(WS).kept["alice"]["multi-party"].sure
 
 
 def test_a_rollout_counts_from_its_start_and_is_sure_once_done():
@@ -429,7 +590,51 @@ def test_read_fleet_passes_the_records(tmp_path):
     assert read_fleet(config, ws, ledger).ws_kept is None  # doesn't read back
 
 
+def test_each_rows_release_is_its_last_rollouts_or_adoptions(tmp_path):
+    """#1221: each row's release, from the `apply_start` of its last rollout or `!adopt-spare`,
+    as its record of the five counts (a rollout cut short included): the rollout's version, or
+    the fleet's release that the adoption installs. A record whose version or settings don't
+    read back forgets both the row's settings and its release (Codex on #1242), so that a row
+    without a record is put back with the workshop's values at the workshop's release.
+    `read_fleet` passes them, copied, for `runner._put_back`."""
+    ledger = Ledger()
+    both(ledger, "P-1", ["v0.2.18", "all"], ["alice", "bob"], settings={"alice": {}, "bob": {}})
+    both(ledger, "P-2", ["v0.2.23", "alice", "unmentioned=last"], ["alice"], exit=1,
+         settings={"alice": {"unmentioned": "last"}})  # fmt: skip
+    state = ledger.workshop(WS)
+    assert state.release == "v0.2.18" and state.releases == {"alice": "v0.2.23", "bob": "v0.2.18"}
+    ledger.observe(start("P-3", ["carol", "zab-spare-1"], ["carol", "zab-spare-1"],
+                         settings={"carol": {}}, verb="adopt-spare"))  # fmt: skip
+    assert state.releases["carol"] == "v0.2.18"  # the fleet's: an adoption names no version
+    ledger.observe(start("P-4", ["v0.2.23", "bob"], ["bob"]) | {"args": [7, "bob"]})
+    assert "bob" not in state.releases and "bob" not in state.kept
+    both(ledger, "P-4a", ["v0.2.23", "bob"], ["bob"], settings={"bob": {"unmentioned": "last"}})
+    ledger.observe(start("P-4b", ["v0.2", "bob", "unmentioned=last"], ["bob"],
+                         settings={"bob": {"unmentioned": "last"}}))  # fmt: skip
+    assert "bob" not in state.releases and "bob" not in state.kept  # no tag's shape: both go
+    unreadable = {"settings": {"defaults": DEFAULTS, "rows": {"zoe": {}}}}
+    ledger.observe(start("P-5", ["v0.2.23", "carol"], ["carol"], settings={}) | unreadable)
+    assert "carol" not in state.releases and "carol" not in state.kept
+    both(ledger, "P-6", ["v0.2.23", "carol"], ["carol"], settings={"carol": {}})
+    assert state.releases["carol"] == "v0.2.23" and "carol" in state.kept
+    roster = tmp_path / "roster.csv"
+    roster.write_text("slug,ip\nalice,198.51.100.1\nbob,198.51.100.2\ncarol,\n")
+    ws = dataclasses.replace(HARVARD, roster=str(roster), out_dir=str(tmp_path))
+    config = dataclasses.replace(CONFIG, workshops=(ws, *CONFIG.workshops[1:]))
+    got = read_fleet(config, ws, ledger)
+    assert got.releases == {"alice": "v0.2.23", "carol": "v0.2.23"}
+    assert got.releases is not state.releases
+    assert ledger.copy_of(WS).workshop(WS).releases is not state.releases
+
+
 # ------------------------------------------------------------------------------ the rollout
+
+
+def with_carols_vm(fleet: Fleet) -> Fleet:
+    """`fleet` with a VM for carol, whom a rollout of `all` then names (#1559)."""
+    rows = (dataclasses.replace(r, ip="198.51.100.3") if r.slug == "carol" else r
+            for r in fleet.rows)  # fmt: skip
+    return dataclasses.replace(fleet, rows=tuple(rows))
 
 
 def test_a_rollout_gives_each_row_its_own(layout):
@@ -439,7 +644,7 @@ def test_a_rollout_gives_each_row_its_own(layout):
     both(ledger, "P-1", ["v0.2.23", "all", "multi-party=off"], ["alice", "bob", "dave"])
     both(ledger, "P-2", ["v0.2.23", "alice", "multi-party=off", "raw-log=meta"], ["alice"])
     both(ledger, "P-3", ["v0.2.23", "bob"], ["bob"])  # back to every default
-    fleet = fleet_of(ledger)
+    fleet = with_carols_vm(fleet_of(ledger))
     argv, settings = push("!rollout v0.2.2 all", fleet, layout)
     flags = " ".join(argv)
     own = "--row-setting alice:multi-party=off --row-setting alice:raw-log=meta "
@@ -495,7 +700,7 @@ def test_a_fleet_on_the_defaults_rolls_out_as_before(layout):
     before = build(command("!rollout v0.2.2 all"), FLEET, layout=layout)
     after = build(command("!rollout v0.2.2 all"), fleet_of(ledger), layout=layout)
     assert after.steps == before.steps
-    assert after.settings["rows"] == {row: {} for row in ("alice", "bob", "carol", "dave")}
+    assert after.settings["rows"] == {row: {} for row in ("alice", "bob", "dave")}
 
 
 def test_the_plans_settings_are_what_the_ledger_then_records(layout):
@@ -504,15 +709,147 @@ def test_the_plans_settings_are_what_the_ledger_then_records(layout):
     ledger = Ledger()
     both(ledger, "P-1", ["v0.2.23", "all", "steer=off"], ["alice", "bob", "carol", "dave"])
     both(ledger, "P-2", ["v0.2.23", "carol", "unmentioned=all"], ["carol"])
-    first = build(command("!rollout v0.2.2 all claude-effort=high"), fleet_of(ledger),
-                  layout=layout)  # fmt: skip
+    fleet = with_carols_vm(fleet_of(ledger))
+    first = build(command("!rollout v0.2.2 all claude-effort=high"), fleet, layout=layout)
     both(ledger, "P-3", first.args, first.targets, settings=first.settings["rows"])
-    again = build(command("!rollout v0.2.2 all"), fleet_of(ledger), layout=layout)
+    fleet = with_carols_vm(fleet_of(ledger))
+    again = build(command("!rollout v0.2.2 all"), fleet, layout=layout)
     assert again.settings == first.settings
     assert values(ledger, "carol") == DEFAULTS | {"steer": "on", "unmentioned": "all",
                                                   "claude-effort": "high"}  # fmt: skip
     old = {"unmentioned": "all"}  # v0.2.2 has no `bridge.unmentioned`: the bridge's own
     assert values(ledger, "alice") == DEFAULTS | old | {"steer": "off", "claude-effort": "high"}
+
+
+def test_a_rollout_of_all_leaves_a_row_without_a_vm_its_record(layout):
+    """#1559: `all` names the rows with a VM, so what "every row alike" gives the workshop is what
+    those were given. carol, torn down, keeps the record of her last rollout, not confirmed, and
+    gets it in the next one that names her; erin, never rolled out, gets the workshop's."""
+    ledger = Ledger()
+    both(ledger, "P-1", ["v0.2.24", "carol", "raw-log=meta"], ["carol"],
+         settings={"carol": {"raw-log": "meta"}})  # fmt: skip
+    fleet = dataclasses.replace(fleet_of(ledger), rows=(*FLEET.rows, Row("erin")))
+    done = build(command("!rollout v0.2.2 all multi-party=off"), fleet, layout=layout)
+    assert done.targets == tuple(done.settings["rows"]) == ("alice", "bob", "dave")
+    both(ledger, "P-2", done.args, done.targets, settings=done.settings["rows"])
+    assert ledger.workshop(WS).rollout == ("multi-party=off",)
+    assert values(ledger, "carol") == DEFAULTS | {"raw-log": "meta"}
+    fleet = dataclasses.replace(fleet_of(ledger), rows=(*FLEET.rows, Row("erin")))
+    later = build(command("!rollout v0.2.2 carol erin", fleet), fleet, layout=layout)
+    assert later.settings["rows"] == {"carol": {"raw-log": "meta"},
+                                      "erin": {"multi-party": "off"}}  # fmt: skip
+
+
+def launched(ledger, fleet, layout, text="!launch carol", *, had=(), exit=0):
+    """A `!launch` planned against `fleet` and applied, as the runner records it: `had`, the
+    rows that EC2 has a VM of."""
+    action = build(command(text, fleet), fleet, layout=layout)
+    live = actions.Live(reused=dict.fromkeys(had, "i-1"))
+    began = start("P-9", action.args, action.targets, verb="launch") | _new_vms(action, live)
+    ledger.observe(began)
+    ledger.observe(end("P-9", action.args, action.targets, verb="launch", exit=exit))
+    return action
+
+
+def torn_down():
+    """carol rolled out with a raw log of her own, then torn down; `all multi-party=off` since."""
+    ledger = Ledger()
+    both(ledger, "P-1", ["v0.2.24", "carol", "raw-log=meta"], ["carol"],
+         settings={"carol": {"raw-log": "meta"}})  # fmt: skip
+    both(ledger, "P-2", ["carol"], ["carol"], verb="teardown")
+    rows = ["alice", "bob", "dave"]
+    both(ledger, "P-3", ["v0.2.24", "all", "multi-party=off"], rows,
+         settings={row: {"multi-party": "off"} for row in rows})  # fmt: skip
+    return ledger
+
+
+@pytest.mark.parametrize("exit", [0, 1])
+def test_a_row_launched_again_starts_from_the_workshops_settings(layout, exit):
+    """#1559, the maintainer's decision of Dec 22: carol's new VM takes `multi-party=off`, sent
+    to `all` while she had none, and not her own raw log; the launch's plan says so. From the
+    launch's `apply_start`, whatever its end."""
+    ledger = torn_down()
+    before = push("!rollout v0.2.2 carol", fleet_of(ledger), layout)[1]
+    assert before == {"carol": {"raw-log": "meta"}}
+    action = launched(ledger, fleet_of(ledger), layout, exit=exit)
+    assert action.new_vms == ("carol",)
+    assert action.notes == (
+        "**Settings** (#1559): a new VM that this launch gives carol starts from the workshop's, "
+        "not from those the row had before; if it finds the row's VM already there instead, the "
+        "row keeps its own. To keep one of these either way, name it in the row's first rollout: "
+        "carol `raw-log=meta`.",
+    )
+    state = ledger.workshop(WS)
+    assert "carol" not in state.kept and "carol" not in state.releases
+    argv, settings = push("!rollout v0.2.2 carol", with_carols_vm(fleet_of(ledger)), layout)
+    assert settings == {"carol": {"multi-party": "off"}} and "--no-multi-party" in argv
+
+
+def test_a_launch_drops_what_was_lost_too(layout):
+    ledger = Ledger()
+    both(ledger, "P-1", ["v0.2.23", "carol", "raw-log=meta"], ["carol"])
+    both(ledger, "P-2", ["v0.2.23", "carol"], ["carol"])
+    assert "carol" in ledger.workshop(WS).lost
+    launched(ledger, fleet_of(ledger), layout)
+    assert ledger.workshop(WS).lost == {}
+
+
+@pytest.mark.parametrize(
+    ("row", "had"),
+    [
+        (Row("carol", ip="198.51.100.3"), ()),
+        (Row("carol", instance="i-0123456789abcdef0"), ()),
+        (Row("carol", host="ws-carol"), ()),  # launch.py leaves it alone
+        (Row("carol"), ("carol",)),  # EC2 has it: launch.py finds it by its tag
+    ],
+)
+def test_a_launch_leaves_a_row_whose_vm_may_be_there_its_settings(layout, row, had):
+    """#1559: only a new VM starts afresh. A teardown can leave a protected VM, and `!launch all`
+    names every row."""
+    ledger = torn_down()
+    rows = tuple(row if r.slug == "carol" else r for r in FLEET.rows)
+    fleet = dataclasses.replace(fleet_of(ledger), rows=rows)
+    before = dict(ledger.workshop(WS).kept)
+    action = launched(ledger, fleet, layout, "!launch all", had=had)
+    assert ledger.workshop(WS).kept == before and set(before) == {"alice", "bob", "carol", "dave"}
+    assert bool(action.notes) == bool(had)
+
+
+def test_a_launch_goes_stale_when_what_it_says_of_the_settings_changes(layout):
+    """Codex round 1 on #1637: carol's raw log is the workshop's when the launch is planned, so
+    it isn't listed; a rollout of `all` changes the workshop's before the approval."""
+    ledger = Ledger()
+    both(ledger, "P-1", ["v0.2.23", "all", "raw-log=meta"], ["alice", "carol"])
+
+    def planned():
+        action = build(command("!launch carol"), fleet_of(ledger), layout=layout)
+        same = dict.fromkeys(action.inputs, "")
+        return action.noted, actions.plan_hash(
+            action, release="v0.2.2", digests=same, live=actions.Live()
+        )
+
+    (before,), first = planned()
+    assert "raw-log" not in before and planned()[1] == first
+    both(ledger, "P-2", ["v0.2.23", "all", "raw-log=off"], ["alice"])
+    (after,), second = planned()
+    assert after.endswith("rollout: carol `raw-log=meta`.") and second != first
+
+
+def test_a_launch_says_nothing_of_a_row_never_rolled_out(layout):
+    """No record, so nothing is dropped; and a value that is the workshop's too isn't listed."""
+    assert build(command("!launch carol"), FLEET, layout=layout).notes == ()
+    ledger = Ledger()
+    both(ledger, "P-1", ["v0.2.23", "all", "steer=off"], ["alice", "carol"])
+    (note,) = build(command("!launch carol"), fleet_of(ledger), layout=layout).notes
+    assert note.endswith("already there instead, the row keeps its own.")
+
+
+@pytest.mark.parametrize("more", [{}, {"new_vms": "carol"}, {"new_vms": [7]}])
+def test_a_launch_record_that_names_no_new_vm_drops_nothing(more):
+    """One from before #1559, or whose field doesn't read back."""
+    ledger = torn_down()
+    ledger.observe(start("P-9", ["carol"], ["carol"], verb="launch") | more)
+    assert "carol" in ledger.workshop(WS).kept
 
 
 def test_a_workshop_record_that_doesnt_read_back_refuses_a_row_that_would_take_it(layout):
@@ -531,6 +868,7 @@ def test_the_records_are_checked(layout):
         {"kept": {"alice": good | {"steer": ("on", True)}}},
         {"lost": {"alice": {"steer": ("off", "P-1", "P-2")}}},
         {"ws_kept": {"steer": "maybe"}},
+        {"asked": {"steer": "maybe"}},
     ):
         with pytest.raises(ActionError):
             dataclasses.replace(FLEET, **bad)
@@ -538,6 +876,7 @@ def test_the_records_are_checked(layout):
 
 
 def test_adopt_spare_records_the_workshops_for_its_row(layout):
+    fake_wheel(Path(layout.wheels) / "zulip_agent_bridge-0.2.2-py3-none-any.whl", faithful=True)
     fleet = dataclasses.replace(FLEET, settings=("multi-party=off", "idle-stop=15", "lean-shared"))
     action = build(command("!adopt-spare carol zab-spare-1", fleet), fleet, layout=layout)
     rows = {"carol": {"multi-party": "off"}}
@@ -689,21 +1028,29 @@ def test_a_damaged_wheel_is_a_refusal(tmp_path, damage):
             method = at + (8 if at == 0 else 10)
             data[method : method + 2] = (99).to_bytes(2, "little")
     wheel.write_bytes(bytes(data))
+    record_wheel(wheel)
     with pytest.raises(ValueError, match=r"0\.2\.24-py3-none-any\.whl is damaged"):
         kept.lacking(str(wheel))
-    with pytest.raises(ValueError, match=r"move it aside, out of /var/lib/zab-admin/"):
+    with pytest.raises(ValueError, match=re.escape(f"): {kept._again(wheel.name)}")):
         kept.record({"alice": {}}, "v0.2.24", str(wheel))
 
 
-def test_a_wheel_without_its_config_is_read_by_the_version(tmp_path):
-    """Review round 2 on #1153: a real wheel with no `zab/config.py` is none `lacking` can read,
-    so `None` (by the version), never an exception: without the member check, `whl.open`'s
-    `KeyError` would escape `record` at planning or approval."""
+def test_a_wheel_without_its_config_is_refused_in_push_configs_words(tmp_path):
+    """Review round 2 on #1153: a real wheel with no `zab/config.py` never lets `whl.open`'s
+    `KeyError` escape `record` at planning or approval. Every release has one, so such a wheel is
+    a damaged copy: refused, a ValueError in push_config's words, where it was read by the
+    version, and push_config's dry run gave the tag's remedy (#1343's review, B1)."""
     wheel = tmp_path / "zulip_agent_bridge-0.2.24-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as whl:
         whl.writestr("zab/__init__.py", "")
-    assert kept.lacking(str(wheel)) is None
-    assert kept.record({"alice": {}}, "v0.2.24", str(wheel))["rows"] == {"alice": {}}
+    record_wheel(wheel)
+    said = kept.unreadable(str(wheel))
+    assert said.startswith(f"cannot read zab/config.py of the wheel {wheel.name}: move it aside")
+    for read in (lambda: kept.lacking(str(wheel)),
+                 lambda: kept.record({"alice": {}}, "v0.2.24", str(wheel))):  # fmt: skip
+        with pytest.raises(ValueError) as refused:
+            read()
+        assert str(refused.value) == said
 
 
 def test_an_old_rollout_that_leaves_out_a_named_default_makes_no_lost():
@@ -718,17 +1065,108 @@ def test_an_old_rollout_that_leaves_out_a_named_default_makes_no_lost():
     assert ledger.workshop(WS).kept["alice"]["multi-party"].value == "on"
 
 
-def test_a_config_over_the_cap_is_refused_as_damaged(tmp_path, monkeypatch):
-    """Codex round 23 on #1153: a `zab/config.py` longer than `kept._CONFIG` is refused as
-    damaged, never cut and read as lacking the fields past the cut (push_config reads it
-    whole); one at the cap is read."""
+def test_a_config_over_the_cap_is_refused_by_its_listed_size(tmp_path, monkeypatch):
+    """Codex round 23 on #1153: a `zab/config.py` longer than `kept._CONFIG` is refused, never
+    cut and read as lacking the fields past the cut (push_config reads it whole); one at the cap
+    is read. The refusal names the size the wheel lists, and a remedy for the release's own
+    file, which another copy of the wheel doesn't shorten (#1258, as Codex round 5 on #1250
+    found of `zab/pins.py`), and one for a damaged copy (round 2 on #1262)."""
     monkeypatch.setattr(kept, "_CONFIG", 64)
     wheel = tmp_path / "zulip_agent_bridge-0.2.24-py3-none-any.whl"
     source = "class BridgeConfig:\n    multi_party: bool = True\n"
     with zipfile.ZipFile(wheel, "w") as whl:
         whl.writestr("zab/config.py", "#" * (64 - len(source) - 1) + "\n" + source)
+    record_wheel(wheel)
     assert kept.lacking(str(wheel)) == {"steer", "unmentioned"}  # 64 bytes: read whole
     with zipfile.ZipFile(wheel, "w") as whl:
         whl.writestr("zab/config.py", "#" * 64 + "\n" + source)
-    with pytest.raises(ValueError, match=r"is damaged \(its zab/config\.py is over 64 bytes\): "):
+    record_wheel(wheel)
+    with pytest.raises(ValueError) as refused:
         kept.lacking(str(wheel))
+    assert str(refused.value) == over("zab/config.py", 64 + 1 + len(source))
+
+
+def over(member: str, size: int) -> str:
+    """The refusal of a member over the cap, at a cap of 64 bytes (#1258)."""
+    what, then = ("pins", ", then adopt") if member == "zab/pins.py" else ("settings", "")
+    name = "zulip_agent_bridge-0.2.24-py3-none-any.whl"
+    return (
+        f"{name} lists its {member} at {size} bytes, over the 64 the bot reads to check its "
+        f"{what}. If the release's own src/{member} is that long, give the fleet a release whose "
+        f"{member} fits{then}; if not, this copy is damaged: {kept._again(name)}"
+    )
+
+
+#: The two members over the cap, at a cap of 64 bytes, each as its refusal names it (#1258).
+OVER = {member: over(member, 1000) for member in ("zab/config.py", "zab/pins.py")}
+
+
+def unread(wheel: Path, member: str) -> str:
+    """What `lacking` (for `zab/config.py`) or `pins_refusal` says of `wheel`, recorded as it is."""
+    record_wheel(wheel)
+    if member == "zab/pins.py":
+        return kept.pins_refusal(str(wheel))
+    with pytest.raises(ValueError) as refused:
+        kept.lacking(str(wheel))
+    return str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_LZMA],
+    ids=["stored", "deflated", "lzma"],
+)
+def test_a_member_over_the_cap_is_refused_before_it_is_opened(tmp_path, monkeypatch, method):
+    """#1258 (Codex round 5 on #1250): zipfile bounds a deflated member's inflation by the read,
+    but decompresses each chunk of an LZMA or bzip2 member whole. So `lacking` and
+    `pins_refusal` check each member before they open it: a stored or deflated `zab/config.py`
+    or `zab/pins.py` over the cap, by the size its header lists, is refused as the release's,
+    with a remedy that works (round 4's for a `zab/pins.py` that isn't UTF-8); an LZMA one, as
+    a damaged wheel, for its method (Codex round 1 on #1262). Its 1,000 bytes compress to far
+    less than the cap, except stored."""
+    monkeypatch.setattr(kept, "_CONFIG", 64)
+    for member, said in OVER.items():
+        wheel = tmp_path / f"{member[4:-3]}" / "zulip_agent_bridge-0.2.24-py3-none-any.whl"
+        wheel.parent.mkdir()
+        with zipfile.ZipFile(wheel, "w", method) as whl:
+            whl.writestr(member, "#" * 999 + "\n")
+            assert (whl.getinfo(member).compress_size < 64) == (method != zipfile.ZIP_STORED)
+        if method == zipfile.ZIP_LZMA:
+            said = damaged(wheel, f"its {member} is compressed with lzma, which no release's")
+        with monkeypatch.context() as m:
+            m.setattr(zipfile.ZipFile, "open", lambda *a, **k: pytest.fail("opened"))
+            assert unread(wheel, member).startswith(said)
+
+
+def damaged(wheel: Path, why: str) -> str:
+    return f"{wheel.name} is damaged ({why}"
+
+
+def test_a_header_that_understates_the_size_bounds_the_read(tmp_path, monkeypatch):
+    """#1258 (Codex round 1 on #1262): a header can list a size within the cap for a member
+    that decompresses to far more. A stored or deflated one is read only to the size it lists,
+    whose CRC then fails: a damaged wheel, as before (Codex round 1 on #1250). An LZMA or
+    bzip2 one, which zipfile would decompress a chunk at a time whole before it cut it to that
+    size, is refused for its method, unopened, whatever its sizes say. The compressed size is
+    left as it is: it bounds nothing (a valid deflate stream can be many times its output)."""
+    monkeypatch.setattr(kept, "_CONFIG", 64)
+    methods = {zipfile.ZIP_STORED: "", zipfile.ZIP_DEFLATED: "",
+               zipfile.ZIP_LZMA: "lzma", zipfile.ZIP_BZIP2: "bzip2"}  # fmt: skip
+    for method, name in methods.items():
+        for member in OVER:
+            wheel = tmp_path / f"{method}{member[4:-3]}" / "zulip_agent_bridge-0.2.24-py3.whl"
+            wheel.parent.mkdir()
+            with zipfile.ZipFile(wheel, "w", method) as whl:
+                whl.writestr(member, "#" * 999 + "\n")
+            data = bytearray(wheel.read_bytes())
+            central = data.index(b"PK\x01\x02")
+            data[central + 24 : central + 28] = (10).to_bytes(4, "little")  # its listed size
+            wheel.write_bytes(bytes(data))
+            if not name:
+                why = f"BadZipFile reading its {member}): move it aside"
+                assert unread(wheel, member).startswith(damaged(wheel, why))
+                continue
+            with monkeypatch.context() as m:
+                m.setattr(zipfile.ZipFile, "open", lambda *a, **k: pytest.fail("opened"))
+                why = f"its {member} is compressed with {name}, which no release's build uses)"
+                assert unread(wheel, member).startswith(damaged(wheel, why))

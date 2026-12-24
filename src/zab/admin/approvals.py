@@ -10,7 +10,9 @@
   <count>`, with `unsynced` after it when the command tears down rows that no `!final-sync`
   pushed (§3, action 7); `retire <count>`, and `unsynced` likewise; `month-end <count>` for a
   `!month-end schedule` (§11.5, #570). A row a `!retire` ended
-  never counts in the fleet (#559). The rebind verb comes later, as do the deploy and server
+  never counts in the fleet (#559). `!roster retag` (#1522), which says whose a VM is, is of
+  the rebinds' class, with the phrase `retag <slug>`. The rebind verb comes later, as do the
+  deploy and server
   classes of the `[global]` bot with stages 6 and 7: the rules are here, and tested, before
   any verb reaches them. `Approvals.post` is the one way to post a plan, and it classes the
   plan itself.
@@ -102,12 +104,14 @@ def requirement(
         if slugs[0] not in fleet.slugs:
             raise PlanError("a rebind names a row of this workshop")
         return Requirement(REBIND, many, ("rebind", slugs[0]))
+    if verb == "roster retag":  # #1522: the tag decides whose `!teardown` ends the VM
+        return Requirement(REBIND, many, ("retag", *action.targets))
     if verb in DESTRUCTIVE_VERBS:  # `unsynced` is said again, where work may be lost
         lose = verb in ("teardown", "retire") and "unsynced" in action.args
         said = ("unsynced",) if lose else ()
         return Requirement(DESTRUCTIVE, many, (PHRASE_WORD.get(verb, verb), count, *said))
     # the fleet: rows with a VM, never one a !retire ended (#559)
-    vms = sum(1 for row in fleet.rows if row.ip and fleet.present(row.slug))
+    vms = sum(1 for row in fleet.rows if row.launched and fleet.present(row.slug))
     if verb in PHRASE_ABOVE_HALF and 2 * len(action.targets) > vms:
         return Requirement(ABOVE_HALF, 1, (verb, count))
     return Requirement(CHANGE)

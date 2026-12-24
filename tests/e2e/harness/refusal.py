@@ -2,8 +2,9 @@
 
 Codex 0.157.1 retries no 429 whose body isn't a usage limit: it ends the turn at once with
 "exceeded retry limit, last status: 429 Too Many Requests", before any output. The bridge then
-says so in its own words, in the turn's answer (`⚠️ **Bridge** (not Codex): network: …`) or
-in a side question's (`… Codex couldn't answer (network): …`). A wait that sees that line from
+says so in its own words, on one line that ends with Codex's (SPEC §7.9), in the turn's answer
+(`⚠️ **Bridge** (not Codex): This looks like a network error, …`) or in a side question's
+(`… Codex couldn't answer. This looks like …`). A wait that sees that line from
 the bot it waits for raises `Refused` at once (`TestUser.wait_reply`), not at its deadline.
 
 The part (test function) it happened in runs once more, after `WAIT_S`, with a fresh nonce

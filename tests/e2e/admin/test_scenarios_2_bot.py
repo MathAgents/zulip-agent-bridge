@@ -28,6 +28,7 @@ import tarfile
 import time
 import tomllib
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -58,9 +59,11 @@ from e2e.admin.harness.chat import (
 from e2e.admin.harness.rig import ADMINS_CHANNEL, E2E, E2E2, GLOBAL_BOT
 from e2e.admin.harness.settle import PROTECTION_S, attribute, until
 from e2e.harness.flows import DM_STATUS_RE
-from e2e.harness.zulip_user import TestUser, dm_narrow, topic_narrow
+from e2e.harness.zulip_user import TestUser, dm_narrow, topic_narrow, zulip_client
 from zab.admin import pages
+from zab.admin.autogrow import THRESHOLD
 from zab.admin.bot import AS_CODE
+from zab.zulip.client import ZulipError
 
 AUDIT = "/var/lib/zab-admin/audit.jsonl"
 #: Why the scenarios that provision skip until Drew agrees (ADMIN §10, Q9).
@@ -125,10 +128,13 @@ async def nothing_to_change(t: Talk, command: str) -> str:
     return text
 
 
-async def import_roster(t: Talk, rows: list[dict[str, str]], name: str):
-    """`!roster import` with the CSV attached: its plan; `Refused` when the bot refuses it."""
+async def import_roster(t: Talk, rows: list[dict[str, str]], name: str, *, one_line: bool = False):
+    """`!roster import` with the CSV attached: its plan; `Refused` when the bot refuses it. The
+    link goes on the second line, or with `one_line` on the command's own, after `!roster`, two
+    spaces and `import` (#1543): the grammar's `_ROSTER_IMPORT` branch (#1533)."""
     url = await t.user.client.upload(name, csv_bytes(rows))
-    return await t.request(f"!roster import\n[{name}]({url})")
+    link = f"[{name}]({url})"
+    return await t.request(f"!roster  import {link}" if one_line else f"!roster import\n{link}")
 
 
 async def refusal(t: Talk, exc: Refused) -> str:
@@ -143,19 +149,21 @@ async def email_of(user: TestUser) -> str:
 async def restart(server: Any, admins: Talk) -> None:
     """The bots restarted (their answer windows closed and recorded, §2.1), then answering."""
     done = server.bot("restart")
-    assert done.ok, f"systemctl restart: {done.stderr.strip()[-200:]}"
+    if not done.ok:  # raised, not asserted: no assertion rewrite's tail in its message (#1171)
+        raise AssertionError(f"systemctl restart: {done.stderr.strip()[-200:]}")
     await ready(admins)
 
 
 async def ready(admins: Talk) -> None:
     """Once the bots answer again: a message before a queue is registered is never read."""
-    for _ in range(18):
+    tries, within, pause = 18, 10, 5
+    for _ in range(tries):
         try:
-            await admins.ask("!version", r"^zab ", within=10)
+            await admins.ask("!version", r"^zab ", within=within)
             return
         except TimeoutError:
-            await asyncio.sleep(5)
-    pytest.fail("the bots did not answer within 4 minutes of a restart")
+            await asyncio.sleep(pause)
+    pytest.fail(f"the bots did not answer within {tries * (within + pause)} s of a restart")
 
 
 def records(server: Any, after: int = 0) -> list[dict[str, Any]]:
@@ -272,6 +280,8 @@ async def test_a3_binding(scenario, tester, rigged, server, nonce):
 @pytest.mark.admin_scenario("A4")
 @requires("roster")
 async def test_a4_launch_and_protect(scenario, tester, rigged, server, aws, nonce):
+    if others := aws.crowd(launching=2):
+        pytest.skip(f"at most three instances run (§7): {others} up besides the server")
     t = talk(tester, rigged, E2E.name, f"e2e-A4-{nonce}")
     started = time.monotonic()
     plan, text = await t.run("!launch all")
@@ -387,14 +397,17 @@ async def test_a2_a_duplicate_and_a_rename_are_refused(scenario, tester, rigged,
     rows = DONE["roster"]["rows"]
     twice = [rows[0], {**rows[1], "email": rows[0]["email"]}]
     renamed = [{**rows[0], "slug": "zab-test-x"}, rows[1]]
-    cases = (("duplicate", twice, r"(?i)duplicate"), ("rename", renamed, r"(?i)renam|tear it"))
-    for name, bad, why in cases:
+    # the duplicate's link on the command's own line (#1543): its dry run's refusal, never the
+    # grammar's usage line, shows that the bot read `!roster  import [name](url)` with its upload
+    cases = (("duplicate", twice, r"(?i)duplicate", True),
+             ("rename", renamed, r"(?i)renam|tear it", False))  # fmt: skip
+    for name, bad, why, one_line in cases:
         with pytest.raises(Refused) as refused:
-            plan = await import_roster(t, bad, f"zab-admin-e2e-{name}.csv")
+            plan = await import_roster(t, bad, f"zab-admin-e2e-{name}.csv", one_line=one_line)
             pytest.fail(f"a plan for the {name}: {plan.id}")
         text = await refusal(t, refused.value)
         assert re.search(why, text), f"{name}: refused for another reason: {text[:300]}"
-        scenario.notes.append(f"{name}: refused, no plan")
+        scenario.notes.append(f"{name}: refused, no plan" + " (its link on the line)" * one_line)
 
 
 # ---------------------------------------------------------------------------------------- A5
@@ -574,37 +587,61 @@ async def test_a5_invites_only_raises_a_test_login_to_admin(
 @pytest.mark.admin_e2e
 @pytest.mark.admin_scenario("A2")
 @requires("roster", "provisioned")
-async def test_a2_e_mail_changes(scenario, tester, rigged, nonce):
+async def test_a2_e_mail_changes(scenario, tester, rigged, admin_rig, nonce):
+    """B's e-mail change refused as a rebind; A's, a plain change, applied; `!provision zulip`
+    of A's new address; the change back. While any human hides their address from the
+    provisioner's key, the import refuses every plain e-mail change (ADMIN §3.1): the rig's
+    state, not the wheel's. So after B's rebind, refused first and needing no count, the part
+    counts them itself (`hidden_addresses`), and with any runs its refused form (#1589): A's
+    change refused with that count's line as its only `refused:` line (#1594), the row
+    unchanged; `!provision zulip` on A's own address, which no Zulip user has either; nothing
+    to change back. The row's `forms` names the form and the count, beside A2 on the summary's
+    `Required:` line. A count that can't be read fails the part."""
     t = talk(tester, rigged, E2E.name, f"e2e-A2-{nonce}")
     rows = DONE["roster"]["rows"]
     with pytest.raises(Refused) as refused:
         plan = await import_roster(t, [rows[0], {**rows[1], "email": B_EMAIL2}], "zab-b.csv")
         pytest.fail(f"a plan for a rebind of {B}: {plan.id}")
     assert re.search(r"(?i)rebind", await refusal(t, refused.value)), "B: not refused as a rebind"
-    plan = await import_roster(t, [{**rows[0], "email": A_EMAIL2}, rows[1]], "zab-a.csv")
-    assert "roster import: 0 added, 1 changed" in plan.text, plan.text[-400:]
-    _, text = await t.approve(plan)
-    assert text.startswith(f"✅ **{plan.id}**"), text.split("\n")[0]
-    shown = (await t.ask("!roster show zab-test-a", r"email"))["content"]
-    assert A_EMAIL2 in shown, "zab-test-a's new e-mail is not in the roster"
-    scenario.notes.append(f"{B}: refused as a rebind; {A}: a plain change, applied")
-    # #628: `!provision zulip` sends no invitation. The new address, which no Zulip user has, is
-    # reported `not on Zulip`, with the line that tells organizers to invite it in Zulip, in the
-    # plan's dry run and in the result alike, and the provisioner (`zab-tester` on the rig, §7)
-    # has no invitation open to it afterwards. Without `hold`: nobody is subscribed to the row's
-    # sandbox, which gets its "Start here" and full description, and the fleet stays held (a
-    # named row's run records nothing for `all`, §2.4)
-    await withdraw(tester, A_EMAIL2)  # one an older harness sent (#322), open for an hour at most
+    hidden, email = await hidden_addresses(admin_rig, tester), A_EMAIL2
+    if hidden:
+        scenario.forms.append(refused_form(hidden))
+        email = A_EMAIL
+        with pytest.raises(Refused) as refused:
+            plan = await import_roster(t, [{**rows[0], "email": A_EMAIL2}, rows[1]], "zab-a.csv")
+            pytest.fail(f"a plan for {A}'s change, {hidden} address(es) hidden: {plan.id}")
+        only_refusal(await refusal(t, refused.value), hidden)
+        shown = (await t.ask("!roster show zab-test-a", r"email"))["content"]
+        assert A_EMAIL in shown and A_EMAIL2 not in shown, "zab-test-a's e-mail changed"
+        scenario.notes.append(f"{B}: refused as a rebind; {A}: its change refused, row unchanged")
+    else:
+        plan = await import_roster(t, [{**rows[0], "email": A_EMAIL2}, rows[1]], "zab-a.csv")
+        assert "roster import: 0 added, 1 changed" in plan.text, plan.text[-400:]
+        _, text = await t.approve(plan)
+        assert text.startswith(f"✅ **{plan.id}**"), text.split("\n")[0]
+        shown = (await t.ask("!roster show zab-test-a", r"email"))["content"]
+        assert A_EMAIL2 in shown, "zab-test-a's new e-mail is not in the roster"
+        scenario.notes.append(f"{B}: refused as a rebind; {A}: a plain change, applied")
+    # #628: `!provision zulip` sends no invitation. The row's address, which no Zulip user has,
+    # is reported `not on Zulip`, with the line that tells organizers to invite it in Zulip, in
+    # the plan's dry run and in the result alike, and the provisioner (`zab-tester` on the rig,
+    # §7) has no invitation open to it afterwards. Without `hold`: nobody is subscribed to the
+    # row's sandbox, which gets its "Start here" and full description, and the fleet stays held
+    # (a named row's run records nothing for `all`, §2.4)
+    await withdraw(tester, email)  # one an older harness sent (#322), open for an hour at most
     plan = await t.request(f"!provision zulip {A}")
     _, text = await t.approve(plan)
     assert text.startswith(f"✅ **{plan.id}**"), text.split("\n")[0]
-    line = NOT_ON_ZULIP.format(slug=A, email=A_EMAIL2)
+    line = NOT_ON_ZULIP.format(slug=A, email=email)
     for said, what in ((plan.text, "the plan"), (text, "the result")):
         cells = {r["participant"]: r for r in table(said, "participant")}[A]
         assert cells["invite"] == "not on Zulip" and cells["zulip id"] == "-", (what, cells)
         assert line in said, f"{what}: no line to invite {A}'s address: {said[-600:]}"
-    assert not await invitations_to(tester, A_EMAIL2), f"an invitation to {A}'s address is open"
+    assert not await invitations_to(tester, email), f"an invitation to {A}'s address is open"
     scenario.notes.append(f"{A}: !provision zulip reported it not on Zulip, and invited nobody")
+    if hidden:  # the change back would be refused the same way, and there is nothing to change
+        scenario.notes.append(f"{A}: nothing to change back")
+        return
     # changed back: a plain change, with no invitation to revoke
     plan = await import_roster(t, [rows[0], rows[1]], "zab-a-back.csv")
     assert "plain change: not on Zulip, and no open invitation" in plan.text, plan.text[-400:]
@@ -620,6 +657,91 @@ NOT_ON_ZULIP = (
     "{slug}: not on Zulip: invite {email} in Zulip (Invite users, with the participants' "
     "channel ticked), then provision again once they have joined"
 )
+#: `roster_import`'s refusal of a plain e-mail change while `count` humans hide their address
+#: from its key (`LiveChecks.zulip_user`, ADMIN §3.1), written here, never the wheel's: its
+#: count is the harness's own (`hidden_addresses`), so a wrong one in the product fails (#1589).
+#: A test pins it to `email_change`'s own words (#1594).
+HIDDEN = (
+    "refused: {slug}: e-mail change: cannot check the old address: {count} user(s) hide their "
+    "address from this key, so no lookup can show that nobody has one: a deployer does this by "
+    "hand"
+)
+
+
+def only_refusal(said: str, hidden: int) -> None:
+    """`HIDDEN`'s line for `hidden`, and no other, among the `refused:` lines of the bot's
+    refusal `said`: roster_import.py's `main` prints each refusal on a line of its own, and
+    `Planning._refuse` posts that output under its own line, fenced (#1594). Raised, never
+    asserted: an assertion's rewrite would show the lines whole. The message gives their count
+    and the first `SHOWN_LINES`, and the reply's first line, each cut at `SHOWN_CHARS`, with
+    every e-mail address replaced. Its frame, whose argument is the whole reply, is left out of
+    pytest's traceback (#1430)."""
+    __tracebackhide__ = True
+    lines = [ln for ln in said.splitlines() if ln.startswith("refused: ")]
+    if lines != [HIDDEN.format(slug=A, count=hidden)]:
+        shown = [re.sub(r"\S+@\S+", "<address>", ln)[:SHOWN_CHARS]
+                 for ln in [said.split("\n")[0], *lines[:SHOWN_LINES]]]  # fmt: skip
+        raise AssertionError(
+            f"{A}: not refused with the line for {hidden} alone: {shown[0]!r}, then "
+            f"{len(lines)} refused: line(s): {shown[1:]}"
+        )
+
+
+def refused_form(count: int) -> str:
+    """The row's `forms` line when the e-mail part ran in its refused form (#1589)."""
+    who = "1 human hides their address" if count == 1 else f"{count} humans hide their addresses"
+    return f"test_a2_e_mail_changes in its refused form: {who} from the provisioner's key"
+
+
+#: How long `hidden_addresses` retries its read after a transient error (#1594). Its pauses, 6 s
+#: doubled up to 60 s, outlast Zulip's rate window (a minute) without reading `Retry-After`; a
+#: last read that hangs ends at the client's own timeout, 90 s, past it (#1430).
+COUNT_S = 120.0
+#: The codes of Zulip's a failed count names; any other text could be the listing's (#1430)
+CODES = frozenset({"BAD_REQUEST", "INVALID_API_KEY", "INVALID_RESPONSE", "RATE_LIMIT_HIT",
+                   "REALM_DEACTIVATED", "UNAUTHORIZED", "USER_DEACTIVATED"})  # fmt: skip
+#: How many of a refusal's lines `only_refusal` shows, and how much of each (#1430)
+SHOWN_LINES, SHOWN_CHARS = 5, 300
+
+
+async def hidden_addresses(admin_rig: Any, tester: TestUser) -> int:
+    """How many humans, deactivated ones too, hide their address from the provisioner's key
+    (`count_hidden`). Its read is retried for `COUNT_S` after a transient error (`transient`: a
+    429, a 5xx, a broken or timed-out connection), as the harness's other reads are, by
+    `tester.retrying`: `zab-tester`'s, the user whose key it is (#1594). Any other failure, or
+    one still there at the end, is a LookupError naming its type, or Zulip's code. It is raised
+    outside the handler, so that nothing is chained to it: the frames of `count_hidden`, which
+    held the listing, are gone with the error dropped here."""
+    path, until = admin_rig.provisioner_zuliprc, tester.clock() + COUNT_S
+    try:
+        return await tester.retrying(
+            lambda: count_hidden(path), until=until, what="the users' listing"
+        )
+    except Exception as exc:  # fail closed: neither form without a count
+        why = str(exc) if isinstance(exc, ZulipError) else type(exc).__name__
+    raise LookupError(f"the provisioner's key could not count hidden addresses: {why}")
+
+
+async def count_hidden(path: Path) -> int:
+    """`GET /users` with the zuliprc at `path`, the rig's `provisioner.zuliprc`, which the setup
+    installs as the server's, the import's `--zuliprc` (`zulip_rig.stage_secrets` takes
+    `zab-tester`'s own alone): the humans with a null `delivery_email`, an address the key may
+    not see (feature level 163). Read only; the count alone leaves here, as the run's summary is
+    posted on pull requests, and nothing raised here leaves `hidden_addresses` but the text of a
+    `ZulipError`, which `retrying` logs too: so its code is one of `CODES`, or not named."""
+    client = zulip_client(path)
+    try:
+        members = (await client.request("GET", "users"))["members"]
+    except ZulipError as exc:
+        code = exc.code if exc.code in CODES else "error of another code"
+        raise ZulipError(code, exc.status, exc.retry_after) from None
+    finally:
+        await client.close()
+    return sum(
+        1
+        for u in members
+        if u.get("is_bot") is not True and "delivery_email" in u and u["delivery_email"] is None
+    )
 
 
 async def withdraw(user: TestUser, email: str) -> None:
@@ -677,6 +799,42 @@ async def test_a1_a_stranger_is_refused_once(scenario, tester, tester2, rigged, 
     assert [r.get("messages") for r in refused] == [4], f"refused records: {refused}"
 
 
+async def nothing_ran(
+    t: Talk, server: Any, rigged: Any, since: int, sent: list[int], answer: dict[str, Any]
+) -> None:
+    """The bot ran nothing for `t.user`'s messages `sent`: in the 30 s after the last, it says no
+    more than `answer`; none of them has its 👀; and no read or plan of theirs is on record."""
+    # `silent` also returns the bot's reactions, which have no `id`: a 👀 fails here, readably
+    said = [m for m in await t.silent(sent[-1], 30) if m.get("id") != answer["id"]]
+    assert not said, f"more than its answer: {[m['content'][:80] for m in said]}"
+    for mid in sent:  # a transient error retried, as `silent` does
+        codes = await t.user.retrying(
+            lambda mid=mid: t.reacted(mid), until=t.user.clock() + 120, what="the bot's reactions"
+        )
+        assert not codes, f"the bot reacted to a message that runs nothing: {codes}"
+    taken = [r for r in records(server, since) if r.get("event") in ("read", "request")
+             and (r.get("requester") or {}).get("id") == rigged.ids().tester]  # fmt: skip
+    assert not taken, f"read or planned: {[(r['event'], r.get('verb')) for r in taken]}"
+
+
+#: The bot's whole answer to a command glued to its mention (`grammar.parse`).
+GLUED = "❌ put a space between the mention and the command"
+
+
+@pytest.mark.admin_e2e
+@pytest.mark.admin_scenario("A1")
+async def test_a1_a_glued_mention_is_told_the_space(scenario, tester, rigged, server, nonce):
+    """#1560: `!status all` right after the bot's mention, with no space, isn't run: the bot says
+    what to add, and nothing else."""
+    t = talk(tester, rigged, E2E.name, f"e2e-A1-glued-{nonce}")
+    since = last_seq(server)
+    sent = await t.say(f"@**{E2E.bot}**!status all")
+    answer = await t.reply(sent, r"^❌ ")
+    assert answer["content"] == GLUED, answer["content"]
+    await nothing_ran(t, server, rigged, since, [sent], answer)
+    scenario.notes.append("`!status all` glued to the mention: told the space, nothing run (#1560)")
+
+
 @pytest.mark.admin_e2e
 @pytest.mark.admin_scenario("A1")
 async def test_a1_a_command_sent_as_code_gets_the_hint(scenario, tester, rigged, server, nonce):
@@ -690,17 +848,7 @@ async def test_a1_a_command_sent_as_code_gets_the_hint(scenario, tester, rigged,
     again = await t.say("`!status all`")
     hint2 = await t.reply(again, r"^❌ not run: ")
     assert hint["content"] == hint2["content"] == AS_CODE, hint["content"]
-    # `silent` also returns the bot's reactions, which have no `id`: a 👀 fails here, readably
-    said = [m for m in await t.silent(again, 30) if m.get("id") != hint2["id"]]
-    assert not said, f"more than the hint: {[m['content'][:80] for m in said]}"
-    for mid in (first, again):  # a transient error retried, as `silent` does
-        codes = await tester.retrying(
-            lambda mid=mid: t.reacted(mid), until=tester.clock() + 120, what="the bot's reactions"
-        )
-        assert not codes, f"the bot reacted to a command sent as code: {codes}"
-    taken = [r for r in records(server, since) if r.get("event") in ("read", "request")
-             and (r.get("requester") or {}).get("id") == rigged.ids().tester]  # fmt: skip
-    assert not taken, f"read or planned: {[(r['event'], r.get('verb')) for r in taken]}"
+    await nothing_ran(t, server, rigged, since, [first, again], hint2)
     scenario.notes.append("`` `!status all` ``: the hint twice, no 👀, no read or plan (#546)")
 
 
@@ -762,8 +910,8 @@ def steer(command: str) -> str:
 async def test_a6_rollout(scenario, tester, rigged, server, nonce):
     t = talk(tester, rigged, E2E.name, f"e2e-A6-{nonce}")
     version = rigged.release
-    # both raw logs off, as recorded named values, whatever a run cut short before its
-    # cleanup left on the server's records (Codex rounds 8 and 9 on #1157)
+    # both raw logs off, as recorded named values (#1157): the session's first on record, since
+    # its setup sets the records of earlier runs aside (#1685)
     plan = await t.request(f"!rollout {version} all raw-log=off")
     assert plan.phrase == "rollout 2", f"the phrase: {plan.phrase!r}"
     assert {steer(c) for c in plan.commands} == {""}, "a steer flag without steer="
@@ -854,6 +1002,10 @@ import shlex, subprocess, sys
 sys.path.insert(0, "/opt/zab-admin/current/workshop/admin")
 from admin_common import ssh_argv
 ws, ip, *remote = sys.argv[1:]
+alias, _, ip = ip.rpartition("@")  # `i-…@<address>`: a VM named by its instance (#917)
+if alias:
+    from admin_common import Host
+    ip = Host(ip, alias=alias)
 known = "/var/lib/zab-admin/ws/" + ws + "/out/known_hosts"
 argv = ssh_argv(ip, shlex.join(remote), known_hosts=known)
 done = subprocess.run(argv, capture_output=True, text=True, timeout=120)
@@ -870,6 +1022,12 @@ LEFT = 0.07
 FULL_DISK = re.compile(
     r"^- .*\bdisk (\d+)% \(([0-9.]+) GB free\) \(under strain: [^)\n]*\bdisk\)$", re.M
 )
+#: A one-VM `!status`'s resources line (`planning._resources`): the disk's use in percent.
+DISK_USE = re.compile(r"^- (?:(?:load|memory) [^,\n]+, )*disk ([0-9.]+)%", re.M)
+#: `!status` asked at most this many times after the removal, until one is kept below 85%.
+CALM_TRIES = 3
+#: The bots' `!status` reads of zab-admin-e2e for the collector (`collector.note_status`).
+READS = f"/var/lib/zab-admin/collector/reads/{E2E.name}.json"
 
 
 #: The collector's unit on the server, which writes the snapshot that the bots' automatic growth
@@ -883,25 +1041,51 @@ def collector_held(server: Any) -> Iterator[None]:
     meanwhile goes to its reads file, where only a VM's newest read counts at its next pass:
     so a disk that a `!status` reads at 85% or more, then read again below it before the end,
     never reaches the snapshot, and the bots never grow it. A6's fill stays A6's, and A21 still
-    finds `zab-test-a`'s volume unmodified (A26's module doc)."""
-    server.run(["sudo", "systemctl", "stop", COLLECTOR])
+    finds `zab-test-a`'s volume unmodified (A26's module doc). The stop is within the `try`: one
+    that ran but whose answer was lost still has its start (the review of #1045, N3)."""
     try:
+        server.run(["sudo", "systemctl", "stop", COLLECTOR])
         yield
     finally:
         server.run(["sudo", "systemctl", "start", COLLECTOR])
 
 
 def on_vm(server: Any, ip: str, *remote: str) -> Any:
-    """`remote` on the fleet VM at `ip`, from the server (`ON_VM`): its `Result`."""
+    """`remote` on the fleet VM at `ip`, from the server (`ON_VM`): its `Result`. `ip` may be
+    `<instance>@<address>` for a VM named by its instance, its key pinned under it (#917)."""
     return server.as_admin("/usr/bin/python3", "-I", "-c", ON_VM, E2E.name, ip, *remote,
                            timeout=180)  # fmt: skip
 
 
+#: As `zab-admin` on the server, with its venv's boto3: where the scripts reach the row `$2` of
+#: the roster `$1` (`admin_common.host_of`), the workshop's region and scope tags after it: a VM
+#: named by its instance (#917) as `<instance>@<address>`, the address EC2 shows now (`on_vm`).
+HOST_OF = r"""
+import sys, types
+sys.path.insert(0, "/opt/zab-admin/current/workshop/admin")
+from admin_common import host_of, lookup, read_roster
+roster, slug, region, *tags = sys.argv[1:]
+row = next(r for r in read_roster(roster) if r.get("slug") == slug)
+host = host_of(row, lookup(types.SimpleNamespace(region=region, scope_tag=tags), [row]))
+print(f"{host.alias}@{host}" if getattr(host, "alias", "") else host)
+"""
+
+
 def ip_of(server: Any, slug: str) -> str:
+    """Where the scripts reach the row's VM now, for `on_vm`: the roster's `ip`, or for a row
+    named by its instance (#917, a VM launched since without an Elastic IP), `<instance>@<the
+    address EC2 shows now>` (`HOST_OF`), its key pinned under the instance."""
     text = server.read(f"/var/lib/zab-admin/ws/{E2E.name}/roster.csv")
     row = next((r for r in csv.DictReader(io.StringIO(text)) if r.get("slug") == slug), {})
-    assert (row.get("ip") or "").strip(), f"{slug} has no ip in the roster: A4 first"
-    return row["ip"].strip()
+    if not (row.get("instance") or "").strip():
+        assert (row.get("ip") or "").strip(), f"{slug} has no ip in the roster: A4 first"
+        return row["ip"].strip()
+    roster, region = f"/var/lib/zab-admin/ws/{E2E.name}/roster.csv", row.get("region") or ""
+    tags = [f"{k}={v}" for k, v in E2E.tags.items()]
+    done = server.as_admin("/opt/zab-admin/current/.venv/bin/python", "-I", "-c", HOST_OF,
+                           roster, slug, region, *tags, timeout=120)  # fmt: skip
+    assert done.ok, f"{slug}'s address: exit {done.returncode}: {done.stderr.strip()[-300:]}"
+    return done.stdout.strip()
 
 
 def root_df(text: str) -> tuple[int, int, int, int]:
@@ -915,9 +1099,35 @@ def fill_kib(used: int, available: int) -> int:
     return max(0, available - int((used + available) * LEFT))
 
 
+def disk_use(answer: str) -> float | None:
+    """The disk's use in percent in a one-VM `!status` answer; None when it reads none, as a
+    read that didn't reach the VM (`unreachable`) doesn't."""
+    found = DISK_USE.search(answer)
+    return float(found[1]) if found else None
+
+
+def kept_read(server: Any, slug: str) -> dict[str, Any]:
+    """The row's values in the bots' `!status` reads for the collector, what its next pass takes
+    (`note_status`, `combine`: the newest good read's, with its time `at`); {} for none."""
+    done = server.run(["sudo", "cat", "--", READS], check=False)
+    try:
+        entry = (json.loads(done.stdout) if done.ok else {}).get("vms", {}).get(slug)
+    except (ValueError, AttributeError):
+        entry = None
+    return entry if isinstance(entry, dict) else {}
+
+
+def calm(entry: dict[str, Any], since: float) -> bool:
+    """A kept read made at or after `since` (the server's clock), below 85%: a read that didn't
+    reach the VM keeps the earlier values and their time, and one never kept leaves them too."""
+    use, at = entry.get("disk_percent"), entry.get("at")
+    numbers = all(isinstance(v, int | float) and not isinstance(v, bool) for v in (use, at))
+    return numbers and at >= since and use < THRESHOLD
+
+
 def df_of(server: Any, ip: str) -> tuple[int, int, int, int]:
     done = on_vm(server, ip, "df", "-Pk", "/")
-    assert done.ok, f"df on {ip}: exit {done.returncode}: {done.stderr.strip()[-300:]}"
+    assert done.ok, f"df on the VM: exit {done.returncode}: {done.stderr.strip()[-300:]}"
     return root_df(done.stdout)
 
 
@@ -928,14 +1138,19 @@ async def test_a6_a_full_disk_names_its_free_space(scenario, tester, rigged, ser
     """#552 on zab-test-a, running since A4 (A7 stops the fleet later): a file in `FILL` takes
     its root file system to about 93%; `!status zab-test-a` names the disk under strain with
     its free space, `df`'s Available in binary GB. The file is removed whatever happens, and
-    checked gone; a `!status` after that shows the disk under no strain. Needs no provisioning
-    (Q9): the disk is status.py's read, as `zab-monitor` or `ubuntu`. The collector is held
-    from before the fill to after that last `!status` (`collector_held`, #998): the bots'
-    automatic growth reads its snapshot, and would otherwise grow the volume of a disk past
-    85% within minutes, which A21 then couldn't grow for 6 hours (A26)."""
+    checked gone; a `!status` after that reads the disk below 85%, under no strain. Needs no
+    provisioning (Q9): the disk is status.py's read, as `zab-monitor` or `ubuntu`. The collector
+    is held from before the fill to after that last `!status` (`collector_held`, #998): the
+    bots' automatic growth reads its snapshot, and would otherwise grow the volume of a disk
+    past 85% within minutes, which A21 then couldn't grow for 6 hours (A26). So the read the bots
+    keep for the collector (`READS`) must be one made after the removal, below 85%, whatever
+    failed before it: a read that didn't reach the VM, or one not kept, leaves it the fill's
+    (`collector.combine`), and `!status` is asked again, `CALM_TRIES` times in all (the review
+    of #1045, N2)."""
     t = talk(tester, rigged, E2E.name, f"e2e-A6-disk-{nonce}")
     ip = ip_of(server, A)
     _, used, available, _ = df_of(server, ip)
+    last = ""
     with collector_held(server):
         try:
             made = on_vm(server, ip, "fallocate", "-l", f"{fill_kib(used, available)}KiB", FILL)
@@ -954,12 +1169,33 @@ async def test_a6_a_full_disk_names_its_free_space(scenario, tester, rigged, ser
             removed = on_vm(server, ip, "rm", "-f", "--", FILL)
             gone = on_vm(server, ip, "test", "-e", FILL)
             assert removed.ok and gone.returncode == 1, (
-                f"{FILL} may remain on {A} ({ip}): rm exit {removed.returncode}, test -e exit "
+                f"{FILL} may remain on {A}: rm exit {removed.returncode}, test -e exit "
                 f"{gone.returncode}; remove it by hand"
             )
-        # below 85% now: the collector's next pass takes this read, the newest, not the fill's
-        answer = await whole(tester, await t.ask(f"!status {A}", STATUS_ANSWER, within=PLAN_S))
-    assert "GB free" not in answer, f"the disk still under strain: {answer[:800]}"
+            # below 85% now: the collector's next pass takes this read, the newest, not the
+            # fill's, once the bots kept it for it (Codex round 1: `planning.status` answers
+            # even when keeping it fails); here, whatever failed above (Codex round 3); an
+            # answer missed is a try, and the read may be kept all the same (Codex round 4)
+            entry, since, missed = {}, 0.0, []
+            for _ in range(CALM_TRIES):
+                since = float(server.run(["date", "+%s"]).stdout.strip())  # the server's clock
+                try:
+                    last = await whole(tester, await t.ask(f"!status {A}", STATUS_ANSWER,
+                                                           within=PLAN_S))  # fmt: skip
+                except TimeoutError as exc:
+                    last = ""
+                    missed.append(str(exc)[:200])
+                if calm(entry := kept_read(server, A), since) and last:
+                    break
+            assert calm(entry, since) and last, (
+                f"{A}'s read kept for the collector after the removal: disk "
+                f"{entry.get('disk_percent')}% at {entry.get('at')}, none below {THRESHOLD}% "
+                f"since {since:.0f} with its answer (missed: {missed}): its next pass may take "
+                "the fill's, and the bots grow the volume"
+            )
+    use = disk_use(last)
+    assert use is not None and use < THRESHOLD, f"the last answer: {last[:800]}"
+    assert "GB free" not in last, f"the disk still under strain: {last[:800]}"
 
 
 # ---------------------------------------------------------------------------------------- A7

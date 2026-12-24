@@ -168,7 +168,7 @@ def test_the_scope_is_globals_and_the_tag_the_workshops_alone(site):
     ("cmd", "why"),
     [
         (command(ws_name="zab-test"), "zab-test is a workshop of this server already"),
-        (command(like="nowhere"), "like=nowhere: no workshop of that name"),
+        (command(like="nowhere"), "like=: no workshop of that name"),  # never it (#1158)
         (command(organizers=(103, HARVARD)), "an organizer is an admin bot"),
         (command(organizers=(GLOBAL,)), "an organizer is an admin bot"),
         (command(organizers=None), "not a whole !new-workshop"),
@@ -177,6 +177,45 @@ def test_the_scope_is_globals_and_the_tag_the_workshops_alone(site):
 def test_a_new_workshop_is_refused_before_any_script(site, cmd, why):
     with pytest.raises(ActionError, match=why):
         build(site, cmd)
+
+
+@pytest.mark.parametrize("verb", ["new-workshop", "set-workshop", "set-server"])
+def test_admin_toml_with_mixed_line_ends_is_refused_at_the_plan(site, verb):
+    """#1218 (Codex on #1198): the config helper refuses an admin.toml that mixes CRLF and LF
+    line ends, but `!new-workshop`'s only after its directory, bot, channels and key pair are
+    made. Each plan that ends in the helper refuses it first, in the helper's words; a file
+    whose every line ends in CRLF, which the helper takes, goes."""
+    from zab.admin import setserver, setworkshop
+
+    config = dataclasses.replace(config_of(site), console_url="https://admin.example.org")
+    text = site.config_path.read_text()
+    common = {"config": config, "plan": "P-9", "bot": GLOBAL, "layout": site.paths.layout,
+              "config_path": str(site.config_path)}  # fmt: skip
+    builds = {
+        "new-workshop": lambda: build(site, config=config),
+        "set-workshop": lambda: setworkshop.build(
+            Command("set-workshop", workshop="harvard-2026", ami="newest"), **common
+        ),
+        "set-server": lambda: setserver.build(
+            Command("set-server", files_host_url="https://files.example.org"), **common
+        ),
+    }
+    with pytest.raises(confighelper.Refused) as said:
+        confighelper._text(text.replace("\n", "\r\n", 1).encode())
+    for mixed in (text.replace("\n", "\r\n", 1), text.replace("\n", "\r", 1)):
+        site.config_path.write_bytes(mixed.encode())
+        with pytest.raises(ActionError, match=f"^{re.escape(str(said.value))}$"):
+            builds[verb]()
+    site.config_path.write_bytes(text.replace("\n", "\r\n").encode())
+    assert builds[verb]().verb == verb
+    # one the helper can't read or decode, gone or edited since the bots loaded it, which it
+    # fails on after the script ran (Codex round 2 on #1250)
+    site.config_path.write_bytes(text.encode() + b"# \xff\n")
+    with pytest.raises(ActionError, match=r"^admin\.toml is not UTF-8: a deployer saves it"):
+        builds[verb]()
+    site.config_path.unlink()
+    with pytest.raises(ActionError, match=r"^admin\.toml can't be read \(No such file"):
+        builds[verb]()
 
 
 def test_one_global_admin_is_enough_for_the_plan_itself(site):

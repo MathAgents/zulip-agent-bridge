@@ -12,10 +12,10 @@ import logging
 import re
 import time
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from zab.backends.claude import WAITED_TASK_TYPES, StreamInput, run_turn, shorten
+from zab.backends.claude import BackgroundTasks, StreamInput, run_turn, shorten
 from zab.backends.claude_usage import MODEL_COUNTS, model_counts
 from zab.core import presentation as view
 from zab.core.types import (
@@ -87,9 +87,16 @@ def classify_tool(
     return ItemKind.OTHER, _one_line(name)
 
 
+#: A sign-in failure's words, for a text without the API-error message's sign-in `error` code: a
+#: failed `result` alone, stderr, and `!btw`'s result, which is classified without any code.
+#: "Failed to authenticate" begins several of the CLI's sign-in texts ("…: OAuth session expired
+#: and could not be refreshed", 2.1.283's bundle, DECISIONS 2026-10-14; "…: this login reached
+#: its time limit" and "…. API Error: …", 2.1.345's binary), where a pattern groups it with "not
+#: logged in" and "invalid api key"; "Invalid bearer token" is among that binary's token errors
+#: (verification log, 2026-12-10; #1439).
 _AUTH_RE = re.compile(
     r"not logged in|login expired|please run /login|authentication[_ ]failed|invalid api key"
-    r"|oauth token|\b401\b|unauthori[sz]ed",
+    r"|failed to authenticate|invalid bearer token|oauth token|\b401\b|unauthori[sz]ed",
     re.I,
 )
 #: The one refresh failure the CLI calls transient: the access token had expired and another
@@ -110,13 +117,21 @@ REFRESH_RACE_MESSAGE = (
     "Claude could not refresh its sign-in because another Claude process was in the middle of "
     "refreshing it; send your message again in a minute."
 )
-_USAGE_RE = re.compile(
-    r"usage limit|rate limit|limit reached|too many requests|\b429\b|overloaded", re.I
-)
+#: The service is busy, which is no limit of the account's: `NETWORK`, as Codex's
+#: `serverOverloaded` is (#1565). Checked before the limits, since the CLI gives some of these
+#: `error: "rate_limit"` too: "Server is temporarily limiting requests (not your usage limit)" and
+#: "Opus is experiencing high load, …" (the 2.1.337 bundle, read, not run; DECISIONS).
+_BUSY_RE = re.compile(r"overloaded|not your usage limit|experiencing high load", re.I)
+_USAGE_RE = re.compile(r"usage limit|rate limit|limit reached|too many requests|\b429\b", re.I)
+_LIMIT_CODES = frozenset({"rate_limit", "rate_limit_error", "usage_limit"})
+#: A request for the 1M context on an account without usage credits: `error: "rate_limit"` too,
+#: but no limit was reached and none will reset. `OTHER`, whose note is the CLI's sentence, with
+#: its way on (2.1.337's bundle, read, not run; not in a recording; #1565).
+_LONG_CONTEXT_RE = re.compile(r"\s*(?:API Error: )?Usage credits required for 1M context\b", re.I)
 _CONTEXT_RE = re.compile(r"context window|prompt is too long|context length|too many tokens", re.I)
 _NETWORK_RE = re.compile(
     r"\b(?:econnreset|econnrefused|enotfound|etimedout|eai_again)\b|fetch failed|network error"
-    r"|socket hang up|\b50[234]\b",
+    r"|socket hang up|\b(?:50[234]|529)\b",
     re.I,
 )
 _RESET_RE = re.compile(
@@ -139,36 +154,119 @@ def classify_error(
         return ErrorInfo(
             kind=ErrorKind.BACKEND_UNAVAILABLE, message=REFRESH_RACE_MESSAGE, retry_after_s=60.0
         )
+    # Where the text reports a limit or a full context, stderr is read for a sign-in alone: what
+    # else it says ("overloaded", "not your usage limit") doesn't change that (#1565). A limit's
+    # code with no text leaves it to stderr: the CLI gives a busy service that code too.
+    limited = code in _LIMIT_CODES and bool(text.strip())
+    limited = limited or bool(_USAGE_RE.search(text) or _CONTEXT_RE.search(text))
+    words = f"{code or ''}\n{text}" if limited else haystack
     kind = ErrorKind.OTHER
     retry: float | None = None
     if code in {"authentication_failed", "invalid_api_key", "unauthorized"} or _AUTH_RE.search(
         haystack
     ):
         kind = ErrorKind.AUTH
-    elif code in {"rate_limit", "rate_limit_error", "usage_limit"} or _USAGE_RE.search(haystack):
+    elif _LONG_CONTEXT_RE.match(text):
+        pass  # `OTHER`
+    elif _BUSY_RE.search(words):
+        kind = ErrorKind.NETWORK
+    elif code in _LIMIT_CODES or _USAGE_RE.search(words):
         kind = ErrorKind.USAGE_LIMIT
         if reset_at is not None:
             retry = max(0.0, reset_at - (time.time() if now is None else now))
         else:
-            m = _RESET_RE.search(haystack)
+            m = _RESET_RE.search(words)
             if m:
                 unit = {"second": 1, "minute": 60, "hour": 3600}[m.group(2).lower()]
                 retry = float(m.group(1)) * unit
-    elif _CONTEXT_RE.search(haystack):
+    elif _CONTEXT_RE.search(words):
         kind = ErrorKind.CONTEXT_WINDOW
-    elif code in {"network", "connection_error"} or _NETWORK_RE.search(haystack):
+    elif code in {"network", "connection_error"} or _NETWORK_RE.search(words):
         kind = ErrorKind.NETWORK
-    # Redacted, NULs dropped first as the renderer does, before a line is taken out of it and
-    # before the cut: either can leave too little of a secret for its rule (SPEC §11.6, #661).
-    # Stripped before it, too: `.strip()` takes blanks that end no line (U+3000, U+00A0), so
-    # `boom\nkey=<32>` + U+3000 is a whole zuliprc line only after it (#666).
-    message = redact_secrets(text.replace("\x00", "").strip())
-    lines = redact_secrets(stderr.replace("\x00", "").strip()).splitlines()  # may be none
+    message = _redacted(text)
+    lines = _redacted(stderr).splitlines()  # may be none
     if not message and lines:
         message = lines[-1]
     if not message:
         message = f"claude exited without a result ({code or 'unknown error'})"
     return ErrorInfo(kind=kind, message=message[:1000], retry_after_s=retry)
+
+
+def _redacted(text: str) -> str:
+    """An error's text to show, not cut yet. Redacted, NULs dropped first as the renderer does,
+    before a line is taken out of it and before the cut: either can leave too little of a secret
+    for its rule (SPEC §11.6, #661). Stripped before it, too: `.strip()` takes blanks that end no
+    line (U+3000, U+00A0), so `boom\\nkey=<32>` + U+3000 is a whole zuliprc line only after it
+    (#666)."""
+    return redact_secrets(text.replace("\x00", "").strip())
+
+
+def api_error(
+    obj: Mapping[str, Any], code: str | None, said: str | None
+) -> tuple[str | None, str | None]:
+    """The process's API error, its `error` code and its text, after an `assistant` record; `code`
+    and `said` are the one before it. A new code replaces both, a text without a code the text
+    alone; the model's answer ends the error, so that a later failure isn't read as this one
+    (#1565). A sub-agent's record changes nothing, nor one that is no error and names no model
+    or `<synthetic>`, the CLI's own. A turn and a side question both read it here."""
+    if obj.get("parent_tool_use_id"):
+        return code, said
+    message = obj.get("message")
+    message = message if isinstance(message, Mapping) else {}
+    new = str(obj["error"]) if obj.get("error") else None
+    if new is None and not obj.get("is_api_error_message"):
+        answered = message.get("model") not in (None, "", "<synthetic>")
+        return (None, None) if answered else (code, said)
+    content = message.get("content")
+    texts = [
+        b["text"]
+        for b in (content if isinstance(content, list) else [])
+        if isinstance(b, Mapping) and b.get("type") == "text" and isinstance(b.get("text"), str)
+    ]
+    text = next((text for text in reversed(texts) if text.strip()), None)
+    return new or code, text or (None if new else said)
+
+
+def with_error_text(obj: Mapping[str, Any], said: str | None) -> Mapping[str, Any]:
+    """A `result` as its failure is read: a blank one says as little as none, and is read as if
+    it held the text of the process's last `api_error`, `said` (#1565)."""
+    text = obj.get("result")
+    if isinstance(text, str) and text.strip():
+        return obj
+    return {**obj, "result": said or ""}
+
+
+def result_error(
+    obj: Mapping[str, Any],
+    code: str | None,
+    said: str | None,
+    *,
+    stderr: str = "",
+    detail: str | None = None,
+    reset_at: float | None = None,
+) -> ErrorInfo:
+    """A failed `result`'s `ErrorInfo`, a turn's or a side question's (§9.4, §9.10). `code` and
+    `said` are the process's last `api_error`. When neither has any text, the message is zab's
+    own, with `detail`, the last user text: shown, but no part of what the kind is read from.
+    `stderr` is a side question's alone: a turn's result comes before its process has exited."""
+    obj = with_error_text(obj, said)
+    text, subtype = obj["result"], str(obj.get("subtype") or "")
+    own = None
+    if not text.strip() and not stderr.strip() and subtype.startswith("error"):
+        own = f"claude reported {subtype}" + (f": {detail}" if detail else "")
+    # the race from the result text or the API-error message, as `finish` reads it
+    race = f"{text}\n{said or ''}\n{stderr}"
+    if is_refresh_race(race):
+        return classify_error(None, race, "")
+    code = code or (subtype if subtype.startswith("error") else None)
+    error = classify_error(code, text, stderr, reset_at=reset_at)
+    if own is not None:
+        error = replace(error, message=_redacted(own)[:1000])
+    if error.kind is not ErrorKind.AUTH and is_model_unavailable(obj):
+        # never `usage_limit`, which the credits answer's 429 would give (#1077); a sign-in
+        # failure stays one, so that a side question shows nothing of its text (§4.6)
+        return ErrorInfo(kind=ErrorKind.OTHER, message=error.message)
+    return error
 
 
 def is_refresh_race(text: str) -> bool:
@@ -399,6 +497,41 @@ class TurnInfo:
     denials: list[str] = field(default_factory=list)
 
 
+#: The states of an MCP server in `system/init`'s `mcp_servers` that hold no turn up: one that
+#: answers, and one turned off on purpose. Claude Code (2.1.330, 2.1.335) knows `connected`,
+#: `failed`, `needs-auth`, `pending` and `disabled`; any other, or one not known, is logged
+#: (`mcp_not_connected`, #1106).
+MCP_FINE = frozenset({"connected", "disabled"})
+
+
+#: The most MCP servers the warning names (`_log_mcp`); the rest are counted (Codex on #1212)
+MCP_SHOWN = 20
+
+
+def mcp_not_connected(servers: Any) -> tuple[list[tuple[str, str]], int]:
+    """`(name, status)` of the first `MCP_SHOWN` MCP servers that `system/init` lists in a state
+    other than `MCP_FINE`, in its order, and how many it lists so (#1106). Names and states
+    only, each redacted (§11.6), then cut to 64 characters with the characters that don't print
+    replaced: they come from the CLI's output, which is untrusted (§9.1), and nothing of a
+    server's configuration is read. Only the servers shown are redacted (#1227)."""
+
+    def shown(value: Any) -> str:
+        text = redact_secrets(value) if isinstance(value, str) else type(value).__name__
+        return "".join(c if c.isprintable() else "?" for c in text[:64])
+
+    def fine(status: Any) -> bool:  # a status of another type is no key (Codex on #1212)
+        return isinstance(status, str) and status in MCP_FINE
+
+    missing = [
+        server
+        for server in (servers if isinstance(servers, list) else [])
+        if isinstance(server, Mapping) and not fine(server.get("status"))
+    ]
+    return [
+        (shown(server.get("name")), shown(server.get("status"))) for server in missing[:MCP_SHOWN]
+    ], len(missing)
+
+
 #: Appended to a completed turn that ends with a background job still running (PM on issue #36,
 #: Wed 17:40).
 BACKGROUND_NOTE = view.bridge_note(
@@ -406,6 +539,22 @@ BACKGROUND_NOTE = view.bridge_note(
     "A background job was still running when this turn ended and has been stopped; "
     "ask again to run it in the foreground.",
 )
+
+
+def ends_with_note(text: str | None) -> bool:
+    """Whether `text` ends with the bridge's own `BACKGROUND_NOTE`: a paragraph of its own at
+    the end, as the parser appends it, or the whole text. A quote of it (`> …`) is no note
+    (Codex on #1266 and #1268). A final paragraph that is the note byte for byte, the agent's
+    or the bridge's, counts as the bridge's, which is acceptable: it is that very warning."""
+    text = (text or "").rstrip()
+    return text == BACKGROUND_NOTE or text.endswith("\n\n" + BACKGROUND_NOTE)
+
+
+def without_note(text: str | None) -> str | None:
+    """`text` less its trailing `BACKGROUND_NOTE` (`ends_with_note`), else as it is."""
+    if not ends_with_note(text):
+        return text
+    return (text or "").rstrip()[: -len(BACKGROUND_NOTE)].rstrip()
 
 
 class StreamParser:
@@ -417,10 +566,12 @@ class StreamParser:
     Events inside subagents (`parent_tool_use_id` set) are folded into their `SUBAGENT` item
     and not reported individually.
 
-    `multi_result` is for steered turns (`StreamInput`), which can run several loops, each
-    ending in its own `result`: every `result` then emits a `TurnCompleted` for the whole turn so
-    far, with the texts of all results in order and their usage summed, and the caller keeps the
-    last one. A loop that starts after a `result` and never ends in one fails the turn.
+    `multi_result` is for a turn that can run several loops, each ending in its own `result`: a
+    steered turn (`StreamInput`), and with steering on or off one that a background task keeps
+    going, whose notification starts a loop (#1271); the backend sets it for every turn. Every
+    `result` then emits a `TurnCompleted` for the whole turn so far, with the texts of all
+    results in order and their usage summed, and the caller keeps the last one. A loop that
+    starts after a `result` and never ends in one fails the turn.
 
     `steers` maps the uuid of each steer written (`StreamInput.client_ids`, filled as they are
     written) to the core's `client_id`: the CLI's echo of one (`isReplay`), which comes when the
@@ -465,6 +616,8 @@ class StreamParser:
         self._cwd = cwd
         self._clock = clock
         self._started = False
+        self._spawned: float | None = None  # `clock()` when the process was spawned (`start`)
+        self._mcp_checked = False  # the first init's MCP servers were looked at (#1106)
         self._completed = False
         self._pending: dict[str, _Pending] = {}
         # task id (or index) → step; seeded from the previous turn so the plan outlives a turn
@@ -473,7 +626,8 @@ class StreamParser:
         self._output = False  # an item, a plan step or a successful result was reported
         self._model_output = False  # a main-thread assistant message was seen in this process
         self._held_result: Mapping[str, Any] | None = None  # see `_result`
-        self._background_tasks = 0  # the CLI's own count, from `background_tasks_changed`
+        self._tasks = BackgroundTasks()  # the CLI's own list, from `background_tasks_changed`
+        self._stopped_late = False  # the CLI stopped a background task after the last `result`
         self._api_error: str | None = None
         self._api_error_text: str | None = None
         self._last_user_text: str | None = None
@@ -536,7 +690,9 @@ class StreamParser:
         classified = classify_error(
             self._api_error, self._api_error_text or "", stderr_tail, reset_at=self._usage_reset_at
         )
-        message = f"claude exited with code {exit_code} without a result"
+        killed = exit_code is not None and exit_code < 0  # by a signal, as asyncio gives it
+        end = f"was killed by signal {-exit_code}" if killed else f"exited with code {exit_code}"
+        message = f"claude {end} without a result"
         tail = redact_secrets((self._api_error_text or stderr_tail).replace("\x00", ""))  # #661
         last_line = tail.strip().splitlines()[-1:]
         if last_line:
@@ -577,6 +733,8 @@ class StreamParser:
         any output arrives. `system/init` then repeats `TurnStarted` with the resolved model
         (SPEC B.2 amendment, issue #36).
         """
+        if self._spawned is None:
+            self._spawned = self._clock()
         return [] if self._started else self._start()
 
     def _start(self) -> list[BackendEvent]:
@@ -596,22 +754,24 @@ class StreamParser:
         )
 
     def _system(self, obj: Mapping[str, Any]) -> list[BackendEvent]:
-        if obj.get("subtype") == "background_tasks_changed" and not obj.get("parent_tool_use_id"):
+        if self._tasks.observe(obj):
             # The CLI lists the running tasks and drops a finished one (2.1.283, checked live for
-            # the PM on #193: `[task]` → `[]` when it completes); its entries have no status. Should
-            # a later version keep finished ones with a status, only running ones count. A
-            # background sub-agent is left out: the CLI waits for it, and its notification's loop
-            # ends in a further `result`, so it is never stopped at the turn's end (#660).
-            tasks = obj.get("tasks")
-            self._background_tasks = sum(
-                1
-                for task in (tasks if isinstance(tasks, list) else [])
-                if not isinstance(task, Mapping)
-                or (
-                    task.get("status") in (None, "running", "pending")
-                    and task.get("task_type") not in WAITED_TASK_TYPES
-                )
-            )
+            # the PM on #193: `[task]` → `[]` when it completes). A waited task, a background
+            # sub-agent (#660) or a main-thread command (#1065), is never stopped at the turn's
+            # end: the CLI waits for it, and its notification's loop ends in a further `result`.
+            return []
+        if (
+            obj.get("subtype") == "task_notification"
+            and not obj.get("parent_tool_use_id")
+            and obj.get("status") in ("stopped", "killed")
+            and self._completed
+            and not self._loop_open
+        ):
+            # ... unless it stops one after all, past the last `result`, and says so: 2.1.283
+            # and 2.1.311 at their 5 s kill of a sub-agent's command (`subagent_background_quick`),
+            # and 2.1.311 at a command's time limit, with a loop after that takes it back (#1065's
+            # live checks L3, L4). `noted` adds the note when no loop follows
+            self._stopped_late = True
             return []
         if obj.get("subtype") != "init":
             return []  # hook_started, hook_response, thinking_tokens, … (DECISIONS §9.4)
@@ -628,6 +788,12 @@ class StreamParser:
         self.info.permission_mode = obj.get("permissionMode")
         self.info.cli_version = obj.get("claude_code_version")
         events.extend(self._check_session(obj.get("session_id")))
+        if not self._mcp_checked:  # a process's first init: a steer's or a task's loop repeats it
+            self._mcp_checked = True
+            try:  # a diagnostic: never at the cost of the init's events (Codex on #1212)
+                self._log_mcp(obj.get("mcp_servers"))
+            except Exception as exc:  # deliberate breadth, as `feed`'s (§9.1)
+                log.warning("claude: skipped init's MCP servers (%s)", type(exc).__name__)
         source = obj.get("apiKeySource")
         if source not in (None, "none"):
             # Phase 1 runs on the account's own login (D5); a key in the environment or the
@@ -641,6 +807,27 @@ class StreamParser:
                 )
             )
         return events
+
+    def _log_mcp(self, servers: Any) -> None:
+        """One warning for the process, naming each MCP server not connected at its first init,
+        with the time since its spawn (#1106): with `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, a server
+        that hangs holds every turn's first request up to the wait (§9.1), and nothing else
+        shows it."""
+        missing, count = mcp_not_connected(servers)
+        if not count:
+            return
+        waited = (
+            f"{self._clock() - self._spawned:.1f} s" if self._spawned is not None else "unknown"
+        )
+        named = ", ".join(f"{name}={status}" for name, status in missing)
+        if count > len(missing):
+            named += f", +{count - len(missing)} more"
+        log.warning(
+            "claude: turn %s: MCP servers not connected at init (%s after spawn): %s",
+            self.info.turn_id,
+            waited,
+            named,
+        )
 
     def _check_session(self, reported: Any) -> list[BackendEvent]:
         if isinstance(reported, str) and reported and reported != self.info.session_id:
@@ -657,8 +844,9 @@ class StreamParser:
         events: list[BackendEvent] = []
         if not self._started:
             events.extend(self._start())
-        if obj.get("error"):
-            self._api_error = str(obj["error"])
+        self._api_error, self._api_error_text = api_error(
+            obj, self._api_error, self._api_error_text
+        )
         message = obj.get("message")
         if not isinstance(message, Mapping):
             message = {}
@@ -681,8 +869,7 @@ class StreamParser:
             if not isinstance(text, str) or not text.strip():
                 return []
             if obj.get("is_api_error_message") or obj.get("error"):
-                self._api_error_text = text
-                return []
+                return []  # kept above (`api_error`)
             self._output = True
             self._last_agent_text = self._loop_text = text
             return [
@@ -911,6 +1098,22 @@ class StreamParser:
             restored[name].append(max(0, counts[4] - thinking))
         return restored
 
+    def noted(self, ev: BackendEvent) -> BackendEvent:
+        """The turn's completion, with `BACKGROUND_NOTE` when the CLI stopped a background task
+        after the last `result` and no loop told the agent of it (Codex round 2 on #1266), as
+        for a sub-agent's command, which the CLI stops 5 s after stdin closes (§9.7).
+        `run_parsed_turn` applies it to the last completion, once the process has exited. Only
+        the bridge's own note at the end is one already there (`ends_with_note`): a quote of it
+        is no reason to leave it out, at the end of the answer or before (Codex on #1268)."""
+        if (
+            not self._stopped_late
+            or not isinstance(ev, TurnCompleted)
+            or ev.status is not TurnStatus.COMPLETED
+            or ends_with_note(ev.final_text)
+        ):
+            return ev
+        return replace(ev, final_text=(ev.final_text or "").rstrip() + "\n\n" + BACKGROUND_NOTE)
+
     def _result(self, obj: Mapping[str, Any], *, hold: bool = True) -> list[BackendEvent]:
         subtype = str(obj.get("subtype") or "")
         failed = bool(obj.get("is_error")) or subtype.startswith("error")
@@ -941,6 +1144,7 @@ class StreamParser:
             self._held_result = obj
             return taken
         events: list[BackendEvent] = []
+        self._stopped_late = False  # a loop after a stop told the agent of it
         if not self._started:
             events.extend(self._start())
         events.extend(taken)
@@ -981,9 +1185,10 @@ class StreamParser:
             self._usage_total = usage
             self._loop_text = None
             self._loop_open = False
-        if not failed and self._background_tasks:
-            # `-p` stops background jobs about 5 s after the result, and nothing can wake the
-            # agent for them (PM on issue #36, Wed 17:40; the instructions say so, #189)
+        if not failed and self._tasks.stopped():
+            # `-p` stops the other background tasks, a sub-agent's own command among them, about
+            # 5 s after the result, and nothing can wake the agent for them (PM on issue #36, Wed
+            # 17:40; the instructions say so, #189)
             final_text = (final_text or "").rstrip() + "\n\n" + BACKGROUND_NOTE
         model_usage = obj.get("modelUsage")
         providers = sorted(
@@ -1007,26 +1212,20 @@ class StreamParser:
             )
         error: ErrorInfo | None = None
         if failed:
-            message = text if isinstance(text, str) else (self._api_error_text or "")
-            if not message.strip() and subtype.startswith("error"):
-                message = f"claude reported {subtype}"
-                if self._last_user_text:
-                    message += f": {self._last_user_text}"
-            error = classify_error(
-                self._api_error or (subtype if subtype.startswith("error") else None),
-                message,
-                "",
+            error = result_error(
+                obj,
+                self._api_error,
+                self._api_error_text,
+                detail=self._last_user_text,
                 reset_at=self._usage_reset_at,
             )
-            # the race from the result text or the API-error message, as `finish` reads it
-            race_text = f"{message}\n{self._api_error_text or ''}"
-            self.info.refresh_race = is_refresh_race(race_text)
-            if self.info.refresh_race:
-                error = classify_error(None, race_text, "")
-            if is_model_unavailable(obj):
-                # never `usage_limit`, which the credits answer's 429 would give (#1077)
+            self.info.refresh_race = error.kind is ErrorKind.BACKEND_UNAVAILABLE
+            told = obj  # what the API error says of the model hides no sign-in failure (§9.9)
+            if error.kind not in (ErrorKind.AUTH, ErrorKind.BACKEND_UNAVAILABLE):
+                told = with_error_text(obj, self._api_error_text)
+            if is_model_unavailable(told):
                 self.info.model_unavailable = True
-                said = needs_usage_credits(obj)
+                said = needs_usage_credits(told)
                 error = ErrorInfo(
                     kind=ErrorKind.OTHER, message=model_unavailable_message(self.info.model, said)
                 )
@@ -1209,15 +1408,29 @@ async def run_parsed_turn(
     `on_event` may be a coroutine function or a plain callable; `on_start` receives the
     `ClaudeTurn` once its process exists; `stream_input` makes the turn steerable. Returns
     (`TurnInfo`, exit code).
-    """
 
-    async def emit(events: list[BackendEvent]) -> None:
-        for ev in events:
-            if on_event is None:
-                continue
+    A `TurnCompleted` is held until the next event or the process's end, so that the last
+    one, and the returned `TurnInfo`, carry the note of a background task the CLI stopped
+    after the last `result` (`StreamParser.noted`; Codex round 3 on #1266), which the CLI
+    tells of in objects that are no events. Every caller gets the same events, in their order
+    (round 4), the last completion once the process has gone.
+    """
+    held: list[TurnCompleted] = []
+
+    async def deliver(ev: BackendEvent) -> None:
+        if on_event is not None:
             res = on_event(ev)
             if asyncio.iscoroutine(res):
                 await res
+
+    async def emit(events: list[BackendEvent]) -> None:
+        for ev in events:
+            if held:  # any event after it, a further loop's first: it wasn't the last
+                await deliver(held.pop())
+            if isinstance(ev, TurnCompleted):
+                held.append(ev)
+            else:
+                await deliver(ev)
 
     async def started(turn: Any) -> None:
         parser.pgid = turn.pgid
@@ -1230,16 +1443,24 @@ async def run_parsed_turn(
     async def on_object(obj: dict[str, Any]) -> None:
         await emit(parser.feed(obj))
 
-    code, stderr_tail = await run_turn(
-        argv,
-        env=env,
-        cwd=cwd,
-        prompt=prompt,
-        on_object=on_object,
-        on_raw=on_raw,
-        on_start=started,
-        turn_holder=turn_holder,
-        stream_input=stream_input,
-    )
-    await emit(parser.finish(code, stderr_tail))
+    try:
+        code, stderr_tail = await run_turn(
+            argv,
+            env=env,
+            cwd=cwd,
+            prompt=prompt,
+            on_object=on_object,
+            on_raw=on_raw,
+            on_start=started,
+            turn_holder=turn_holder,
+            stream_input=stream_input,
+        )
+        await emit(parser.finish(code, stderr_tail))
+    finally:
+        if held:  # the process is gone, or the run failed: the last completion, noted
+            last = held.pop()
+            kept = parser.noted(last)
+            if kept is not last:
+                parser.info.final_text = kept.final_text
+            await deliver(kept)
     return parser.info, code

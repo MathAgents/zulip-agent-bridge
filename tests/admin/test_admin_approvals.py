@@ -55,21 +55,23 @@ def received(user=103, *, bot=901, channel=42, message=LATE, is_bot=False, is_ac
 # ---------------------------------------------------------------------------------- classes
 
 #: (message, (class, distinct approvers, phrase)) against FLEET: 4 rows, of which alice and bob
-#: have a VM, and 2 spares. The fleet is the rows with a VM; the count is every target.
+#: have a VM, and 2 spares. The fleet is the rows with a VM; the count is every target: a row
+#: named without a VM too, which only adds phrases, while `all` of `!stop` (#1550), `!rollout`,
+#: `!idle-stop` (#1559) and `!uninstall` is the rows with a VM.
 CLASSES = [
-    ("!stop all", (ABOVE_HALF, 1, ("stop", "4"))),
+    ("!stop all", (ABOVE_HALF, 1, ("stop", "2"))),
     ("!stop alice bob carol dave", (ABOVE_HALF, 1, ("stop", "4"))),  # however it is written
     ("!stop dave alice bob", (ABOVE_HALF, 1, ("stop", "3"))),
     ("!stop alice bob", (ABOVE_HALF, 1, ("stop", "2"))),  # every VM there is (review of #339)
     ("!stop alice", (CHANGE, 1, ())),  # half is not more than half
     ("!stop carol dave", (ABOVE_HALF, 1, ("stop", "2"))),  # no VM: the count only adds phrases
-    ("!stop all spares", (ABOVE_HALF, 1, ("stop", "6"))),
+    ("!stop all spares", (ABOVE_HALF, 1, ("stop", "4"))),
     ("!stop spares", (ABOVE_HALF, 1, ("stop", "2"))),
     ("!idle-stop 30 bob", (CHANGE, 1, ())),
-    ("!rollout v0.2.2 all steer=off", (ABOVE_HALF, 1, ("rollout", "4"))),
+    ("!rollout v0.2.2 all steer=off", (ABOVE_HALF, 1, ("rollout", "2"))),
     ("!rollout v0.2.2 alice bob carol", (ABOVE_HALF, 1, ("rollout", "3"))),
     ("!rollout v0.2.2 alice", (CHANGE, 1, ())),
-    ("!idle-stop 30 all", (ABOVE_HALF, 1, ("idle-stop", "4"))),
+    ("!idle-stop 30 all", (ABOVE_HALF, 1, ("idle-stop", "2"))),
     ("!idle-stop 0 bob carol dave", (ABOVE_HALF, 1, ("idle-stop", "3"))),
     ("!start all", (CHANGE, 1, ())),  # §2.5 and §1.5 name !stop, not !start
     ("!launch all spares=2", (CHANGE, 1, ())),
@@ -83,6 +85,7 @@ CLASSES = [
     ("!deactivate-bots all", (DESTRUCTIVE, 2, ("deactivate-bots", "4"))),
     ("!uninstall all", (ABOVE_HALF, 1, ("uninstall", "2"))),
     ("!uninstall alice", (CHANGE, 1, ())),
+    ("!roster retag alice", (REBIND, 2, ("retag", "alice"))),  # #1522: whose the VM is
     ("!final-sync all", (CHANGE, 1, ())),
     ("!export all", (CHANGE, 1, ())),
 ]
@@ -91,6 +94,31 @@ CLASSES = [
 @pytest.mark.parametrize("message, expected", CLASSES)
 def test_each_plan_gets_its_class(message, expected, wheels):
     assert requirement(make(message, layout=wheels), FLEET, CONFIG) == Requirement(*expected)
+
+
+def test_stop_all_counts_the_vms_it_names():
+    """#1550: `all` of `!stop` names the rows with a VM, so `stop <n>` is the VMs it names, and
+    a row without one, which power.py skips, neither adds to it nor to the fleet. Every `!stop
+    all` the bot plans then takes the phrase, as before, but beside an excluded row with a VM,
+    which only a launch by hand gives (`!roster remove` refuses a row with anything provisioned):
+    the fleet counts it and `all` leaves it out, so a plan of at most half the fleet's VMs, as
+    for named rows, takes none, where the rows without a VM made one before."""
+    vms = tuple(Row(f"p{i}", f"198.51.100.{i}") for i in range(4))
+    for rows, phrase in [
+        ((*vms[:2], Row("p8"), Row("p9", host="ws-p9")), ("stop", "2")),  # p9: torn down
+        ((*vms[:1], Row("p8"), Row("p9")), ("stop", "1")),  # was `stop 3`, for one VM
+        ((*vms[:2], replace_excluded(vms[2]), Row("p8")), ("stop", "2")),  # 2 of 3 VMs
+        ((*vms[:2], *map(replace_excluded, vms[2:]), Row("p8")), ()),  # 2 of 4: was `stop 3`
+    ]:
+        fleet = dataclasses.replace(FLEET, rows=rows, spares=())
+        ctx = Context(901, "Workshop admin · harvard-2026", PRODUCTION, Roster(fleet.slugs))
+        action = build(parse("!stop all", ctx), fleet)
+        assert action.targets == tuple(r.slug for r in rows if r.launched and not r.excluded)
+        assert requirement(action, fleet, CONFIG).phrase == phrase, rows
+
+
+def replace_excluded(row: Row) -> Row:
+    return dataclasses.replace(row, excluded=True)
 
 
 def test_unlaunched_rows_never_dilute_the_fleet():
@@ -246,8 +274,8 @@ REFUSED = [
     Case("upper case", "hash", "change", hash6=H6.upper()),
     Case("no phrase, above half the fleet", "phrase", "above-half", alone=True),
     Case("the wrong count", "phrase", "above-half", phrase=("stop", "3")),
-    Case("the wrong verb", "phrase", "above-half", phrase=("start", "4")),
-    Case("a trailing word", "phrase", "above-half", phrase=("stop", "4", "now")),
+    Case("the wrong verb", "phrase", "above-half", phrase=("start", "2")),
+    Case("a trailing word", "phrase", "above-half", phrase=("stop", "2", "now")),
     Case("half the phrase", "phrase", "above-half", phrase=("stop",)),
     Case("a phrase where none is needed", "phrase", "change", phrase=("stop", "1")),
     Case("no phrase, destructive", "phrase", "destructive"),
@@ -303,7 +331,7 @@ def by_id(name: str) -> Case:
 
 def test_the_reasons_say_what_to_do(store, clock):
     _, _, decision = attempt(by_id("no phrase, above half the fleet"), store, clock)
-    assert decision.reason == "P-1 needs the phrase `stop 4` after the hash"
+    assert decision.reason == "P-1 needs the phrase `stop 2` after the hash"
     _, _, decision = attempt(by_id("a phrase where none is needed"), store, clock)
     assert decision.reason == "P-2 takes no phrase"
     for case in REFUSED:
@@ -349,12 +377,15 @@ def test_each_workshop_approves_only_its_own_plans(store):
     assert deck.approve(on_test, test.id, H6, ("stop", "1")).code == "approved"
 
 
-@pytest.mark.parametrize("message", ["!stop all", "!stop dave carol bob alice"])
-def test_above_half_the_fleet_takes_the_phrase_however_written(store, message):
+@pytest.mark.parametrize(
+    ("message", "count"),
+    [("!stop all", "2"), ("!stop bob alice", "2"), ("!stop dave carol bob alice", "4")],
+)
+def test_above_half_the_fleet_takes_the_phrase_however_written(store, message, count):
     plan = posted(store, make(message))
     deck = Approvals(store, CONFIG)
     assert deck.approve(received(), plan.id, H6).code == "phrase"
-    assert deck.approve(received(), plan.id, H6, ("stop", "4")).code == "approved"
+    assert deck.approve(received(), plan.id, H6, ("stop", count)).code == "approved"
 
 
 def test_two_distinct_approvers_and_the_phrase(store):

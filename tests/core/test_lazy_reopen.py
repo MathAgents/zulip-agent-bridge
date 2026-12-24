@@ -8,10 +8,16 @@ VMs, so the loaded threads after the reopen are what the boot costs."""
 from __future__ import annotations
 
 import asyncio
+import json
+from types import SimpleNamespace
 
 import pytest
 from test_fork import OWNER
 from test_fork import restarts as restarts  # the fixture
+
+from zab.backends import codex
+from zab.core.session import DAMAGED, RETRY, SessionActor
+from zab.testing.fake_codex import RpcFailure
 
 pytestmark = pytest.mark.integration
 
@@ -226,3 +232,264 @@ async def test_a_topic_whose_turn_ran_through_a_refused_reopen_says_what_unblock
     (row,) = runtime.store.rows("sessions", topic="busy")
     assert row["state"] == "error" and runtime.store.held(row["id"])
     assert runtime.store.rows("turns", session_id=row["id"], state="running")
+
+
+@pytest.mark.parametrize("fault", ["overloaded", "closed"])
+async def test_a_topics_first_load_that_fails_holds_its_message(restarts, monkeypatch, fault):
+    """As a participant sees it: after a wake, Codex answers the `thread/resume` of a topic's
+    first message "Server overloaded", which isn't sent again (#1592, §8.2), or closes the thread
+    before the turn goes out (#1626). The topic gets one line, its message is held, and `!status`
+    runs it."""
+    rig = await restarts("codex")
+    await rig.start()
+    rig.fake.post_as(OWNER, "@**Test Bot** remember orchid", "topic")
+    await rig.turns(1)
+    await rig.stop()
+    rig.server.restart()  # the wake
+    name = "_thread_resume" if fault == "overloaded" else "_thread_turns_list"
+    answer, failed = getattr(rig.server, name), []
+
+    async def fails_once(params):
+        if not failed and rig.server.requests("thread/resume"):
+            failed.append(params)
+            if fault == "overloaded":
+                raise RpcFailure(-32001, "Server overloaded; retry later.")
+            await rig.server.closed(params["threadId"])
+        return await answer(params)
+
+    monkeypatch.setattr(rig.server, name, fails_once)
+    runtime = await rig.start()
+    await recovered(runtime)
+    rig.fake.post_as(OWNER, "@**Test Bot** what did I ask?", "topic")
+    said = codex.CLOSED if fault == "closed" else "RpcError; use !status to retry."
+    line = f"⚠️ **Bridge** (not Codex): {said}"
+    await until_true(lambda: line in rig.posts("topic"))
+    (row,) = runtime.store.rows("sessions", topic="topic")
+    assert row["state"] == "error" and runtime.store.held(row["id"])
+    assert len(rig.server.requests("thread/resume")) == 1
+
+    rig.fake.post_as(OWNER, "@**Test Bot** !status", "topic")
+    await rig.turns(2)
+    assert any("recovery attempted" in p for p in rig.posts("topic"))
+    assert rig.posts("topic")[-1] == "FAKE_OK 2"
+
+
+async def test_a_bridge_restart_reopens_the_threads_the_app_server_is_closing(
+    restarts, monkeypatch
+):
+    """#1646, as seen on the test VM on 2026-12-23: the bridge alone restarts, and the
+    app-server is closing its idle threads when the reopens reach them, so it refuses each
+    `thread/resume`. Every session opens all the same, without a `!status`, each resume sent
+    once; one whose message waited for the reopen answers it once its thread has closed."""
+    monkeypatch.setattr(codex, "CLOSING_LOOK_S", 0.02)
+    rig = await restarts("codex")
+    await rig.start()
+    topics = [f"topic {n}" for n in range(8)]
+    for topic in topics:
+        rig.fake.post_as(OWNER, f"@**Test Bot** remember {topic}", topic)
+        await rig.turns(1, topic)
+    ids = [thread(rig, topic) for topic in topics]
+    await rig.stop()
+    for sid in ids:
+        rig.server.close_thread(sid)
+    rig.fake.post_as(OWNER, "@**Test Bot** what did I ask?", "topic 3")
+
+    runtime = await rig.start()
+    await recovered(runtime)
+    assert {r["state"] for r in runtime.store.rows("sessions")} == {"idle"}
+    assert sorted(r["threadId"] for r in rig.server.requests("thread/resume")) == sorted(ids)
+    waited = thread(rig, "topic 3")
+    assert len(rig.server.requests("turn/start")) == len(topics)  # its turn waits for the close
+    for sid in ids:
+        await rig.server.closed(sid)
+    await rig.turns(2, "topic 3")
+    assert rig.posts("topic 3")[-1] == "FAKE_OK 2"
+    assert rig.server.loaded == {waited}
+    rig.fake.post_as(OWNER, "@**Test Bot** and you?", "topic 5")
+    await rig.turns(2, "topic 5")
+    assert not [p for topic in topics for p in rig.posts(topic) if "⚠️" in p]
+
+
+@pytest.mark.parametrize("record", ["dropped", "stored"])
+async def test_a_second_bridge_restart_while_a_thread_closes(restarts, monkeypatch, caplog, record):
+    """#1646, item 13 of what #1664 left: the bridge restarts, opens a session whose thread is
+    closing, and restarts again before the thread has closed. The first open dropped the
+    session's identity record (§5.5), so the second is refused: `Session recovery failed:
+    SessionRefused`. The session stays in `error` after the thread has closed, its next message
+    held with the line that says what to do, and `!status` runs it. A session whose thread the
+    first restart resumed, not yet closing (`stored`), has its record, and opens as after one
+    restart."""
+    monkeypatch.setattr(codex, "CLOSING_LOOK_S", 0.02)
+    rig = await restarts("codex")
+    await rig.start()
+    rig.fake.post_as(OWNER, "@**Test Bot** remember orchid", "topic")
+    await rig.turns(1)
+    sid = thread(rig, "topic")
+    await rig.stop()
+    if record == "dropped":
+        rig.server.close_thread(sid)
+    await recovered(await rig.start())
+    await rig.stop()
+    rig.server.close_thread(sid)
+    runtime = await rig.start()
+    await recovered(runtime)
+    (row,) = runtime.store.rows("sessions", topic="topic")
+    failed = "Session recovery failed: SessionRefused" in caplog.text
+    assert (row["state"], failed) == (("error", True) if record == "dropped" else ("idle", False))
+    await rig.server.closed(sid)
+
+    rig.fake.post_as(OWNER, "@**Test Bot** what did I ask?", "topic")
+    if record == "dropped":
+        await until_true(lambda: any("needs recovery" in p for p in rig.posts("topic")))
+        assert len(rig.ended("topic")) == 1 and runtime.store.held(row["id"])
+        rig.fake.post_as(OWNER, "@**Test Bot** !status", "topic")
+    await rig.turns(2)
+    assert rig.posts("topic")[-1] == "FAKE_OK 2"
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+async def test_a_reopen_refused_as_closing_leaves_no_stored_record(restarts, monkeypatch, terminal):
+    """The review of #1690, N1 (§5.5): after a bridge restart the reopen is refused as closing
+    and the turn list fails too, so the session stays in `error`; the thread closes, and the
+    bridge restarts again in the same run of the app-server. The stored identity record is gone:
+    a thread a terminal's client loaded meanwhile is refused, where the record had it resumed
+    and a turn run in that client's environment. With no other client the session opens, and its
+    next message loads the thread and stores a record anew, without a `!status`."""
+    rig = await restarts("codex")
+    await rig.start()
+    rig.fake.post_as(OWNER, "@**Test Bot** remember orchid", "topic")
+    await rig.turns(1)
+    sid = thread(rig, "topic")
+
+    def recorded(runtime):
+        (row,) = runtime.store.rows("sessions", topic="topic")
+        return row["state"], "applied_instance" in json.loads(row["settings_json"])["extra"]
+
+    await rig.stop()
+    rig.server.close_thread(sid)
+
+    async def unreadable(params):
+        raise RpcFailure(-32603, "failed to read thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.server, "_thread_turns_list", unreadable)
+        runtime = await rig.start()
+        await recovered(runtime)
+        await until_true(lambda: recorded(runtime) == ("error", False))
+        await rig.stop()
+    await rig.server.closed(sid, tell=False)
+    if terminal:
+        rig.server.loaded.add(sid)
+    runtime = await rig.start()
+    await recovered(runtime)
+    assert recorded(runtime) == ("error" if terminal else "idle", False)
+    rig.fake.post_as(OWNER, "@**Test Bot** what did I ask?", "topic")
+    if terminal:
+        await until_true(lambda: any("needs recovery" in p for p in rig.posts("topic")))
+        assert len(rig.server.requests("thread/resume")) == len(rig.ended("topic")) == 1
+        rig.server.unload(sid)  # the terminal quit
+        rig.fake.post_as(OWNER, "@**Test Bot** !status", "topic")
+    await rig.turns(2)
+    assert rig.posts("topic")[-1] == "FAKE_OK 2"
+    await until_true(lambda: recorded(runtime) == ("idle", True))
+
+
+NO_ROLLOUT = "no rollout found for thread id {}"
+
+
+async def test_a_refused_resume_after_a_bridge_restart_is_named_in_the_log(
+    restarts, monkeypatch, caplog
+):
+    """#1646: the bridge alone restarts, the app-server keeps the topic's thread loaded and
+    refuses its `thread/resume` twice, in words Codex 0.177.3's source has. The log names the
+    request, the code and the message, redacted, at the reopen and at `!status`; the topic sees
+    neither. The session stays in `error` though the app-server would now accept, until a
+    `!status`, which the line says to send."""
+    rig = await restarts("codex")
+    await rig.start()
+    rig.fake.post_as(OWNER, "@**Test Bot** remember orchid", "topic")
+    await rig.turns(1)
+    native, secret = thread(rig, "topic"), "sk-" + "a1B2" * 8
+    await rig.stop()
+    resume, refusals = rig.server._thread_resume, 2
+
+    async def refusing(params):
+        nonlocal refusals
+        if refusals:
+            refusals -= 1
+            raise RpcFailure(-32600, NO_ROLLOUT.format(native) + f"\n{secret}")
+        return await resume(params)
+
+    monkeypatch.setattr(rig.server, "_thread_resume", refusing)
+    runtime = await rig.start()
+    await recovered(runtime)
+    said = f"{NO_ROLLOUT.format(native)} [redacted openai key]"
+    named = f"RpcError method=thread/resume code=-32600: {said}"
+    logged = [r.getMessage() for r in caplog.records]
+    assert f"Session recovery failed: {named}" in logged
+    (row,) = runtime.store.rows("sessions", topic="topic")
+    assert row["state"] == "error"
+    assert len(rig.server.requests("thread/resume")) == 1  # nothing tries again by itself
+
+    rig.fake.post_as(OWNER, "@**Test Bot** !status", "topic")
+    line = "⚠️ Error: RpcError; use !status to retry · recovery attempted"
+    await until_true(lambda: any(p.startswith(line) for p in rig.posts("topic")))
+    assert f"Status refresh failed: {named}" in [r.getMessage() for r in caplog.records]
+    assert secret not in caplog.text and not any("rollout" in p for p in rig.posts("topic"))
+
+    rig.fake.post_as(OWNER, "@**Test Bot** !status", "topic")
+    await until_true(lambda: any("Idle" in p for p in rig.posts("topic")))
+    assert runtime.store.rows("sessions", topic="topic")[0]["state"] == "idle"
+
+
+@pytest.mark.parametrize(
+    ("stored", "way_out"),
+    [
+        ('{"model": "opus", "extra": {"origin": "imported"}}', RETRY),
+        ('{"extra": null}', DAMAGED),
+        ('{"account": [1]}', DAMAGED),
+        ('{"no such": 1}', DAMAGED),
+        (f'{{"extra": {"[" * 100_000}', DAMAGED),
+    ],
+    ids=["whole", "extra", "account", "unknown", "deep"],
+)
+def test_the_way_out_of_an_error_depends_on_the_stored_settings(stored, way_out):
+    """#1628: `!status` helps only where a reopen can read them (Codex on #1754)."""
+    assert SessionActor.way_out(SimpleNamespace(row={"settings_json": stored})) == way_out
+
+
+async def test_a_damaged_settings_row_holds_up_its_own_session_alone(restarts, caplog):
+    """#1628: a Claude session whose stored settings are no JSON object, as only a hand edit leaves
+    them, kept every bot of the VM from starting. Now its reopen fails, and the other topic is
+    answered. Its own message is held, never run on other settings than it had; `!status` says
+    why, and `!detach`, then a mention, starts a session there. The real `Runtime`, whose start
+    is what failed: about 3 s."""
+    rig = await restarts("claude")
+    await rig.start()
+    for topic in ("hurt", "well"):
+        rig.fake.post_as(OWNER, f"@**Test Bot** remember {topic}", topic)
+        await rig.turns(1, topic)
+    for damaged in ("[]", "null", '{"account": [1]}', "[" * 100_000, "{"):
+        rig.store().update("sessions", {"topic": "hurt"}, settings_json=damaged)
+        (row,) = rig.store().rows("sessions", topic="hurt")
+        hint = rig.runtime.bridges[0].resume_hint(row)
+        assert f"CLAUDE_CONFIG_DIR={rig.tmp}/account claude" in hint
+    await rig.stop()
+
+    for topic in ("hurt", "well"):
+        rig.fake.post_as(OWNER, "@**Test Bot** and the colour?", topic)
+    runtime = await rig.start()
+    await rig.turns(2, "well")
+    await recovered(runtime)
+    way_out = "its stored settings can't be read, so !status fails each time: !detach, then a"
+    line = f"This session needs recovery; {way_out} mention, starts a new session here."
+    await until_true(lambda: any(line in p for p in rig.posts("hurt")))
+    assert "Session recovery failed: JSONDecodeError" in caplog.text
+    assert len(rig.ended("hurt")) == 1
+    rig.fake.post_as(OWNER, "@**Test Bot** !status", "hurt")
+    status = f"⚠️ Error: JSONDecodeError; {way_out} mention"
+    await until_true(lambda: rig.posts("hurt")[-1].startswith(status))
+    rig.fake.post_as(OWNER, "@**Test Bot** !detach", "hurt")
+    await until_true(lambda: rig.posts("hurt")[-1].startswith("Detached."))
+    rig.fake.post_as(OWNER, "@**Test Bot** the colour again?", "hurt")
+    await rig.turns(1, "hurt")

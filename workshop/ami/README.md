@@ -7,7 +7,7 @@ MCP server configured, zab (the `setup-repo` and `preflight` tools; the bridge i
 configured at rollout, [`workshop/admin/README.md` §2](../admin/README.md#2-push_configpy)), **PARI/GP 2.17.4 built from source** with
 the elldata, galdata, seadata, galpol and nflistdata packages (sha256-pinned), GAP, and optionally
 **Magma** and **SageMath 10.9**; TeX Live, Lean
-v4.34.1 with a ready Mathlib workspace, lean-lsp-mcp, the lean4 plugin for both agents,
+v4.36.0 with a ready Mathlib workspace, lean-lsp-mcp for both agents,
 comparator (with landrun, lean4export and nanoda), Codex's `codex-code-mode-host`, and one
 instruction file for both agents. `files/` holds what the build installs besides packages: the
 instructions, the smoke-test sources and the `comparator-run` wrapper; `build_ami.py` copies it
@@ -70,7 +70,7 @@ tags ("Build", below).
 - **For `agent`:**
   - `uv`, and `~/venv`, pinned with hashes (`files/venv-requirements.txt`, compiled from
     `venv-requirements.in`, which lists the packages and says why each is pinned);
-  - **the Codex CLI**, pinned ([SPEC §8.3](../../docs/SPEC.md#83-version-pinning)): the release package of `rust-v0.169.1` (`src/zab/pins.py`), sha256-pinned,
+  - **the Codex CLI**, pinned ([SPEC §8.3](../../docs/SPEC.md#83-version-pinning)): the release package of `rust-v0.177.3` (`src/zab/pins.py`), sha256-pinned,
     in `~agent/.local/lib/codex-<version>`, with `~/.local/bin/codex` a link to its `bin/codex`,
     and the sha256 the download was checked against in
     `~agent/.local/lib/codex-<version>/codex-package.sha256`. The package carries
@@ -79,29 +79,80 @@ tags ("Build", below).
     names. Its config:
     `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`,
     `check_for_update_on_startup = false` and the LMFDB server, `[mcp_servers.lmfdb]`. The VM is
-    disposable and single-purpose, and the agents need `sudo`;
-  - **Claude Code**, pinned, from the native installer. `/etc/claude-code/managed-settings.json`,
-    which the participant's own settings can't override, sets `DISABLE_AUTOUPDATER=1` and turns
-    claude.ai connectors off. It also sets `CLAUDE_CODE_CERT_STORE=system` (#882), so the
+    disposable and single-purpose, and the agents need `sudo`. Three things 0.169.1 did in
+    #1328's probes and 0.177.3 did again in #1532's (the test VM, Dec 7 and Dec 24: `codex exec`
+    in a fresh `CODEX_HOME`, with a dummy key and no credential present, and a config of the
+    probes' own, `check_for_update_on_startup = false` as here and five model providers, without
+    this config's other keys; DECISIONS' verification log, #1328's T1 and T2 row, 2026-12-07, and
+    #1532's row, 2026-12-24; not probed: `codex app-server`, which the bridge runs, or this
+    config). First, its curated plugin sync at start: `git ls-remote` of
+    `https://github.com/openai/plugins.git` with the system's `git`, then
+    `https://api.github.com/repos/openai/plugins`, then the export archive at
+    `https://chatgpt.com/backend-api/plugins/export/curated`, each when the one before failed;
+    no URL had a query string. It logged them only where TLS failed, with the system
+    store hidden or holding a throwaway CA alone; with the VM's store it logged nothing, so what
+    it fetched there wasn't observed. Second, retries of a stream connection that fails, though
+    the model provider set `request_max_retries = 0` and `stream_max_retries = 0`: after the
+    first attempt failed, five more, 5, 10, 20, 40 and 60 s apart, each failure logged with its
+    next wait (`retry_delay=`) and `Reconnecting... waiting for network`, then a sixth wait of
+    60 s, which the probe's 150 s bound cut short. Third, in the one probe of each run whose log shows
+    connection starts (`reqwest` at debug, with the system store hidden), two connection
+    attempts to `https://ab.chatgpt.com/`, 60 s apart: each logged `starting new connection` and
+    a TCP connection made, and nothing after it, so neither a TLS handshake nor a request was
+    observed. The other probes' logging wouldn't have shown such attempts, so whether they made
+    them isn't known;
+  - **Claude Code**, pinned, with no installer run (#1413): `build.sh` downloads the pin's
+    linux-x64 binary from `downloads.claude.ai`, checks it against the pin's SHA-256
+    (`src/zab/pins.py`) before anything runs it, and lays it out as the native installer does,
+    `~agent/.local/share/claude/versions/<version>` with `~/.local/bin/claude` a link to it, as
+    a rollout's `agent_clis.py` does on a VM. Before the first `claude`, it checks the link and
+    the file again and stops on another (#1328); it keeps no other version there. In
+    `~agent/.claude.json` it sets the three keys `claude install` would (`installMethod`,
+    `autoUpdates`, `autoUpdatesProtectedForNative`), so that `claude doctor` doesn't advise
+    running it.
+    `/etc/claude-code/managed-settings.json`,
+    which the participant's own settings can't override, sets `DISABLE_AUTOUPDATER=1` and
+    `DISABLE_UPDATES=1` (#1413) and turns claude.ai connectors off. By the first, the CLI's
+    background update check is off; by the second, `claude update` and `claude install` refuse,
+    with `Updates are disabled by your administrator. Contact your IT team to get the latest
+    version.` It also sets `CLAUDE_CODE_CERT_STORE=system` (#882), so the
     requests that take Claude Code's own CA list trust the system store alone, not also its
-    bundled roots, which include emSign ECC Root CA - G3 in the pinned 2.1.283. There, those
-    requests were seen to include the messages API and its settings fetches. A request without
-    that list, such as a plain `fetch`, still gets the bundled roots: only a pin of 2.1.304, or
-    of a later release byte-searched the same way, takes G3 out of them (#859). The LMFDB server
-    is added at user scope. The bridge sets its own
-    permission mode ([SPEC §9.5](../../docs/SPEC.md#95-permissions)). A CLI is upgraded deliberately, by hand on each VM; a Codex
-    upgrade also needs a bridge release with the new pin ([SPEC §8.3](../../docs/SPEC.md#83-version-pinning));
+    bundled roots, unless the system store is empty. On 2.1.283, the pin before v0.2.22, those
+    requests were seen to include the messages API and its settings fetches, and by a reading
+    of its bundle a request without that list, such as a plain `fetch`, got the bundled roots,
+    emSign ECC Root CA - G3 among them (#859). On the pin since, 2.1.311, what the setting does
+    was probed on the test VM: DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07).
+    A byte search found none of G3's forms in 2.1.311 (DECISIONS 2026-12-07); G3's SHA-256 is
+    there twice, as the first entry of the CLI's own root deny list (#1328), so a grep for that
+    fingerprint finds it.
+    The LMFDB server is added at user scope. The bridge sets its own
+    permission mode ([SPEC §9.5](../../docs/SPEC.md#95-permissions)). Both CLIs are upgraded by a rollout
+    of a release whose pins are the new versions ([SPEC §8.3](../../docs/SPEC.md#83-version-pinning)):
+    its `agent_clis.py` downloads each pinned file, checks it and links it itself, running
+    neither `claude install` nor `claude update`, so `DISABLE_UPDATES` doesn't stop it;
   - **zab**, from the release tag (`--zab-tag`) or a wheel built from it (`--zab-wheel`), for
     `zab setup-repo`, which `provision_repos.py` runs on each VM, and `zab preflight`;
-  - **Lean 4:** elan, Lean v4.34.1, and `~/lean/workspace`, a Lake project on Mathlib's tag
-    `v4.34.1` with its cache built; `lean-lsp-mcp` for both CLIs (Codex's with a 900 s tool
-    timeout); the `lean4` plugin of lean4-skills for both (under Codex its hooks run only once
-    the participant trusts them in `/hooks`; the skill works either way); comparator with
+  - **Lean 4:** elan, Lean v4.36.0, and `~/lean/workspace`, a Lake project on Mathlib's tag
+    `v4.36.0` with its cache built; `lean-lsp-mcp` for both CLIs (Codex's with a 900 s tool
+    timeout); no plugin installed for either agent, beside Claude Code's own built-in ones
+    (DECISIONS D47, #1302: the images from AMI v2 (D22) through the Nov 18 one carry
+    lean4-skills' `lean4` plugin for Claude Code, and for Codex where its best-effort install
+    succeeded, and the VMs launched from them keep it. A rollout installs the agents'
+    instructions on those VMs too, so `files/agent-instructions.md` keeps one sentence for them,
+    on purpose: "If the lean4 plugin is installed, its advice to prime a cache … doesn't apply on
+    this VM". It goes, with its line in `tests/workshop/test_ami.py`, once no VM has the plugin
+    (#1328). A build on such an image, `--base-ami`,
+    stops in step 6, as it does on any plugin installed, since it removes none, and when it
+    can't read Claude's plugin list or Codex's `config.toml`); comparator with
     landrun, lean4export and the nanoda kernel in `/usr/local/lib/comparator`, run through
-    `comparator-run` in a systemd user unit without `AF_UNIX`, for Lean v4.34.1 projects only;
+    `comparator-run` in a systemd user unit without `AF_UNIX`, for Lean v4.36.0 projects only
+    (an image built before #1539 has Lean v4.34.1 and its comparator, for v4.34.1 projects only;
+    a rollout tells each VM's agents their own version, from its tools list);
   - **Julia 1.12.7 and Oscar 1.8.2**, precompiled, with HomotopyContinuation.jl added to Oscar's
     environment;
-  - **SageMath 10.9** (conda-forge, `python=3.12`, `--with-sage`). `~agent/.local/bin/sage` is a
+  - **SageMath 10.9** (conda-forge, `python=3.12`, `--with-sage`), on Miniforge 26.9.4-2, whose
+    installer is checked against its SHA-256 before it runs (#1413); a `--base-ami` builder that
+    has a `~agent/miniforge` already keeps that one, unchecked. `~agent/.local/bin/sage` is a
     wrapper (`files/bin/sage`) that puts the Sage environment's `bin` first on `PATH`, as `conda
     activate` does, so that Sage's `giac(…)`, `r(…)` and `gap(…)` find Sage's own programs. An
     image built before the wrapper has a link there instead, which a rollout replaces with the
@@ -169,16 +220,15 @@ policy: when any process of a unit is OOM-killed, it stops the whole unit. The a
 run in the bridge's unit (Claude's) and in the Codex daemon's, so both units now carry
 `OOMPolicy=continue` (`zab service install`,
 [SPEC §13.3](../../docs/SPEC.md#133-systemd-user-units-linux)): the job alone ends, and its turn
-sees it killed. The size is SPEC §7.10's peak, every turn in Lean at once, at its recorded sizes
-and a guess at the `claude` processes', which nobody has measured yet: 2.2 to 4.2 GB beyond the
-VM's 32.9 GB, which the kernel moves out of memory, idle processes' first, such as the Codex
-threads' `lean-lsp-mcp` children (about 54 MB each). 5 GiB (5.37 GB) holds the high end with
-about 1.2 GB to spare, where 4 GiB left 0.1 GB; the margin rests on that guess, and on how the
-recorded Lean figures were converted from kB, both owed a measurement by the next check build.
-8 GiB also held about two of Codex's idle Lean servers more; at such a peak the OOM killer now
-takes a background job first, if one runs (SPEC §7.14), then a Lean server or a `claude`, and
-its turn sees it killed. A job that outgrows the VM's memory is killed after 5 GiB of swap
-instead of 8, and alone. The swap's size doesn't change the bill, only the volume's headroom.
+sees it killed. The size is by SPEC §7.10's peak, every turn in Lean at once, at the sizes measured
+on Dec 24: 37.1 GB with one part of Mathlib in each turn's file, 4.2 GB beyond the VM's 32.9 GB,
+which the kernel moves out of memory, idle processes' first, such as the Codex threads'
+`lean-lsp-mcp` children (about 54 MB each). 5 GiB (5.37 GB) holds that with 1.1 GB to spare. It
+doesn't hold 20 turns with `import Mathlib` each, 42.7 GB, but 17 of them; 8 GiB would hold 19.
+Past the limit the OOM killer takes a background job first, if one runs (SPEC §7.14), then a Lean
+server or a `claude`, and its turn sees it killed. A job that outgrows the VM's memory is killed
+after 5 GiB of swap instead of 8, and alone. The swap's size doesn't change the bill, only the
+volume's headroom.
 The arithmetic, and why not `OOMScoreAdjust=`: DECISIONS, 2026-11-08.
 
 ## First boot
@@ -201,8 +251,8 @@ templates, every value shell-quoted. It runs once, as root, at the instance's fi
      images have none, and it holds what a VM's busiest moment needs beyond its memory. VMs
      launched before #997 keep their 8 GiB file
      (["The image's footprint"](#the-images-footprint) says why 5 GiB);
-   - Claude Code's auto-updater off (`DISABLE_AUTOUPDATER` in the managed settings),
-     claude.ai connectors off, and its own CA list on the system store
+   - Claude Code's updates off (`DISABLE_AUTOUPDATER`, and `DISABLE_UPDATES` since #1413, in the
+     managed settings), claude.ai connectors off, and its own CA list on the system store
      (`CLAUDE_CODE_CERT_STORE=system`, #882), merged into the file with every other key kept.
      A file that isn't a JSON object is left as it is;
    - Codex's update check off, `check_for_update_on_startup = false`, written at the top of
@@ -296,6 +346,23 @@ file). If the lookup fails, the value is empty, and `build_ami.py` refuses an em
 --codex-version 0.169.1 --codex-sha256 "$(gh api repos/openai/codex/releases/tags/rust-v0.169.1 --jq '.assets[] | select(.name == "codex-package-x86_64-unknown-linux-musl.tar.gz") | .digest | ltrimstr("sha256:")')"
 ```
 
+Likewise a Claude Code release other than the pinned one needs `--claude-sha256`, the sha256 of
+its `linux-x64` binary, which `build.sh` checks the download and the installed binary against
+(#1328, #1413), and so do the smoke tests, `--smoke-only`'s included. The release's
+`manifest.json` gives it, and Anthropic signs that manifest. `claude_pin.py` downloads the
+manifest, its signature and Anthropic's release key, and prints the checksum only if `gpg` finds
+the signature valid and by the key whose fingerprint Anthropic's setup page gives ("Binary
+integrity and code signing", https://code.claude.com/docs/en/setup):
+`31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`. A failed check prints why, and gives an empty
+value, which `build_ami.py` refuses. For release X.Y.Z:
+
+```bash
+--claude-version X.Y.Z --claude-sha256 "$(python3 workshop/ami/claude_pin.py X.Y.Z)"
+```
+
+At a pin bump, `python3 workshop/ami/claude_pin.py X.Y.Z` prints the value of `CLAUDE_SHA256` for
+`src/zab/pins.py` and `build.sh`.
+
 **Pre-flight on the building machine** (about 10 minutes):
 1. `aws sts get-caller-identity --profile "$P"` shows the account; `--account-id` is required, and
    is compared with it before anything is created.
@@ -314,10 +381,24 @@ file). If the lookup fails, the value is empty, and `build_ami.py` refuses an em
 The build checks Claude Code's `Auto-updates: disabled` itself, on the builder and on the smoke
 instance: nothing of the agents runs on the building machine.
 
-The run is detached so that a closed session cannot kill it half-way; if it is killed anyway,
-`SIGTERM`/`SIGHUP` run the cleanup (terminate, delete the group and key pair), and the builder
-itself halts, and so terminates, after four hours (`shutdown -h +240` with
-`InstanceInitiatedShutdownBehavior=terminate`; the smoke instance after 90 minutes). A wheel
+**To stop a build,** run the `kill <pid>` that its log gives near the start (`to stop this build,
+and end its instance: kill <pid>`), then wait for the log's `terminating i-…` and for the
+process to end: a `WARNING` after that names what to remove yourself. Ctrl-C, or a signal to the
+whole process group, does the same (#1445): the first `SIGINT`, `SIGTERM` or `SIGHUP` terminates
+the instance and deletes the group and the key pair, `--keep` or not, and later ones are ignored.
+An image already requested stays, and AWS may go on making it. Two things can leave the instance
+running: `kill -9`, which runs no cleanup, and a cleanup that can't reach AWS, which tries the
+termination 12 times, 10 s apart, then says `WARNING terminate i-… yourself`.
+
+The run is detached so that a closed session cannot kill it half-way. If its process is lost all
+the same, the builder itself halts, and so terminates, after four hours (`shutdown -h +240` with
+`InstanceInitiatedShutdownBehavior=terminate`; the smoke instance after 90 minutes). The group and
+the key pair stay. That shutdown doesn't cover everything: it is set by the first ssh session
+(`safety shutdown in … min` in the log), cancelled on the builder just before the image is taken
+(`builder cleaned` in the log), and set again after the smoke instance's reboot. An instance whose
+build is lost outside it runs, and is billed, until you terminate it, so look for one tagged
+`role=ami-build` after any build that didn't end by itself or that lost its connection to AWS.
+A wheel
 must be built from the release tag, not from `main`: `build_ami.py` refuses a wheel whose version
 does not match `--zab-tag`.
 
@@ -330,8 +411,28 @@ does not match `--zab-tag`.
   `--smoke-only`, on 100 GiB), IMDSv2 required, no IAM role, in a temporary security group that admits SSH from the
   building machine's egress address only, with a temporary key pair imported from `--ssh-public-key`.
   Its default, `~/.ssh/id_ed25519.pub`, is usually a personal key: pass the dedicated key's,
-  `~/.ssh/zab-deployer.pub`, whose agent in [BOOTSTRAP §2.1](../../docs/BOOTSTRAP.md#21-the-key)'s terminal serves the build's ssh. The host key is checked against the fingerprints cloud-init
-  prints to the instance console. Group and key pair are deleted at the end, also on failure.
+  `~/.ssh/zab-deployer.pub`, whose agent in [BOOTSTRAP §2.1](../../docs/BOOTSTRAP.md#21-the-key)'s terminal serves the build's ssh. The build's ssh and scp read neither `~/.ssh/config` nor the system's ssh config (`-F /dev/null`), so a proxy or an identity set there doesn't apply: the agent, or `--ssh-key-file`, serves the key. Group and key pair are deleted at the end, also on failure.
+- **The host key** that `ssh-keyscan` reads from the builder, and later from the smoke
+  instance, is checked against the fingerprints cloud-init prints to that instance's console,
+  before the first ssh session, and pinned under the instance's ID (`HostKeyAlias`), so that
+  each instance's sessions accept its own key alone, even at an address AWS gave the builder
+  before. The build reads the latest console output (`Latest=True`; the default output of a
+  Nitro instance stays empty), which shows them about a minute after ssh answers (DECISIONS'
+  verification log, 2026-10-05), 61 times, 15 s apart (about 15 minutes, plus the reads' own
+  time), as long as `launch.py` waits for them. The log then shows `host key SHA256:… matches the console output`, once for the
+  builder and, with `--smoke`, once more for the smoke instance (`--smoke-only`: that one
+  alone). Nothing is trusted on first contact (#1445): either stop below ends the build at that
+  instance, before anything is copied to it or run on it, and terminates it (`--keep` leaves
+  it). After `ERROR RuntimeError: pinned host key SHA256:… is not in the console output {…}`,
+  the key that answered the scan is not one the instance's console printed: most likely something
+  other than the instance answered it. Find out what before you build again, rather than simply
+  running the build again. After `ERROR RuntimeError: the console of i-…
+  showed no host key fingerprints in 61 reads, 15 s apart: …`, run the build again with
+  `--keep`, read the kept instance's console with `aws ec2 get-console-output --profile "$P"
+  --region <region> --instance-id i-… --latest --output text`, then terminate it and delete its
+  group and key pair, as the `--keep` line says (no safety shutdown was set on it). A stop at
+  the smoke instance comes after the image: `--smoke-only ami-…` tests it again. A `--base-ami`
+  whose cloud-init doesn't print the fingerprints can't be built from.
 - The Magma files are copied for the build only: the installation tree is tarred without any
   licence file, and the licence and the licence setup script go up separately (`chmod 0600` and
   `0700`). The last command on the builder, right before the image is taken and checked so that a
@@ -342,9 +443,15 @@ does not match `--zab-tag`.
 - `build.sh` takes about 70 minutes on the builder: PARI from source, conda for Sage, the 1 GiB
   Magma copy, TeX Live (about 3.3 GB), Lean with the Mathlib cache (about 12 GB) and the wider
   stack. `--smoke` adds a fresh instance's boot, warm-up and checks, before and after a reboot.
-  `build.sh` is idempotent; `--keep` leaves a failed builder running for inspection.
+  `build.sh` is idempotent. `--keep` leaves a failed builder running for inspection, without the
+  step's downloads, and with its group and key pair, which you then delete. It may have no
+  safety shutdown: one kept after a host-key stop has none yet, and one kept once the builder was
+  cleaned for the image has none any more. Then it runs, and is billed, until you terminate it.
 - The builder is `--instance-type` (default `m7a.xlarge`); the smoke instance runs on the fleet's
-  type, `--smoke-instance-type` (default `m7a.2xlarge`, DECISIONS D23).
+  type, `--smoke-instance-type` (default `m7a.2xlarge`, DECISIONS D23). Both must be Nitro-based
+  types, as the defaults are: the host-key check reads the latest console output, which EC2
+  supports on Nitro-based instances only (the EC2 User Guide's "Instance console output"); on
+  another type nothing documents what that read returns, and the check fails closed.
 - `--smoke-only ami-…` runs just the smoke test against an existing image (`--assume-magma`,
   `--assume-sage` say what it contains).
 
@@ -503,14 +610,21 @@ image, before and after a reboot:
   (seadata), `galoisgetpol(10,1)` (galpol) and `nflist("A5", …)` (nflistdata) work; GAP's
   `SmallGroup`, and its Alnuth package, which needs `/usr/bin/gp`;
 - `codex --version` and `claude --version` match the pins. With `--codex-sha256`, the hash
-  recorded in `~agent/.local/lib/codex-<version>/codex-package.sha256` matches it. `claude
-  doctor` says `Auto-updates: disabled`; both CLIs have the LMFDB server configured; `zab --version`;
+  recorded in `~agent/.local/lib/codex-<version>/codex-package.sha256` matches it. Before
+  `claude` runs, `~agent/.local/bin/claude` resolves to the executable regular file
+  `~agent/.local/share/claude/versions/<version>`, whose SHA-256 is the pin's or
+  `--claude-sha256`'s; otherwise the smoke test stops there (`build.sh`'s step 6 checks it
+  first, #1328). `--smoke-only` of an image with another version needs both `--claude-version`
+  and `--claude-sha256`, or it is refused (#1413). `claude
+  doctor` says `Auto-updates: disabled (set by env: DISABLE_UPDATES)` and `Config install
+  method: native`, with no warning that the `config install method is` another (#1413: an image
+  built before it fails the first in a `--smoke-only` run); both CLIs have the LMFDB server configured; `zab --version`;
   `import cypari2`; sudo for `agent`; `/etc/machine-id` and the SSH host keys differ from the
   builder's;
 - every `bin/` entry that the Codex package's `codex-package.json` names, such as 0.169.1's
   `bin/codex-exec-server`, is an executable file in the installed package;
 - `codex-code-mode-host --help` runs next to the real `codex`; `claude mcp get lean-lsp` reports
-  Connected, and `lean4@lean4-skills` is enabled; both instruction files exist; `latexmk -pdf`
+  Connected; both instruction files exist; `latexmk -pdf`
   builds the smoke file (amsart, tikz-cd, xy, biblatex, cleveref); `lake env lean` runs the
   Mathlib smoke file from `~/lean/workspace`; `comparator-run` accepts the smoke challenge; and
   `python3`, `lean`, `lake`, `latexmk` and `comparator-run` resolve on the services' `PATH`;
@@ -536,13 +650,18 @@ image, before and after a reboot:
   from `/etc/ssl/certs/ca-certificates.crt` and finds hashed ones beside it: with the store
   empty or unreadable, Claude Code would fall back to its bundled roots (#882);
 - neither `SSL_CERT_FILE` nor `CODEX_CA_CERTIFICATE` is set for `agent`
-  (`files/bin/ca_env.py`, #882): either adds roots to the system store's, and Codex 0.157.1
-  then also trusts reqwest's built-in roots, G3 among them (#859). It reads the login shell
+  (`files/bin/ca_env.py`, #882): either adds roots to the system store's. With either, Codex
+  0.157.1's HTTPS client also trusted reqwest's built-in roots, G3 among them (probed for #859;
+  its WebSocket client took the system store and the file only). With either, the HTTPS clients
+  of 0.169.1, the pin from v0.2.22 to v0.2.25, and of 0.177.3, the pin since v0.2.26, add roots
+  of their own (DECISIONS' verification log: #1328's T1 and T2 row of 2026-12-07, #1532's row of
+  2026-12-24), built into their binaries, in which none of G3's forms searched was found (#859's
+  row of 2026-12-07, #1517's G3 row of 2026-12-12). It reads the login shell
   (`bash -lic`, as an SSH session starts it), the user manager's environment, which
   zab.service inherits, and zab.service's own `Environment=` (none on the image: `zab service
   install` writes it, and the same lines for `codex-app-server.service`). It doesn't read
   `~/.pam_environment` or the `env` of Claude Code's settings. The report names each variable
   set and where, never its value; a place it can't read fails it;
-- uv is 0.13.4 or newer, whose built-in roots lack that root (#816): `!rollout` installs the
-  bridge through it. Step 4 installs the newest where uv is missing or older, as on a builder
-  that kept the uv of an earlier run.
+- at the end of the build, `uv` and `uvx` are step 4's pin, 0.13.7, the admin server's too,
+  whose built-in roots lack that root (#816): `!rollout` installs the bridge through it. Step 4
+  places the pin at every run, from the release's tarball checked against its SHA-256 (#1413).

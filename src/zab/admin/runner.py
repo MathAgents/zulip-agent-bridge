@@ -52,14 +52,17 @@ log and scrubber (`AdminServer`).
   failed; the outcome is in the audit log, and the result says so when `apply_end` could not be
   written. §2.7's reloads come
   before each scrub that something is posted from: each progress edit, after its snapshot of the
-  output, reloads the secrets if `out/` changed (`watch_secrets`: a key the snapshot holds was
-  written to its file before it was printed), and `_end` reloads them all before the output is
+  output, reloads the secrets if a secret's file or `out/` changed (`watch_secrets`: a key the
+  snapshot holds was written to its file before it was printed), and `_end` reloads them all
+  before the output is
   saved and the result posted. No step's output is posted in between: a progress edit shows the
-  last line only, which is the running step's. After the result, still under the lock, the
-  encrypted backup (`backup.Backups.after`, §1.7) if the apply changed a workshop's directory,
-  or the last backup failed; its failure is said in the topic and changes nothing here. A
-  cancelled apply stays APPLYING: the next start marks it INTERRUPTED (`PlanStore.recover`)
-  and says so, and it never runs again on its own.
+  last line only, which is the running step's. A reload adds to the registry, so a secret
+  replaced while a step ran is scrubbed under its old value as well as its new one, and the
+  GitHub token a step is given is registered as the runner reads it (`_token`, #1300). After
+  the result, still under the lock, the encrypted backup (`backup.Backups.after`, §1.7) if the
+  apply changed a workshop's directory, or the last backup failed; its failure is said in the
+  topic and changes nothing here. A cancelled apply stays APPLYING: the next start marks it
+  INTERRUPTED (`PlanStore.recover`) and says so, and it never runs again on its own.
 - **The roster lock** (#646). A slug is unique on the server (§2.1), and each roster verb's
   plan hashes the other workshops' rosters and the retired slugs. An apply of a roster verb
   (`!roster import`, `sync`, `remove`, `restore`, `rename`: the verbs that add, rename or
@@ -85,7 +88,9 @@ log and scrubber (`AdminServer`).
   protection and teardown act on the VMs tagged with the slug exactly (`Live.tagged`). At plan
   time and at the apply's recheck, a row for which the two differ is refused, with what to fix,
   and so is a row with no VM found, unless the plan says `unsynced`; both are hashed. The plan
-  shows each row's VMs as found.
+  shows each row's VMs as found. The apply then reads the tag again just before the row's
+  protection off and its teardown (`TagGuard`, #1484), and stops the row when it is on any other
+  VM than the one approved.
 """
 
 from __future__ import annotations
@@ -111,10 +116,14 @@ from zab.admin import kept, monthend
 from zab.admin.actions import (
     DRY_RUN,
     IDLE_STOP_DEFAULT,
+    KEPT_CELL,
     MONTH_END,
+    NAMED_CELL,
+    NO_VM,
     NOTHING,
     RETIRE,
     TARGETS,
+    UNRECORDED,
     VERBS,
     Action,
     ActionError,
@@ -125,11 +134,12 @@ from zab.admin.actions import (
     Step,
     build_run,
     digests,
+    protection_note,
     target_material,
 )
 from zab.admin.fleet import ApplyEnd, FleetError, RowEnd, read_roster, roster_rows
-from zab.admin.grammar import Command, Selection
-from zab.admin.planning import NOTE_CHARS, PART, Job, Prepared
+from zab.admin.grammar import VERSION_RE, Command, Selection
+from zab.admin.planning import NOTE_CHARS, PART, Job, Prepared, noted_vm
 from zab.admin.plans import APPLYING, APPROVED, DONE, EXPIRED, FAILED, STALE, Plan, fingerprint
 from zab.admin.reads import footer, short
 from zab.admin.scrub import (
@@ -348,9 +358,13 @@ class Ran:
 
 class Rows:
     """Each row's cells as a per-row apply goes (module doc), in the action's order of rows and
-    stages; `vms`, each row's VMs at apply (`Live.vms`)."""
+    stages; `vms`, each row's VMs at apply (`Live.vms`); `approved`, for a `!retire` and a
+    month-end run, the VM tagged with each row's slug as approved, the only one its protection
+    off and teardown may start for (`TagGuard`, `RunHooks`), which its lines name (#1484)."""
 
-    def __init__(self, action: Action, vms: Mapping[str, str]) -> None:
+    def __init__(
+        self, action: Action, vms: Mapping[str, str], approved: Mapping[str, str] | None = None
+    ) -> None:
         mine = [step for step in action.applied if step.row]
         self.cells: dict[str, dict[str, str]] = {step.row: {} for step in mine}
         self.stages = list(dict.fromkeys(step.stage for step in mine))
@@ -358,6 +372,10 @@ class Rows:
         self.stopped: set[str] = set()
         self.seconds: dict[str, float] = {}  # each row's steps' time, in seconds
         self.vms = vms
+        self.approved = dict(approved or {})
+        #: the rows that an earlier run of the same schedule held and didn't end: it may have
+        #: done steps their cells don't show, and their lines say so (`_after`; #1484)
+        self.resumed: frozenset[str] = frozenset()
 
     def resume(self, steps: Sequence[Step], finished: Mapping[str, Mapping[str, object]]) -> None:
         """A month-end run's rows resumed (#570): the stages an earlier run of the same schedule
@@ -388,7 +406,7 @@ class Rows:
             cells[step.stage] = "not run"
             return True
         if step.vm and not self.vms.get(step.row):
-            cells[step.stage] = "skipped: no VM" if step.gone else "failed: no VM"
+            cells[step.stage] = NO_VM if step.gone else "failed: no VM"
             if not step.gone:
                 self.stopped.add(step.row)
             return True
@@ -400,10 +418,12 @@ class Rows:
         self.cells[step.row][step.stage] = cell
         self.stopped.add(step.row)
 
-    def ran(self, step: Step, ran: Ran, seconds: float = 0.0) -> None:
-        self.cells[step.row][step.stage] = ran.cell
+    def ran(self, step: Step, ran: Ran, seconds: float = 0.0, *, stored: bool = True) -> None:
+        """`step` ran; `stored`: False for an export that left no new archive (`archive_id`)."""
+        cell = NO_ARCHIVE if ran.ok and not stored else ran.cell
+        self.cells[step.row][step.stage] = cell
         self.seconds[step.row] = self.seconds.get(step.row, 0.0) + seconds
-        if not ran.ok and not step.tolerated:
+        if cell != "ok" and not step.tolerated:
             self.stopped.add(step.row)
 
     def retired(self, row: str) -> bool:
@@ -504,27 +524,63 @@ def _step_record(ran: Ran) -> dict[str, Any]:
 
 
 #: Why a step that halted its starts with every row done fails the apply (#1031; `Ran.halted`).
+#: A start that can't be read counts as a use that can't (`power.START_UNREAD`, #1410).
 HALTED_DONE = (
-    "it halted its starts, as the use of 3 VMs in a row that it started couldn't be read, and did "
-    "every row all the same: tell a deployer"
+    "it halted its starts, as the use or the start of 3 VMs in a row that it started couldn't be "
+    "read, and did every row all the same: tell a deployer"
 )
+#: The steps that an apply runs on into after such a step: reads alone, `!rollout`'s status
+#: read (`!trust-fix` has no step after its fix). Before any other, the halt stops the apply as
+#: any failure does (#1031 item 10): a change would run on a fleet whose use check is broken.
+READS_AFTER_HALT = frozenset({"admin/status.py"})
+
+
+def halted_done(steps: Sequence[Ran], total: int) -> bool:
+    """Every step of `total` ran and exited 0 but one that halted its starts with every row
+    done (#1031): the ledger takes the apply as an exit 0 (`ApplyEnd.halted`), and its title
+    names the halt. A later step that failed is named instead (item 8)."""
+    halts = any(r.halted_done for r in steps)
+    return halts and len(steps) == total and all(r.ok or r.halted_done for r in steps)
+
+
 #: The cell of a month-end run's row cancelled during the run, before its step (#570).
 CANCELLED_CELL = "cancelled"
-#: The cell of a `!retire`'s step that ran but whose `retire_step` record couldn't be written,
-#: or may not have been (an error after it landed): not on record, so not done as the ledger
-#: has it (#837), though the step ran (`stopped_row`, `_put_back`).
-UNRECORDED = "failed: may not be on the audit log"
-#: The cells of a step that ran: `ok`, or one whose record may not be on the log.
+#: The cells of a step that ran: `ok`, or one whose record may not be on the log (`UNRECORDED`).
 RAN = ("ok", UNRECORDED)
+
+
+def archive_id(step: Step) -> tuple[int, ...] | None:
+    """The archive a `!retire`'s row's `export` stores (`collect_exports.py`, its `--out-dir`), as
+    its inode and mtime; () when there is none, or for any other step; None when it can't be
+    read (`stored_new`)."""
+    if step.stage != "export":
+        return ()
+    out_dir = step.argv[step.argv.index("--out-dir") + 1]
+    try:
+        found = os.stat(Path(out_dir) / f"export-{step.row}.tar.gz")
+    except FileNotFoundError:
+        return ()
+    except OSError:
+        return None
+    return found.st_ino, found.st_mtime_ns
+
+
+def stored_new(before: tuple[int, ...] | None, after: tuple[int, ...] | None) -> bool:
+    """Whether an export stored a new archive, by its `archive_id` before and after: one is there
+    now, and it isn't the one from before. False when either can't be read: an old archive may
+    have been there, unseen (Codex round 1 on #1631)."""
+    return bool(after) and before is not None and after != before
 
 
 def unrecorded(cell: str) -> str:
     """The cell of a step whose `retire_step` record may not be on the log, keeping how the
     step went (Codex round 1 on #860): `UNRECORDED` for one that exited 0, which ran (`RAN`);
     else its own failure, or its skip, said failed, so that the row stops there, and the note:
-    neither counts as a step that ran."""
+    neither counts as a step that ran. A guard's stop, whose step never began, stays one (#1484)."""
     if cell == "ok":
         return UNRECORDED
+    if cell.startswith("stopped: "):
+        return f"{cell}, may not be on the audit log"
     said = cell if cell.startswith("failed") else f"failed: {cell}"
     return f"{said}, may not be on the audit log"
 
@@ -537,7 +593,19 @@ RESULT_ROOM = 600
 #: A row's cell for a script's exit that says why by itself: final_sync.py's `GONE`, the row's
 #: repository deleted or transferred by its participant (#714).
 GONE_CELL = "repository gone"
-EXITS = {("admin/final_sync.py", 4): GONE_CELL}
+#: protect.py's `NAMED` and teardown.py's `NOTHING_ENDED` (#1404): `actions.NAMED_CELL`,
+#: `actions.KEPT_CELL`.
+EXITS = {("admin/final_sync.py", 4): GONE_CELL, ("aws/protect.py", 3): NAMED_CELL,
+         ("aws/teardown.py", 3): KEPT_CELL}  # fmt: skip
+#: The cell of a `!retire`'s row's export that exited 0 and stored no archive, as
+#: collect_exports.py does for a row not provisioned, which it skips (#1484, item 17).
+NO_ARCHIVE = "failed: no archive"
+#: Which row to fix when two name one VM, as the stopped rows' lines say it (#1404): the
+#: script's output names it, by the VM's tag (Codex round 1 on #1424).
+STALE_IP = (
+    "its output says which row is likely wrong, by the VM's `participant` tag, as a rule one "
+    "whose `ip` is stale (ORGANIZERS §7.2)"
+)
 
 
 def vms_found(
@@ -569,10 +637,13 @@ def vms_found(
             many.append(row)
             lines.append(f"{row}: {found}: more than one VM")
         else:
-            ip = next((r.ip for r in fleet.rows if r.slug == row), "")
-            away = addressed is not None and ip and addressed.get(row) != found
+            r = next((r for r in fleet.rows if r.slug == row), None)
+            named = r and (  # how the roster names its VM (#917)
+                f"its roster instance {r.instance}" if r.instance
+                else r.ip and f"at its roster address {r.ip}")  # fmt: skip
+            away = addressed is not None and named and addressed.get(row) != found
             lines.append(f"{row}: {found}" + (
-                f", not at its roster address {ip}: its steps can't reach it" if away else ""
+                f", not {named}: its steps can't reach it" if away else ""
             ))  # fmt: skip
     why = ""
     if many and not wrong:
@@ -584,8 +655,9 @@ def vms_found(
     if wrong:
         why = (
             f"{', '.join(wrong)}: its steps reach VMs (by its address, or a tag in another case) "
-            "other than those tagged participant=<slug>, which its teardown ends: tag the VM "
-            "exactly (a spare handed over keeps participant=zab-spare-N), or end it by hand"
+            "other than those tagged participant=<slug>, which its teardown ends: "
+            f"`!roster retag {wrong[0]}` tags the VM as the row's (a spare handed over keeps "
+            "participant=zab-spare-N), or end it by hand"
         )
     elif none and action.verb != "retire":  # the schedule's (#570): no `unsynced` there
         why = (
@@ -607,6 +679,23 @@ def _settings(action: Action) -> dict[str, Any]:
     target row's named values of the five settings, and push_config's defaults for the rest
     (`kept.record`), which the ledger reads (`fleet.Ledger`). Nothing for another plan."""
     return {} if action.settings is None else {"settings": dict(action.settings)}
+
+
+def _left_out(action: Action) -> dict[str, Any]:
+    """What a `!rollout` of `all`'s `apply_start` and `apply_end` add (#1559): the rows still in
+    the workshop that `all` left out (`Action.left_out`), which the ledger reads. A field of its
+    own, never one of `settings`: an earlier release's `kept.read` refuses a `settings` with a
+    key it doesn't know, and would forget the rows' records. Nothing for another plan."""
+    return {} if action.left_out is None else {"left_out": list(action.left_out)}
+
+
+def _new_vms(action: Action, live: Live) -> dict[str, Any]:
+    """What a `!launch`'s `apply_start` adds (#1559): its rows that get a new VM
+    (`Action.new_vms`), less any whose VM `launch.py` finds by its tag and records again
+    (`Live.reused`, from the recheck). Nothing for another plan."""
+    if action.verb != "launch":
+        return {}
+    return {"new_vms": [row for row in action.new_vms if not live.reused.get(row)]}
 
 
 def _chains(action: Action) -> dict[str, Any]:
@@ -653,11 +742,20 @@ def _outs(dropped: Mapping[str, str], halted: Mapping[str, str], redone: Sequenc
     return "; ".join(parts) + "."
 
 
-def month_end_stop(row: str, stage: str, cell: str) -> str:
-    """The line of a month-end run's row stopped before `stage` (#570), cancelled or by its
-    guard (`RunHooks`). Before its bots, its teardown is on record, in this run or one before
+def guard_stop(
+    fleet: Fleet | None, row: str, stage: str, cells: Mapping[str, str], again: str
+) -> str:
+    """The line of a row stopped before `stage`: a month-end run's (#570), cancelled or by its
+    guard (`RunHooks`), or a `!retire`'s by its own (`TagGuard`, #1484); `again`, the `!retire`
+    to send. Before its bots, a run's teardown is on record, in this run or one before
     (`monthend.order` puts it first): its VM is gone, and the teardown cleared its `ip`
-    (#604), so only `!retire … unsynced` ends its bots (review of #835, B1)."""
+    (#604), so only `!retire … unsynced` ends its bots (review of #835, B1). A cancelled row's
+    line gives every command that puts a row back in service (`_put_back`, #1238), whatever its
+    cells say, and nothing of its VM's state: the cells miss what an earlier run did and this one
+    had to do again (`monthend.unsaved`; Codex round 4 on #1631). Its rollout may so restart a
+    bridge that never stopped, and the line says what that costs. A guard's stop offers none,
+    since the row or its VM may have changed."""
+    cell = cells[stage]
     reason = cell.removeprefix("stopped: ")
     if stage == "bots":
         why = (
@@ -670,14 +768,14 @@ def month_end_stop(row: str, stage: str, cell: str) -> str:
             "marks it retired."
         )
     if cell == CANCELLED_CELL:
-        return (
-            f"- {row} stopped before {stage}: its month end was cancelled during the run. Its VM "
-            f"is as the steps before left it: `!retire {row}` ends it, or the commands below the "
-            "steps it ran put it back in service."
+        line = (
+            f"- {row} stopped before {stage}: its month end was cancelled during the run. "
+            f"`{again}` ends it."
         )
+        return f"{line}\n  To put it back in service instead: {_way_back(fleet, row, None)}."
     return (
         f"- {row} stopped before {stage}, which didn't run: {reason}. Check the row, then "
-        f"`!retire {row}`."
+        f"`{again}`."
     )
 
 
@@ -689,9 +787,63 @@ LOGIN = (
 )
 
 
+#: What the rollout of a whole way back costs (`_way_back`): the bridge may never have stopped
+RESTARTS = "The rollout restarts the bridge, which interrupts a turn running on the VM."
+#: The VM of a row resumed by a month-end run (`Rows.resumed`), in place of `_vm_state`: its cells
+#: miss the steps this run had yet to do again (`monthend.unsaved`) and one a restart cut, and an
+#: earlier run's start says nothing of whether the VM runs now (#1484). "May": no record tells a
+#: row whose steps were forgotten from one that the earlier run never came to.
+RESUMED = (
+    "an earlier run may have done some of its steps, so its idle stop and its waker may be off, "
+    "and its bridge uninstalled; `!status {}` shows whether its VM runs"
+)
+
+
+def _runs(cells: Mapping[str, str]) -> str:
+    """Whether a row's VM runs, by its `start` and `idle-stop` cells. Under `unsynced` either may
+    have failed: one whose idle stop may still be on may have stopped since (#1484, item 18).
+    Never a resumed row's (`RESUMED`)."""
+    if cells.get("start") not in RAN:
+        return "its VM may be stopped (its start didn't succeed)"
+    if cells.get("idle-stop", "").startswith("failed") and cells["idle-stop"] not in RAN:
+        return (
+            "its VM ran after its start, and may have stopped since (its idle stop off didn't "
+            "succeed)"
+        )
+    return "its VM runs"
+
+
+def _vm_state(cells: Mapping[str, str]) -> str:
+    """What a row's steps left its VM as, by the steps that ran (review of #564): idle stop off,
+    the waker off, its bridge uninstalled. Its protection off is `actions.protection_note`'s,
+    never said here (#1484). It runs only when its start ran: under
+    `unsynced` a failed start is tolerated, and the VM may be stopped (Codex 7487854258 on
+    #1424, for #1404). A start that ran and no step after it: the VM ran after it, which it
+    either started or found running (`power.py` exits 0 for both), and nothing more is said of
+    a failed step's effect (#1484, item 12; Codex round 1 on #1495). With no start that ran, the
+    one of every row's VM before the rows, tolerated, may have started it (Codex round 1 on
+    #1631). A row with no VM at apply,
+    each VM step `skipped: no VM` under `unsynced`, has none to say so of: no VM was found, and
+    the waker's removal alone may have run (Codex 7569843821 on #1453; #1463, item 5)."""
+    left = [what for stage_, what in (("idle-stop", "idle stop off"), ("waker", "the waker off"),
+                                     ("uninstall", "its bridge uninstalled"))
+            if cells.get(stage_) in RAN]  # fmt: skip
+    # a substring, not a prefix: `unrecorded` writes a skip whose record may not be on the log
+    # `failed: skipped: no VM, may not be on the audit log` (#1484, item 9)
+    if NO_VM in cells.get("start", ""):
+        return "no VM was found" + "; the waker is off" * (cells.get("waker") in RAN)
+    started = cells.get("start") in RAN
+    if not left:
+        if started:
+            return "its VM was running after its start"
+        return "its VM may have been started with the other rows', and is otherwise as it was"
+    return f"{_runs(cells)}, with {', '.join(left)}"
+
+
 def stopped_row(
-    fleet: Fleet | None, row: str, cells: Mapping[str, str], keywords: Collection[str] = ()
-) -> str:
+    fleet: Fleet | None, row: str, cells: Mapping[str, str], keywords: Collection[str] = (),
+    *, resumed: bool = False,
+) -> str:  # fmt: skip
     """A stopped row's line under the result's table (review of #564): what its VM is left
     as, how to send it again, and how to put it back in service instead. The `!retire` to send
     again repeats the plan's `keywords` (#820), but `export` once the row's `export` cell is
@@ -700,13 +852,19 @@ def stopped_row(
     its export is told how to end it without the archive, and how to put it back in service
     first when its participant must change what the export refused (ORGANIZERS §5.6). Each
     way back into service says that a participant who signed the VM out sends `!login` to both
-    bots (§5.2). A month-end run's row cancelled during it (#570) says so."""
+    bots (§5.2). A row stopped before a step, a month-end run's cancelled during it (#570) or one
+    whose guard stopped it, has its own line (`guard_stop`). A row whose protection
+    off was refused for a VM another row names (`NAMED_CELL`), or whose teardown ended nothing
+    (`KEPT_CELL`), says its VM is still there (#1404). Its protection off is
+    `actions.protection_note`'s, which `Runner._after` appends (#1484). `resumed`: a row an
+    earlier month-end run held, whose cells don't say what its VM is left as
+    (`RESUMED`): it gets the whole way back, as a cancelled one."""
     stage = stopped_at(cells)
-    if cells[stage] == CANCELLED_CELL or cells[stage].startswith("stopped: "):
-        return month_end_stop(row, stage, cells[stage])
     unsynced = "unsynced" in keywords
     export = " export" * ("export" in keywords and cells.get("export") != "ok")
     again = f"!retire {row}{export}" + " unsynced" * unsynced
+    if cells[stage] == CANCELLED_CELL or cells[stage].startswith("stopped: "):
+        return guard_stop(fleet, row, stage, cells, again)
     tear = f"!retire {row}{export} unsynced"  # whatever its start, uninstall, sync or export do
     if cells[stage].startswith(f"failed: {GONE_CELL}"):  # #714; the log's note too (#860, N4)
         org = fleet.workshop.github_org if fleet is not None else "the organization"
@@ -717,14 +875,28 @@ def stopped_row(
             "pushed before the repository went" + ", unless its export takes it" * bool(export)
             + "."
         )  # fmt: skip
+    # by its prefix, as `GONE_CELL`'s: `unrecorded` may add the audit log's note (Codex round 1
+    # on #1424)
+    if stage == "teardown" and cells[stage].startswith(f"failed: {KEPT_CELL}"):  # #1404
+        return (
+            f"- {row} stopped at teardown: nothing was terminated, so its VM is still there. Fix "
+            f"the cause its output gives, then send `{again}` again. When another row names its "
+            f"VM, {STALE_IP}."
+        )
     if cells.get("teardown") == "ok" or stage in ("teardown", "bots") or "no VM" in cells[stage]:
         if_gone = f"; if its plan finds no VM, `{tear}`" * (not unsynced)
         return f"- {row} stopped at {stage}: its VM may be gone. Send `{again}` again{if_gone}."
-    left = [what for stage_, what in (("idle-stop", "idle stop off"), ("waker", "the waker off"),
-                                     ("uninstall", "its bridge uninstalled"))
-            if cells.get(stage_) in RAN]  # fmt: skip
-    state = f"its VM runs, with {', '.join(left)}" if left else "its VM is as it was"
-    back = _put_back(fleet, row, cells)
+    state = RESUMED.format(row) if resumed else _vm_state(cells)
+    back = _way_back(fleet, row, None if resumed else cells)
+    if stage == "protect" and cells[stage].startswith(f"failed: {NAMED_CELL}"):  # #1404
+        lines = [
+            f"- {row} stopped at protect: another row of the roster names its VM, so nothing was "
+            f"lifted or torn down: {state}. Fix the roster, then send `{again}` again: "
+            f"{STALE_IP}."
+        ]
+        if back:
+            lines.append(f"  To put it back in service instead: {back}.")
+        return "\n".join(lines)
     if stage == "export":  # its sync ran: its work is on GitHub, only the archive is missing
         lines = [
             f"- {row} stopped at export (`{cells[stage]}`): {state}. Fix the cause, then send "
@@ -733,7 +905,7 @@ def stopped_row(
         if back:
             lines.append(
                 f"  If its participant must change what the export refused (ORGANIZERS §5.6), "
-                f"put it back in service first: {back}.{LOGIN}, before an agent can change "
+                f"put it back in service first: {back}, before an agent can change "
                 f"it. Then send `{again}` again."
             )
         return "\n".join(lines)
@@ -742,61 +914,104 @@ def stopped_row(
         f"`{again}` again" + f", or `{tear}` to tear it down with its work" * (not unsynced) + "."
     ]
     if back:
-        lines.append(f"  To put it back in service instead: {back}.{LOGIN}.")
+        lines.append(f"  To put it back in service instead: {back}.")
     return "\n".join(lines)
 
 
 def left_row(
     fleet: Fleet | None, row: str, cells: Mapping[str, str], order: Sequence[str],
-    words: Sequence[str],
+    words: Sequence[str], *, resumed: bool = False,
 ) -> str:  # fmt: skip
     """The line of a row an apply left part way when it stopped before the row's next step
     (another row's step record that couldn't be written, say: #860's review, B2 and N2):
-    where it was left, and what to do once the cause is fixed."""
+    where it was left, and what to do once the cause is fixed. After its protection off, whether
+    its VM runs and its work is synced is read from its `start` and `final-sync` cells: under
+    `unsynced` either may have failed (Codex 7569843821 on #1453; #1463, item 5). The `!retire`
+    to send again drops `export` once the row's archive is in, as `stopped_row`'s (#1484, item
+    13). `resumed`: as `stopped_row`'s, whatever its protection off."""
     stage = next(s for s in order if cells.get(s, "not run") == "not run")
-    again = " ".join([f"!retire {row}", *words])
+    exported = cells.get("export") == "ok"
+    again = " ".join([f"!retire {row}", *(w for w in words if not (w == "export" and exported))])
     said = f"- {row} left before {stage}, the run having stopped"
     if cells.get("teardown") in RAN:
         return f"{said}: its VM is gone. `!retire {row} unsynced` ends its bots."
-    if cells.get("protect") in RAN:
-        return (
-            f"{said}: its VM runs, synced, its termination protection off. Send `{again}` "
-            f"again, or `!protect on {row}` to keep the VM."
-        )
-    left = [what for stage_, what in (("idle-stop", "idle stop off"), ("waker", "the waker off"),
-                                     ("uninstall", "its bridge uninstalled"))
-            if cells.get(stage_) in RAN]  # fmt: skip
-    state = f"its VM runs, with {', '.join(left)}" if left else "its VM is as it was"
-    back = _put_back(fleet, row, cells)
+    if cells.get("protect") in RAN and not resumed:
+        # a failed sync may still have pushed it all: its report is written after the pushes
+        # (Codex round 1 on #1474)
+        synced = "synced" if cells.get("final-sync") in RAN else "its final sync didn't succeed"
+        # its protection off: `actions.protection_note`, appended (#1484)
+        return f"{said}: {_runs(cells)}, {synced}. Send `{again}` again."
+    back = _way_back(fleet, row, None if resumed else cells)
+    state = RESUMED.format(row) if resumed else _vm_state(cells)
     out = f"{said}: {state}. Send `{again}` again"
-    return out + (f", or put it back in service: {back}.{LOGIN}." if back else ".")
+    return out + (f", or put it back in service: {back}." if back else ".")
+
+
+def _noted(line: str, note: str) -> str:
+    """A row's `line` with `note` (`actions.protection_note`) at the end of its first line,
+    before any indented one (the way back into service); the line as it is for none."""
+    first, sep, rest = line.partition("\n")
+    return f"{first} {note}{sep}{rest}" if note else line
+
+
+def _way_back(fleet: Fleet | None, row: str, cells: Mapping[str, str] | None) -> str:
+    """How a row is put back in service, up to its last full stop: `_put_back`'s commands, then
+    the participant's `!login`; "" for none. `cells` None: they don't say what an earlier run
+    did, or a cancelled row's had to do again, so every command, which are right whatever ran,
+    with what the rollout then costs (`guard_stop`, `RESUMED`)."""
+    if cells is None:
+        whole = dict.fromkeys(("idle-stop", "waker", "uninstall"), "ok")
+        return f"{_put_back(fleet, row, whole)}. {RESTARTS}{LOGIN}"
+    back = _put_back(fleet, row, cells)
+    return f"{back}.{LOGIN}" if back else ""
 
 
 def _put_back(fleet: Fleet | None, row: str, cells: Mapping[str, str]) -> str:
     """The commands that undo a stopped row's idle stop off, waker off and uninstall, in the
     order of ORGANIZERS §3.5 (the waker before idle stop), from what the ledger has recorded of
-    the workshop (review of #564): a `!rollout` at its last release with the fleet's
-    `lean-shared` (`Fleet.settings`), and none of the five that a rollout keeps per row
-    (`kept.KEYS`, #1147), which then keeps the row's own (Codex round 3 on #1153); the
-    idle-stop minutes are the ledger's, or the rollout's default (#704), named all the same:
+    the workshop (review of #564): a `!rollout` with the fleet's `lean-shared`
+    (`Fleet.settings`), and none of the five that a rollout keeps per row (`kept.KEYS`, #1147),
+    which then keeps the row's own (Codex round 3 on #1153), at the release the row's last
+    rollout or `!adopt-spare` named for it (`Fleet.releases`), whose plan took those values, so
+    the rollout neither refuses them nor moves a canary back to the fleet's release (#1221);
+    counted as the record of its values is, one that skipped the row or was cut short included
+    (Codex on #1242); at the workshop's last release where the row's isn't on record, or isn't
+    a tag this server takes;
+    the idle-stop minutes are the ledger's, or the rollout's default (#704), named all the same:
     the row's idle stop was turned off on purpose, which the default leaves off; the waker is
-    put back for the row if the fleet's was on, else if it was opted in."""
+    put back for the row if the fleet's was on, else if it was opted in, which the ledger no
+    longer has here; an `!idle-stop` alone, the waker's own step not done, has that condition
+    always, since the row may have been opted out by name (#1484).
+    Then the rollout is given without the minutes too, for a row that wasn't:
+    named, they turn idle stop on without a waker, for a VM that no message then wakes (#1484).
+    Never as an `!idle-stop` after the rollout, which stops again a VM it started: that command
+    can't connect to a stopped one (Codex round 3 on #1725). Never `!protect on`: ORGANIZERS
+    §5.3 says when (#1484). None for a row with no VM, which nothing puts back in service
+    (#1484, item 14)."""
+    if NO_VM in cells.get("start", ""):  # a substring, as `_vm_state` reads it
+        return ""
     settings = fleet.settings if fleet is not None and fleet.settings else ()
     settings = tuple(w for w in settings if w.partition("=")[0] not in kept.KEYS)
     known = next((w.split("=", 1)[1] for w in settings if w.startswith("idle-stop=")), None)
     minutes = known or str(IDLE_STOP_DEFAULT)
     release = fleet.release if fleet is not None and fleet.release else "<release>"
-    out = []
+    mine = fleet.releases.get(row, "") if fleet is not None else ""
+    if mine and VERSION_RE.fullmatch(mine) and fleet.release_pattern.fullmatch(mine):
+        release = mine
+    out, opted = [], " (if it was opted in)"
+    every = fleet is not None and fleet.waker  # the waker is every row's
     if cells.get("waker") in RAN:  # a step whose record may not be on the log ran (#855)
-        whole = fleet is not None and fleet.waker
-        out.append(f"`!waker on {row}`" + " (if it was opted in)" * (not whole))
+        out.append(f"`!waker on {row}`" + opted * (not every))
     idle = cells.get("idle-stop") in RAN and minutes != "0"
     if cells.get("uninstall") in RAN:
         words = [w for w in settings if not w.startswith("idle-stop=")]
-        words += [f"idle-stop={minutes}"] * idle
-        out.append(f"`!rollout {' '.join([release, row, *words])}`")
+        plain = f"!rollout {' '.join([release, row, *words])}"
+        named = f"`{plain} idle-stop={minutes}`"
+        if not every:
+            named += f" (if it wasn't opted in, `{plain}`)"
+        out.append(named if idle else f"`{plain}`")
     elif idle:
-        out.append(f"`!idle-stop {minutes} {row}`")
+        out.append(f"`!idle-stop {minutes} {row}`" + opted * (not every or not out))
     return ", then ".join(out)
 
 
@@ -809,6 +1024,46 @@ async def _people(fleet: Fleet) -> dict[str, str]:
     """Each row's Zulip ID, as the roster has it now."""
     rows = await asyncio.to_thread(read_roster, fleet.workshop.roster)
     return {row["slug"]: row.get("zulip_user_id", "") for row in rows}
+
+
+async def _vm_moved(runner: Runner, plan: Plan, fleet: Fleet, row: str, approved: str) -> str:
+    """Why `row`'s protection off or teardown may not start, or "": the VMs tagged with its slug,
+    read afresh as the plan's were (`provider.tagged`), are not exactly the one `approved` ("":
+    none), or can't be read. A VM replaced meanwhile is not the approved one, nor one that took
+    its tag. That read is not quite the scripts' own selection: it takes a tag with spaces around
+    the slug for the slug, and leaves out a VM outside the region's own zones (a Local Zone's),
+    so neither change stops the row (Codex round 2 on #1631)."""
+    try:
+        if runner.tagged is None:
+            raise RunnerError("no VM lookup")
+        tagged = await asyncio.to_thread(runner.tagged, fleet, (row,))
+    except Exception as exc:
+        LOG.warning("%s: %s's VMs can't be read (%s)", plan.name, row, type(exc).__name__)
+        return "stopped: its VMs can't be read"
+    if (found := tagged.get(row, "")) != approved:
+        return f"stopped: its VM changed ({approved or 'none'} → {found or 'none'})"
+    return ""
+
+
+class TagGuard:
+    """A `!retire`'s hook into `Runner._steps` (#1484, items 24 and 26): before a row's protection
+    off, and again before its teardown, the VM tagged with its slug must still be the one of the
+    apply's recheck, which the plan's hash covers (`_vm_moved`), as a month-end run's guard has
+    it. So neither starts for another VM that took the tag since, and a teardown that finds the
+    tag moved off the VM just unprotected is never counted as its end. The scripts select by the
+    tag again as they start: a move in those seconds is not caught."""
+
+    def __init__(self, runner: Runner, plan: Plan, fleet: Fleet, approved: Mapping[str, str]):
+        self.runner, self.plan, self.fleet, self.approved = runner, plan, fleet, approved
+
+    async def before(self, step: Step, shown: Capture) -> str:
+        if step.stage not in ("protect", "teardown"):
+            return ""
+        approved = self.approved.get(step.row, "")
+        return await _vm_moved(self.runner, self.plan, self.fleet, step.row, approved)
+
+    def after(self, step: Step, ran: Ran) -> None:
+        """Nothing: its `retire_step` record is `Runner._stepped`'s."""
 
 
 class RunHooks:
@@ -859,17 +1114,8 @@ class RunHooks:
                            "its protection off (#378)\n")  # fmt: skip
                 await self.sleep(wait)
         if step.stage in ("protect", "teardown"):
-            try:  # afresh: a VM replaced meanwhile is not the approved one
-                read = self.runner.tagged
-                if read is None:
-                    raise RunnerError("no VM lookup")
-                tagged = await asyncio.to_thread(read, self.fleet, (entry.slug,))
-            except Exception as exc:
-                LOG.warning("%s: %s's VMs can't be read (%s)", self.plan.name, entry.slug,
-                            type(exc).__name__)  # fmt: skip
-                return "stopped: its VMs can't be read"
-            if (found := tagged.get(entry.slug, "")) != entry.tagged:
-                return f"stopped: its VM changed ({entry.tagged or 'none'} → {found or 'none'})"
+            if why := await _vm_moved(self.runner, self.plan, self.fleet, entry.slug, entry.tagged):
+                return why
         try:  # the roster afresh: its `keep_until`, Zulip ID and bots as approved (#835)
             server_ = self.runner.server
             fleet = await server_.read_fleet(self.fleet.workshop)
@@ -909,14 +1155,15 @@ class Runner:
 
     def __init__(
         self, server: AdminServer, *, vms: Vms | None = None, tagged: Vms | None = None,
-        addressed: Vms | None = None,
+        addressed: Vms | None = None, reused: Vms | None = None,
     ) -> None:  # fmt: skip
         """`vms` lists a workshop's VMs for the verbs whose hash covers their targets (§2.4);
         without it those verbs are refused. `tagged`, the VMs tagged with each name exactly,
         for `!retire` (#559), which is refused without it; `addressed`, those at each row's
-        roster address, which its plan flags when they differ (shown, not hashed)."""
+        roster address, which its plan flags when they differ (shown, not hashed); `reused`,
+        those `launch.py` finds rather than launch a new one (#1559), else `vms`."""
         self.server, self.vms, self.tagged = server, vms, tagged
-        self.addressed = addressed
+        self.addressed, self.reused = addressed, reused or vms
         self.applying: dict[str, Plan] = {}  # the apply lock: workshop → its plan applying
         self.rosters = asyncio.Lock()  # the server's roster lock (module doc, #646)
         self.queued: list[Plan] = []  # the plans that hold it or wait for it, in order
@@ -939,12 +1186,16 @@ class Runner:
         return env
 
     def _token(self) -> str:
+        """The GitHub token, read afresh for a step, and registered with the scrubber as read:
+        the step's output is scrubbed against the very value it was given, even one that was
+        on disk only between two reloads (#1300)."""
         try:
             token = Path(self.server.paths.github_token).read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError):
             token = ""
         if not token or any(c.isspace() for c in token):
             raise RunnerError("the GitHub token can't be read")
+        self.server.scrubber.add_secrets([token])
         return token
 
     async def run(
@@ -1189,10 +1440,14 @@ class Runner:
                     await self._step(part.status, env, tmp, deadline, out, framed=read is None)
             vms: Mapping[str, str] = {}
             tagged: Mapping[str, str] = {}
+            reused: Mapping[str, str] = {}
             if action.hashed in (TARGETS, RETIRE) and self.vms is not None:
                 if fleet is None:  # never: a server verb's hash is its dry run's
                     raise RunnerError("a plan of no workshop can't list its VMs")
                 vms = await asyncio.to_thread(self.vms, fleet, action.targets)
+                # one shutting down is among them, and launch.py replaces it (#1559)
+                if not planning and self.reused and any(vms.get(r) for r in action.new_vms):
+                    reused = await asyncio.to_thread(self.reused, fleet, action.new_vms)
             if action.hashed == RETIRE and self.tagged is not None and fleet is not None:
                 tagged = await asyncio.to_thread(self.tagged, fleet, action.targets)
                 at: Mapping[str, str] | None = None
@@ -1206,7 +1461,7 @@ class Runner:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         dry = hashed.text() if action.hashed in (DRY_RUN, RETIRE) else ""
-        return Live(vms=dict(vms), dry_run=dry, tmpdir=tmp, tagged=dict(tagged))
+        return Live(dict(vms), dry_run=dry, tmpdir=tmp, tagged=dict(tagged), reused=dict(reused))
 
     async def read(self, action: Action, fleet: Fleet) -> str:
         """`!status` (§3, action 6): read only, no plan. The output scrubbed whole, with its
@@ -1335,7 +1590,9 @@ class Runner:
                 server=server.release,
                 **ApplyEnd.start_fields(action.targets),  # the ledger forgets their syncs here
                 **_chains(action),  # a `!retire`'s rows' chains, for its steps' records (#837)
+                **_new_vms(action, live),  # whose five settings' records the ledger drops (#1559)
                 **_settings(action),  # each row's five settings (#1147)
+                **_left_out(action),  # the rows a rollout of `all` left out (#1559)
             )
         except Exception as exc:  # nothing has run, and nothing will
             LOG.warning("%s: apply_start not recorded (%s)", plan.name, type(exc).__name__)
@@ -1344,7 +1601,10 @@ class Runner:
             return
         self._hashed[plan.id] = now["inputs"]  # what `_schedule` stores (review of #824, N7)
         try:
-            await self._steps(job, plan, Rows(action, live.vms), live)
+            guard = None
+            if action.verb == "retire" and job.fleet is not None:
+                guard = TagGuard(self, plan, job.fleet, live.tagged)
+            await self._steps(job, plan, Rows(action, live.vms, live.tagged), live, guard)
         finally:
             self._hashed.pop(plan.id, None)
 
@@ -1369,7 +1629,7 @@ class Runner:
                 await server.audit(
                     "apply_start", **record, hash=plan.hash, verb=part.verb, args=list(part.args),
                     approvers=list(server.approvals.approved_by(plan.id)), server=server.release,
-                    **ApplyEnd.start_fields(part.targets), **_settings(part),
+                    **ApplyEnd.start_fields(part.targets), **_settings(part), **_left_out(part),
                 )  # fmt: skip
             except Exception as exc:  # nothing more runs without its record
                 LOG.warning("%s: apply_start not recorded (%s)", plan.name, type(exc).__name__)
@@ -1482,6 +1742,9 @@ class Runner:
                 dropped[e.slug] = why
                 monthend.settle(db, e, monthend.DROPPED, why, server.clock())
         keep = [e for e in due if e.slug not in dropped and e.slug not in halted]
+        # `running` as the look read them, before this run marked its own: a run held them and
+        # didn't end, whatever is still on record (Codex round 1 on #1725)
+        resumed = frozenset(e.slug for e in keep if e.state == monthend.RUNNING)
         redone: list[str] = []  # review of #835, round 2, B1: their work no longer saved
         for e in keep:  # the ledger as read under the lock: a rollout since forgot their sync
             if lost := monthend.unsaved(finished[e.slug], fleet.ending.get(e.slug)):
@@ -1517,8 +1780,9 @@ class Runner:
             approvers=list(server.approvals.approved_by(schedule.id)),
             **ApplyEnd.start_fields(action.targets),
         )  # fmt: skip
-        rows = Rows(action, vms)
+        rows = Rows(action, vms, {e.slug: e.tagged for e in keep})
         rows.resume(built.steps, finished)  # what earlier runs did, in its cells (round 6)
+        rows.resumed = resumed
         await self._steps(job, plan, rows, hooks=RunHooks(self, plan, keep, fleet))
         now = server.clock()  # not after a restart: its CancelledError went past this
         for e in keep:
@@ -1605,16 +1869,18 @@ class Runner:
 
     async def _steps(
         self, job: Job, plan: Plan, rows: Rows, live: Live | None = None,
-        hooks: RunHooks | None = None,
+        hooks: RunHooks | TagGuard | None = None,
     ) -> bool:  # fmt: skip
         """The steps in order, up to the first that fails, or each row's up to its own first
         failure (`Rows`); past one that halted its starts with every row done, which fails the
-        apply but runs the steps after it, the status read (#1031, `Ran.halted_done`);
+        apply but runs the steps after it when they only read, `!rollout`'s status read (#1031,
+        `Ran.halted_done`, `READS_AFTER_HALT`);
         `apply_end` however it ends, and whether it was recorded (`_end`).
         `!month-end schedule` has no step: its apply stores the schedule (`_schedule`), from
         the recheck's `live`. A month-end run's `hooks` (#570) may wait before a row's step or
-        stop its row, and record each one that ends. A `!retire`'s row's step, a month-end
-        run's too (#855), as it ends or is skipped, has its `retire_step` record (#837,
+        stop its row, and record each one that ends; a `!retire`'s (`TagGuard`) may stop its row,
+        which is on record as a step's end is, for the restart report. A `!retire`'s row's step,
+        a month-end run's too (#855), as it ends or is skipped, has its `retire_step` record (#837,
         `_stepped`), and one that can't be written stops the apply; a month-end run then
         records the step for its resume (`hooks.after`, `month_end_steps`), never before."""
         shown, steps, started = Capture(), list[Ran](), time.monotonic()
@@ -1632,29 +1898,33 @@ class Runner:
                 shown.feed(await self._schedule(job, plan, live))
             failed = False
             stepped = job.action.verb == "retire"  # a `!retire`'s, or a month-end run's (#855)
-            for step in job.action.applied:
+            for at, step in enumerate(applied := job.action.applied):
                 if rows.skip(step):
                     if stepped:
                         await self._stepped(plan, step, rows)
                     continue
                 if hooks is not None and step.row and (why := await hooks.before(step, shown)):
                     rows.stop(step, why)
+                    if isinstance(hooks, TagGuard):
+                        await self._stepped(plan, step, rows)
                     continue
                 env = self.environment(tmp, step.env)
                 steps.append(ran := Ran(script(step.argv), row=step.row, at=self.server.clock()))
-                began = time.monotonic()
+                began, archive = time.monotonic(), archive_id(step)
                 await self._step(step.argv, env, tmp, deadline, shown, ran=ran)
                 ran.took = time.monotonic() - began
                 if step.row:
-                    rows.ran(step, ran, ran.took)
+                    stored = step.stage != "export" or stored_new(archive, archive_id(step))
+                    rows.ran(step, ran, ran.took, stored=stored)
                     if stepped:  # on the log first: one that can't be written stops the row
                         await self._stepped(plan, step, rows)
                 if hooks is not None and step.row:  # then the resume's own record (#855): it
                     hooks.after(step, ran)  # never claims a step the log doesn't have
                 if ran.ended or not (ran.ok or step.tolerated or step.row):
                     failed = True
-                    if not ran.halted_done:  # every row done: the status read runs (#1031)
-                        break
+                    reads = {script(s.argv) for s in applied[at + 1 :]} <= READS_AFTER_HALT
+                    if not (ran.halted_done and reads):  # every row done: the status read runs
+                        break  # (#1031)
             timed_out = any(ran.ended for ran in steps)
             failed = failed or bool(rows.stopped)
             outcome = "timed out" if timed_out else "failed" if failed else "done"
@@ -1679,14 +1949,16 @@ class Runner:
         `retire_step` record, from which the ledger marks the row in place (#837,
         `fleet.Ledger`), so that what it did is never lost with an `apply_end` a hard stop
         cuts. One that can't be written stops the apply, as an `apply_start` that can't does:
-        nothing more runs without its record."""
+        nothing more runs without its record. Its protection off's names the VM it was approved
+        for (`vm`; #1484, item 24)."""
         cell = rows.cells.get(step.row, {}).get(step.stage, "")
         if not step.row or not cell or cell == "not run":
             return
+        vm = rows.approved.get(step.row) if step.stage == "protect" else None
         try:
             await self.server.audit(
                 "retire_step", workshop=plan.workshop, plan=plan.name, bot=plan.bot,
-                row=step.row, stage=step.stage, cell=cell[:200],
+                row=step.row, stage=step.stage, cell=cell[:200], **({"vm": vm} if vm else {}),
             )  # fmt: skip
         except Exception as exc:
             LOG.warning("%s: a step's record not written (%s)", plan.name, type(exc).__name__)
@@ -1714,11 +1986,9 @@ class Runner:
         name = f"apply-{job.part}.txt" if job.part else "apply.txt"  # a part's own (#995)
         saved, digest = await asyncio.to_thread(self._write, plan, name, scrubbed)
         ends = rows.ends() if rows.cells else None
-        # #1031: the steps all exited 0 but one that halted its starts with every row done,
-        # which the ledger takes as an exit 0
-        halted = any(r.halted_done for r in steps) and all(r.ok or r.halted_done for r in steps)
+        halted = halted_done(steps, len(action.applied)) and outcome == "failed"  # #1031
         end = ApplyEnd(job.part or plan.workshop, plan.name, action.verb, action.args, code,
-                       action.targets, ends, halted=halted and outcome == "failed")  # fmt: skip
+                       action.targets, ends, halted=halted)  # fmt: skip
         recorded = False
         try:
             head = await server.audit(
@@ -1735,6 +2005,7 @@ class Runner:
                 server=server.release,
                 **({"part": True} if job.part else {}),  # a part's: the plan goes on (#995)
                 **_settings(action),  # each row's five settings (#1147)
+                **_left_out(action),  # the rows a rollout of `all` left out (#1559)
             )
             recorded = True
         except Exception as exc:  # the result says so (review of #354)
@@ -1757,9 +2028,13 @@ class Runner:
         where = f"step {n} of {total}: {steps[-1]}" if steps else ""
         failed = f"failed at {where}. Nothing after it ran"
         halt = next((i for i, r in enumerate(steps) if r.halted_done), None)
-        if halt is not None:  # #1031: the steps after it ran
+        if halt is not None and halted_done(steps, total):  # #1031: the steps after it ran
             later = ". The steps after it ran" if halt + 1 < n else ""
             failed = f"failed at step {halt + 1} of {total}: {steps[halt]}: {HALTED_DONE}{later}"
+        elif halt is not None and halt + 1 < n:  # item 8: a later step failed, named first
+            failed += f"; step {halt + 1} had halted its starts: tell a deployer"
+        elif halt is not None:  # item 10: a change came next, which the halt stopped
+            failed = f"failed at {where}: {HALTED_DONE}. Nothing after it ran"
         what = {
             "done": ("✅", f"done in {took(time.monotonic() - started)}, every step exited 0"),
             "failed": ("❌", failed),
@@ -1822,8 +2097,16 @@ class Runner:
     def _after(job: Job, rows: Rows) -> list[str]:
         """Under the table: each stopped row's VM as it is left and how to go on, the rows an
         apply that stopped early never reached, each archive exported, and what the
-        participants still do."""
-        out = [stopped_row(job.fleet, row, cells, job.command.keywords)
+        participants still do. Each row's line ends its first line with the one sentence on its
+        protection off (`actions.protection_note`), whichever builder wrote the rest of it,
+        and the VM it was approved for (`planning.noted_vm`; #1484). A row an earlier month-end
+        run held (`Rows.resumed`) is never said not reached."""
+
+        def note(row: str) -> str:
+            return noted_vm(protection_note(rows.cells[row]), rows.approved.get(row, ""))
+
+        out = [_noted(stopped_row(job.fleet, row, cells, job.command.keywords,
+                                  resumed=row in rows.resumed), note(row))
                for row, cells in rows.cells.items() if row in rows.stopped]  # fmt: skip
         words = [w for w in ("export", "unsynced") if w in job.command.keywords]
         never, part = [], []
@@ -1831,10 +2114,12 @@ class Runner:
             if row in rows.stopped or rows.retired(row):
                 continue
             chain = [cells.get(s, "not run") for s in rows.order[row]]
-            if all(c == "not run" for c in chain):
+            resumed = row in rows.resumed
+            if all(c == "not run" for c in chain) and not resumed:
                 never.append(row)
             elif "not run" in chain:  # left part way by a run that stopped (#860's review, N2)
-                part.append(left_row(job.fleet, row, cells, rows.order[row], words))
+                line = left_row(job.fleet, row, cells, rows.order[row], words, resumed=resumed)
+                part.append(_noted(line, note(row)))
         out += part
         if never:  # an apply that stopped before them (#849's review of the rework, N2)
             again = " ".join(["!retire", *never, *words])

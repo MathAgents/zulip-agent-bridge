@@ -17,6 +17,7 @@ import pytest
 
 from admin.test_admin_actions import FLEET
 from e2e.admin import test_scenarios_4_trust_fix as a24
+from e2e.admin.conftest import masked
 from e2e.admin.harness.chat import Plan
 from zab.admin.actions import Row, build
 from zab.admin.grammar import Command, Selection
@@ -121,6 +122,33 @@ def test_a_lock_that_outlasts_every_try_ends_on_the_last_row(quick):
     assert len(talk.sent) == a24.TRIES and last["check"] == "FAILED"
     with pytest.raises(AssertionError, match="row after the apply"):
         a24.fixed_rows(first, last, store="system, current")
+    # the notes keep each row whole but its address (#1342)
+    assert quick.notes and "'host': '<address>'" in quick.notes[0]
+    assert not [note for note in quick.notes if HOST in note]
+
+
+def test_the_notes_say_where_the_apply_reached_the_stopped_vm():
+    """#1342: the apply's `done:` line of the VM it started (`trust_fix.done_line`), read whole
+    and noted with its address written `<address>` (`masked`), as every IPv4 address in a note;
+    a version, or an instance named by its ID, stays."""
+    result = trust_fix.FixResult("zab-test-a", "203.0.113.9",
+                                 report={"apply": True, "steps": {"uv": "0.13.2 -> 0.13.7"},
+                                         "ok": True})  # fmt: skip
+    text = "\n".join(["table", trust_fix.done_line(result), f"done: {B} ({HOST}): ok", ""])
+    line = a24.done_line(text, "zab-test-a")
+    assert line == trust_fix.done_line(result) and a24.done_line(text, "zab-test-c") == ""
+    assert masked(line) == "done: zab-test-a (<address>): ok (uv: 0.13.2 -> 0.13.7)"
+    said = "ssh: connect to host 203.0.113.9 port 22; i-0a1b@10.0.0.12. And 192.0.2.1"
+    assert masked(said) == "ssh: connect to host <address> port 22; i-0a1b@<address>. And <address>"
+    kept = "zab 0.2.27rc46 (certifi 2026.7.22, Codex 0.169.1, 1.2.3.4.5), i-0abc is stopped"
+    assert masked(kept) == kept
+    version = str(a24.changed({"ca-certificates": "20230311 -> 20230311ubuntu0.24.04.1"}))
+    assert masked(version) == version  # #1430: the end of a version is no address
+    # and nothing that comes before an address hides it: a colour's end, a letter, an escape
+    for before in (*" =@(/-:'\"[,_v", "\x1b[0m", r"\x1b[0m", r"\x0b", "ubuntu"):
+        assert masked(f"x{before}203.0.113.9") == f"x{before}<address>", before
+    shown = repr({"check": "FAILED:\n203.0.113.9\t203.0.113.9\r203.0.113.9"})
+    assert "203.0.113.9" not in masked(shown) and masked(shown).count("<address>") == 3
 
 
 @pytest.mark.parametrize(
@@ -130,8 +158,13 @@ def test_a_lock_that_outlasts_every_try_ends_on_the_last_row(quick):
         ("absent: would set system", "absent -> system"),
         ("bundled,system: would set system", "bundled,system -> system"),
         ("system, current", "system, current"),
+        # #1413: a VM without `DISABLE_UPDATES`, whose cell names both keys
+        ("unset: would set system; DISABLE_UPDATES unset: would set 1",
+         "unset -> system; DISABLE_UPDATES unset -> 1"),
+        ("system, current; DISABLE_UPDATES 0: would set 1",
+         "system, current; DISABLE_UPDATES 0 -> 1"),
     ],
-)
+)  # fmt: skip
 def test_the_first_applys_store_follows_from_the_dry_runs_cell(cell, after):
     """Review round 1 on #994, B1: the transition A24 expects is the one its dry run's cell
     names (`trust_fix_remote.step_claude`), never a fixed one."""
@@ -148,8 +181,10 @@ def test_a_dry_run_whose_store_is_set_already_is_said_so():
     first_boot = a24.rows(printed(FIRST_BOOT_DRY, False, apply=False))[B]
     assert first_boot["check"] == "FAILED" and first_boot["claude store"] == "system, current"
     assert a24.store_after(first_boot["claude store"]) == "system, current"
-    with pytest.raises(AssertionError, match="step 5 has nothing to do on zab-test-b"):
-        a24.planned(first_boot)
+    # nor is the updates' key enough (#1413), on a VM without it either
+    for cell in ("system, current", "system, current; DISABLE_UPDATES unset: would set 1"):
+        with pytest.raises(AssertionError, match="step 5 has no store to set on zab-test-b"):
+            a24.planned({**first_boot, "claude store": cell})
     unset = a24.rows(printed(UNSET_DRY, False, apply=False))[B]
     assert a24.planned(unset) == "unset -> system"
     ok = a24.rows(printed({"claude store": "system, current"}, True, apply=False))[B]

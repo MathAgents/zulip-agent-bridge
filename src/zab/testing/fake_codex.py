@@ -19,9 +19,11 @@ VM starts its own stdio MCP servers; `thread/read` reports `notLoaded` for the o
 `turn/interrupt` need the thread loaded, while `thread/fork` reads the parent from the store.
 `restart()` is the daemon's restart at a boot or wake: nothing stays loaded, and a turn it was
 running reads `interrupted`. It unloads a thread its last client left only when a test calls
-`unload()`. Each run has its own `instance`, which the bridge reads from the process on the other
-end of the socket (`codex_rpc.app_server_instance`, #830): the fake runs in the test's process,
-so a test that restarts it points that lookup at `instance_of`.
+`unload()`; between `close_thread()` and `closed()` it is closing the thread, and refuses its
+`thread/resume`, as 0.177.3 does (#1646). Each run has its own `instance`, which the bridge
+reads from the process on the other end of the socket (`codex_rpc.app_server_instance`, #830):
+the fake runs in the test's process, so a test that restarts it points that lookup at
+`instance_of`.
 """
 
 from __future__ import annotations
@@ -94,6 +96,7 @@ class FakeAppServer:
         # each starts the thread's own `lean-lsp-mcp`
         self.loaded: set[str] = set()
         self.loads: list[str] = []
+        self.closing: set[str] = set()  # of those, the ones being closed (`close_thread`)
         self.runs = itertools.count(1)
         self.instance = f"fake-run/{next(self.runs)}"  # `instance_of`, a new one each `restart()`
         self.calls: list[dict[str, Any]] = []
@@ -124,6 +127,10 @@ class FakeAppServer:
         self.lists_subagents = False
         # threads whose `turn/interrupt` is refused, as the real one refuses a turn that ended
         self.refuse_interrupt: set[str] = set()
+        # `model/list`: the default model, then these; a test adds one as OpenAI releases one
+        # (#1061). `refuse_model_list`: it answers with an error instead.
+        self.models: list[str] = ["gpt-other"]
+        self.refuse_model_list = False
 
     @contextlib.asynccontextmanager
     async def serve(self, path: str) -> AsyncIterator[FakeAppServer]:
@@ -213,11 +220,30 @@ class FakeAppServer:
             parent = self.threads[thread["parent"]]
             await self._activity(parent, thread["spawned_in"], thread_id, "completed")
 
+    async def fail(self, thread_id: str, error: dict[str, Any], text: str | None = None) -> None:
+        """Fail the thread's turn in progress with `error`, a `TurnError` (`message`,
+        `codexErrorInfo`: `unauthorized` for a sign-in that stopped working, #1329), after an
+        agent message `text` if given: the `error` notification (`willRetry` false), then
+        `turn/completed`, `failed`, with the same error, in the shapes of the committed schemas:
+        `tests/backends/test_late_sign_in.py` checks both against the pin's and any newer."""
+        thread = self.threads[thread_id]
+        turn = next((t for t in thread["turns"] if t["status"] == "inProgress"), None)
+        if turn is None:
+            raise AssertionError(f"no turn in progress on {thread_id}")
+        turn["error"] = error
+        error_note = self._note(
+            "error", threadId=thread_id, turnId=turn["id"], error=error, willRetry=False
+        )
+        *answer, completed = self._completion(thread, turn, "failed", text)
+        for notification in (*answer, error_note, completed):
+            await self._send(notification)
+
     def restart(self) -> None:
         """The daemon restarts (a VM's boot or wake, `!restart codex`): no thread stays loaded,
         and a turn it was running is gone, which 0.157.1 then lists as `interrupted`
         (`normalize_thread_turns_status`). Connections are the test's to close."""
         self.loaded.clear()
+        self.closing.clear()
         self.instance = f"fake-run/{next(self.runs)}"
         for thread in self.threads.values():
             for turn in thread["turns"]:
@@ -241,6 +267,22 @@ class FakeAppServer:
         thread = self.threads[thread_id]
         assert all(t["status"] != "inProgress" for t in thread["turns"]), "a running turn holds it"
         self.loaded.discard(thread_id)
+
+    def close_thread(self, thread_id: str) -> None:
+        """The daemon begins to unload a thread as `unload` says, and hasn't finished (#1646):
+        the thread still reads loaded, `idle`, and its `thread/resume` is refused, until
+        `closed()`. The refusal's code and words are from the test VM's log
+        (2026-12-23); that the thread still reads and lists as loaded is from 0.177.3's source."""
+        thread = self.threads[thread_id]
+        assert all(t["status"] != "inProgress" for t in thread["turns"]), "a running turn holds it"
+        self.closing.add(thread_id)
+
+    async def closed(self, thread_id: str, *, tell: bool = True) -> None:
+        """The unload `close_thread` began ends; `tell`: every connection gets `thread/closed`."""
+        self.closing.discard(thread_id)
+        self.unload(thread_id)
+        if tell:
+            await self._send(self._note("thread/closed", threadId=thread_id))
 
     def _load(self, thread: dict[str, Any]) -> None:
         if thread["id"] not in self.loaded:
@@ -359,7 +401,7 @@ class FakeAppServer:
             "items": copy.deepcopy(turn["items"]) if items != "notLoaded" else [],
             "itemsView": items,
             "status": turn["status"],
-            "error": None,
+            "error": turn.get("error"),
             "startedAt": turn["started"],
             "completedAt": turn.get("completed"),
             "durationMs": None,
@@ -404,6 +446,8 @@ class FakeAppServer:
         return {"config": copy.deepcopy(self.effective_config), "origins": {}}, []
 
     async def _model_list(self, params: dict[str, Any]) -> tuple[dict[str, Any], list]:
+        if self.refuse_model_list:
+            raise RpcFailure(-32603, "models unavailable")
         efforts = [{"reasoningEffort": e, "description": e} for e in ("low", "medium", "high")]
         models = [
             {
@@ -416,7 +460,7 @@ class FakeAppServer:
                 "defaultReasoningEffort": "medium",
                 "supportedReasoningEfforts": efforts,
             }
-            for name in (self.defaults["model"], "gpt-other")
+            for name in (self.defaults["model"], *self.models)
         ]
         return {"data": models, "nextCursor": None}, []
 
@@ -426,6 +470,11 @@ class FakeAppServer:
 
     async def _thread_resume(self, params: dict[str, Any]) -> tuple[dict[str, Any], list]:
         thread = self._thread(params)
+        if (sid := thread["id"]) in self.closing:
+            raise RpcFailure(
+                -32600,
+                f"thread {sid} is closing; retry thread/resume after the thread is closed",
+            )
         self._load(thread)
         return self._settings_json(thread), []
 

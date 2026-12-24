@@ -14,6 +14,7 @@ import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from e2e.harness.cleanup import TAKE_OFF
 from e2e.harness.config import CHECKOUT, RigConfig
 from e2e.harness.vm import Result, connect_line
 
@@ -49,6 +50,7 @@ def push_config(rig: RigConfig, *extra: str, run: Local = local, timeout: float 
         str(admin_dir() / "push_config.py"),
         *("--roster", str(rig.roster), "--only", rig.slug),
         *("--out-dir", str(rig.out_dir), "--known-hosts", str(rig.known_hosts)),
+        *rig.lookup_flags(admin_dir()),  # #917: by its instance, for a build that reads it
         *extra,
     ]
     env = {**os.environ, "ZAB_SSH_IDENTITY": str(rig.ssh_key)}
@@ -56,6 +58,15 @@ def push_config(rig: RigConfig, *extra: str, run: Local = local, timeout: float 
     if not result.ok:
         raise RuntimeError(f"push_config {' '.join(extra)}: {failure(result, rig.slug)}")
     return result
+
+
+def idle_stop_off(rig: RigConfig, ip: str) -> None:
+    """Scenario 11's own clean-up: `push_config --idle-stop 0`, only where the tested build would
+    reach the test VM at `ip`, its address now (`RigConfig.elsewhere`), as the run's clean-up
+    does (#1411); else RuntimeError, which says why and what to do."""
+    if why := rig.elsewhere(admin_dir(), ip):
+        raise RuntimeError(f"push_config --idle-stop 0 not run: {why}; {TAKE_OFF}")
+    push_config(rig, "--idle-stop", "0")
 
 
 def failures(output: str, slug: str) -> str:

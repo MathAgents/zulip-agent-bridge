@@ -481,11 +481,67 @@ def test_the_readmes_broken_names_what_a_paste_mends_and_the_states_repaired_by_
         f'# {{"version": {switch.MARKER_VERSION}, "check": "…", "attempts": {switch.ATTEMPTS}}}',
         "**`/opt/zab-files` and `/opt/zab-files.failed`, and no other,**",
         "**`/opt/zab-files` and `/opt/zab-files.old`, and no other;**",
-        "prints the commit of this paste's line `ok: v… is tag … of commit …`",
         "**Anything else: stop, and change nothing.**",
         "move and delete nothing, remove no marker",
+        # #1260 (#1243's Codex round 8): a try whose count isn't written (P2a), and the commit
+        # of the release that failed, a first install's or an approved update's (P2b)
+        "- a try counts only once the helper has written its count, before it moves anything: "
+        '`sudo cat /var/lib/zab-files-update/rollback-pending; echo` shows it, `"attempts": '
+        "n`. Where `/var` is on a full or read-only disk, that write fails, so the tries never "
+        "reach the third",
+        # #1295 (#1243's Codex, P2b): the count written, then /opt's or /etc's write refused
+        "Where `/opt` or `/etc` is on another filesystem than `/var`, and that one is full or "
+        "read-only, the count is written, and then the rollback's rename in `/opt` or its unit "
+        "in `/etc/systemd/system` fails (#1295): at each paste whose run of the helper reaches "
+        "the rollback, the same `the rollback failed: …` with the disk's error, but `attempts` "
+        "one more each time, until `the rollback failed 3 times`. Each such paste spends a try.",
+        # a paste that stops at its own write to /etc, before its run (#1305's Codex, round 3)
+        "A paste that stops before that run, at a step of its own that writes to `/etc` "
+        "(`/etc/zab-files`, at its steps 3 and 4), shows the disk's error there with the count "
+        "unchanged, as above",
+        "The sign is the disk's own error, `No space left on device` or `Read-only file system`, "
+        "with the same `attempts` after each paste, wherever the error shows",
+        "- in two pastes' same `the rollback failed: …`;",
+        "with or without a `stopped:` after the error;",  # Codex round 2 on #1265, under set -e
+        "`stopped: zab-files-update.service failed, and not for its request's URL`: `sudo "
+        "journalctl -u zab-files-update -n 30 --no-pager` shows the error, in `the rollback "
+        "failed: …` or in another line, such as one naming the helper's lock "
+        "(`/var/lib/zab-files-update/lock`)",  # round 3: a read-only disk refuses the lock first
+        "Then paste no more.",
+        # the reviewer's N1 on #1265: no marker at all where the rollback couldn't start
+        "Where that `sudo cat` says `No such file or directory`, there is no count: the rollback "
+        "couldn't start at all (`the rollback couldn't start: OSError`), and the disk's error "
+        "shows at the next paste",
+        "The same line with the marker there is a cleanup that failed after it",  # Codex on #1265
+        "`df -i /var/lib/zab-files-update /opt /etc/systemd/system` one out of inodes (`IUse%` "
+        "at 100%",
+        "`for d in /var/lib/zab-files-update /opt /etc/systemd/system; do findmnt -no "
+        'TARGET,OPTIONS -T "$d"; done` a read-only one (`ro,…`)',
+        # Codex round 1 on #1265: an update's failure, put right by hand, isn't tried again
+        'At `"plan": "P-n"` there is no first install',
+        "That update is not tried again, since the helper acts on a request once (`taken.jsonl`)",
+        "a new `!upgrade-files` is a new try of the same release, whose checks must pass, so it "
+        "fails the same way until that cause is put right",  # Codex round 4 on #1265
+        "`sudo cat /opt/zab-files/REVISION` prints the commit of the release that failed: the "
+        "rollback never made its first rename. Which release failed, the status says (`sudo "
+        'grep -o \'"plan": "[^"]*"\' /var/lib/zab-files-update/status/status.json`)',
+        'at `"plan": ""`, a first install, whose commit is this paste\'s line `ok: v… is tag … '
+        'of commit …`; at `"plan": "P-n"`, the update that `!upgrade-files` plan approved',
+        "whose commit is in that plan's line `the admin server runs v…: commit …`, in its plan",
     ):
         assert words in BROKEN_README, words
+    assert '{"plan": "", "nonce": ""}' in SCRIPT.read_text()  # a first install's plan
+    # the block's own stop at step 7, which the bullet quotes (Codex round 2 on #1265)
+    assert "stop \"zab-files-update.service failed, and not for its request's URL" in README
+    update = (SCRIPT.parent / "update.py").read_text()  # a request acts once, taken before
+    assert "taken.jsonl" in update and "a request acts once" in update
+    # the lock, opened read-write before any recovery, and an OSError said by its file name
+    assert 'os.open(f"{paths.state}/lock", flags, 0o600)' in update
+    assert "{exc.filename or 'a file'}: {exc.strerror}" in update
+    request = argparse.Namespace(release="v0.3.1", files_url="https://files.example.test")
+    host = {"plan": "", "phase": "ready", "release": "", "commit": "", "files_tree": ""}
+    said = upgrade_files.describe(request, "c0" * 20, "f" * 64, host).split("\n")[1]
+    assert said == f"the admin server runs v0.3.1: commit {'c0' * 20}, files_tree {'f' * 64}"
     helper = "".join((SCRIPT.parent / name).read_text() for name in ("switch.py", "update.py"))
     helper = re.sub(r'"\s*\n\s*f?"', "", helper)  # a message in two literals, as one
     for said in (
@@ -673,7 +729,11 @@ def test_after_a_change_by_hand_the_status_moved_aside_says_what_runs(
     request served ends before `ready`, which would leave the status missing, and a status
     kept would name the release before the change for good (#1159's Codex reviews): with the
     request's URL answering 200, or no answer, or any but 404, the block stops, nothing moved
-    (the timer stays off), and once the request is withdrawn, the same block moves it aside."""
+    (the timer stays off), and once the request is withdrawn, the same block moves it aside.
+    That holds where the helper took a request before, which alone can be replayed. Where it
+    took none (`taken.jsonl` empty; #1164, item 2), any answer but 200 moves the status aside,
+    an admin server down (000) included, and the next run, reading no request, writes `ready`
+    all the same."""
     assert install(old)["phase"] == "done"  # a host whose helper installed what runs
     paths, opt = old.paths, old.root / "opt"
     shutil.rmtree(opt / "zab-files.old")  # the hand update's steps 1, 3 and 6
@@ -693,32 +753,57 @@ def test_after_a_change_by_hand_the_status_moved_aside_says_what_runs(
     block = re.findall(r"^```bash\n(.*?)^```$", step8, re.S | re.M)[0].split("\n# ")[0]
     for path in ("/etc/zab-files", "/var/lib/zab-files-update"):
         block = block.replace(path, f"{old.root}{path}")
+    # asked within the helper's own deadline, so that an answer the helper would get in time is
+    # one the block gets too (Codex's review of #1252, round 3)
+    assert f"--max-time {upd.REQUEST_SECONDS} " in block
 
-    def paste(code: str) -> subprocess.CompletedProcess:  # the block, the URL answering `code`
-        body = f'sudo() {{ "$@"; }}\ncurl() {{ printf {code}; }}\n{block}'
+    def paste(code: str, rc: int = 0) -> subprocess.CompletedProcess:  # the URL answering `code`
+        body = f'sudo() {{ "$@"; }}\ncurl() {{ printf {code}; return {rc}; }}\n{block}'
         return subprocess.run(["/bin/bash", "-c", body], capture_output=True, text=True,  # noqa: S603
                               check=False, env={"PATH": "/usr/bin:/bin"})  # fmt: skip
 
     monkeypatch.setattr(upd, "Paths", lambda: paths)
     monkeypatch.setattr(upd, "System", lambda paths: old.system)
     monkeypatch.setattr(upd, "settings", lambda paths: SETTINGS)
+    taken = old.root / "var/lib/zab-files-update/taken.jsonl"
+    done = paste("200")  # a request served: nothing moved, whatever the helper took before
+    assert done.stdout == f"stopped: a request is served at {SETTINGS.request}\n", done.stderr
     if served:  # a replayed request: nothing moved, and a run says nothing of what runs
-        done = paste("200")
-        assert done.stdout == f"stopped: a request is served at {SETTINGS.request}\n", done.stderr
         data = old.request()
         upd.take(paths, upd.parse(data), NOW)
+        assert taken.stat().st_size > 0  # requests taken
         monkeypatch.setattr(upd, "read_request", lambda url: data)
         assert upd.main([]) == 0
         said = json.loads(status_file.read_text())
         assert (said["running"]["release"], said["phase"]) == ("v0.3.1", "done")
-    for code in ("000", "502"):  # no answer, or neither: nothing moved (fourth Codex review)
-        done = paste(code)
-        assert done.stdout == (f"stopped: {SETTINGS.request} answered {code}, neither a request "
-                               "nor none (000: no answer)\n") and status_file.exists()  # fmt: skip
-    done = paste("404")  # (again, once the request is withdrawn)
-    assert done.stdout == "moved aside\n" and not status_file.exists(), done.stderr
-    monkeypatch.setattr(upd, "read_request", lambda url: None)
-    assert upd.main([]) == 0  # the timer's next run, in the update unit: no request served
+        for code in ("000", "502"):  # no answer, or neither: nothing moved (fourth Codex review)
+            done = paste(code)
+            assert done.stdout == (f"stopped: {SETTINGS.request} answered {code}, neither a "
+                                   "request nor none (000: no answer)\n")  # fmt: skip
+            assert status_file.exists()
+        done = paste("404")  # (again, once the request is withdrawn)
+        assert done.stdout == "moved aside\n" and not status_file.exists(), done.stderr
+        monkeypatch.setattr(upd, "read_request", lambda url: None)
+        assert upd.main([]) == 0  # the timer's next run, in the update unit: no request served
+    else:  # none taken: no replay can be, and an admin server down moves the status all the same
+        assert not taken.exists() or taken.stat().st_size == 0
+        # a 2xx but 200 is a body the helper reads as a request (read_request returns it):
+        # nothing moved (Codex's review of #1252)
+        # a 200 whose body was cut (curl's 18 after its code): a request all the same, moved
+        # nothing (Codex's review of #1252, round 2), where any failure was taken for 000
+        done = paste("200", 18)
+        assert done.stdout == f"stopped: a request is served at {SETTINGS.request}\n", done.stderr
+        done = paste("204")
+        assert done.stdout == (f"stopped: {SETTINGS.request} answered 204, neither a request nor "
+                               "none (000: no answer)\n") and status_file.exists()  # fmt: skip
+        done = paste("000")
+        assert done.stdout == "moved aside\n" and not status_file.exists(), done.stderr
+
+        def unread(url: str) -> bytes | None:
+            raise upd.Refused("the request's URL can't be read: Name or service not known")
+
+        monkeypatch.setattr(upd, "read_request", unread)
+        assert upd.main([]) == 1  # the run that couldn't read its request still writes ready
     body = status_file.read_bytes()
     said = json.loads(body)
     assert said["running"] == {"release": "v0.3.2", "commit": "7" * 40, "files_tree": ""}
@@ -816,6 +901,39 @@ def test_a_rollback_that_never_renamed_is_repaired_as_the_readme_says(old, monke
     assert run_main(old, monkeypatch) == 0
     assert "no plan: the directories are whole, and zab-files passed its checks" in (
         capfd.readouterr().err)  # fmt: skip
+    assert status(old)["phase"] == "done" and status(old)["running"]["release"] == "v0.3.1"
+
+
+def test_a_try_whose_count_isnt_written_counts_nothing_as_the_readme_says(old, monkeypatch, capfd):
+    """#1260 (#1243's Codex round 8, P2a): `finish_rollback` writes a try's count before it moves
+    anything, and a write that fails (a full disk) is the try's failure: the same `the rollback
+    failed: …` at every paste, with the marker's `attempts` the same, never reaching the third.
+    The README's bullet says to paste no more until the disk is put right; then the next paste
+    counts its try, the rollback ends, and the paste installs."""
+    real, opt = switch._mark, old.root / "opt"
+
+    def mark(path, data):
+        if path == switch._marker(old.paths) and data.get("attempts"):  # a try's count
+            raise OSError(errno.ENOSPC, "No space left on device", f"{path}.new")
+        real(path, data)
+
+    monkeypatch.setattr(switch, "_mark", mark)
+    old.system.fail.add("selftest-new")
+    tried = (f"{first.SAID} the rollback failed: [Errno 28] No space left on device: "
+             f"'{switch._marker(old.paths)}.new'")  # fmt: skip
+    for _ in range(switch.ATTEMPTS + 1):
+        assert run_main(old, monkeypatch) == 1
+        said = capfd.readouterr().err.splitlines()
+        assert said[-2:] == [tried, f"{first.SAID} {first.BROKEN}"]
+        with open(switch._marker(old.paths), encoding="utf-8") as f:
+            assert json.load(f)["attempts"] == 0
+        assert names(opt) == ["zab-files", "zab-files.old"]
+    assert "a try counts only once the helper has written its count" in BROKEN_README
+    old.system.fail.clear()
+    monkeypatch.setattr(switch, "_mark", real)  # the disk put right
+    assert run_main(old, monkeypatch) == 0
+    assert "a rollback cut before it was done was finished" in capfd.readouterr().err
+    assert not os.path.lexists(switch._marker(old.paths))
     assert status(old)["phase"] == "done" and status(old)["running"]["release"] == "v0.3.1"
 
 
@@ -1495,19 +1613,32 @@ def test_a_systemd_run_that_ends_before_the_unit_says_it_may_be_at_work(capfd, r
     assert units.calls[-1] != f"systemctl reset-failed {first.UNIT}.service"
 
 
-def test_ctrl_c_ends_the_relay_and_says_the_install_goes_on(capfd, monkeypatch):
+@pytest.mark.parametrize("when", ["running", "returned"])
+def test_ctrl_c_ends_the_relay_and_says_to_paste_again(capfd, monkeypatch, when):
     """Ctrl-C reaches the launcher and systemd-run, never the unit (systemd's, outside the
-    session): one line that says so, no traceback, and 130, which the block stops at."""
+    session): one line, no traceback, and 130, which the block stops at. The line says the
+    printing was cut, not the install, which may be at work still, and to paste again, whose
+    step 1 asks systemd; never that the install goes on, nor `journalctl -f`. Codex's reviews
+    of #1154 (P3) and of #1162: at a Ctrl-C after systemd-run returned, the install had ended,
+    and systemd-run may return between a poll and the sleep after it, or for this very Ctrl-C,
+    so the launcher can't tell the two cases apart: one line for both. Nothing of the unit's
+    record is read, nor the unit unloaded, after the start."""
     units = Units(LINES, 0)
 
     def interrupted(seconds):
-        raise KeyboardInterrupt
+        if when == "running" or units.returncode is not None:
+            raise KeyboardInterrupt
 
     monkeypatch.setattr(units, "sleep", interrupted)
     code, said = launch(units, capfd)
-    assert code == 130 and said == [LINES[0][0], (
+    relayed = [LINES[0][0]] if when == "running" else [line for b in LINES for line in b]
+    assert code == 130 and said == [*relayed, (
         f"{first.SAID} interrupted: the printing of the install's lines, not the install, which "
-        f"goes on in its unit (sudo journalctl -u {first.UNIT} -f -o cat)")]  # fmt: skip
+        "may be at work still in its unit. Paste again: its step 1 says whether it is (sudo "
+        f"journalctl -u {first.UNIT} -o cat says all it wrote)")]  # fmt: skip
+    after = units.calls[units.calls.index("systemd-run") :]
+    assert not any(c.startswith(("systemctl show", "systemctl reset-failed")) for c in after)
+    assert "`interrupted: …` (Ctrl-C): the install's unit may have run" in " ".join(README.split())
 
 
 def test_a_journal_that_cant_be_read_changes_no_exit(capfd):

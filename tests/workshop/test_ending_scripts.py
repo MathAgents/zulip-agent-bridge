@@ -488,6 +488,43 @@ def test_deactivate_bots_refuses_a_bot_that_isnt_the_provisioners(site, monkeypa
     assert zulip.deleted == [zulip.ids["claude-alice-bot@org"]]
 
 
+@pytest.mark.parametrize(
+    ("fault", "said"),
+    [
+        ("blank key", "codex bot: out/alice/codex.zuliprc: the key in [api] is blank, or holds a"),
+        ("directory", "codex bot: [Errno 21] Is a directory: 'out/alice/codex.zuliprc'"),
+    ],
+)
+def test_a_zuliprc_that_doesnt_read_fails_the_row(site, monkeypatch, capsys, fault, said):
+    """Codex on #1730: the scenario above, but the file names no bot. The provisioner has none of
+    that name, so the row read `absent` and done with the other account's bot active. Now it fails,
+    for `!retire` too, and says what is wrong with the file. With no such file, or no `out/alice/`,
+    it is `absent` as before."""
+    zulip = FakeZulip()
+    zulip._bots = [b for b in zulip._bots if b["username"] != "codex-alice-bot@org"]
+    monkeypatch.setattr(zulip_provision, "ZulipAdmin", lambda url, email, key: zulip)
+    zuliprcs(site, "alice")
+    path = pathlib.Path(site.harvard.out_dir) / "alice" / "codex.zuliprc"
+    text = path.read_text()
+    path.unlink()
+    if fault == "directory":
+        path.mkdir()
+    else:
+        path.write_text(text.replace("K" * 32, ""))
+    (step,) = site.action("!deactivate-bots alice").steps
+    for argv in (step.dry_run, step.argv, site.action("!retire alice").steps[-1].argv):
+        assert run(argv) == 1
+        shown = capsys.readouterr().out
+        assert said in shown and "absent" not in shown and "codex-alice-bot@org" not in shown
+    assert set(zulip.deleted) == {zulip.ids["claude-alice-bot@org"]}
+    path.rmdir() if fault == "directory" else path.unlink()
+    assert run(step.argv) == 0 and "absent" in capsys.readouterr().out
+    zulip._bots = []
+    path.with_name("claude.zuliprc").unlink()
+    path.parent.rmdir()
+    assert run(step.argv) == 0 and "absent" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("owner", [999, 123])
 def test_a_rerun_recovers_after_a_partial_deactivation(site, monkeypatch, capsys, owner):
     """Codex round 2 on #367: Claude's bot deactivated, Codex's deactivation failed. A rerun

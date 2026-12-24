@@ -11,7 +11,7 @@
 
 A Lean project normally unpacks its own Mathlib into `.lake/packages` (about 8 GB, minutes).
 Here every project on the shared pins gets a symlink instead, to the read-only
-`/opt/lean/packages/<tag>` (`<tag>` from `lean-toolchain`, such as `v4.34.1`), and new
+`/opt/lean/packages/<tag>` (`<tag>` from `lean-toolchain`, such as `v4.36.0`), and new
 projects copy `lean-toolchain`, `lakefile.toml` and `lake-manifest.json` from
 `/opt/lean/template/<tag>`. A project on other pins is left alone, with a plain note: a
 private copy costs gigabytes, so the participant should be asked first. Nothing here downloads
@@ -21,8 +21,8 @@ through the symlink; loud failures for other revisions) is in docs/DECISIONS.md,
 The shared copy keeps the owner of the workspace it came from (`agent`, who runs Lean), with
 every write bit off. It must not belong to root: Lake runs git in every dependency each time it
 loads a project, git refuses a repository another user owns ("dubious ownership"), and Lake
-then tries to delete and re-clone the package, and fails. Root ownership would protect nothing
-more, since `agent` has passwordless sudo.
+fails: v4.34.1's tried to delete and re-clone the package, v4.36.0's stops at git's refusal
+(#1539). Root ownership would protect nothing more, since `agent` has passwordless sudo.
 
 Standard library only: the VM's system Python runs it. `LEAN_PROJECT_ROOT` replaces `/opt/lean`
 in tests.
@@ -40,6 +40,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Collection
 from pathlib import Path
 
 ROOT = Path(os.environ.get("LEAN_PROJECT_ROOT", "/opt/lean"))
@@ -69,7 +70,8 @@ def tag_of(toolchain_text: str) -> str:
 
 
 def manifest(project: Path) -> dict:
-    return lake_manifest(json.loads((project / "lake-manifest.json").read_text()))
+    text = (project / "lake-manifest.json").read_text(encoding="utf-8")
+    return lake_manifest(json.loads(text))
 
 
 def lake_manifest(data: object) -> dict:
@@ -87,12 +89,34 @@ def pins(data: dict) -> dict[str, str]:
 
 
 def sources(data: dict) -> dict[str, tuple[str, ...]]:
-    """What Lake loads each package from: its kind, its revision and its directory. Not its
-    URL: Lake v4.34.1 compares URLs only when a checkout isn't at the manifest's revision
-    (`PackageEntry.materialize`), so a fork at the same commit loads the same files from the
-    shared copy (review on #262, correcting codex round 4 on #258)."""
-    keys = ("type", "rev", "subDir", "dir")
+    """What Lake loads each package from: its kind, its URL, its revision and its directory.
+    Lake v4.34.1 compared URLs only when a checkout wasn't at the manifest's revision, so a
+    fork at the same commit loaded the shared files (review on #262); v4.35.0 and later compare
+    them at that revision too, and set the checkout's remote to the project's URL, which the
+    read-only copy refuses, so Lake fails (#1539). A project naming another URL is linked to no
+    copy, on any toolchain."""
+    keys = ("type", "url", "rev", "subDir", "dir")
     return {p["name"]: tuple(str(p.get(k) or "") for k in keys) for p in data.get("packages", [])}
+
+
+def other_urls(data: dict, ours: dict) -> dict[str, str]:
+    """The packages `data` names another URL for than the template's manifest `ours`, with the
+    template's URL; empty when anything else differs too, or nothing does (#1542)."""
+    theirs, mine = sources(data), sources(ours)
+    if theirs.keys() != mine.keys() or data.get("packagesDir", ".lake/packages") != (
+        ".lake/packages"
+    ):
+        return {}
+    differ = {n: mine[n][1] for n in mine if theirs[n] != mine[n]}
+    same_but_url = all(theirs[n][:1] + theirs[n][2:] == mine[n][:1] + mine[n][2:] for n in differ)
+    return differ if same_but_url else {}
+
+
+def url_free(tag: str) -> bool:
+    """Whether Lake of the Lean release `tag` loads a linked checkout whatever URL the manifest
+    names (`sources`): the releases before v4.35.0, and no tag that isn't a release's."""
+    release = version_key(tag)[0]
+    return bool(release) and release < (4, 35)
 
 
 def mathlib_rev(data: dict) -> str:
@@ -148,12 +172,17 @@ def free_gb(path: Path) -> float:
 # ----------------------------------------------------------------------------- link
 
 
+def is_linked(project: Path, s: Shared) -> bool:
+    packages = project / ".lake" / "packages"
+    return packages.is_symlink() and os.path.realpath(packages) == os.path.realpath(s.packages)
+
+
 def link(project: Path, shared: Shared) -> str:
     """Point `.lake/packages` at the shared copy; never touches an existing directory."""
     packages = project / ".lake" / "packages"
+    if is_linked(project, shared):
+        return f"already linked to the shared Mathlib ({shared.tag})"
     if packages.is_symlink():
-        if os.path.realpath(packages) == os.path.realpath(shared.packages):
-            return "already linked to the shared Mathlib"
         return f"left alone: .lake/packages points to {os.readlink(packages)}"
     if packages.exists():
         return (
@@ -165,7 +194,22 @@ def link(project: Path, shared: Shared) -> str:
     return f"linked to the shared Mathlib ({shared.tag})"
 
 
+def linked_under_another_url(project: Path, s: Shared) -> str | None:
+    """The answer for a checkout that is linked to the shared copy, differs from it in URLs
+    alone and works: linked before `sources` compared URLs, on a Lean that doesn't (#1542)."""
+    if not (
+        url_free(s.tag) and is_linked(project, s) and toolchain(project) == toolchain(s.template)
+    ):
+        return None
+    urls = other_urls(manifest(project), manifest(s.template))
+    return urls and (
+        f"{link(project, s)}. Its manifest names another URL for {', '.join(sorted(urls))}: "
+        f"Lean {s.tag} accepts that in this checkout, but a new checkout isn't linked"
+    )
+
+
 def other_pins_note(project: Path, shared: list[Shared]) -> str:
+    hint = ""
     try:
         data = manifest(project)
         have = f"Lean {tag_of(toolchain(project))}, Mathlib {mathlib_rev(data)}"
@@ -176,16 +220,32 @@ def other_pins_note(project: Path, shared: list[Shared]) -> str:
                 ours = sources(manifest(s.template))
                 other = sorted(n for n, src in sources(data).items() if src != ours.get(n))
                 have += (
-                    f", but another source for {', '.join(other)} (kind or directory)"
+                    f", but another source for {', '.join(other)} (kind, URL or directory)"
                     if other
                     else ", but its manifest puts the packages outside .lake/packages"
                 )
+                urls = other_urls(data, manifest(s.template))
+                own = os.path.lexists(project / ".lake" / "packages") and not is_linked(project, s)
+                if urls and not own:  # one edit away from the link (#1542)
+                    hint = (
+                        "If that is only another spelling of the same repository, name it as the "
+                        "shared copy does, in the lakefile and in lake-manifest.json, and run "
+                        "lean-project --repair again: it is then linked at once, in megabytes ("
+                        + ", ".join(f"{n}: {url}" for n, url in sorted(urls.items()))
+                        + "). Otherwise, a"
+                    )
                 break
     except (OSError, ValueError, KeyError, Refused):
         have = "pins this VM can't read"
-    offer = ", ".join(f"Lean {s.tag}, Mathlib {mathlib_rev(manifest(s.template))}" for s in shared)
+    offers = [f"Lean {s.tag}, Mathlib {mathlib_rev(manifest(s.template))}" for s in shared]
+    # one shared copy per toolchain, and a VM may have more than one (#1539)
+    offer = (
+        f"the shared copies are {', '.join(offers[:-1])} and {offers[-1]}"
+        if len(offers) > 1
+        else f"the shared copy is {offers[0] if offers else 'not installed'}"
+    )
     return (
-        f"not linked: it uses {have}; the shared copy is {offer or 'not installed'}. A private "
+        f"not linked: it uses {have}; {offer}. {hint or 'A'} private "
         f"copy takes about 8 GB and several minutes ({free_gb(project):.0f} GB free): ask the "
         "participant before running `lake exe cache get` here."
     )
@@ -205,6 +265,10 @@ def repair(project: Path, root: Path | None = None) -> str:
     for s in shared:
         if s.matches(project):
             return link(project, s)
+    for s in shared:
+        linked = linked_under_another_url(project, s)
+        if linked:
+            return linked
     return other_pins_note(project, shared)
 
 
@@ -233,12 +297,15 @@ def projects(top: Path, depth: int = DEPTH) -> list[Path]:
 # ----------------------------------------------------------------------------- new
 
 
-#: Root modules of Lean and of the shared packages. A library of one of these names takes their
-#: modules over and `lake build` fails ("bad import 'Lean.Elab.Command'"), so `lean-project
-#: lean`, the instructions' example, makes the library LeanProject.
+#: Root modules of Lean and libraries of the shared packages, their test libraries and Mathlib's
+#: `Cache` and `Wanted` too. A library of one of these names takes their modules over, or they take
+#: its, and `lake build` fails ("bad import 'Lean.Elab.Command'"), so `lean-project lean`, the
+#: instructions' example, makes the library LeanProject.
 TAKEN = frozenset(
     "Init Std Lean Lake Mathlib Archive Counterexamples Batteries Aesop Qq ProofWidgets "
-    "Plausible ImportGraph LeanSearchClient Cli".split()
+    "Plausible ImportGraph LeanSearchClient Cli Cache Wanted ImportGraphLake MathlibTest "
+    "BatteriesTest AesopTest QqTest PlausibleTest ImportGraphTest LeanSearchClientTest "
+    "CliTest".split()
 )
 
 
@@ -249,8 +316,55 @@ def lib_name(name: str) -> str:
     return f"{lib}Project" if lib in TAKEN else lib
 
 
-def package_name(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-") or "project"
+def package_name(name: str, taken: Collection[str] = ()) -> str:
+    """A name Lake accepts. A package named as one of its own dependencies (`taken`) doesn't
+    build: `mathlib` gives mathlib-project, as `lib_name` gives MathlibProject (#1676)."""
+    package = re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-") or "project"
+    return f"{package}-project" if package in taken else package
+
+
+#: A manifest's name that Lake reads as it stands. Of the others, `package_name` makes only ones
+#: with a hyphen or a digit before a letter; Lake writes, and reads, those as `«fermat-little»`
+#: (#1676).
+PLAIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+")
+
+
+def manifest_name(package: str) -> str:
+    return package if PLAIN_NAME.fullmatch(package) else f"«{package}»"
+
+
+def unread_name(project: Path) -> str | None:
+    """The project's name in its manifest where it is one a lean-project before #1676 wrote and
+    Lake refuses, for which every Lake command fails; else None, without a manifest too."""
+    if not (project / "lake-manifest.json").is_file():
+        return None
+    name = manifest(project).get("name")
+    if not isinstance(name, str) or name != package_name(name) or name == manifest_name(name):
+        return None
+    return name
+
+
+def repair_name(project: Path) -> str:
+    """Write such a name as Lake reads it; what to add to `--repair`'s line, "" for nothing."""
+    path = project / "lake-manifest.json"
+    name = unread_name(project)
+    if name is None:
+        return ""
+    if path.is_symlink():  # its target may be another project's, or outside this one
+        return f"; lake-manifest.json is a link: write its name as {manifest_name(name)} there"
+    data = manifest(project) | {"name": manifest_name(name)}
+    new = path.with_name(f".lake-manifest.json.{os.getpid()}")  # whole, or the old one stays
+    made = new.open("x", encoding="utf-8")  # a file of its own: never through a link, or over one
+    try:
+        with made:
+            made.write(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+        os.replace(new, path)
+    finally:
+        new.unlink(missing_ok=True)
+    return (
+        f"; lake-manifest.json named it {name}, which Lake refuses: it now says "
+        f"{manifest_name(name)} (commit that)"
+    )
 
 
 def same_pins(mine: Path, shared: Path) -> bool:
@@ -258,7 +372,7 @@ def same_pins(mine: Path, shared: Path) -> bool:
     try:
         if mine.name == "lean-toolchain":
             return mine.read_text().strip() == shared.read_text().strip()
-        data = lake_manifest(json.loads(mine.read_text()))
+        data = lake_manifest(json.loads(mine.read_text(encoding="utf-8")))
         # the symlink is .lake/packages: a manifest pointing Lake elsewhere would bypass it
         # (codex round 2 on #258)
         return (
@@ -298,13 +412,14 @@ def new(directory: Path, name: str | None, root: Path | None = None) -> str:
             f"{directory} already has .lake/packages that isn't the shared Mathlib; nothing "
             "was changed"
         )
-    pkg = package_name(name or directory.resolve().name)
+    pkg = package_name(name or directory.resolve().name, pins(manifest(s.template)))
     lib = lib_name(name or directory.resolve().name)
     directory.mkdir(parents=True, exist_ok=True)
     for src in sorted(p for p in s.template.rglob("*") if p.is_file()):
         rel = Path(str(src.relative_to(s.template)).replace(PLACEHOLDER_LIB, lib))
         dest = directory / rel
-        text = src.read_text().replace(PLACEHOLDER_NAME, pkg).replace(PLACEHOLDER_LIB, lib)
+        named = manifest_name(pkg) if src.name == "lake-manifest.json" else pkg
+        text = src.read_text().replace(PLACEHOLDER_NAME, named).replace(PLACEHOLDER_LIB, lib)
         if dest.name == ".gitignore" and dest.exists():
             current = dest.read_text()
             if "/.lake" not in current.split():
@@ -313,7 +428,7 @@ def new(directory: Path, name: str | None, root: Path | None = None) -> str:
         if dest.exists():
             continue  # never overwrite the participant's files
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text)
+        dest.write_text(text, encoding="utf-8")
     link(directory, s)
     return (
         f"Created the Lean project {pkg} (library {lib}) in {directory}, using the shared "
@@ -331,6 +446,12 @@ def device(path: Path) -> int:
 
 def template_lakefile(text: str) -> str:
     """The workspace's lakefile with its package and library names as placeholders."""
+    if not re.search(r"^allowNonModules\b", text, re.M):
+        # Mathlib v4.36.0 asks Lake to warn about each importer that doesn't start with `module`;
+        # this is Lake's own switch for a project's plain files (#1542)
+        text = re.sub(
+            r'^(name\s*=\s*"[^"]+")', r"\1\nallowNonModules = true", text, count=1, flags=re.M
+        )
     name = re.search(r'^name\s*=\s*"([^"]+)"', text, re.M)
     lib = re.search(r'\[\[lean_lib\]\]\s*\nname\s*=\s*"([^"]+)"', text)
     if not name or not lib or 'name = "mathlib"' not in text:
@@ -834,16 +955,26 @@ def main(argv: list[str] | None = None) -> int:
             for line in reclaim(target, args.apply):
                 print(f"lean-project: {line}")
         elif args.repair:
-            print(f"lean-project: {target}: {repair(target)}")
+            print(f"lean-project: {target}: {repair(target)}{repair_name(target)}")
         elif args.repair_all:
             for project in projects(target):
                 try:
-                    print(f"lean-project: {project}: {repair(project)}")
+                    line = f"lean-project: {project}: {repair(project)}"
+                    if unread_name(project):  # a tracked file: only --repair writes it
+                        line += "; Lake refuses its manifest's name: lean-project --repair fixes it"
+                    print(line)
                 except Exception as exc:  # one broken project never stops the others
                     print(f"lean-project: {project}: skipped ({exc})")
         else:
             if not args.dir:
                 p.error("give the new project's directory (or --repair, --check, ...)")
+            if ":" in args.dir:  # `git@host:path` too; and no directory's name can have one:
+                # `lake env lean` there doesn't find the project's own modules
+                what = "is a URL" if "://" in args.dir else "has a colon, where Lean ends a path"
+                raise Refused(
+                    f"{args.dir} {what}, and lean-project takes a directory: `lean-project DIR` "
+                    "makes a new project there, and downloads nothing"
+                )
             print(f"lean-project: {new(target, args.name)}")
     except (Refused, OSError, ValueError) as exc:
         print(f"lean-project: {exc}", file=sys.stderr)

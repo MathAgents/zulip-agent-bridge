@@ -12,6 +12,8 @@ import asyncio
 
 import pytest
 
+from zab.backends.claude_stream import BACKGROUND_NOTE
+from zab.backends.codex_events import subagent_note
 from zab.commands import run
 from zab.commands.run import Runtime
 from zab.config import BackendConfig, BotConfig, BridgeConfig, Config, RenderConfig
@@ -34,9 +36,7 @@ class Backend:
     def __init__(self, kind: str, run: str, *, hold_up: bool = False) -> None:
         self.kind, self.run, self.hold_up = kind, run, hold_up
         self.config = BackendConfig(kind=kind)
-        self.capabilities = t.Capabilities(
-            steer=False, approvals=False, live_attach=False, rename=False
-        )
+        self.capabilities = t.Capabilities(steer=False, live_attach=False, rename=False)
         self.queue: asyncio.Queue = asyncio.Queue()
         self.sessions = 0
         self.turns = 0
@@ -275,5 +275,167 @@ async def test_a_message_caught_up_for_a_refused_session_says_how_to_recover(tmp
         assert [m["content"] for m in runtime.store.held(actor.row["id"])] == ["follow-up"]
         assert texts(fake, "topic")[-2:] == [WAITING, actor.note(NEEDS_RECOVERY)]
         assert fake.messages[actor.waiting_message_id]["content"] == actor.note(NEEDS_RECOVERY)
+    finally:
+        await runtime.close()
+
+
+class Quick(Backend):
+    """A turn that ends before the actor takes the backend's snapshot (#1079): a model that
+    needs usage credits fails it in about a second. Its events wait in the backend's queue
+    behind the queued `BackendStatus(up)`, so the pump puts them in the actor's inbox behind
+    the `Reopen`, and the snapshot reports the turn as the last completed one."""
+
+    async def start_turn(self, native_id: str, turn_input: t.UserInput) -> str:
+        self.turns += 1
+        tid = f"{self.run}-turn{self.turns}"
+        error = t.ErrorInfo(kind=t.ErrorKind.USAGE_LIMIT, message="model needs usage credits")
+        command = t.ItemInfo(
+            item_id="c1", kind=t.ItemKind.COMMAND, status=t.ItemStatus.COMPLETED, title="ls"
+        )
+        for event in (
+            t.TurnStarted(session_id=native_id, turn_id=tid, effort="high"),
+            t.TurnStarted(session_id=native_id, turn_id=tid, model="claude-x-1", effort="high"),
+            t.ItemStarted(session_id=native_id, turn_id=tid, item=command),
+            t.ItemCompleted(session_id=native_id, turn_id=tid, item=command),
+            t.TurnCompleted(
+                session_id=native_id, turn_id=tid, status=t.TurnStatus.FAILED, error=error
+            ),
+        ):
+            self.queue.put_nowait(event)
+        self.last[native_id] = t.TurnSummary(turn_id=tid, status=t.TurnStatus.FAILED, error=error)
+        self.starting.set()  # the pump takes the up event only now
+        return tid
+
+
+async def test_a_turn_that_ended_during_startup_shows_its_settings_and_actions(
+    tmp_path, monkeypatch
+):
+    """#1079: a session created by catch-up whose first turn failed at once read "❌ Failed ·
+    0 actions · model default · effort default". The startup round's snapshot reported that
+    turn as the last completed one while its own events still waited behind the `Reopen`, and
+    recovery completed it from the summary, which has no settings and no actions; the queued
+    events were then dropped as late events of a settled turn (§7.8.1). The turn's own
+    completion, queued for the actor, settles it instead."""
+    config, fake = await setup(tmp_path, monkeypatch, "claude")
+    first = Backend("claude", "r1")
+    runtime = await start(config, first, monkeypatch)
+    try:
+        await asyncio.wait_for(first.up_handled.wait(), 5)
+        bridge = runtime.bridges[0]
+        await mention(bridge, fake, "old topic", "hello")
+        actor = bridge.actors["r1-session1"]
+        await until(lambda: actor.turn is not None)
+        first.finish("r1-session1", "hi")
+        await until(lambda: actor.turn is None)
+    finally:
+        await runtime.close()
+
+    fake.post_as(20, "@**Test Bot** what is 1+1", topic="new topic")  # while zab is down
+    second = Quick("claude", "r2", hold_up=True)
+    runtime = await start(config, second, monkeypatch)
+    try:
+        bridge = runtime.bridges[0]
+        await asyncio.wait_for(second.up_handled.wait(), 5)
+        await asyncio.wait_for(runtime.recoveries[id(bridge)], 10)
+        new = bridge.actors["r2-session1"]
+        assert ("r2-session1", None) in second.opened  # the snapshot followed the turn's end
+        assert new.turn is None and new.row["state"] == "idle"
+        mid = runtime.store.rows("turns", session_id=new.row["id"])[0]["status_message_id"]
+        summary = fake.messages[mid]["content"].splitlines()[0]
+        assert summary.startswith("❌ **Failed** · ")
+        assert summary.endswith(" · 1 actions · ` claude-x-1 ` · effort ` high `"), summary
+        assert any("model needs usage credits" in text for text in texts(fake, "new topic"))
+        assert not new.slot_owned and not new.slot_reservation
+    finally:
+        await runtime.close()
+
+
+class Reconnected(Backend):
+    """Codex on #1208: a turn whose final message came while the bridge was disconnected and its
+    `turn/completed` after the reconnect: the completion carries the last text the mapper saw,
+    an interim message, while the snapshot's `thread/turns/list` holds the real answer."""
+
+    event_text = "INTERIM: still working"  # what the completion carries
+    summary_text = "FINAL: 1+1 = 2"  # what the snapshot reads
+
+    async def start_turn(self, native_id: str, turn_input: t.UserInput) -> str:
+        self.turns += 1
+        tid = f"{self.run}-turn{self.turns}"
+        self.queue.put_nowait(t.TurnStarted(session_id=native_id, turn_id=tid, model="gpt-x"))
+        self.queue.put_nowait(
+            t.TurnCompleted(
+                session_id=native_id,
+                turn_id=tid,
+                status=t.TurnStatus.COMPLETED,
+                final_text=self.event_text,
+            )
+        )
+        self.last[native_id] = t.TurnSummary(
+            turn_id=tid, status=t.TurnStatus.COMPLETED, final_text=self.summary_text
+        )
+        self.starting.set()
+        return tid
+
+
+FINAL = "FINAL: 1+1 = 2"
+NOTE = subagent_note(2)  # what Codex's mapper appends to a turn's final text
+STILL = "still running when this turn ended"
+QUOTED = "⚠️ **Bridge** (not Codex): Connection lost."  # an agent's quote of the marker
+
+
+@pytest.mark.parametrize(
+    ("kind", "event_text", "summary_text", "shown", "hidden"),
+    [
+        ("codex", "INTERIM: still working", FINAL, None, "INTERIM"),
+        # #1227: an interim text that holds the snapshot's answer is no answer either
+        ("codex", f"I'll check whether {FINAL} is right", FINAL, None, "check whether"),
+        # the review of #1208, and #1227: only Codex's own note stays, as a suffix
+        ("codex", f"{FINAL}\n\n{NOTE}", FINAL, NOTE, None),
+        ("codex", f"INTERIM: still working\n\n{NOTE}", FINAL, NOTE, "INTERIM"),
+        # the review of #1229: both texts end with the note, as Claude's summary, the
+        # completion's own, does, and Codex's when its listing lags: once
+        ("codex", f"{FINAL}\n\n{NOTE}", f"{FINAL}\n\n{NOTE}", NOTE, None),
+        ("claude", f"{FINAL}\n\n{BACKGROUND_NOTE}", f"{FINAL}\n\n{BACKGROUND_NOTE}",
+         BACKGROUND_NOTE, None),
+        # Codex on #1229: a stale paragraph that only starts as a bridge note is no note
+        ("codex", f"INTERIM: still working\n\n{QUOTED}", FINAL, None, "Connection lost"),
+    ],
+)  # fmt: skip
+async def test_a_turn_left_to_its_completion_keeps_the_snapshots_final_text(
+    tmp_path, monkeypatch, kind, event_text, summary_text, shown, hidden
+):
+    """Codex on #1208: the turn is settled by its own queued completion (#1079), with the
+    snapshot's final text, not the stale one the completion carries; only the notes a backend
+    appends to a turn's text stay after it, each once (#1227)."""
+    config, fake = await setup(tmp_path, monkeypatch, kind)
+    first = Backend(kind, "r1")
+    runtime = await start(config, first, monkeypatch)
+    try:
+        await asyncio.wait_for(first.up_handled.wait(), 5)
+        bridge = runtime.bridges[0]
+        await mention(bridge, fake, "old topic", "hello")
+        actor = bridge.actors["r1-session1"]
+        await until(lambda: actor.turn is not None)
+        first.finish("r1-session1", "hi")
+        await until(lambda: actor.turn is None)
+    finally:
+        await runtime.close()
+
+    fake.post_as(20, "@**Test Bot** what is 1+1", topic="new topic")
+    second = Reconnected(kind, "r2", hold_up=True)
+    second.event_text, second.summary_text = event_text, summary_text
+    runtime = await start(config, second, monkeypatch)
+    try:
+        bridge = runtime.bridges[0]
+        await asyncio.wait_for(second.up_handled.wait(), 5)
+        await asyncio.wait_for(runtime.recoveries[id(bridge)], 10)
+        new = bridge.actors["r2-session1"]
+        assert new.turn is None and not new.summary_texts
+        posted = texts(fake, "new topic")
+        assert any(FINAL in text for text in posted)
+        assert shown is None or sum(text.count(shown) for text in posted) == 1  # once
+        assert hidden is None or not any(hidden in text for text in posted)
+        mid = runtime.store.rows("turns", session_id=new.row["id"])[0]["status_message_id"]
+        assert "` gpt-x `" in fake.messages[mid]["content"]  # its own events settled it
     finally:
         await runtime.close()

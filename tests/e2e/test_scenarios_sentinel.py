@@ -24,9 +24,13 @@ It stops and restarts the bridge, so it runs in the `slow` group (about 10 minut
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
 import re
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -35,6 +39,7 @@ from e2e.harness import installed
 from e2e.harness.cleanup import BRIDGE_STOPPED, undo
 from e2e.harness.flows import Chat, Turn
 from e2e.test_scenarios_features import SENTINEL_VM, check_vm
+from zab.tools.sentinel import hold_until
 
 pytestmark = pytest.mark.e2e
 SENTINEL_UNIT = "zab-sentinel.service"
@@ -63,22 +68,25 @@ RESTART_EVERY_S = 65
 QUIET_UP_S = 200
 #: The organizers' hold (`zab.tools.sentinel.HOLD`), under which the sentinel refuses `!restart`.
 HOLD = "/run/zab-idle-stop.hold"
-#: The VM's clock, then, when the hold `$1` exists, its mtime and first line: a fixed literal.
-HOLD_READ = 'date +%s; [ -e "$1" ] || exit 0; stat -c %Y -- "$1"; head -n 1 -- "$1" || true'
+#: The VM's clock, then, when the hold `$1` exists, its mtime and its bytes in base64 (nothing
+#: when they can't be read): a fixed literal.
+HOLD_READ = 'date +%s; [ -e "$1" ] || exit 0; stat -Lc %Y -- "$1"; base64 -w0 -- "$1" || true'
 #: The doctor as `push_config.py` and `status.py` run it, as `agent` in a login shell.
 DOCTOR = "cd / && zab doctor --service-env --json"
 
 
 def hold_left(stdout: str) -> float:
-    """Seconds the organizers' hold has left, from `HOLD_READ`'s lines: 0 without one. A hold
-    that can't be read counts for an hour from its mtime, as for the sentinel (`held`)."""
+    """Seconds the organizers' hold has left, from `HOLD_READ`'s lines: 0 without one. The
+    sentinel's own rule (`hold_until`, #1387) reads it, from a file made here like the VM's."""
     now, *hold = stdout.splitlines()
     if not hold:
         return 0.0
-    try:
-        until = float(hold[1].split()[0])
-    except (IndexError, ValueError):
-        until = float(hold[0]) + 3600
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder, "hold")
+        copy.write_bytes(base64.b64decode("".join(hold[1:])))
+        os.utime(copy, (int(hold[0]), int(hold[0])))
+        until = hold_until(str(copy))
+    assert until is not None  # a file just written
     return max(0.0, until - float(now))
 
 

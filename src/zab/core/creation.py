@@ -51,6 +51,23 @@ class _Options(argparse.ArgumentParser):
         raise ValueError(message)
 
 
+#: Every character `str.isspace` takes, U+3000 being the last (`test_command_spaces`).
+WHITE_SPACE = "".join(c for c in map(chr, range(0x3001)) if c.isspace())
+
+
+def option_lexer(text: str) -> shlex.shlex:
+    """The words of `!new`'s and `!fork`'s options, as a shell reads them, but split at white
+    space of any kind, as after the verb (SPEC §4.6, #1560): `shlex` splits at a space, a tab
+    and a line break alone, so that a no-break space joined an option to its value, or the
+    value to the prompt. In quotes or after a backslash it is part of the value, as a space is.
+    `instream.tell()` is where the text after the last word read begins."""
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace = WHITE_SPACE
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return lexer
+
+
 def new_options(text: str) -> tuple[argparse.Namespace, str]:
     """Parse only leading options; the prompt is opaque user text (SPEC §4.7)."""
     parser = _Options(add_help=False, exit_on_error=False)
@@ -60,12 +77,12 @@ def new_options(text: str) -> tuple[argparse.Namespace, str]:
     mode.add_argument("--worktree", action="store_true")
     mode.add_argument("--shared", action="store_true")
     argv: list[str] = []
-    if text == "!new" or text.startswith("!new ") or text.startswith("!new\n"):
+    # alone, or then white space of any kind, as `is_new` reads it (#1543): with a tab after
+    # `!new`, its options were the prompt, the command's text sent to the agent
+    if text.startswith("!new") and not text[4:5].strip():
         text = text[4:].lstrip()
         while text.startswith("-"):
-            lexer = shlex.shlex(text, posix=True)
-            lexer.whitespace_split = True
-            lexer.commenters = ""
+            lexer = option_lexer(text)
             flag = lexer.get_token()
             if flag == "--":
                 text = text[lexer.instream.tell() :].lstrip()
@@ -303,7 +320,10 @@ async def _create(
             try:
                 if info is None:
                     info = await bridge.backend.create_session(spec)
-                if settings.model is not None or settings.effort is not None or cleared:
+                # Also where the project's `backend_defaults` clear both (#1588): the backend
+                # may have made the session with its own configured ones.
+                given = (settings.model, settings.effort, info.settings.model, info.settings.effort)
+                if cleared or any(value is not None for value in given):
                     accepted = await bridge.backend.update_settings(info.native_id, settings)
                     info = replace(info, settings=accepted)
                 break

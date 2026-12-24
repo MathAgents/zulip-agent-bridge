@@ -37,6 +37,10 @@ inside the bot's process, through the bot's `PlanStore`.
   is now, and handed to `Runner.apply` (`Job`); a plan that no longer builds is STALE.
 - **Time and restarts.** Every tick expires the plans past their TTL (`expired`); at start,
   the plans a restart interrupted are marked so (`interrupted`); each is said in its topic.
+- **Library updates** (§1.9, #1186; `zab.admin.librestart`). A round holds every workshop
+  (`hold_round`) only at a quiet moment (`quiet`): no plan being planned, approved or applying,
+  none handed over, no task of the planner's, no tick, no disk growing. Meanwhile `busy`
+  answers `ROUND`, and `tick` does nothing.
 """
 
 from __future__ import annotations
@@ -72,6 +76,8 @@ from zab.admin import (
     upgradeserver,
 )
 from zab.admin.actions import (
+    KEPT_CELL,
+    NO_VM,
     Action,
     ActionError,
     Fleet,
@@ -80,13 +86,21 @@ from zab.admin.actions import (
     adoption_check,
     build,
     protect_applying,
+    protection_note,
 )
 from zab.admin.approvals import SERVER, Received, Requirement, Sender, requirement, takes
 from zab.admin.collector import cost_line, note_status
 from zab.admin.config import Workshop
 from zab.admin.fleet import FleetError, RowEnd, protects, read_roster
 from zab.admin.grammar import SLUG_RE, Command, Roster, parse
-from zab.admin.pages import disk_gb, disk_space, sentinel, sentinel_down
+from zab.admin.pages import (
+    TOKENS_ARE,
+    disk_gb,
+    disk_space,
+    sentinel,
+    sentinel_down,
+    token_lines,
+)
 from zab.admin.plans import (
     APPLYING,
     APPROVED,
@@ -120,8 +134,9 @@ MAX_PLAN_ID = 999_999_999
 PREPARING = 2
 #: A plan's note at most: a refusal's reason, or a STALE's (the runner's, and `_apply`'s for a
 #: plan that no longer builds): long enough for `runner.vms_found`'s with a few rows (review of
-#: #564), and for a rebuild's refusal of one row (#567).
-NOTE_CHARS = 600
+#: #564), for a rebuild's refusal of one row (#567), and for a refused wheel's, which ends with
+#: the command that places it again (#1462).
+NOTE_CHARS = 900
 #: `!status`'s room for its lines on the five settings (#1147, `kept.recorded`): beyond it they
 #: are cut, and attached whole (Codex round 1 on #1160); and the note that says so, its link
 #: included, at most.
@@ -139,6 +154,28 @@ UNCHANGED_MARK = "☑"
 #: (#998; the review of #1003, N1): an urgent `!stop` or `!start` of another VM touches nothing
 #: of the growth's, and a burst of growths could hold the workshop for 20 minutes or more.
 BESIDE_GROWTH = frozenset({"stop", "start"})
+
+
+#: What `busy` answers while a library-update round holds every workshop (§1.9, #1186): no
+#: plan has this ID.
+ROUND = 0
+
+
+def round_busy(plan: str) -> str:
+    """The answer to an approval while a library-update round holds every workshop (§1.9)."""
+    return (
+        "busy: the server is taking up a library update, and its bots may restart (ADMIN §1.9). "
+        f"Nothing was recorded: send the approval again in a few minutes, before {plan} expires."
+    )
+
+
+def restart_busy(plan: str) -> str:
+    """The answer to an approval while a deployer's restart holds every workshop (#1298;
+    `librestart.Holds`, ADMIN §2.4 step 6)."""
+    return (
+        "busy: the bot restarts shortly (ADMIN §2.4 step 6). Nothing was recorded: send the "
+        f"approval again after it, before {plan} expires."
+    )
 
 
 def growth_busy(slug: str, plan: str) -> str:
@@ -256,6 +293,26 @@ class Job:
     #: The workshop of a part of a plan of every workshop (#995), as the runner applies it:
     #: `action` is that part, under its own records and result; "" for any other apply.
     part: str = ""
+
+
+def noted_vm(note: str, vm: str) -> str:
+    """A row's sentence on its protection off (`actions.protection_note`), then the VM the step was
+    approved for, by which an organizer checks `!protect on`'s plan (ORGANIZERS §5.3; #1484, item
+    24); "" for no sentence, and the sentence alone where that VM isn't known."""
+    return f"{note} The VM it was approved for: `{vm}`." if note and vm else note
+
+
+def approved_vms(db: sqlite3.Connection, plan: int) -> dict[str, str]:
+    """Each row of a `!retire` → the VM tagged with its slug as its plan was approved, from what
+    the plan's hash covered (`runner.Runner._keep`, its `tagged`): its apply began only while they
+    were the same. {} when that can't be read."""
+    try:
+        row = db.execute("SELECT material FROM plan_material WHERE plan = ?", (plan,)).fetchone()
+        tagged = json.loads(row[0])["tagged"] if row else {}
+        return {str(slug): str(vm) for slug, vm in tagged.items()}
+    except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as exc:
+        LOG.warning("P-%d: its approved VMs can't be read (%s)", plan, type(exc).__name__)
+        return {}
 
 
 class Runner(Protocol):
@@ -583,8 +640,8 @@ def _turn(turn: dict[str, Any]) -> str:
 
 def _one(vm: dict[str, Any], scrub: Scrub) -> list[str]:
     """The lines under the table of one VM: what is known of its sign-ins, sentinel, last
-    activity and running turns, resources, idle stop's last verdict, doctor failures and last
-    error."""
+    activity and running turns, resources, recorded tokens, idle stop's last verdict, doctor
+    failures and last error."""
     lines = []
     logins = [str(vm.get(k)) for k in ("codex_login", "claude_login")]
     if any(login in _SIGNED_IN for login in logins):
@@ -603,6 +660,8 @@ def _one(vm: dict[str, Any], scrub: Scrub) -> list[str]:
         lines.append("running: " + ", ".join(running[:DETAIL_ITEMS]) + more)
     if resources := _resources(vm):
         lines.append(resources)
+    if tokens := token_lines(vm):  # none from a zab before 0.2.27
+        lines.append(f"tokens {TOKENS_ARE}: {'; '.join(tokens)}")
     idle = vm.get("idle_stop")
     if isinstance(idle, dict) and (verdict := _said(idle.get("last_verdict"), scrub)):
         lines.append(f"idle stop's last verdict: {verdict}")
@@ -762,6 +821,32 @@ def fit_settings(
     if free - table < SETTINGS_NOTE_ROOM:
         return [], False  # not even the note: the footer first
     return _fit(settings, room - SETTINGS_NOTE_ROOM), True
+
+
+def compare_settings(
+    action: Action, fleets: Mapping[str, Fleet], read: str, *, release: str, if_idle: bool
+) -> Action:
+    """A `!rollout`'s plan with what its status read (`read`) says of the five settings on the
+    VMs, beside each workshop's record (`kept.overwritten`, #1163): right under the first of its
+    notes on them, where a plan cut to fit keeps it. Shown, never hashed (§2.4 step 3)."""
+    texts = {action.workshop: read}
+    if action.parts:  # one read per workshop (#995), as `status_view` takes them apart
+        chunks = [c.removeprefix(PART).partition("\n") for c in read.split("\n" + PART)]
+        texts = {name: text for name, _, text in chunks}
+    notes = list(action.notes)
+    for part in action.parts or (action,):
+        if part.verb != "rollout" or part.settings is None or not part.noted:
+            continue
+        found = _status_json(texts.get(part.workshop, ""))
+        seen = kept.on_vms(found[0] if found else None, part.targets)
+        lead = f"**{part.workshop}:** " * bool(action.parts)
+        lines = kept.overwritten(
+            seen, fleets[part.workshop].kept, part.settings,
+            release="" if action.parts else release, if_idle=if_idle,
+        )  # fmt: skip
+        at = notes.index(lead + part.noted[0]) + 1
+        notes[at:at] = [lead + line for line in lines]
+    return dataclasses.replace(action, notes=tuple(notes))
 
 
 def left_out(fleet: Fleet) -> str:
@@ -936,8 +1021,12 @@ class Planning:
         self.tasks: set[asyncio.Task[None]] = set()
         #: workshop → the plan approved and handed to the runner, until its apply returns
         self.handed: dict[str, int] = {}
+        self.unhanded: set[tuple[str, int]] = set()  # marks whose removal failed: again (#1338)
         self.preparing: dict[str, asyncio.Semaphore] = {}
         self.reading: set[str] = set()  # the workshops with a `!status` under way
+        #: a `tick` under way: its posts (an expiry, a month-end warning DM, recorded UNSURE
+        #: before it goes out) are what the library-update round's `quiet` waits for (#1211)
+        self.ticking = False
         self.reads = asyncio.Semaphore(READING)
         self._server: AdminServer | None = None
         self.month_end_next = 0.0  # when the month-end's next look is due (`month_end`)
@@ -951,6 +1040,10 @@ class Planning:
         #: each holds its workshop as an applying plan does (§2.4 step 5; Codex round 1 on
         #: #1003), from the start of its script to its end
         self.growths: dict[str, set[str]] = {}
+        #: a library-update round holds every workshop (§1.9, #1186; `hold_round`)
+        self.round = False
+        #: so does a deployer's restart, from its request (#1298; `hold_restart`)
+        self.restarting = False
 
     @property
     def server(self) -> AdminServer:
@@ -1000,7 +1093,7 @@ class Planning:
         for plan in store.recover():
             check = "Check `!status`, then request again."
             if ends := server.ledger.cut(plan.name):  # a `!retire`, from its own records (#837)
-                check = self._left(plan, ends)
+                check = self._left(plan, ends, approved_vms(store.db, plan.id))
             try:  # the facts are on the log already, its steps' own: this record says the cut
                 head: Head | None = await server.audit("interrupted", **self._fields(plan))
             except Exception as exc:
@@ -1052,7 +1145,7 @@ class Planning:
         return "\n".join([*kept, f"*… {left_out} more lines: the attachment failed.*"])
 
     @staticmethod
-    def _left(plan: Plan, ends: Mapping[str, RowEnd]) -> str:
+    def _left(plan: Plan, ends: Mapping[str, RowEnd], vms: Mapping[str, str] = {}) -> str:
         """What a `!retire` a restart cut did to each row, and what is left, from its own
         `retire_step` records, as the ledger took them (#837): retired (torn down `unsynced`,
         as the result would say, when a step that saves the work failed under `unsynced`);
@@ -1060,7 +1153,13 @@ class Planning:
         `!retire … unsynced`; cut or failed at its teardown, its VM perhaps gone, for the same
         `!retire` again and `unsynced` if that finds no VM; or else its VM as its steps left
         it, for the same `!retire` again, with the plan's own words (`export` until the row's
-        archive is in, `unsynced`; #820). The rows it never reached share one line."""
+        archive is in, `unsynced`; #820). A row with no VM at apply under `unsynced` has the
+        steps that need one `skipped: no VM`: said skipped, never done, and no VM found (#1484,
+        item 11). Each row's line ends with the one sentence on its protection off
+        (`actions.protection_note`), the step the restart may have cut counted as one that may
+        have run, and the VM it was approved for (`vms`, `approved_vms`; #1484). A row its guard
+        stopped (`runner.TagGuard`) was stopped before that step, which never ran. The rows it
+        never reached share one line."""
         words = [w for w in plan.command.split()[1:] if w in ("export", "unsynced")]
         lines = ["What it did to each row:"]
         untouched = [row for row, end in ends.items() if all(c == "not run" for _, c in end.cells)]
@@ -1068,37 +1167,68 @@ class Planning:
             if row in untouched:
                 continue
             cells = dict(end.cells)
+            skipped = [s for s, c in end.cells if c == NO_VM]
             if end.retired:
                 lost = [s for s in SAVING if cells.get(s, "").startswith("failed")]
-                lines.append(f"- {row}: retired, torn down unsynced ({', '.join(lost)} failed)."
-                             if lost else f"- {row}: retired, every step done.")  # fmt: skip
+                lines.append(
+                    f"- {row}: retired, no VM found ({', '.join(skipped)} skipped)." if skipped
+                    else f"- {row}: retired, torn down unsynced ({', '.join(lost)} failed)."
+                    if lost else f"- {row}: retired, every step done."
+                )  # fmt: skip
                 continue
             stages = [s for s, _ in end.cells]
             tail = len(stages)  # the steps never ended: the one the restart cut, and after
             while tail and cells[stages[tail - 1]] == "not run":
                 tail -= 1
             last = stages[tail - 1] if tail else ""
-            at = last if cells.get(last, "").startswith("failed") else (
+            halted = cells.get(last, "").startswith("stopped: ")  # by its guard, before `last`
+            at = last if halted or cells.get(last, "").startswith("failed") else (
                 stages[tail] if tail < len(stages) else last
             )  # fmt: skip
-            done = [s for s in stages[:tail] if not cells[s].startswith("failed")]
             failed = [s for s in stages[:tail] if cells[s].startswith("failed")]
+            done = [s for s in stages[: tail - halted] if s not in failed and s not in skipped]
             said = f"- {row}: done {', '.join(done) or 'nothing'}"
+            said += f"; skipped (no VM) {', '.join(skipped)}" * bool(skipped)
             said += f"; failed {', '.join(failed)}" * bool(failed)
+            if halted:
+                said += f"; stopped before {last} ({cells[last].removeprefix('stopped: ')})"
             said += f"; not done {', '.join(stages[tail:])}" * (tail < len(stages))
             again = " ".join([f"!retire {row}", *(w for w in words if not (
                 w == "export" and cells.get("export") == "ok"))])  # fmt: skip
             gone = cells.get("teardown") == "ok" or cells.get("teardown", "").startswith("skip")
             if gone:
                 said += f". Its VM is gone: `!retire {row} unsynced` ends its bots."
+            elif cells.get("teardown", "").startswith(f"failed: {KEPT_CELL}"):  # as `stopped_row`
+                # its teardown refused before any termination (Codex round 3 on #1424)
+                said += (
+                    ". Nothing was terminated, so its VM is still there: fix the cause, then send "
+                    f"`{again}` again."
+                )
             elif at == "teardown" or "no VM" in cells.get(at, ""):  # as `stopped_row` says it
                 said += (
                     f". Its VM may be gone: send `{again}` again; if its plan finds no VM, "
                     f"`!retire {row} unsynced`."
                 )
+            elif cells.get("start") == NO_VM:  # as `runner._vm_state` says it (#1484, item 11)
+                said += f". No VM was found: send `{again}` again."
             else:
                 said += f". Its VM is as those steps left it: send `{again}` again."
-            lines.append(said)
+            # the step the restart may have cut while it ran, with no record: the first after
+            # the last on record, unless that one stopped the row (a failure `unsynced` doesn't
+            # take), or the apply (a timeout, after which the runner starts no step: Codex
+            # round 4 on #1495); its protection off, as the result says it (#1484's design
+            # decision)
+            stopped = (
+                halted
+                or cells.get(last, "").startswith("failed: timed out")
+                or (
+                    cells.get(last, "").startswith("failed")
+                    and not ("unsynced" in words and last in SAVING)
+                )
+            )
+            cut = stages[tail] if tail < len(stages) and not stopped else ""
+            note = noted_vm(protection_note(cells, cut), vms.get(row, ""))
+            lines.append(f"{said} {note}" if note else said)
         if untouched:  # one line for the rows it never reached (Codex round 1, rework)
             again = " ".join(["!retire", *untouched, *words])
             lines.append(f"- not started: {', '.join(untouched)}. Send `{again}` again.")
@@ -1106,7 +1236,24 @@ class Planning:
 
     async def tick(self) -> None:
         """Expire the plans whose TTL has passed (§2.5), and say so in their topics; record
-        each console sign-in since the last tick (§2.8, `console_login`)."""
+        each console sign-in since the last tick (§2.8, `console_login`); the month-end's look.
+        None while a library-update round holds every workshop (§1.9): the bots' restart that
+        may end it would cut a post, a warning DM above all, recorded before it goes out. A
+        tick under way holds the round off (`ticking`, `quiet`). Nor while a deployer's restart
+        holds them (#1298). A mark whose removal failed is removed again first, round, hold or
+        not (#1338)."""
+        for workshop, plan_id in sorted(self.unhanded):
+            if self._unhand(workshop, plan_id, wait=False):
+                self.unhanded.discard((workshop, plan_id))
+        if self.round or self.restarting:
+            return
+        self.ticking = True
+        try:
+            await self._tick()
+        finally:
+            self.ticking = False
+
+    async def _tick(self) -> None:
         assert self.server.store is not None
         for plan in self.server.store.expire_due():
             head = await self.server.audit("expired", **self._fields(plan))
@@ -1230,6 +1377,7 @@ class Planning:
             workshop=ws.name, bot=bot.user_id, requester=bot.user_id, command=command
         )
         plan = store.move(plan.id, (PLANNING,), APPLYING, f"a month-end run of {schedule.name}")
+        self._hand(ws.name, plan.id)  # from here, its failure's post included (#1321's Codex)
         try:  # APPLYING, so busy (`Runner.busy`): an error from here on fails it (round 5)
             with store.db:
                 store.db.execute(
@@ -1239,9 +1387,11 @@ class Planning:
             monthend.begin_run(store.db, plan.id, schedule.id, due)
         except Exception as exc:
             LOG.warning("%s: the month-end run can't begin (%s)", plan.name, type(exc).__name__)
-            await self._abandoned(plan, type(exc).__name__, bot, where, schedule)
+            try:
+                await self._abandoned(plan, type(exc).__name__, bot, where, schedule)
+            finally:
+                self._release(ws.name, plan.id)
             return
-        self.handed[ws.name] = plan.id
         self.spawn(self._started(plan, bot, where, fleet, schedule, due),
                    then=lambda: self._release(ws.name, plan.id))  # fmt: skip
 
@@ -1380,7 +1530,11 @@ class Planning:
     async def handle(
         self, bot: AdminBot, m: Incoming, command: Command, fleet: Fleet | None
     ) -> None:
-        """Quick: a plan's preparation and `!status` run as their own tasks."""
+        """Quick: a plan's preparation and `!status` run as their own tasks. The rest, awaited
+        here, counts in `AdminServer.handling` until it ends, for the library-update round's
+        `quiet`: a restart in the middle would lose a `!month-end cancel`, whose teardown would
+        then run. The bot's `on_message` counts it, from the command's arrival on, the fleet's
+        read before this call included (#1226)."""
         if command.verb in ("approve", "reject"):
             await self.answer(bot, m, command)
         elif command.verb == "month-end cancel":  # a workshop's verb: its bot has a fleet
@@ -1498,6 +1652,12 @@ class Planning:
             if action.parts and "too long" in why:  # every workshop's (#995): the way round
                 why += ": roll out through each workshop's own bot instead"
             return why, prepared.output
+        if action.verb == "rollout":  # what its VMs run with, beside the record (#1163)
+            of = {f.workshop.name: f for f in (fleets if fleet is None else [fleet])}
+            action = compare_settings(
+                action, of, prepared.status,
+                release=command.version or "", if_idle="if-idle" in command.keywords,
+            )  # fmt: skip
         digest = fingerprint(action, release=server.release, live=prepared.live)
         needs = requirement(action, fleet, server.config)
         read = None  # its scrub and its table's cells, a scrub each: in a thread
@@ -1716,15 +1876,16 @@ class Planning:
         return f"[{name}]({url})"
 
     async def _block(self, bot: AdminBot, text: str, name: str) -> str:
-        """Script output for a post: scrubbed and fenced, at most 40 lines, and the whole of
-        it attached, with a note, when that cuts it (§2.7 item 5)."""
+        """Script output for a post: scrubbed and fenced, at most 40 lines and 4000 characters,
+        cut at a line's end (#1081), and the whole of it attached, with a note, when that cuts
+        it (§2.7 item 5)."""
         block = self.server.scrubber.block(text or "(no output)")
         if not block.truncated:
             return block.inline
         link = await self._attach(bot, name, block.full)
         if link is None:
-            return f"{block.inline}\n*Cut to 40 lines; the attachment of the rest failed.*"
-        return f"{block.inline}\n*Cut to 40 lines: the whole of it is {link}.*"
+            return f"{block.inline}\n*Cut to fit; the attachment of the rest failed.*"
+        return f"{block.inline}\n*Cut to fit: the whole of it is {link}.*"
 
     async def _refuse(
         self,
@@ -1812,7 +1973,10 @@ class Planning:
     def busy(self, workshop: str) -> int | None:
         """The ID of the workshop's plan that is applying, or approved and handed over. A server
         plan (`workshop` "") needs every workshop's lock (§2.4 step 5): it is busy while any
-        workshop is, and every workshop is while it is."""
+        workshop is, and every workshop is while it is. A library-update round holds every
+        workshop: `ROUND` (§1.9), and so does a deployer's restart (#1298), where no plan is
+        busy: a plan applying under a restart's hold, taken at once, keeps its ID, for the
+        callers that read it (`!month-end cancel`, #1325's Codex)."""
         every = [ws.name for ws in self.server.config.workshops]
         names = [workshop, ""] if workshop else ["", *every]
         for name in names:
@@ -1820,7 +1984,7 @@ class Planning:
             found = plan.id if plan is not None else self.handed.get(name)
             if found is not None:
                 return found
-        return None
+        return ROUND if self.round or self.restarting else None
 
     def growing(self, workshop: str, plan: Plan | None = None) -> str | None:
         """A row of `workshop` whose disk grows now (`growths`); for a server plan (""), of any
@@ -1832,6 +1996,47 @@ class Planning:
         if workshop and plan is not None and verb in BESIDE_GROWTH:
             rows &= set(plan.targets)
         return min(rows, default=None)
+
+    def quiet(self, *, holding: bool = False) -> bool:
+        """Whether the bots' restart would cut nothing (§1.9, #1186): no plan being planned,
+        approved or applying, none handed to the runner, no task of the planner's (a request
+        until its answer is posted, a refusal's or an unchanged plan's included, whose state is
+        final before; a `!status`; an apply), no command on its way from its arrival (a
+        `!month-end cancel`, an approval: `AdminServer.handling`), no tick (a month-end warning
+        DM), no disk growing, and no round, unless `holding` (the round's own check before the
+        bots restart)."""
+        store, handling = self.server.store, self.server.handling
+        busy = self.handed or self.growths or self.tasks or self.ticking or handling
+        if ((self.round or self.restarting) and not holding) or busy:
+            return False
+        live = (PLANNING, APPROVED, APPLYING)
+        found = None if store is None else store.db.execute(
+            "SELECT 1 FROM plans WHERE state IN (?, ?, ?) LIMIT 1", live
+        ).fetchone()  # fmt: skip
+        return store is not None and found is None
+
+    def hold_round(self) -> bool:
+        """Hold every workshop for a library-update round, when `quiet` (§1.9): no await between
+        the check and the mark, as in an approval's."""
+        if not self.quiet():
+            return False
+        self.round = True
+        return True
+
+    def release_round(self) -> None:
+        self.round = False
+
+    def hold_restart(self) -> bool:
+        """Hold every workshop for a deployer's restart (#1298; `librestart.Holds`): at once,
+        unless a library-update round does, whose end it waits for. An approval is answered
+        `busy:` from here (`restart_busy`); the restart waits for `quiet(holding=True)`."""
+        if self.round:
+            return False
+        self.restarting = True
+        return True
+
+    def release_restart(self) -> None:
+        self.restarting = False
 
     def hold_growth(self, workshop: str, slug: str) -> bool:
         """Hold `workshop` for the growth of `slug`'s disk, unless a plan of it, or a server
@@ -1906,6 +2111,10 @@ class Planning:
             return
         if command.verb == "approve" and plan is not None and plan.bot == bot.user_id:
             busy = self.busy(plan.workshop)
+            if self.restarting or busy == ROUND:  # a restart, or a library-update round, holds
+                said = restart_busy if self.restarting else round_busy  # them (#1298; §1.9)
+                await bot.say(m, said(plan.name))
+                return
             if busy is not None and busy != plan.id:
                 # its bot, when another's: the server's, or a workshop's for a server plan (#989)
                 other = server.store.get(busy)
@@ -1933,7 +2142,7 @@ class Planning:
             decision = server.approvals.reject(received, command.plan)
         approved = decision.plan if decision.code == "approved" else None
         if approved is not None:
-            self.handed[approved.workshop] = approved.id
+            self._hand(approved.workshop, approved.id)
         spawned = False
         try:  # the mark lasts until the apply's task ends: released here if it never starts
             event = (
@@ -2100,9 +2309,36 @@ class Planning:
         )  # fmt: skip
         await bot.say(m, f"{mark}{reason}\n{footer(head)}")
 
+    def _hand(self, workshop: str, plan_id: int) -> None:
+        """The workshop's busy mark, from an approval or a month-end run's start until its
+        task ends (`_release`), its result and the backup after it included. In `state.db`
+        too, for `zab.admin.inflight`, which can't see this process's tasks (#1298); a write
+        there that fails is logged, and the check sees the plan's state alone, as before."""
+        self.handed[workshop] = plan_id
+        try:
+            if (store := self.server.store) is not None:
+                store.hand(workshop, plan_id)
+        except Exception as exc:
+            LOG.warning("P-%d: not marked for the plans check (%s)", plan_id, type(exc).__name__)
+
     def _release(self, workshop: str, plan_id: int) -> None:
         if self.handed.get(workshop) == plan_id:
             del self.handed[workshop]
+        if not self._unhand(workshop, plan_id):  # a lock held past the store's timeout, say:
+            self.unhanded.add((workshop, plan_id))  # the next tick removes it (#1338)
+
+    def _unhand(self, workshop: str, plan_id: int, *, wait: bool = True) -> bool:
+        """The plan's mark in `state.db` removed, or none to remove; False when that failed. A
+        done-callback: the store may be closing with the bot, whose next start clears it.
+        `wait`: False at a tick's retry (`PlanStore.unhand`)."""
+        try:
+            if (store := self.server.store) is not None:
+                store.unhand(workshop, plan_id, wait=wait)
+        except Exception as exc:
+            LOG.warning("P-%d: its mark for the plans check stays until the next tick (%s)",
+                        plan_id, type(exc).__name__)  # fmt: skip
+            return False
+        return True
 
     async def rebuild(self, bot: AdminBot, plan: Plan) -> tuple[Command, Action, Fleet | None]:
         """The plan's command, action and fleet, rebuilt from its record against the fleet as
@@ -2184,11 +2420,12 @@ class Planning:
     ) -> None:
         """`!status SEL`: `status.py --json` through the runner (§3, action 6); no plan. The
         answer is the plans' table and a few readable lines (`status_reply`, #439), scrubbed,
-        and the whole of it attached when cut (§2.7 item 5), then the rows' settings on record
-        (#1147, `kept.recorded`), the workshop's cost line from the collector's snapshot
-        (§11.2), the waker's line and the retired rows'; the answer is
-        fitted with room for those and the audit footer (#767). The read is kept for the
-        collector too (`collector.note_status`, §4.1)."""
+        and the whole of it attached when cut (§2.7 item 5), then what the VMs run with beside
+        the record (#1163, `kept.compared`), the rows' settings on record (#1147,
+        `kept.recorded`), the workshop's cost line from the collector's snapshot (§11.2), the
+        waker's line and the retired rows'; the answer is fitted with room for those and the
+        audit footer (#767). The read is kept for the collector too
+        (`collector.note_status`, §4.1)."""
         assert fleet is not None  # a workshop's command
         if bot.where in self.reading:
             await bot.say(m, "❌ a `!status` of this workshop is under way: wait for its answer")
@@ -2229,8 +2466,14 @@ class Planning:
             cost = None
         paths = self.server.paths
         config = f"{paths.layout.waker}/config.toml"
-        try:  # the waker down (#717): a line it can't make is left out too
-            down = await asyncio.to_thread(status_line, paths.waker_status, config, bot.where, now)
+        record = self.server.ledger.workshop(bot.where)  # its rows with the waker on (#1178)
+        woken = frozenset(record.woken) if record else frozenset()
+        # no entry compared while a plan may change the roster before it (#1407)
+        roster = "" if self.busy(bot.where) is not None else fleet.workshop.roster
+        try:  # the waker down or its config missing (#717): a line it can't make is left out
+            down = await asyncio.to_thread(
+                status_line, paths.waker_status, config, bot.where, now, woken, roster
+            )
         except Exception as exc:
             LOG.warning("!status: no waker line (%s)", type(exc).__name__)
             down = None
@@ -2241,7 +2484,10 @@ class Planning:
         except Exception as exc:
             LOG.warning("!status: adoption not checked (%s)", type(exc).__name__)
             refused, values = None, {}
-        settings = kept.recorded(action.targets, fleet.kept, fleet.ws_kept, refused, values)
+        # what the VMs run with first, so that a cut takes the record's lines before it (#1163)
+        seen = kept.on_vms(found[0] if found else None, action.targets)
+        settings = kept.compared(seen, fleet.kept)
+        settings += kept.recorded(action.targets, fleet.kept, fleet.ws_kept, refused, values)
         others = [line for line in (cost, down, left_out(fleet) if every else "") if line]
         most = bot.client.limits.get("max_message_length", 10000)
         free = most - sum(len(line) + 2 for line in others) - FOOTER_ROOM

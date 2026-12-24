@@ -79,6 +79,8 @@ class Zulip:
             newer = [m for m in found if m["id"] > int(params["anchor"])]
             count = int(params["num_after"])
             body = {"messages": newer[:count], "found_newest": len(newer) <= count}
+        elif path == "messages/render":  # renders, sends nothing
+            body = {"rendered": f"<p>{params['content']}</p>"}
         elif path.endswith("/history"):  # one version, from the epoch
             content = self.messages[int(path.split("/")[1])]["content"]
             body = {"message_history": [{"content": content, "timestamp": 0}]}
@@ -99,6 +101,16 @@ def user(fake: Zulip) -> TestUser:
     tester = TestUser(client, sleep=no_sleep, clock=lambda: next(ticks))
     tester.restrict(channels=[5], bots=[BOT])
     return tester
+
+
+async def test_rendered_is_zulips_rendering_and_posts_nothing():
+    """#1223: scenario 9 reads what a reader can click from Zulip's own rendering of the text
+    it matched, through `POST /messages/render`, which sends no message."""
+    fake = Zulip()
+    assert await user(fake).rendered("see [x](https://f.example/x)") == (
+        "<p>see [x](https://f.example/x)</p>"
+    )
+    assert fake.sent == [] and fake.messages == {}
 
 
 async def test_send_and_wait_for_a_bot_reply_in_a_topic():

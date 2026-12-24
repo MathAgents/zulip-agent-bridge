@@ -351,6 +351,12 @@ async def test_lean_lsp_mcp_builds_and_claude_are_never_signalled(fake, reaper):
     fake.add(5200, 5000, ("codex", "app-server"))
     fake.add(5201, 5200, MCP)
     lean_tree(fake, 5300, 5201, "/w")
+    # the same under Claude as the bridge runs it on a VM: its configured link resolved, so
+    # that its name and comm are its version (#1340)
+    fake.add(5400, 900, ("/home/agent/.local/share/claude/versions/2.1.311", "-p"), comm="2.1.311")
+    fake.add(5401, 5400, ("codex", "app-server"))
+    fake.add(5402, 5401, MCP)
+    lean_tree(fake, 5500, 5402, "/w")
     # a `codex exec` (not the app-server), and an orphan reparented to systemd
     fake.add(6000, 900, ("codex", "exec", "prove it"))
     fake.add(6001, 6000, MCP)

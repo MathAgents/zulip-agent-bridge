@@ -20,10 +20,17 @@ Environment:
   `result` with `subtype: "error_during_execution"` and `is_error: true`, and exit code 0.
   In both modes the signal waits while a line is being written, and is handled once it is out
   (#548).
+- `ZAB_FAKE_CLAUDE_HANG=stubborn`: like `1`, but SIGINT and SIGTERM are ignored, so only SIGKILL
+  ends it: a CLI that a stop has to kill (#1276).
+- `ZAB_FAKE_CLAUDE_BACKGROUND_PIDS`: where a fixture's `{"kind": "background", "seconds": n}`
+  record writes the pids of what it starts, one a line: a shell in a session of its own, as
+  Claude Code 2.1.311's Bash tool runs a background command (#1276), running `sleep n` and, as
+  its own child, another `sleep n`. The fake never stops it.
 - `ZAB_FAKE_CLAUDE_LOG`: append one JSON line per invocation (argv, cwd, stdin, and under `env`
   the *names* of the `CLAUDE*`, `ANTHROPIC*` and `AWS_*` variables plus the values of
-  `CLAUDE_CONFIG_DIR`, `ENABLE_CLAUDEAI_MCP_SERVERS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` and
-  git's four identity variables, never other values) so a test can assert on how it was called.
+  `CLAUDE_CONFIG_DIR`, `ENABLE_CLAUDEAI_MCP_SERVERS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`,
+  `CLAUDE_CODE_ENABLE_TODO_TOOLS` and git's four identity variables, never other values) so a
+  test can assert on how it was called.
 - `ZAB_FAKE_CLAUDE_GIT_COMMIT=1`: a turn first runs `git commit --allow-empty` in its cwd, as
   the Bash tool would, with the turn's environment (issue #214).
 - `ZAB_FAKE_CLAUDE_LINGER=<seconds>`: keep running that long after the last record, with stdout
@@ -61,11 +68,12 @@ Environment:
   `per_turn_effort_active` false for haiku only. Any other name, or one listed in
   `ZAB_FAKE_CLAUDE_MISSING_MODELS` (comma-separated), replays the `error` fixture next to the
   given one (the recorded answer to a missing model) under that name instead. Without
-  `--model` the fixture's own `system/init` is kept. A model listed, as given or resolved, in
-  `ZAB_FAKE_CLAUDE_CREDIT_MODELS` (comma-separated) gets the fixture up to `system/init`, then
-  2.1.311's answer to a model that needs usage credits (#1077): an API-error message
-  (`error: "rate_limit"`) and a failed result with `api_error_status` 429 and `CREDITS_TEXT`,
-  exit 1.
+  `--model` the fixture's own `system/init` is kept, but for a `--resume` of a transcript saved
+  with a model given before, which runs on that one (2.1.311, #1588). A model listed,
+  as given or resolved, in `ZAB_FAKE_CLAUDE_CREDIT_MODELS` (comma-separated) gets the fixture
+  up to `system/init`, then 2.1.311's answer to a model that needs usage credits (#1077): an
+  API-error message (`error: "rate_limit"`) and a failed result with `api_error_status` 429 and
+  `CREDITS_TEXT`, exit 1.
 
 Like the real CLI, after a replay without `--no-session-persistence` it writes a minimal
 transcript to
@@ -93,6 +101,8 @@ starts a further loop. A `stdin` record with `"optional": true` doesn't end the 
 the records whose `for` is its uuid (the loop that line would have started) are skipped and the
 replay goes on, as the real CLI runs what it has. A `{"kind": "hang"}` record waits there, stdin
 open or not, for a signal, handled as with `ZAB_FAKE_CLAUDE_HANG` (a sub-agent that never ends).
+With `"on_signal": [<stdout objects>]`, the signal makes it write those and exit 0, as Claude Code
+2.1.311 reports a background command `stopped` under `!stop` (#1065's live check L7).
 """
 
 from __future__ import annotations
@@ -107,7 +117,7 @@ import sys
 import time
 from typing import Any, NoReturn
 
-PINNED_VERSION = "2.1.283"
+PINNED_VERSION = "2.1.311"
 
 
 def _session_from_argv(argv: list[str]) -> str | None:
@@ -355,6 +365,20 @@ def _sleep(seconds: float) -> None:
         time.sleep(min(left, NAP_S))
 
 
+def _background(seconds: int) -> None:
+    """A fixture's `background` record (`ZAB_FAKE_CLAUDE_BACKGROUND_PIDS`, #1276)."""
+    path = os.environ.get("ZAB_FAKE_CLAUDE_BACKGROUND_PIDS") or os.devnull
+    leader = subprocess.Popen(  # noqa: S603 - a fixed script; the number is the fixture's int
+        ["/bin/sh", "-c", f'sleep {seconds} & echo $! >> "$1"; exec sleep {seconds}', "sh", path],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"{leader.pid}\n")
+
+
 def _wait_for_a_signal() -> NoReturn:
     """Wait until a signal ends the process: its handler raises, or its default action."""
     while True:
@@ -480,8 +504,12 @@ def main(argv: list[str] | None = None) -> int:
     if not fixture_path:
         print("fake_claude: set ZAB_FAKE_CLAUDE_FIXTURE to a fixture path", file=sys.stderr)
         return 2
+    saved_as: str | None = None  # the model the transcript names, once one was given
     if "--model" in args and args.index("--model") + 1 < len(args):
         records = _with_model(records, fixture_path, args[args.index("--model") + 1])
+        saved_as = _resolve_model(args[args.index("--model") + 1])
+    elif saved_as := _saved_model(args):
+        records = _with_model(records, fixture_path, saved_as)
     if _refresh_race_due():
         records = _with_refresh_race(records)
     i = args.index("--input-format") if "--input-format" in args else -1
@@ -522,6 +550,9 @@ def main(argv: list[str] | None = None) -> int:
                             "CLAUDE_CODE_MCP_STARTUP_WAIT_MS": os.environ.get(
                                 "CLAUDE_CODE_MCP_STARTUP_WAIT_MS"
                             ),
+                            "CLAUDE_CODE_ENABLE_TODO_TOOLS": os.environ.get(
+                                "CLAUDE_CODE_ENABLE_TODO_TOOLS"
+                            ),
                             **{
                                 k: os.environ.get(k)
                                 for k in (
@@ -547,9 +578,15 @@ def main(argv: list[str] | None = None) -> int:
     session_id = os.environ.get("ZAB_FAKE_CLAUDE_REPORT_SESSION") or _session_from_argv(args)
     realtime = os.environ.get("ZAB_FAKE_CLAUDE_REALTIME") == "1"
     hang_mode = os.environ.get("ZAB_FAKE_CLAUDE_HANG", "")
-    hang = hang_mode in ("1", "graceful")
+    hang = hang_mode in ("1", "graceful", "stubborn")
+
+    on_signal: list[Any] = []  # what a `hang` record writes once a signal stops it
 
     def _on_signal(signum: int, _frame: Any) -> None:
+        if on_signal:
+            out = (_rewrite(d, session_id, uuids) for d in on_signal)
+            _put(sys.stdout, "".join(json.dumps(d, separators=(",", ":")) + "\n" for d in out))
+            raise SystemExit(0)
         if hang_mode == "graceful":
             # What Claude Code 2.1.283 emits when its group gets SIGINT mid-turn (DECISIONS §9.6)
             answer = (
@@ -578,8 +615,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.flush()
         raise SystemExit(130)
 
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN if hang_mode == "stubborn" else _on_signal)
 
     def steer_line() -> dict[str, Any] | None:
         line = _read_line()
@@ -610,7 +647,11 @@ def main(argv: list[str] | None = None) -> int:
                 break
             uuids[str(rec.get("uuid"))] = str(line.get("uuid") or "")
             continue
+        if kind == "background":
+            _background(int(rec.get("seconds") or 60))
+            continue
         if kind == "hang":  # a background sub-agent that never ends: until a signal
+            on_signal.extend(rec.get("on_signal") or [])
             sys.stdout.flush()
             _wait_for_a_signal()
         if realtime:
@@ -637,7 +678,8 @@ def main(argv: list[str] | None = None) -> int:
         while stream and steer_line() is not None:  # the real CLI waits for EOF
             pass
     if "--no-session-persistence" not in args:  # like the real CLI: nothing saved (#716)
-        _write_transcript(session_id, prompt, result_text, fork_from=_fork_source(args))
+        source = _fork_source(args)
+        _write_transcript(session_id, prompt, result_text, fork_from=source, model=saved_as)
     linger = float(os.environ.get("ZAB_FAKE_CLAUDE_LINGER") or 0)
     if linger > 0:
         _sleep(linger)
@@ -652,8 +694,29 @@ def _fork_source(argv: list[str]) -> str | None:
     return None
 
 
+def _saved_model(argv: list[str]) -> str | None:
+    """`--resume <id>` without `--model`: the model the transcript was saved with (#1588)."""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if not config_dir or "--resume" not in argv:
+        return None
+    name = f"{argv[argv.index('--resume') + 1]}.jsonl"
+    saved = None
+    for source in glob.glob(os.path.join(config_dir, "projects", "*", name)):
+        with open(source, encoding="utf-8") as f:
+            for line in f:
+                message = json.loads(line).get("message") if line.strip() else None
+                if isinstance(message, dict):
+                    saved = message.get("model") or saved
+    return saved
+
+
 def _write_transcript(
-    session_id: str | None, prompt: str, result_text: str | None, *, fork_from: str | None = None
+    session_id: str | None,
+    prompt: str,
+    result_text: str | None,
+    *,
+    fork_from: str | None = None,
+    model: str | None = None,
 ) -> None:
     config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     if not config_dir or not session_id or os.environ.get("ZAB_FAKE_CLAUDE_NO_TRANSCRIPT") == "1":
@@ -695,6 +758,7 @@ def _write_transcript(
                 "message": {
                     "role": "assistant",
                     "content": [{"type": "text", "text": result_text}],
+                    **({"model": model} if model else {}),
                 },
                 "sessionId": session_id,
                 "cwd": os.getcwd(),

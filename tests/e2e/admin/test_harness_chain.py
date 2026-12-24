@@ -4,7 +4,9 @@ and what skips, and why, while Q9's provisioning key is still Drew's to give."""
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import inspect
+import itertools
 import json
 import re
 from types import SimpleNamespace
@@ -16,18 +18,27 @@ from e2e.admin import test_scenarios_1_server as server
 from e2e.admin import test_scenarios_1_upgrade as in_band
 from e2e.admin import test_scenarios_2_bot as bot
 from e2e.admin import test_scenarios_2_deploy_plans as deploy_plans
+from e2e.admin import test_scenarios_2_hold as holds
 from e2e.admin import test_scenarios_3_defaults as defaults
 from e2e.admin import test_scenarios_3_late_joiner as joiner
 from e2e.admin import test_scenarios_4_grow_disk as grow
 from e2e.admin import test_scenarios_4_grow_disk_auto as grow_auto
 from e2e.admin import test_scenarios_4_trust_fix as trust
 from e2e.admin import test_scenarios_4_waking_rollout as waking
+from e2e.admin import test_scenarios_4_without_interrupting as if_idle
+from e2e.admin import test_scenarios_5_on_the_vms as on_the_vms
+from e2e.admin import test_scenarios_8_console as console
 from e2e.admin import test_scenarios_8_later as later
 from e2e.admin import test_scenarios_8_set_workshop as set_workshop
 from e2e.admin import test_scenarios_8_the_end as end
 from e2e.admin import test_scenarios_8_the_end_of_month as month
 from e2e.admin import test_scenarios_8_the_kept_fleet as kept
 from e2e.admin import test_scenarios_9_checks as checks
+from e2e.admin.fakes import FakeEc2
+from e2e.admin.harness import rig as rigs
+from e2e.admin.harness.aws_rig import AwsRig
+from e2e.admin.harness.gate import Aws, ReadOnly
+from e2e.harness import cleanup, limit
 
 #: The scenario parts, in the order pytest runs them (file, then definition order).
 PARTS = [
@@ -37,12 +48,15 @@ PARTS = [
         in_band,
         bot,
         deploy_plans,
+        holds,
         defaults,
         joiner,
         grow,
         grow_auto,
         trust,
         waking,
+        if_idle,
+        on_the_vms,
         later,
         end,
         month,
@@ -70,8 +84,9 @@ def test_the_parts_run_in_their_files_order():
     (#1043), on e2e2's entry alone; A9 after A16; A17 after A9,
     which ends the first workshop's VMs, and before A18, so that each runs at most three
     instances; then the checks that sweep what they did (A12, A13)."""
-    modules = (server, in_band, bot, deploy_plans, defaults, joiner, grow, grow_auto, trust, later,
-               set_workshop, end, month, kept, checks)  # fmt: skip
+    modules = (server, in_band, bot, deploy_plans, holds, defaults, joiner, grow, grow_auto,
+               trust, waking, if_idle, on_the_vms, later, set_workshop, end, month, kept,
+               checks)  # fmt: skip
     assert sorted(m.__name__ for m in modules) == [m.__name__ for m in modules]
 
 
@@ -105,6 +120,7 @@ def walk(*, q9_answered: bool) -> dict[str, bool]:
 #: later stage's hook, aside): a new part must say where it belongs (reviewer on #368).
 WHILE_Q9_IS_OPEN = {
     "test_deploy_gate": True,
+    "test_version_reads_the_github_tokens_expiry": True,  # A10's: the rig's token, or none (#1238)
     "test_upgrade_server_in_band": True,  # A10b, after A10: its test release repository aside
     "test_a2_the_first_import": True,
     "test_a3_binding": True,
@@ -117,6 +133,7 @@ WHILE_Q9_IS_OPEN = {
     "test_a5_invites_only_raises_a_test_login_to_admin": False,
     "test_a2_e_mail_changes": False,
     "test_a1_a_stranger_is_refused_once": True,
+    "test_a1_a_glued_mention_is_told_the_space": True,  # the bot alone (#1560)
     "test_a1_a_command_sent_as_code_gets_the_hint": True,  # needs nothing but the bot (#546)
     "test_a1_a_participant_bot_is_never_obeyed": False,
     "test_a6_rollout": False,
@@ -130,6 +147,10 @@ WHILE_Q9_IS_OPEN = {
     "test_a8_the_waker_comes_up_after_a_busy_topic": False,  # #717: the same, and A5's bots
     # A10's part with a plan applying (#989): A4's VMs alone, for a `!protect on` it holds
     "test_a10_a_deploy_refuses_while_a_plan_applies": True,
+    # A10's hold parts (#1337): A4's VMs alone, as the plans part
+    "test_a10_a_hand_restart_holds_through_an_apply": True,
+    "test_a10_a_granted_hold_refuses_a_second_restart": True,
+    "test_a10_section_16_installs_a_secret_under_its_hold": True,
     # A23 (#704): A5's bots, for the waker and the rollout
     "test_a23_a_rollout_without_the_words_applies_the_defaults": False,
     # A20: A5's bots and A6's rollout first; its last part undoes what the others did, if any
@@ -147,6 +168,12 @@ WHILE_Q9_IS_OPEN = {
     "test_a24_the_trust_fix_as_a_plan": True,
     # A25 (#995): A4's VMs as A24 leaves them, and A5's bots for the rollout; it leaves them so
     "test_a25_a_rollout_starts_a_stopped_vm_and_stops_it_again": False,
+    # A30 (#996): after A25, on A6's rollout, with A5's bots; it leaves the VMs as it finds them
+    "test_a30_an_idle_vm_is_rolled_out_under_its_gate": False,
+    "test_a30_a_busy_vm_is_skipped_and_left_alone": False,
+    "test_a30_a_change_to_the_daemons_inputs_is_skipped": False,
+    # A34 (#1163): after A30, on the same VMs and rollout; it leaves them as A30 does
+    "test_a34_a_setting_changed_on_a_vm_is_said": False,
     "test_a16_new_workshop": False,  # the provisioner's key makes its bot and channels
     # A9: the provisioner's key makes the throwaway row's bots, which !deactivate-bots ends; the
     # final sync runs its --strict refusal of a row without a repository, then skips (Q9)
@@ -175,6 +202,20 @@ WHILE_Q9_IS_OPEN = {
     "test_a18_the_vm_joins_over_the_break_glass_key": True,
     "test_a18_a_rollout_through_the_bot": True,
     "test_a18_the_bots_move_to_the_provisioner": False,
+    # A37 (#1031), in A18's module, before its wake: the rollout of every workshop needs A5's
+    # bots for zab-admin-e2e's rows, and its `if-idle` part that rollout's release; the trust
+    # fix needs no provisioning, as A24's doesn't
+    "test_a37_one_rollout_of_every_workshop": False,
+    "test_a37_if_idle_skips_the_busy_vm_and_goes_on": False,
+    "test_a37_one_trust_fix_of_every_workshop": True,
+    # A36 (#917), in A18's module, after A37 and before its wake: zab-test-c, joined; no bots
+    "test_a36_a_kept_vm_named_by_its_elastic_ip": True,
+    "test_a36_rekey_copies_the_pin_under_the_instance": True,
+    "test_a36_status_and_a_rollout_reach_it_by_its_instance": True,
+    "test_a36_a_rekeyed_vm_keeps_its_elastic_ip": True,
+    "test_a36_its_elastic_ip_released_while_stopped": True,
+    "test_a36_launch_leaves_the_rekeyed_row_alone": True,
+    "test_a36_a_row_whose_elastic_ip_went_without_rekey_fails_launch": True,
     "test_a18_the_waker_wakes_it": True,
     "test_a18_the_servers_key_comes_off": True,
     "test_a18_its_bots_are_deactivated": True,
@@ -262,29 +303,51 @@ def test_a9_needs_two_approvers_where_it_tears_down():
 
 
 def vm(slug: str, state: str, workshop: str = "zab-admin-e2e") -> dict:
-    tags = [{"Key": "participant", "Value": slug}, {"Key": "workshop", "Value": workshop}]
+    tags = {"participant": slug, "workshop": workshop, "zab-role": "test"}
+    tags = [{"Key": k, "Value": v} for k, v in tags.items()]
     return {"InstanceId": f"i-{slug}-{workshop}", "State": {"Name": state}, "Tags": tags}
 
 
-def test_a18_skips_naming_the_running_vms_when_more_would_run(monkeypatch):
+def seen(*vms: dict) -> AwsRig:
+    """The rig's read-only AWS view, on an EC2 that shows `vms` and never changes."""
+    ec2, ticks = FakeEc2(), itertools.count(0, 60)
+    ec2.instances = list(vms)
+    return AwsRig(Aws(ReadOnly(), ec2, None), None, sleep=lambda s: None,
+                  clock=lambda: next(ticks))  # fmt: skip
+
+
+def test_a18_skips_naming_what_is_up_when_more_would_run(monkeypatch):
     """§7: at most three instances run; A18 comes after A9, or A7's stop."""
-    aws = SimpleNamespace(fleet=lambda: [vm("zab-test-a", "running"), vm("zab-test-b", "pending")])
-    with pytest.raises(pytest.skip.Exception, match=r"zab-test-a', 'zab-test-b'\] run"):
+    aws = seen(vm("zab-test-a", "running"), vm("zab-test-b", "pending"))
+    with pytest.raises(pytest.skip.Exception, match=r"; 2 admin scenario VMs up$"):
         asyncio.run(kept.test_a18_a_vm_launched_without_the_servers_key(
             scenario=None, admin_rig=None, rigged=None, aws=aws, tester=None, tester2=None,
             laptop=None))  # fmt: skip
 
 
-def test_a17_skips_naming_the_running_vms_when_more_would_run():
+def test_a17_skips_naming_what_is_up_when_more_would_run():
     """§7 (review of #839, N8): A17 runs two instances of its own beside the server, so any
-    other one of the rig's skips it, named; its own two, left by an earlier run, don't."""
-    aws = SimpleNamespace(fleet=lambda: [vm("zab-test-c", "running"), vm("zab-test-r", "running")])
-    with pytest.raises(pytest.skip.Exception, match=r"\['zab-test-c'\] run besides the server"):
+    other one of the rig's skips it, named; so does one of its own names, still up: a launch
+    leaves none out of the count (#1625). A stopped one doesn't count."""
+    aws = seen(vm("zab-test-r", "running"), vm("zab-test-a", "stopped"))
+    with pytest.raises(pytest.skip.Exception, match=r": 1 admin scenario VM up besides the server"):
         asyncio.run(month.test_a17_month_end(
             scenario=None, admin_rig=None, rigged=None, server=None, aws=aws, tester=None,
             tester2=None, nonce="x"))  # fmt: skip
-    ours = [vm("zab-test-r", "running"), vm("zab-test-n", "pending"), vm("zab-test-a", "stopped")]
-    assert month.crowded(SimpleNamespace(fleet=lambda: ours)) == []
+    assert seen(vm("zab-test-a", "stopped")).crowd(launching=2) == ""
+
+
+def test_a4_skips_beside_a_files_host_started_since_the_runs_start(monkeypatch):
+    """#1444: the runner refuses the selection; a host started by hand after that is met here,
+    before A4 launches two VMs beside it and the server. From Jan 4, 2027: until then a host that
+    the run doesn't name is the participant side's (#1711)."""
+    monkeypatch.setattr(limit, "utcnow", lambda: dt.datetime(2027, 1, 4, tzinfo=dt.UTC))
+    host = vm("x", "pending", "none")
+    host["Tags"] = [{"Key": "Name", "Value": "zab-test-files-cold"}, host["Tags"][-1]]
+    with pytest.raises(pytest.skip.Exception, match=r": 1 test files host up besides the server"):
+        asyncio.run(bot.test_a4_launch_and_protect.__wrapped__(
+            scenario=None, tester=None, rigged=None, server=None, aws=seen(host),
+            nonce="x"))  # fmt: skip
 
 
 async def test_a17s_waits_match_what_the_bot_says(tmp_path):
@@ -391,7 +454,7 @@ def test_a17_alone_imports_its_two_rows_into_no_roster(monkeypatch):
         asyncio.run(month.test_a17_month_end(
             scenario=None, admin_rig=SimpleNamespace(region="us-east-1"),
             rigged=SimpleNamespace(ids=fake_ids), server=server,
-            aws=SimpleNamespace(fleet=lambda: []), tester=SimpleNamespace(), tester2=None,
+            aws=seen(), tester=SimpleNamespace(), tester2=None,
             nonce="x"))  # fmt: skip
     assert [row["slug"] for row in imported] == [month.R, month.N]
 
@@ -419,7 +482,8 @@ def test_a17_binds_zab_test_r_with_no_other_row_holding_its_id():
 
 def test_a17s_edit_script_runs_as_on_the_server(tmp_path):
     """`EDIT` itself, as zab-admin runs it on the server, against a roster of the full run
-    after A9: it binds `zab-test-r`, clears `zab-test-b`, and says so."""
+    after A9: it binds `zab-test-r`, clears `zab-test-b`, and says so. A write that fails, here
+    on a row with more cells than the header, leaves the roster and no temporary file (#1433)."""
     import csv
     import json
     import subprocess
@@ -449,6 +513,34 @@ def test_a17s_edit_script_runs_as_on_the_server(tmp_path):
     )
     assert json.loads(done.stdout) == {"cleared": []}
     assert roster.read_text().splitlines()[1] == f"{month.R},,"
+    text = f"slug,host,ip\n{month.R},ws-r,198.51.100.9,one cell too many\n"
+    roster.write_text(text)
+    done = subprocess.run(  # noqa: S603 - this interpreter, A17's own script
+        [sys.executable, "-I", "-c", script, str(roster), month.R],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 1 and "fields not in fieldnames" in done.stderr, done.stderr
+    assert [p.name for p in tmp_path.iterdir()] == ["roster.csv"] and roster.read_text() == text
+
+
+def test_every_scenario_that_uses_a_scenario_vm_is_among_those_that_need_them():
+    """#1444: `rigs.NEEDS_VMS`, which no run has while a files host is up, against the parts
+    themselves: every scenario with a part that needs a VM, but the three that run without
+    their VM parts too; and no VM is launched but by a scenario of the list (A3 only plans one)."""
+    needs, vms = set(), {"launched", "kept_launched"}
+    for _ in PARTS:  # what follows from a VM needs one, however long the chain
+        for fn in PARTS:
+            if vms & set(getattr(fn, "requires", ())):
+                vms |= establishes(fn)
+    for fn in (*PARTS, *(f for n, f in vars(console).items() if n.startswith("test_a"))):
+        (mark,) = [m for m in fn.pytestmark if m.name == "admin_scenario"]
+        number = rigs.LABELS[mark.args[0].lower()]
+        launches = re.search(r'\.run\(f?"!launch|laptop\.launch\(', inspect.getsource(fn))
+        if launches or vms & set(getattr(fn, "requires", ())):
+            needs.add(number)
+    without = {rigs.LABELS[label] for label in ("a1", "a2", "a10")}
+    assert needs == set(rigs.NEEDS_VMS) | without
 
 
 def test_a18_runs_beside_one_other_vm():
@@ -456,10 +548,348 @@ def test_a18_runs_beside_one_other_vm():
     the server and zab-test-c, that is three, which §7 allows."""
     for fleet in ([], [vm("zab-test-b", "running"), vm("zab-test-a", "stopped")],
                   [vm("zab-test-a", "stopping"), vm("zab-test-b", "stopped")]):  # fmt: skip
-        assert kept.crowded(SimpleNamespace(fleet=lambda fleet=fleet: fleet)) == []
+        assert seen(*fleet).crowd(launching=1) == ""
     two = [vm("zab-test-a", "pending"), vm("zab-test-b", "running")]
-    assert kept.crowded(SimpleNamespace(fleet=lambda: two)) == ["zab-test-a", "zab-test-b"]
-    assert kept.OTHERS == 1
+    assert seen(*two).crowd(launching=1) == "2 admin scenario VMs"
+    # one other scenario VM, and nothing else (Codex round 2 on #1625)
+    build = vm("x", "running", "zab-test")
+    build["Tags"].append({"Key": "role", "Value": "ami-build"})
+    assert seen(build).crowd(launching=1) == "1 image build instance"
+
+
+def test_a37_runs_in_a18s_module_from_its_rollout_to_its_wake():
+    """#1031 item 7: only from A18's rollout of zab-test-c to its key's removal does the second
+    workshop have a VM the server reaches; A37's parts come before the wake, which stops a
+    running zab-test-c first, and its `if-idle` part after the rollout that gave every VM the
+    release with the gate."""
+    names = [fn.__name__ for fn in PARTS if fn.__module__ == kept.__name__]
+    a37 = [name for name in names if name.startswith("test_a37_")]
+    at = names.index(a37[0])
+    assert names[at : at + 3] == a37, names
+    assert a37 == ["test_a37_one_rollout_of_every_workshop",
+                   "test_a37_if_idle_skips_the_busy_vm_and_goes_on",
+                   "test_a37_one_trust_fix_of_every_workshop"]  # fmt: skip
+    assert names.index("test_a18_a_rollout_through_the_bot") < at
+    a36 = [name for name in names if name.startswith("test_a36_")]  # after A37 (below)
+    assert names[at + 3 + len(a36)] == "test_a18_the_waker_wakes_it"
+    assert names.index("test_a18_the_servers_key_comes_off") > at + 3
+    rollout, if_idle, trust_fix = (getattr(kept, name) for name in a37)
+    assert set(rollout.requires) == {"launched", "provisioned", "kept_rolled_out"}
+    assert establishes(rollout) == {"every_workshop"} and if_idle.requires == ("every_workshop",)
+    assert set(trust_fix.requires) == {"launched", "kept_joined"}  # no bots: as A24's
+
+
+def test_a36_runs_in_a18s_module_after_a37_and_before_its_wake():
+    """#917: A36 rehearses a kept VM's move off its Elastic IP on zab-test-c, which only A18's
+    join makes a VM the server reaches; after A37, whose trust fix stops it, and before A18's
+    wake, which wants the row named by its instance and the VM stopped by the bot. Each part
+    needs the one before it: the row named by its address, then by its instance, then the pin
+    at the address gone, then the address released."""
+    names = [fn.__name__ for fn in PARTS if fn.__module__ == kept.__name__]
+    a36 = [name for name in names if name.startswith("test_a36_")]
+    at = names.index(a36[0])
+    assert names[at : at + len(a36)] == a36 and len(a36) == 7, names
+    assert names[at - 1] == "test_a37_one_trust_fix_of_every_workshop"
+    assert names[at + len(a36)] == "test_a18_the_waker_wakes_it"
+    parts = [getattr(kept, name) for name in a36]
+    assert parts[0].requires == ("kept_joined",) and establishes(parts[0]) == {"a36_kept"}
+    assert establishes(parts[1]) == {"a36_rekeyed"} and establishes(parts[2]) == {"a36_by_instance"}
+    assert "a36_rekeyed" in parts[2].requires and "a36_by_instance" in parts[4].requires
+    assert establishes(parts[4]) == {"a36_released"}
+    assert all("a36_released" in fn.requires for fn in parts[5:])
+
+
+async def test_a37_skips_where_a9_ended_the_first_workshops_vms(done, monkeypatch):
+    """A full run: A9 terminates zab-test-a and zab-test-b before A18 (by file name); A37 then
+    skips, naming the selection that runs it. Gone without A9's teardown, it fails (Codex
+    round 4): A4 launched them in this run."""
+    monkeypatch.setattr(kept, "DONE", done)  # the module's own name for it
+    done.update(launched=True, provisioned={}, kept_rolled_out=True, kept_joined=True)
+    aws = SimpleNamespace(participants=lambda: [vm("zab-test-c", "stopped", "zab-admin-e2e2")])
+    args = dict(scenario=None, tester=None, tester2=None, rigged=None, admin_rig=None,
+                server=None, aws=aws, nonce="x")  # fmt: skip
+    parts = (kept.test_a37_one_rollout_of_every_workshop,
+             kept.test_a37_one_trust_fix_of_every_workshop)  # fmt: skip
+    for part in parts:
+        with pytest.raises(pytest.fail.Exception, match=r"zab-test-a, zab-test-b gone from EC2"):
+            await part(**args)
+    done.update(torn_down=True)  # A9's step 6
+    for part in parts:
+        with pytest.raises(pytest.skip.Exception, match=r"zab-test-a, zab-test-b are gone"):
+            await part(**args)
+    assert "`--scenarios A2,A4-A7,A18,A37`" in kept.first_workshop_gone(aws)
+    there = [vm("zab-test-a", "stopped"), vm("zab-test-b", "stopped")]
+    assert kept.first_workshop_gone(SimpleNamespace(participants=lambda: there)) == ""
+
+
+class Marks:
+    """`admin_json` for A37's `EXCLUDE`: each call, in order with `log`'s other events, as the
+    script answers it, the mark read back; a server named `down` fails, and one named `stuck`
+    reads the mark back `yes` whatever it was set to."""
+
+    def __init__(self, log: list) -> None:
+        self.log = log
+
+    def __call__(self, server, script, *args):
+        assert script == kept.EXCLUDE
+        self.log.append(("mark", *args))
+        if server == "down":
+            raise AssertionError("as zab-admin: exit 255")
+        return {args[0]: "yes" if server == "stuck" else args[1]}
+
+
+async def test_a37_leaves_its_vms_stopped_each_tried_whatever_the_others_do(monkeypatch):
+    """zab-test-b's mark cleared first, by the script (Codex rounds 1 and 2), and read back
+    empty, in the notes (#1342); then, through its own workshop's bot, each VM still running (or
+    starting) is stopped. One step that fails, a mark read back set, or an earlier step's
+    problem (the job's, #1342), is a `Leftover` naming it, a run problem, and the others are
+    done all the same (`cleanup.left`)."""
+    from e2e.harness.cleanup import Leftover
+
+    states = {"zab-test-a": "running", "zab-test-b": "stopped", "zab-test-c": "pending"}
+    log: list = []
+
+    async def until_state(aws, slug, wanted):
+        states[slug] = wanted  # EC2 gets there
+
+    monkeypatch.setattr(kept, "state_of", lambda aws, slug: states[slug])
+    monkeypatch.setattr(kept, "until_state", until_state)
+    monkeypatch.setattr(kept, "admin_json", Marks(log))
+    t, t2, notes = Bot(), Bot(), []
+    await kept.every_stopped(t, t2, None, "server", notes)
+    assert (t.sent, t2.sent) == (["!stop zab-test-a"], ["!stop zab-test-c"])
+    assert set(states.values()) == {"stopped"} and log == [("mark", "zab-test-b", "")]
+    assert notes == ["zab-test-b's `excluded` cell, read back: empty"]
+    states.update({"zab-test-a": "running", "zab-test-c": "running"})
+    t, t2 = Bot(fails=True), Bot()
+    with pytest.raises(Leftover, match=r"zab-test-a: AssertionError: !stop zab-test-a: the bot"):
+        await kept.every_stopped(t, t2, None, "server", [])
+    assert t2.sent == ["!stop zab-test-c"] and states["zab-test-c"] == "stopped"
+    states.update({"zab-test-a": "running"})
+    t = Bot()
+    with pytest.raises(Leftover, match=r"zab-test-b's mark: AssertionError: as zab-admin"):
+        await kept.every_stopped(t, Bot(), None, "down", [])
+    assert t.sent == ["!stop zab-test-a"]  # the stops tried all the same
+    notes = []
+    with pytest.raises(Leftover, match=r"zab-test-b's mark read back: \{'zab-test-b': 'yes'\}"):
+        await kept.every_stopped(Bot(), Bot(), None, "stuck", notes)
+    assert notes == ["zab-test-b's `excluded` cell, read back: 'yes'"]
+    job = ["e2e-a37-hold on zab-test-a: AssertionError: x"]
+    with pytest.raises(Leftover, match=r"\(e2e-a37-hold on zab-test-a: AssertionError: x\)$"):
+        await kept.every_stopped(Bot(), Bot(), None, "server", [], job)
+    assert job == ["e2e-a37-hold on zab-test-a: AssertionError: x"]  # the caller's, unchanged
+
+
+class Busy:
+    """A `Talk` whose rollout fails, as a part's own failure; its other commands recorded."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def run(self, command: str, phrase: bool = True):
+        self.sent.append(command)
+        if command.startswith("!rollout"):
+            raise AssertionError("the part's own failure")
+
+    async def request(self, command: str):
+        return await self.run(command)
+
+
+def a_held_job(monkeypatch, module, stops: bool = False) -> list[tuple]:
+    """The busy VM of A30's or A37's `if-idle` part, its job started on it, as `module` reaches
+    it: its SSH answers, `zab job start` prints the job's id, the read finds the job running;
+    `zab job stop` fails, a connection that never came, unless it `stops`. Each command sent to
+    the VM, in order."""
+    sent: list[tuple] = []
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    def on_vm(server, ip, *argv):
+        sent.append(argv)
+        if argv in (tuple(if_idle.JOB_STOP), tuple(kept.JOB_STOP)) and not stops:
+            raise AssertionError("ssh: connect timed out")
+        said = "Started background job (id 0a1b2c3d4e5f).\n"
+        return SimpleNamespace(ok=True, returncode=0, stdout=said, stderr="")
+
+    def read(server, ip):
+        return {"jobs": ["zab-job-0a1b2c3d4e5f.service"]}
+
+    for where in (module, if_idle):  # the part's own, and `job_gone`'s (A30's)
+        monkeypatch.setattr(where, "on_vm", on_vm)
+        monkeypatch.setattr(where, "read", read)
+    monkeypatch.setattr(module, "ip_of", lambda server, slug: "i-0a@198.51.100.7")
+    monkeypatch.setattr(trust, "ssh_answers", nothing)
+    monkeypatch.setattr(if_idle, "ssh_answers", nothing)
+    monkeypatch.setattr(if_idle, "room_for", nothing)
+    return sent
+
+
+async def test_a_parts_own_failure_outlives_its_jobs_clean_up(done, monkeypatch):
+    """Codex round 6 on #1316: A37's `if-idle` part, and A30's busy part whose code it copied,
+    fail; then the job's stop fails too. The VMs' clean-up runs all the same, and the `Leftover`
+    names the job, the part's own failure its `after`, which the report's row keeps
+    (`conftest.left_behind`, #1171), never replaced by the clean-up's."""
+    from e2e.harness.cleanup import Leftover
+
+    done.update(launched=True, provisioned={}, rolled_out=True, every_workshop=True)
+    scenario = SimpleNamespace(notes=[], timing=lambda *args, **kwargs: None)
+    sent = a_held_job(monkeypatch, kept)
+
+    async def every_room(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(kept, "every_room", every_room)
+    monkeypatch.setattr(kept, "ec2_now", lambda aws: "none")
+    monkeypatch.setattr(kept, "state_of", lambda aws, slug: "stopped")
+    monkeypatch.setattr(kept, "admin_json", Marks([]))
+    admins = Busy()
+    monkeypatch.setattr(kept, "talks", lambda *args: (Bot(), Bot(), admins))
+    rigged = SimpleNamespace(release="v0.2.27rc46")
+    with pytest.raises(Leftover) as found:
+        await kept.test_a37_if_idle_skips_the_busy_vm_and_goes_on(
+            scenario=scenario, tester=None, tester2=None, rigged=rigged, admin_rig=None,
+            server="server", aws=None, nonce="x")  # fmt: skip
+    assert found.value.after == "AssertionError: the part's own failure"
+    assert "zab-job-0a1b2c3d4e5f.service on zab-test-a: AssertionError: ssh" in str(found.value)
+    assert sent[-1] == tuple(kept.JOB_STOP)
+    assert scenario.notes[-1] == "zab-test-b's `excluded` cell, read back: empty"  # it ran on
+    # A30's busy part: found stopped, so stopped again after the job's stop failed
+    sent = a_held_job(monkeypatch, if_idle)
+    states = iter(["stopped", "running"])
+    stops: list[str] = []
+
+    async def wait_state(aws, slug, state):
+        stops.append(f"{slug} {state}")
+
+    monkeypatch.setattr(if_idle, "vm_state", lambda aws, slug: next(states))
+    monkeypatch.setattr(if_idle, "wait_state", wait_state)
+    bot_ = Busy()
+    monkeypatch.setattr(if_idle, "talk", lambda *args: bot_)
+    with pytest.raises(Leftover) as found:
+        await if_idle.test_a30_a_busy_vm_is_skipped_and_left_alone(
+            scenario=scenario, tester=None, rigged=rigged, server="server", aws=None, nonce="x"
+        )
+    assert found.value.after == "AssertionError: the part's own failure"
+    assert "zab-job-0a1b2c3d4e5f.service on zab-test-a: AssertionError: ssh" in str(found.value)
+    assert sent[-1] == tuple(if_idle.JOB_STOP)
+    assert bot_.sent[-1] == "!stop zab-test-a" and stops == ["zab-test-a stopped"]
+
+
+async def cancelled(part, waiting: asyncio.Event) -> BaseException:
+    """`part` run until it waits, cancelled there once, as an interrupt cancels a scenario
+    (`asyncio.Runner`, which raises KeyboardInterrupt if the cancel comes out): what came out."""
+    task = asyncio.ensure_future(part)
+    async with asyncio.timeout(10):
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises((asyncio.CancelledError, cleanup.Leftover)) as out:
+            await task
+    return out.value
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("step", ["A30's job", "A30's raw-log=off", "A37's job", "A37's VM"])
+async def test_an_interrupt_in_a_parts_clean_up_still_stops_its_vms(done, monkeypatch, step, fails):
+    """#1430 (Codex round 5 on #1419): an interrupt cancels the wait of one clean-up step, the
+    job's, the record's or a VM's; every later VM's stop is still sent and waited for. Where a
+    step before or after `fails`, the `Leftover` in the cancel's place ends the run (Codex
+    round 1 on #1745), or pytest would go on to the next scenario."""
+    done.update(launched=True, provisioned={}, rolled_out=True, every_workshop=True)
+    states = dict.fromkeys(("zab-test-a", "zab-test-b", "zab-test-c"), "stopped")
+    waiting, sent = asyncio.Event(), []
+
+    async def unanswered(*args, **kwargs):
+        waiting.set()
+        await asyncio.sleep(30)  # cancelled at once
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    async def reached(aws, slug, state):
+        if step == "A37's VM" and slug == "zab-test-a" and state == "stopped":
+            await unanswered()
+        states[slug] = state
+
+    class Talks(Busy):
+        async def run(self, command: str, phrase: bool = True):
+            sent.append(command)
+            if command.endswith("raw-log=off"):
+                await unanswered()
+            if command.startswith("!rollout"):
+                states.update(dict.fromkeys(states, "running"))  # the VMs the part started
+                raise AssertionError("the part's own failure")
+            if fails and command == stops[-1]:
+                raise AssertionError("no answer")
+
+    module = kept if step.startswith("A37") else if_idle
+    a_held_job(monkeypatch, module, stops=not fails or step.endswith("job"))
+    # `job_gone`'s wait
+    monkeypatch.setattr(if_idle, "until", unanswered if step.endswith("job") else nothing)
+    monkeypatch.setattr(kept, "every_room", nothing)
+    monkeypatch.setattr(kept, "ec2_now", lambda aws: "none")
+    monkeypatch.setattr(kept, "state_of", lambda aws, slug: states[slug])
+    monkeypatch.setattr(kept, "until_state", reached)
+    monkeypatch.setattr(kept, "admin_json", Marks([]))
+    monkeypatch.setattr(kept, "talks", lambda *args: (Talks(), Talks(), Talks()))
+    monkeypatch.setattr(if_idle, "vm_state", lambda aws, slug: states[slug])
+    monkeypatch.setattr(if_idle, "wait_state", reached)
+    monkeypatch.setattr(if_idle, "talk", lambda *args: Talks())
+    monkeypatch.setattr(if_idle, "quiet", nothing)
+    monkeypatch.setattr(if_idle, "daemon_of", lambda *args: None)
+    args = dict(scenario=SimpleNamespace(notes=[], timing=lambda *args, **kwargs: None),
+                rigged=SimpleNamespace(release="v0.2.27rc46"), tester=None, server="server",
+                aws=None, nonce="x")  # fmt: skip
+    if module is kept:
+        part = kept.test_a37_if_idle_skips_the_busy_vm_and_goes_on(
+            **args, tester2=None, admin_rig=None
+        )
+        stops = [f"!stop {slug}" for slug in states]
+    elif step == "A30's job":
+        part = if_idle.test_a30_a_busy_vm_is_skipped_and_left_alone(**args)
+        stops = ["!stop zab-test-a"]
+    else:
+        part = if_idle.test_a30_a_change_to_the_daemons_inputs_is_skipped(**args)
+        stops = ["!stop zab-test-b"]
+    out = await cancelled(part, waiting)
+    assert [command for command in sent if command.startswith("!stop")] == stops
+    left = {"zab-test-a"} if step == "A37's VM" else set()  # its own wait, cancelled
+    if fails:
+        left.add(stops[-1].split()[1])
+        assert isinstance(out, cleanup.Leftover) and out.stops and "no answer" in str(out), out
+        assert out.after == "CancelledError"
+    else:
+        assert isinstance(out, asyncio.CancelledError)
+    assert {c.split()[1] for c in stops if states[c.split()[1]] != "stopped"} == left
+
+
+async def test_a37_makes_room_then_leaves_each_workshop_one_row(monkeypatch):
+    """§7, even when the use check fails (Codex rounds 1 and 2): zab-test-c is stopped through
+    its own workshop's bot, then zab-admin-e2e's VMs but the one a part runs (`room_for`), and
+    only then is zab-test-b marked excluded, once stopped: a change verb naming it is refused
+    after."""
+    states, log = {"zab-test-c": "running"}, []
+
+    async def in_state(aws, wanted):
+        states["zab-test-c"] = wanted
+
+    async def room_for(t, aws, *, running, stopped=()):
+        log.append(("room", states["zab-test-c"], running, stopped))
+
+    monkeypatch.setattr(kept, "state", lambda aws: states["zab-test-c"])
+    monkeypatch.setattr(kept, "in_state", in_state)
+    monkeypatch.setattr(kept, "room_for", room_for)
+    monkeypatch.setattr(kept, "admin_json", Marks(log))
+    t2 = Bot()
+    await kept.every_room(Bot(), t2, None, "server", running=("zab-test-a",))
+    assert t2.sent == ["!stop zab-test-c"]
+    assert log == [("room", "stopped", ("zab-test-a",), ("zab-test-b",)),
+                   ("mark", "zab-test-b", "yes")]  # fmt: skip
+    await kept.every_room(Bot(), t2, None, "server")
+    assert t2.sent == ["!stop zab-test-c"]  # stopped already: no second stop
+    assert log[-2:] == [("room", "stopped", (), ("zab-test-a", "zab-test-b")),
+                        ("mark", "zab-test-b", "yes")]  # fmt: skip
+    assert kept.EVERY == {"zab-admin-e2e": ("zab-test-a",), "zab-admin-e2e2": ("zab-test-c",)}
 
 
 def test_a18s_vm_is_its_own_workshops_alone():
@@ -573,9 +1003,8 @@ def test_a20_skips_naming_its_reason(done):
         asyncio.run(joiner.test_a20_a_late_joiner_gets_a_spare_with_the_waker(
             scenario=None, tester=None, rigged=SimpleNamespace(github_token=False), server=None,
             aws=None, admin_rig=None, nonce="x"))  # fmt: skip
-    crowded = [vm("zab-test-b", "running"), vm("zab-test-c", "pending", "zab-admin-e2e2")]
-    aws = SimpleNamespace(fleet=lambda: crowded)
-    with pytest.raises(pytest.skip.Exception, match=r"\['zab-test-c'\] run besides"):
+    aws = seen(vm("zab-test-b", "running"), vm("zab-test-c", "pending", "zab-admin-e2e2"))
+    with pytest.raises(pytest.skip.Exception, match=r": 1 admin scenario VM up besides"):
         asyncio.run(joiner.room_for(Bot(), aws, running=("zab-test-b",), beside=("zab-spare-1",)))
 
 

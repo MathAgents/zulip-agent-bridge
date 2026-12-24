@@ -23,6 +23,67 @@ if TYPE_CHECKING:
     from zab.core.bridge import BotBridge
 
 
+#: How many sessions `!attach` lists, and how many of the agent's newest ones, wherever they ran,
+#: it looks through for those that the store has.
+LISTED, SEARCHED = 10, 1000
+#: The answer where there is none: what isn't listed, and what to do about it.
+NO_SESSIONS = (
+    "No recent sessions to list. One that a topic still has isn't listed: send !detach there "
+    "first, then !attach here again (!session there shows its ID). One whose worktree is gone "
+    "can't be attached."
+)
+#: The answer's last line in a channel that other people read, or may read.
+ONLY_HERE = (
+    "Other people may read this channel, so this lists only sessions from its own topics. In a "
+    "private channel where you are the only person, !attach lists the project's others too."
+)
+
+
+async def attachable(
+    bridge: BotBridge, workspace: t.Workspace, only: int | None
+) -> list[t.SessionInfo]:
+    """The sessions that `!attach` lists, the last updated first (§8.7, §9.8, #1777).
+
+    Whoever can read the channel sees the list, with each first message. Where others can,
+    `only` is the channel: the list has this bot's own detached sessions that had a topic there
+    and in no other channel. Else it has the project's: those that ran in its directory of the
+    checkout, a terminal's too, and this bot's own detached ones that ran elsewhere in the
+    repository, or in a worktree that zab made of it. The path that zab stored tells, in any of a
+    session's bindings: `!attach ID` stores a worktree's path resolved.
+
+    A session's newest binding decides whose it is: one that a topic has now isn't listed, since
+    `!attach ID` refuses it, nor one that another bot detached. Nor is one whose directory is
+    gone, refused too."""
+    rows = bridge.store.rows("sessions", backend=bridge.bot.backend)
+    newest = {row["native_id"]: row for row in sorted(rows, key=lambda r: r["updated_at"])}
+    hidden = {row["native_id"] for row in rows if row["state"] != "detached"}
+    hidden |= {sid for sid, row in newest.items() if row["bot"] != bridge.bot.name}
+    found: dict[str, t.SessionInfo] = {}
+    if only is not None:
+        own = newest.keys() - {row["native_id"] for row in rows if row["stream_id"] != only}
+    else:
+        root, trees = workspace.root, posixpath.join(workspace.root, ".zab", "worktrees")
+        own = {
+            row["native_id"]
+            for row in rows
+            if row["repo_root"] == root or posixpath.dirname(row["repo_root"]) == trees
+        }
+        for info in await bridge.backend.list_sessions(workspace.cwd, limit=LISTED + len(hidden)):
+            if info.native_id not in hidden:
+                found.setdefault(info.native_id, info)
+    if own := own - hidden - found.keys():
+        for info in await bridge.backend.list_sessions(None, limit=SEARCHED):
+            if info.native_id in own:
+                found.setdefault(info.native_id, info)
+    offered: list[t.SessionInfo] = []
+    for info in sorted(found.values(), key=lambda i: i.updated_at or 0, reverse=True):
+        if (cwd := await workspace.stat(info.cwd)) and cwd.is_dir:
+            offered.append(info)
+        if len(offered) == LISTED:
+            break
+    return offered
+
+
 async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel: dict) -> None:
     project = await resolve_project(bridge, message, channel)
     workspace = bridge.backend.workspace(project.path, project.path)
@@ -32,9 +93,13 @@ async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel:
     native_id = text.removeprefix("!attach").strip()
     config = bridge.config.backends[bridge.bot.backend]
     if not native_id:
-        sessions = await bridge.backend.list_sessions(prepared.cwd, limit=10)
-        lines = ["Recent sessions (use !attach ID):"]
-        for info in sessions[:10]:
+        stream = message["stream_id"]
+        # anyone in the organization can read a public channel, subscribed or not
+        alone = bridge.private(channel) and not await bridge.several_people(stream)
+        only = None if alone else stream
+        sessions = await attachable(bridge, workspace, only)
+        lines = ["Recent sessions (use !attach ID):" if sessions else NO_SESSIONS]
+        for info in sessions:
             updated = (
                 time.strftime("%Y-%m-%d %H:%M", time.localtime(info.updated_at))
                 if info.updated_at
@@ -50,11 +115,9 @@ async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel:
             bridge.store.set(
                 f"attach_settings:{bridge.bot.backend}:{info.native_id}", asdict(info.settings)
             )
-        await bridge.poster.send(
-            message["stream_id"],
-            message["subject"],
-            "\n".join(lines) if sessions else "No recent sessions for this project.",
-        )
+        if only is not None:
+            lines.append(ONLY_HERE)
+        await bridge.poster.send(stream, message["subject"], "\n".join(lines))
         return
     if any(c.isspace() for c in native_id):
         raise ValueError("Usage: !attach ID")
@@ -84,7 +147,7 @@ async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel:
             settings, **{k: v for k, v in cached.items() if v is not None and v != {}}
         )
     if config.kind == "codex" and previous:
-        # Resume may replay approvals before the replacement binding exists.
+        # Resume may replay a turn's requests before the replacement binding exists.
         settings.extra["owned_turn_ids"] = [
             turn["native_turn_id"]
             for prior in previous
@@ -170,13 +233,11 @@ async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel:
         session_id=row["id"],
         disposition="attach",
     )
-    pending = {}
     for peer in bridge.peers:
         if old := peer.actors.pop(info.native_id, None):
             await waiting(
                 old.inbox.join()
             )  # Drain resolutions queued before event buffering began.
-            pending.update(old.pending)
             await old.close()
     if info.active_turn_id:
         for prior in sorted(previous, key=lambda r: r["updated_at"], reverse=True):
@@ -192,9 +253,18 @@ async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel:
                     final_message_ids=None,
                     ended_at=None,
                 )
-                saved.pop("id")
+                old_id = saved.pop("id")
                 with bridge.store.transaction():
-                    bridge.store.insert("turns", **saved)
+                    new_id = bridge.store.insert("turns", **saved)
+                    # the name kept with its `sender_id`, for the mentions at its end (§4.8;
+                    # Codex round 2 on #1425)
+                    if (name := bridge.store.get(f"turn_sender:{old_id}")) is not None:
+                        bridge.store.set(f"turn_sender:{new_id}", name)
+                        bridge.store.delete(f"turn_sender:{old_id}")
+                    # and its tokens, where the old actor took its completion, which another bot's
+                    # `attaching` buffers too: counted already, not again (§6.2; #1108)
+                    if (total := bridge.store.get(f"turn_tokens:{old_id}")) is not None:
+                        bridge.store.set(f"turn_tokens:{new_id}", total)
                     for source in previous:
                         bridge.store.update(
                             "turns",
@@ -215,12 +285,6 @@ async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel:
     # Reconcile active turns through the actor so events remain serialized.
     actor.put(info)
     await waiting(actor.inbox.join())
-    for request in pending.values():
-        if actor.turn and request.turn_id == actor.turn["native_turn_id"]:
-            bridge.store.update(
-                "approvals", {"request_id": request.request_id}, session_id=row["id"]
-            )
-            actor.put(request)  # Transfer before a refresh can fail, retaining controls for retry.
     for event in bridge.attaching.pop(found.native_id, []):
         actor.put(event)
     await waiting(actor.inbox.join())
@@ -234,12 +298,6 @@ async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel:
         await actor.post("Attached; refresh failed. Use !status to retry.")
         return
     info = refresh.info
-    for rid, request in list(actor.pending.items()):
-        if not actor.turn or request.turn_id != actor.turn["native_turn_id"]:
-            await actor.resolve(rid, "resolved_elsewhere")
-    if actor.pending:
-        actor.state(state="awaiting_approval")
-        await actor.card()
     recap = "**Attached session**\nLast user message:\n" + (info.preview or "(unavailable)")
     recap += "\n\nLast answer:\n" + (
         (info.last_turn.final_text if info.last_turn else None) or "(unavailable)"

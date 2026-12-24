@@ -79,7 +79,7 @@ def test_the_dry_run_shows_each_line_old_and_new_and_checks_the_image(server, ec
     assert f"  ok: {launch} (DryRun)" in out and "MISSING" not in out
     ((call, params),) = ec2.dry
     assert call == "run_instances" and params["ImageId"] == NEWEST
-    assert params["SecurityGroupIds"] == ["sg-0123456789abcdef0"]
+    assert params["NetworkInterfaces"][0]["Groups"] == ["sg-0123456789abcdef0"]  # as launch.py
     tags = {t["Key"]: t["Value"] for t in params["TagSpecifications"][0]["Tags"]}
     assert tags == {"zab-scope": "mathagents", "zab-role": "test", "workshop": "harvard-2026"}
     assert server["config"].read_text() == before

@@ -7,6 +7,9 @@ account's `--config-dir`, never the account of the session you are working in.
     python -m zab.dev.claude_turn --config-dir ~/.claude2 --model haiku "Reply with pong."
     python -m zab.dev.claude_turn --config-dir ~/.claude2 --resume <uuid> -   # prompt on stdin
 
+`--task-tools` gives the turn `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, as `[backends.claude]
+task_tools = true` gives the bridge's turns; without it an inherited value is removed (#1291).
+
 Exit code: 0 when the turn completed, 1 when it failed, 130 when interrupted with Ctrl-C.
 """
 
@@ -89,17 +92,28 @@ async def _run(
         config.allowed_tools = args.allowed_tools
     if args.disallowed_tools:
         config.disallowed_tools = args.disallowed_tools
+    config.task_tools = args.task_tools
     settings = SessionSettings(model=args.model, effort=args.effort, approval=args.permission_mode)
     session_id = args.resume or args.session_id or new_session_id()
     argv = build_argv(
         config, settings, session_id=session_id, resume=bool(args.resume), context_prompt=context
     )
-    env = turn_env(config_dir, nested_ok=False)
-    parser = StreamParser(session_id, new_turn_id(session_id), cwd=cwd)
+    env = turn_env(config_dir, nested_ok=False, task_tools=config.task_tools)
+    # every `result`'s text, as the bridge's turns have them (#1271)
+    parser = StreamParser(session_id, new_turn_id(session_id), cwd=cwd, multi_result=True)
     out = sys.stdout
+    completed: list[TurnCompleted] = []
+
+    def show(ev: BackendEvent) -> None:
+        print(_event_json(ev) if args.json else format_event(ev), file=out, flush=True)
 
     def on_event(ev: BackendEvent) -> None:
-        print(_event_json(ev) if args.json else format_event(ev), file=out, flush=True)
+        if isinstance(ev, TurnCompleted):
+            # each covers every `result` so far, so the last one stands and is shown once, at
+            # the end, as the backend sends the core one (Codex on #1304)
+            completed[:] = [ev]
+            return
+        show(ev)
 
     def on_raw(stream: str, line: str, t: float) -> None:
         if args.raw:
@@ -138,9 +152,14 @@ async def _run(
         loop.remove_signal_handler(signal.SIGINT)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for ev in completed:
+            show(ev)
     if not args.json:
         print("", file=out)
-        print(info.final_text or "(no final message)", file=out)
+        # the completion's text, as `--json` and the core have it: with a loop cut before its
+        # `result`, `info.final_text` still holds the earlier results' alone (Codex on #1304)
+        final = completed[-1].final_text if completed else info.final_text
+        print(final or "(no final message)", file=out)
         print(
             f"\n— exit {code} · model {info.model} · mode {info.permission_mode} "
             f"· resume: CLAUDE_CONFIG_DIR={config_dir} claude --resume {info.session_id}",
@@ -165,6 +184,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allowed-tools", nargs="*")
     parser.add_argument("--disallowed-tools", nargs="*")
     parser.add_argument("--context-prompt-file", help="file passed as --append-system-prompt")
+    parser.add_argument(
+        "--task-tools",
+        action="store_true",
+        help="offer the task tools, as [backends.claude] task_tools = true does (§9.4)",
+    )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--session-id", help="UUID for a new session (default: random)")
     group.add_argument("--resume", help="UUID of an existing session to continue")

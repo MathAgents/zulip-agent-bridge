@@ -741,6 +741,18 @@ async def test_render_agent_text_uploads_when_a_line_cannot_fit() -> None:
     assert ws.writes[up.uploads[0].path] == text.encode()
 
 
+@pytest.mark.parametrize("upload", [True, False])
+async def test_render_agent_text_in_parts_holds_no_half_of_a_surrogate_pair(upload: bool) -> None:
+    """#1628: a text of several parts is encoded, for its size and its upload, which raised on
+    half a pair. Not each such text is a turn's answer: a `!btw` reply's or an attach's isn't."""
+    text = "half \ud83d\n" + "a line\n" * 6_000
+    ws, up = FakeWorkspace(), FakeUploader() if upload else None
+    parts = await MarkdownRenderer().render_agent_text(text, _ctx(ws, up))
+    assert parts[0].startswith("half \ufffd\na line\n") and (len(parts) == 1) == upload
+    if up:
+        assert ws.writes[up.uploads[0].path] == text.replace("\ud83d", "\ufffd").encode()
+
+
 async def test_render_agent_text_neutralizes_inside_spoilers_and_quotes() -> None:
     """Codex round 2: spoiler and quote bodies are markdown, so mentions in them count."""
     text = "```spoiler Details\n@**all** and $x$\n```\n\n```quote\n@**Bob** `@**all**`\n```"

@@ -14,7 +14,8 @@ keeps it from IMDS). It reads only:
 **Routes** (§4.3): `GET` `/`, `/w/<ws>/`, `/w/<ws>/vm/<slug>`, `/w/<ws>/actions`; `GET` and
 `POST` `/login`; `POST` `/logout`; `GET` `/static/console.css` and `/static/login.js`. Another
 method on a route answers 405, any other path 404. Every response carries `HEADERS`: the CSP,
-no referrer, no store.
+no referrer, no store. A query is read on `/w/<ws>/` alone, for the order of its VMs table
+(`sorting`, #1515); any other is ignored, as before.
 
 **Sign-in** (§4.4): `POST /login` with the link's token (`login.js` posts the fragment). The
 token must be one the bot issued, unexpired, of a user the allowlists let see a workshop now;
@@ -85,6 +86,10 @@ HEADERS = {
 COOKIE = "__Host-zab_console"
 SESSION = 12 * 3600.0
 MAX_BODY = 4096
+#: A workshop page's query (`sorting`); the longest that names an order has 27 characters.
+MAX_QUERY = 64
+SORT_FIELDS = 2
+WAYS = {"asc": False, "desc": True}
 DEADLINE = 10.0  # seconds a connection has to be read and answered (module doc)
 REQUESTS = 32  # connections served at once; the unit's TasksMax is 64
 #: A client gone mid-answer: nothing to log.
@@ -187,6 +192,26 @@ def _records(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def sorting(query: str) -> tuple[pages.Column, bool] | None:
+    """The order a workshop's page asks for (#1515; ADMIN §4.2): `sort=` the name of a column of
+    `pages.SORTS`, with `dir=asc` (the default) or `dir=desc`; that column, and whether it
+    descends. None, the default order, for any other query: longer than `MAX_QUERY` or not
+    ASCII; with more than `SORT_FIELDS` fields (bounded as the sign-in form's are), another
+    field, one twice, or a value not of the tables, an empty one included. It returns the
+    tables' own values: nothing of the query reaches the page."""
+    if not query or len(query) > MAX_QUERY or not query.isascii():
+        return None
+    try:
+        fields = parse_qs(query, keep_blank_values=True, max_num_fields=SORT_FIELDS)
+    except ValueError:
+        return None
+    if set(fields) - {"sort", "dir"} or any(len(values) != 1 for values in fields.values()):
+        return None
+    column = pages.SORTS.get(fields.get("sort", [""])[0])
+    descending = WAYS.get(fields.get("dir", ["asc"])[0])
+    return None if column is None or descending is None else (column, descending)
+
+
 def _config(path: Path, roots: Roots) -> AdminConfig | None:
     try:
         return load_admin_config(path, roots=roots)
@@ -255,11 +280,14 @@ class Console:
     # ---------------------------------------------------------------------------- answers
 
     def respond(self, method: str, path: str, headers: Mapping[str, str], body: bytes) -> Response:
-        response = self._respond(method, path.split("?", 1)[0], headers, body)
+        path, _, query = path.partition("?")
+        response = self._respond(method, path, query, headers, body)
         response.headers = {**HEADERS, **response.headers}
         return response
 
-    def _respond(self, method: str, path: str, headers: Mapping[str, str], body: bytes) -> Response:
+    def _respond(
+        self, method: str, path: str, query: str, headers: Mapping[str, str], body: bytes
+    ) -> Response:
         for pattern, name, methods in ROUTES:
             found = pattern.fullmatch(path)
             if found is None:
@@ -274,7 +302,7 @@ class Console:
                 return self.login(body) if method == "POST" else html(200, pages.login())
             if name == "logout":
                 return self.signed_out()
-            return self.page(name, found.groupdict(), headers.get("Cookie", ""))
+            return self.page(name, found.groupdict(), headers.get("Cookie", ""), query)
         return html(404, pages.message("Not found", "There is no such page."))
 
     def same_origin(self, headers: Mapping[str, str]) -> bool:
@@ -322,7 +350,7 @@ class Console:
             return html(403, pages.login(str(exc)))
         return Response(303, b"", {"Location": "/", "Set-Cookie": self.cookie(user_id, name)})
 
-    def page(self, name: str, parts: dict[str, str], cookie: str) -> Response:
+    def page(self, name: str, parts: dict[str, str], cookie: str, query: str = "") -> Response:
         user = self.session(cookie)
         if user is None:
             return Response(303, b"", {"Location": "/login"})
@@ -346,7 +374,8 @@ class Console:
         section = section if isinstance(section, dict) else {}
         records = self.records.get() or []
         if name == "workshop":
-            return html(200, pages.workshop(ws, section, records, now, user=who))
+            order = sorting(query)
+            return html(200, pages.workshop(ws, section, records, now, user=who, sort=order))
         if name == "actions":
             return html(200, pages.actions(ws, records, now, user=who))
         shown = pages.vm(ws, section, parts["slug"], now, user=who)

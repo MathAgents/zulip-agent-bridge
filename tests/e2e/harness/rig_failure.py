@@ -10,11 +10,15 @@ that times out reads, once the connection is back, the edit history of the messa
 on: a version that matched before the deadline, and still shows or showed for longer than the
 rig's polls are apart (`shown`), means the bridge did its part and the rig never saw it, a
 `RigTimeout`. So is a wait whose calls still failed at its deadline, when Zulip couldn't be
-reached after it: the rig couldn't look. A check of a message's final state
-(`TestUser.settled`) that fails on what Zulip served reads the last entry of the message's edit
-history, and a disagreement in which that entry passes, from an edit made before the read, is
-a `RigFailure`. Zulip's timestamps are set beside the rig's clock with `SKEW_S` to spare, and
-one missing is from an unknown time (`stamp`), so that a doubt stays the bridge's failure.
+reached after it: the rig couldn't look. So are reads of the VM over SSH too slow to tell
+whether a sub-agent's turn was aborted (scenario 17's `abort_delay`, #1524), or that failed to
+measure the worktrees (scenario 8's `megabytes`, #1430).
+
+A check of a message's final state (`TestUser.settled`) that fails on what Zulip served reads
+the last entry of the message's edit history, and a disagreement in which that entry passes,
+from an edit made before the read, is a `RigFailure`. Zulip's timestamps are set beside the
+rig's clock with `SKEW_S` to spare, and one missing is from an unknown time (`stamp`), so that a
+doubt stays the bridge's failure.
 
 A part that fails so runs once more, with a fresh nonce, after `WAIT_S` (`refusal.retry`, from
 `conftest.pytest_runtest_call`), and its row names the cause (`ScenarioResult.external`). A

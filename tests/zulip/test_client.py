@@ -2,7 +2,7 @@ import httpx
 import pytest
 
 from zab.testing.fake_zulip import FakeZulip
-from zab.zulip.client import ZulipClient, ZulipError, transient
+from zab.zulip.client import ZulipClient, ZulipError, transient, whole
 
 pytestmark = pytest.mark.integration
 
@@ -21,6 +21,25 @@ async def test_register_send_edit_events_and_queue_loss():
     with pytest.raises(ZulipError) as exc:
         await client.events(queue["queue_id"], 0)
     assert exc.value.code == "BAD_EVENT_QUEUE_ID"
+    await client.close()
+
+
+async def test_half_a_surrogate_pair_is_sent_as_one_replacement_character():
+    """#1628: UTF-8, and so no request, holds a surrogate. One alone becomes U+FFFD, two that meet
+    their character, and any other text, a byte order mark's too, is sent as it is."""
+    for text, sent in (
+        ("a\ud83d b\udcff", "a\ufffd b\ufffd"),
+        ("\ud83d" + "\ude00", "\U0001f600"),
+        ("\ufeffé \U0001f600\x7f", "\ufeffé \U0001f600\x7f"),
+    ):
+        assert ascii(whole(text)) == ascii(sent)  # a failure can't print half a pair
+    fake = FakeZulip()
+    client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
+    await client.register()
+    mid = await client.send(1, "topic", "half \ud83d")
+    assert fake.messages[mid]["content"] == "half \ufffd"
+    await client.edit(mid, "\ude00 half")
+    assert fake.messages[mid]["content"] == "\ufffd half"
     await client.close()
 
 

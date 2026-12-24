@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from admin.botkit import fake_wheel
 from admin.test_admin_actions import FLEET, make
 from e2e.admin import test_scenarios_3_late_joiner as a20
 from e2e.admin.harness.chat import status_of
@@ -50,7 +51,7 @@ def test_the_chain_is_the_products_with_the_waker_on(tmp_path):
     them (`planning._step`) and as a result names the one that failed (`runner.script`)."""
     wheels = tmp_path / "wheels"
     wheels.mkdir()
-    (wheels / "zulip_agent_bridge-0.2.2-py3-none-any.whl").write_bytes(b"wheel")
+    fake_wheel(wheels / "zulip_agent_bridge-0.2.2-py3-none-any.whl")  # one it reads (#1166)
     layout = Layout(wheels=str(wheels), retired=str(tmp_path / "retired-slugs.txt"))
     fleet = dataclasses.replace(FLEET, waker=True, settings=(f"idle-stop={a20.MINUTES}",))
     action = make("!adopt-spare carol zab-spare-1", layout, fleet)
@@ -91,7 +92,9 @@ def test_the_plans_line_for_a_stopped_spare_is_adopt_spares(tmp_path, monkeypatc
     roster, spares = tmp_path / "roster.csv", tmp_path / "spares.json"
     roster.write_text(f"slug,email\n{a20.D},d@example.com\n")
     key = f"{ad.scope_label(scope)}/us-east-1/{a20.SPARE}"
-    spares.write_text(json.dumps({key: {"instance_id": "i-s", "ip": "198.51.100.9"}}))
+    spares.write_text(
+        json.dumps({key: {"instance_id": "i-s", "ip": "198.51.100.9", "host_keys": "SHA256:s"}})
+    )
     argv = ["--roster", str(roster), "--slug", a20.D, "--spare", a20.SPARE]
     argv += ["--region", "us-east-1", "--spares-file", str(spares), "--dry-run"]
     for key_value in scope.items():

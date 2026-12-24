@@ -507,10 +507,11 @@ def _no_sandbox_here() -> str:
 
 
 def systemctl(*args: str, check: bool = False) -> subprocess.CompletedProcess:
-    return subprocess.run(  # noqa: S603
-        [shutil.which("systemctl") or "systemctl", "--user", *args],
-        capture_output=True, text=True, check=check, timeout=60,
-    )  # fmt: skip
+    """`systemctl --user`, under the lock every test that changes this user's manager takes, a
+    failure saying what systemctl printed (#1339)."""
+    from workshop import usermanager
+
+    return usermanager.systemctl(*args, check=check)
 
 
 def test_the_copies_run_under_a_user_manager(tmp_path):
@@ -587,4 +588,5 @@ def test_the_copies_run_under_a_user_manager(tmp_path):
             (units / f"{name}.socket").unlink(missing_ok=True)
             shutil.rmtree(runtime / name, ignore_errors=True)
         systemctl("daemon-reload")
-        systemctl("reset-failed", f"{sb.COPY}*")
+        # these three alone: another run of the suite has units of its own in this manager
+        systemctl("reset-failed", *(f"{name}*" for name in (checker, prober, broken)))

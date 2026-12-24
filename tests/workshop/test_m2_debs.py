@@ -297,22 +297,27 @@ def test_capture_refuses_an_index_the_signature_doesnt_cover_and_a_bad_time(tmp_
         m2_debs.capture("2026-11-06", tmp_path, get=fake_get(urls))
 
 
-#: gpg's status line for a good signature by a subkey `SUB` of the primary key that ends it
+#: gpg's status line for a valid signature by a subkey `SUB` of the primary key that ends it, and
+#: what comes before it, gpg's own words between the two, as its status shares stderr with them
 VALID = "[GNUPG:] VALIDSIG SUB 2026-10-25 0 4 0 1 10 01 {}\n"
+HOW = '[GNUPG:] {} X who\ngpg: Good signature from "who"\n'
 
 
 @pytest.mark.parametrize(
     ("code", "status", "ok"),
     [
-        (0, "[GNUPG:] GOODSIG X\n" + VALID.format(m2_debs.KEY_FPR), True),
-        (0, VALID.format("A" * 40), False),
-        (1, VALID.format(m2_debs.KEY_FPR), False),
+        (0, HOW.format("GOODSIG") + VALID.format(m2_debs.KEY_FPR), True),
+        (0, HOW.format("GOODSIG") + VALID.format("A" * 40), False),
+        (1, HOW.format("GOODSIG") + VALID.format(m2_debs.KEY_FPR), False),
+        (0, HOW.format("REVKEYSIG") + VALID.format(m2_debs.KEY_FPR), False),
+        (0, HOW.format("EXPKEYSIG") + VALID.format(m2_debs.KEY_FPR), False),
         (0, f"[GNUPG:] BADSIG {m2_debs.KEY_FPR}\n", False),
     ],
 )
 def test_gpg_verify_wants_a_valid_signature_by_the_ppas_primary_key(monkeypatch, code, status, ok):
     """The text gpg verified comes back only when its status names the pinned key as the
-    signature's primary key and gpg succeeded; gpg itself runs with the committed key alone."""
+    signature's primary key, neither revoked nor expired, and gpg succeeded; gpg itself runs with
+    the committed key alone."""
     calls = []
 
     def run(argv, **kw):

@@ -14,7 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from workshop.test_adminserver_deploy import ROOT, UNIT_PROBE, _user_manager, run_in_unit
+from workshop import usermanager
+from workshop.test_adminserver_deploy import ROOT, UNIT_PROBE, run_in_unit
 from zab.admin import confighelper
 from zab.admin.config import parse_admin_config
 from zab.admin.confighelper import Paths, Refused
@@ -192,7 +193,7 @@ with open(report, "w", encoding="utf-8") as f:
 )
 
 
-@pytest.mark.skipif(not _user_manager(), reason="no user systemd manager with namespaces")
+@pytest.mark.skipif(bool(usermanager.lacks()), reason=usermanager.lacks())
 def test_a_new_workshop_is_added_under_the_units_filters(helper):
     """#896: the helper's own run, a service of this user's manager under its unit's settings but
     its paths (`run_in_unit`): with no socket of any family, no socketpair and no io_uring, a
@@ -588,3 +589,64 @@ def test_a_key_that_fails_half_written_is_removed_and_a_retry_works(helper, monk
     assert helper.run() == 0, helper.result()
     key = helper.etc / "secrets" / "bots" / "mit-2027.zuliprc"
     assert key.read_text() == ZULIPRC
+
+
+def _change(helper: Helper, body: dict) -> None:
+    (Path(helper.paths.requests) / "request.json").write_text(json.dumps(body))
+
+
+#: A request of each verb that goes through the helper (#1156), from the config it changes:
+#: `!new-workshop`'s, then `!set-workshop`'s and `!set-server`'s, which change a line in place
+VERBS = {
+    "new-workshop": lambda helper, config: helper.request(),
+    "set-workshop": lambda helper, config: _change(helper, {
+        "version": 1, "plan": "P-43", "workshop": "harvard-2026",
+        "set": {"ami": "ami-0fedcba9876543210"},
+        "was": {"ami": config.workshop("harvard-2026").aws.ami},
+    }),
+    "set-server": lambda helper, config: _change(helper, {
+        "version": 1, "plan": "P-44", "set": {"files_host_url": "https://f.example"},
+        "was": {"files_host_url": None},
+    }),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("verb", list(VERBS))
+def test_the_line_ends_are_kept_and_the_record_digests_the_files_bytes(helper, verb):
+    """#1156: an admin.toml saved with CRLF line ends gets the change an LF one gets, with CRLF
+    line ends throughout, and the record's `before_sha256` is the SHA-256 of the bytes kept in
+    admin.toml.bak, its `after_sha256` the new file's, which the outcome names too; with LF
+    line ends, the same."""
+    config, bak = helper.site.config_path, helper.etc / "admin.toml.bak"
+    lf = config.read_bytes()
+    loaded = parse_admin_config(lf.decode(), roots=helper.site.roots)
+    written = {}
+    for end in (b"\n", b"\r\n"):
+        config.write_bytes(lf.replace(b"\n", end))
+        (helper.etc / "secrets" / "bots" / "mit-2027.zuliprc").unlink(missing_ok=True)
+        VERBS[verb](helper, loaded)
+        assert helper.run() == 0, helper.result()
+        written[end] = after = config.read_bytes()
+        assert bak.read_bytes() == lf.replace(b"\n", end)
+        record = json.loads((Path(helper.paths.state) / "changes.jsonl").read_bytes().split()[-1])
+        assert record["before_sha256"] == hashlib.sha256(bak.read_bytes()).hexdigest()
+        assert record["after_sha256"] == hashlib.sha256(after).hexdigest()
+        assert helper.result()["admin_toml_sha256"] == record["after_sha256"]
+    assert written[b"\n"] != lf and b"\r" not in written[b"\n"]
+    assert written[b"\r\n"] == written[b"\n"].replace(b"\n", b"\r\n")
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda lf: lf.replace(b"\n", b"\r\n").replace(b"\r\n", b"\n", 1),  # one LF among CRLFs
+        lambda lf: lf.replace(b"\n", b"\r", 1),  # a CR alone
+    ],
+    ids=["mixed", "a CR alone"],
+)
+def test_an_admin_toml_with_mixed_line_ends_is_refused(helper, edit):
+    """#1156: its line ends couldn't be kept: refused before any write, for a deployer."""
+    config = helper.site.config_path
+    config.write_bytes(edit(config.read_bytes()))
+    VERBS["set-server"](helper, None)
+    refused(helper, "admin.toml mixes CRLF and LF line ends, or has a CR alone: a deployer")

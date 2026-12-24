@@ -28,6 +28,7 @@ from __future__ import annotations
 import re
 import urllib.parse
 
+from zab.admin import confighelper
 from zab.admin.actions import (
     DRY_RUN,
     Action,
@@ -84,6 +85,30 @@ def run(layout: Layout, script: str, *parts: str | Argv) -> Argv:
     return _cat(_value(layout.python), "-E", "-s", "-B", "-u", path, *parts)
 
 
+def line_ends(config_path: str) -> None:
+    """admin.toml's line ends, read at the plan as the config helper reads them
+    (`confighelper._text`): a file that mixes CRLF and LF, or has a CR alone, raises
+    `ActionError` in the helper's words (#1218, Codex on #1198). The helper refuses it only
+    when it runs, after `!new-workshop`'s script has made the workshop's directory, bot,
+    channels and key pair. So does a file the helper can't read or decode, which it fails on
+    (`apply`): one gone or not UTF-8 since the bots loaded it (Codex round 2 on #1250)."""
+    try:
+        with open(config_path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        raise ActionError(
+            f"admin.toml can't be read ({exc.strerror}): a deployer restores it (ADMIN §2.10)"
+        ) from None
+    try:
+        confighelper._text(data)
+    except UnicodeDecodeError:
+        raise ActionError(
+            "admin.toml is not UTF-8: a deployer saves it as UTF-8 (ADMIN §2.10)"
+        ) from None
+    except confighelper.Refused as exc:
+        raise ActionError(str(exc)) from None
+
+
 def build(
     command: Command,
     config: AdminConfig,
@@ -103,9 +128,11 @@ def build(
         raise ActionError("not a whole !new-workshop command: refused")
     if config.workshop(name) is not None:
         raise ActionError(f"{name} is a workshop of this server already: choose a new name")
+    line_ends(config_path)
     like = config.workshop(like_name)
     if like is None:
-        raise ActionError(f"like={like_name}: no workshop of that name on this server")
+        # never the name, which could be a lowercase key pasted by mistake (#1158)
+        raise ActionError("like=: no workshop of that name on this server")
     bots = {ws.bot.user_id for ws in config.workshops}
     bots |= {config.global_bot.user_id} if config.global_bot else set()
     if bots & set(ids):

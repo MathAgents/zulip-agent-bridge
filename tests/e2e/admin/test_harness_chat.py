@@ -15,6 +15,7 @@ from e2e.admin.harness.chat import (
     Refused,
     Talk,
     Unchanged,
+    expires_of,
     first_note,
     heads,
     parse_plan,
@@ -50,7 +51,9 @@ def status_answer(names) -> str:
     return json.dumps({"schema": 1, "vms": vms, "summary": {}}, indent=2) + "\n"
 
 
-def rendered(command: str, needs: Requirement, *, limit: int = 10000, n: int = 2):
+def rendered(
+    command: str, needs: Requirement, *, limit: int = 10000, n: int = 2, expires: float = 0.0
+):
     names = ("zab-test-a", "zab-test-b", *(f"zab-test-{i:02d}" for i in range(n - 2)))
     argv = ("/opt/zab-admin/current/.venv/bin/python", "-E", "-s", "power.py", "--stop")
     argv += tuple(w for name in names for w in ("--only", name))
@@ -60,7 +63,7 @@ def rendered(command: str, needs: Requirement, *, limit: int = 10000, n: int = 2
                 None, "", None)  # fmt: skip
     read = planning.StatusRead.of(status_answer(names), Scrubber())
     return planning.plan_message(plan, action, DIGEST, needs, requester="@_**Zab Tester|11**",
-                                 expires=0.0, output="zab-test-a: would stop\n",
+                                 expires=expires, output="zab-test-a: would stop\n",
                                  head=Head(7, "c" * 64), limit=limit, status=read)  # fmt: skip
 
 
@@ -121,6 +124,15 @@ def test_a_rollout_plans_lines_on_its_settings_are_read_in_order():
 def test_a_plan_whose_approval_names_another_plan_is_none():
     text = rendered("!stop all", Requirement("change")).text
     assert parse_plan(text.replace("!approve P-42 ", "!approve P-41 ")) is None
+
+
+def test_a_plans_expiry_is_read_from_its_header():
+    """#1422 (#1399's Codex at 74bc8c1a): A10's `taken_again` holds an `expired` answer to the
+    expiry the plan published, the minute its header names."""
+    plan = parse_plan(rendered("!stop all", Requirement("change"), expires=1765289540.0).text)
+    assert plan is not None and expires_of(plan.text) == 1765289520.0  # 14:12:00 UTC
+    assert expires_of(rendered("!stop all", Requirement("change")).text) is None  # `expires -`
+    assert expires_of("no plan") is None
 
 
 def test_approval_messages_and_results():
@@ -250,7 +262,8 @@ NOTHING_ANSWER = "\n".join([
     ),
     "```text",
     "── admin/roster_sync.py",
-    "roster sync: 0 added, 0 renamed, 0 removed, 0 left the channel, 0 excluded, 1 unchanged",
+    "roster sync: 0 added, 0 renamed, 0 removed, 0 left the channel, 0 excluded, 1 unchanged, "
+    "0 with a VM elsewhere",
     "nothing to change: every subscriber has a row, and every row is theirs",
     "── admin/roster_sync.py exited 3",
     "```",

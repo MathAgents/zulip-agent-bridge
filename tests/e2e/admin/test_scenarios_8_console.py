@@ -16,8 +16,9 @@ It needs A2's roster and A4's VMs (`requires`): every run's setup empties the ro
    VM as a participant VM with its instance and a state, and the page of `zab-admin-e2e` links
    each. Each VM whose last read there has the disk's sizes (#552) shows them in its own row
    and on its page, `<used> of <size> GB (<n>%)`, as its snapshot values give them (the page
-   and the snapshot it was rendered from). The link's second use is refused; `POST /` is 405;
-   the bot records `console_login`.
+   and the snapshot it was rendered from). The page sorted by its VM column, descending
+   (#1515), says so in that heading and lists the VMs' links in that order. The link's second
+   use is refused; `POST /` is 405; the bot records `console_login`.
 2. The bots restarted (fresh answer windows, §2.1): `zab-tester2`'s `!console` by DM to
    `Workshop admin · e2e`, whose workshop they don't organize, is refused (`🚫`), with no token
    made. Through `Workshop admin · e2e2`, which they organize, their link signs them in to
@@ -52,6 +53,9 @@ HOST = "admin-e2e.localhost"  # the rig's console_url (harness/admin_toml.py)
 LINK = re.compile(rf"https://{re.escape(HOST)}/login#([0-9a-f]{{64}})")
 TOKENS = "/var/lib/zab-admin/console/tokens"
 SNAPSHOT = "/var/lib/zab-admin/console/snapshot.json"
+#: #1515: the workshop's page sorted by its VM column, descending, and that heading's cell.
+BY_VM = f"/w/{E2E.name}/?sort=vm&dir=desc"
+BY_VM_HEADING = '<th aria-sort="descending"><a href="?sort=vm&amp;dir=asc">VM</a>'
 #: Run on the server as `python3 -I -c HELD HOST`: 40 TLS clients trickle a POST to Caddy, then
 #: one fresh GET; prints its status line (the review of #496, R2-1).
 HELD = """
@@ -138,6 +142,11 @@ def disk_labels(snapshot: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def linked(page: str) -> list[str]:
+    """The slugs the workshop page's rows link, in its table's order."""
+    return re.findall(rf'href="/w/{re.escape(E2E.name)}/vm/([a-z0-9-]+)"', page)
+
+
 def row_of(page: str, slug: str) -> str:
     """The workshop page's table row that links the VM's page; "" without one."""
     link = re.escape(f'href="/w/{E2E.name}/vm/{slug}"')
@@ -214,6 +223,12 @@ async def test_a11_console(scenario, tester, tester2, rigged, server, nonce):
         assert shown_label in row_of(page, slug), f"{slug}'s row: {row_of(page, slug)[:500]}"
         assert shown_label in own.get(slug, ""), f"{slug}'s page has no {label}"
     scenario.notes.append(f"disks in GB (#552): {labels or 'no read with the sizes yet'}")
+    # #1515: the VMs table sorted on the server by the column the query names
+    status, _, by_vm = ask(server, "GET", BY_VM, cookie=cookie)
+    slugs = linked(by_vm)
+    assert status == 200 and BY_VM_HEADING in by_vm, status
+    assert slugs == sorted(slugs, reverse=True) and set(expected) <= set(slugs), slugs
+    scenario.notes.append(f"sorted by VM, descending (#1515): {slugs}")
     again = ask(server, "POST", "/login", data=f"token={token}")
     assert again[0] == 403 and "used already" in again[2], again[0]
     assert ask(server, "POST", "/", cookie=cookie)[0] == 405

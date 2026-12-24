@@ -24,7 +24,7 @@ from zab.core.commands import (
     TURN_ELSEWHERE,
     stopped_subagents,
 )
-from zab.core.router import HANDOVER_NAMED, NO_SESSION, Router
+from zab.core.router import HANDOVER_NAMED, NO_SESSION, RESTART_DM, Router
 from zab.core.store import Store
 
 pytestmark = pytest.mark.integration
@@ -177,6 +177,8 @@ def test_own_mention_without_the_flag_is_no_message_without_a_mention(pair):
         ("!stop", ["ignore", "reply"], NO_SESSION),
         ("!model opus", ["ignore", "reply"], NO_SESSION),
         ("!login", ["reply", "reply"], "Send !login to me in a direct message."),
+        ("!restart", ["ignore", "reply"], RESTART_DM),  # the sentinel's, in a DM (#1061)
+        ("!restart codex", ["ignore", "reply"], RESTART_DM),
         # as people type them (#709): read before the lead check, so `!Help` is `!help`
         ("!Help", ["ignore", "command"], "!help"),
         ("`!vm`", ["ignore", "command"], "!vm"),
@@ -188,7 +190,7 @@ def test_own_mention_without_the_flag_is_no_message_without_a_mention(pair):
             (command, ["ignore", "reply"], NO_SESSION)
             for command in (
                 "!status", "!session", "!usage", "!diff", "!queue", "!queue clear", "!model",
-                "!effort", "!effort high", "!approve", "!approve-session", "!deny",
+                "!effort", "!effort high", "!approve",
                 "!file results.csv", "!handover", "!detach", "!foo",
             )
         ],
@@ -214,6 +216,8 @@ def test_commands_in_a_topic_without_sessions(pair, text, expected, reply):
         ("!tools", ["ignore", "command"]),
         ("!handover", ["ignore", "reply"]),  # refused once: both would write HANDOVER.md
         ("!login", ["reply", "reply"]),
+        ("!restart", ["ignore", "reply"]),  # once, the VM's: where it works (#1061)
+        ("!Restart codex", ["ignore", "reply"]),
         ("!Stop", ["command", "command"]),  # as people type them (#709)
         ("`!help`", ["ignore", "command"]),
         ("`!Handover`", ["ignore", "reply"]),
@@ -221,7 +225,7 @@ def test_commands_in_a_topic_without_sessions(pair, text, expected, reply):
             (command, ["command", "command"])
             for command in (
                 "!session", "!usage", "!queue", "!queue clear", "!model", "!effort",
-                "!effort high", "!approve", "!approve-session", "!deny", "!file results.csv",
+                "!effort high", "!approve", "!file results.csv",
                 "!detach", "!attach", "!attach abc", "!new more", "!foo",
             )
         ],
@@ -235,6 +239,8 @@ def test_commands_in_a_topic_with_both_sessions(pair, text, expected):
     result = route(routers, 3, text)
     assert actions(result) == expected
     assert all(r.quiet for r in result if r.action == "command")
+    if text.lower().startswith("!restart"):
+        assert result[1].text == RESTART_DM
     if text == "!handover":
         assert result[1].text == HANDOVER_NAMED
         assert not store.pending_deliveries("0") and not store.pending_deliveries("1")
@@ -257,7 +263,7 @@ def test_commands_in_a_topic_with_both_sessions(pair, text, expected):
             (command, ["command", "ignore"])
             for command in (
                 "!status", "!session", "!usage", "!diff", "!queue", "!queue clear", "!model",
-                "!effort", "!effort high", "!approve", "!approve-session", "!deny",
+                "!effort", "!effort high", "!approve",
                 "!file results.csv", "!detach", "!foo",
             )
         ],
@@ -359,9 +365,7 @@ def sibling(user_id, signed_in, name="claude", allowlist=frozenset({OWNER}), sto
     the hook failed); `stops`: its backend stops sub-agents left running (#847)."""
     hook = AsyncMock(side_effect=signed_in) if isinstance(signed_in, Exception) else None
     hook = hook or AsyncMock(return_value=signed_in)
-    capabilities = t.Capabilities(
-        steer=True, approvals=False, live_attach=False, rename=False, stop_subagents=stops
-    )
+    capabilities = t.Capabilities(steer=True, live_attach=False, rename=False, stop_subagents=stops)
     return SimpleNamespace(
         router=SimpleNamespace(user_id=user_id, allowlist=allowlist),
         backend=SimpleNamespace(kind="claude", signed_in=hook, capabilities=capabilities),
@@ -840,10 +844,10 @@ async def test_an_unmentioned_model_this_backend_knows_is_set(bridge):
     assert any(r.startswith("model: ") and "gpt-5" in r for r in replies(fake, mark, sent))
 
 
-async def test_unmentioned_effort_queue_session_and_approvals_at_the_actor(bridge):
+async def test_unmentioned_effort_queue_session_and_unknown_at_the_actor(bridge):
     """Review of #730, R1: without a mention, an `!effort` its backend refuses says nothing;
-    `!queue` and `!queue clear` answer from each bot; an approval command with no pending
-    request says nothing, as when named."""
+    `!queue` and `!queue clear` answer from each bot, and so does a command there is none of, as
+    `!approve` is since #1520."""
     b, fake, backend = bridge
     actor = await started(b, fake, backend)
     await actor.event(
@@ -852,10 +856,10 @@ async def test_unmentioned_effort_queue_session_and_approvals_at_the_actor(bridg
     await actor.inbox.join()
     backend.update_settings.side_effect = t.InvalidSetting("effort", "max", ["low", "high"])
     mark = max(fake.messages)
-    sent = [await user_message(b, fake, x) for x in ("!effort max", "!approve", "!deny")]
-    assert replies(fake, mark, sent) == []
+    sent = [await user_message(b, fake, x) for x in ("!effort max", "!approve")]
+    assert replies(fake, mark, sent) == ["Unknown command; use !help."]
     sent += [await user_message(b, fake, x) for x in ("!queue", "!queue clear")]
-    assert replies(fake, mark, sent) == ["0 messages held.", "Queue cleared."]
+    assert replies(fake, mark, sent)[1:] == ["0 messages held.", "Queue cleared."]
 
 
 async def test_an_unmentioned_setting_must_be_verifiable(bridge):

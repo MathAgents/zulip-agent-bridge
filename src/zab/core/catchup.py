@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from zab.core.store import is_message_id
 from zab.zulip.client import ZulipError
 
 if TYPE_CHECKING:
@@ -16,6 +17,16 @@ if TYPE_CHECKING:
 EXPIRED = "This message arrived while your VM was off; send it again if it's still needed."
 # Only requests this recent (seconds) are executed; older ones get a notice (SPEC §7.8.1).
 MAX_AGE = 7200
+
+
+def _is_boundary(value: Any) -> bool:
+    """Whether a stored `catchup_reconcile` value is what `reconcile_boundary` keeps."""
+    return (
+        isinstance(value, dict)
+        and is_message_id(value.get("before"))
+        and isinstance(value.get("anchors"), dict)
+        and all(is_message_id(anchor) for anchor in value["anchors"].values())
+    )
 
 
 class Catchup:
@@ -37,16 +48,15 @@ class Catchup:
         # it would lift the next catch-up's anchor over the DMs and new topics it has not
         # read yet (scenario 4 on #447: the anchor is the newest claim).
         self.end: int | None = None
-        self.anchor = max(self.anchor, bridge.store.get(self.initial_key, 0))
+        self.anchor = max(self.anchor, bridge.store.cursor(self.initial_key))
         self.pending_key = f"catchup_pending:{bridge.bot.name}"
         self.anchor = max(
-            bridge.store.get(self.pending_key, self.anchor), bridge.store.get(self.key, 0), floor
+            bridge.store.cursor(self.pending_key, self.anchor), bridge.store.cursor(self.key), floor
         )
-        self.first_start = (
-            not self.anchor
-            and bridge.store.get(self.key) is None
-            and bridge.store.get(self.pending_key) is None
-            and bridge.store.get(self.initial_key) is None
+        # A boundary that doesn't read is still one: a first start skips every earlier message,
+        # those sent while the bridge was down with them (#1427).
+        self.first_start = not self.anchor and not any(
+            bridge.store.has(key) for key in (self.key, self.pending_key, self.initial_key)
         )
         # Retain the original boundary if startup crashes after topic reconciliation.
         if not self.first_start:
@@ -60,7 +70,7 @@ class Catchup:
         Reconciliation runs after the replay (SPEC §7.1); this boundary stays in the
         store until it is done, so that a restart in between reconciles from it again."""
         b = self.bridge
-        cursor = b.store.get(self.key, 0)
+        cursor = b.store.cursor(self.key)
         anchors = {
             row["id"]: 0
             for row in b.store.rows("sessions", bot=b.bot.name)
@@ -69,7 +79,7 @@ class Catchup:
         for m in inbound:
             if m["session_id"] in anchors:
                 anchors[m["session_id"]] = max(anchors[m["session_id"]], m["message_id"])
-        if unfinished := b.store.get(self.reconcile_key):
+        if unfinished := b.store.get(self.reconcile_key, valid=_is_boundary):
             cursor = min(cursor, unfinished["before"])
             for sid, anchor in unfinished["anchors"].items():
                 if sid in anchors:
@@ -133,7 +143,7 @@ class Catchup:
         if (
             uid not in b.router.allowlist
             or b.users.get(uid, {}).get("is_bot") is not False
-            or message["id"] <= (b.store.get(self.key, 0) if cursor is None else cursor)
+            or message["id"] <= (b.store.cursor(self.key) if cursor is None else cursor)
         ):
             return
         if message["type"] == "private":

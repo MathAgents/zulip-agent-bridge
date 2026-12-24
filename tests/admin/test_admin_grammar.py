@@ -11,8 +11,12 @@ import pytest
 
 from zab.admin.grammar import (
     _CODE_FENCE,
+    _EXPECTED,
+    CHANNEL_RULE,
+    GIFTS_RULE,
     LATER,
     MENTION_GAP,
+    ONLY_SPACES,
     RESERVED,
     SPECS,
     Command,
@@ -55,6 +59,14 @@ VALID = [
     ("!roster show bob", Command("roster show", slug="bob")),
     (f"!roster import\n{UPLOAD}", Command("roster import", upload=PATH)),
     (f"!roster import {UPLOAD}", Command("roster import", upload=PATH)),
+    # #1534: another workshop's slug, its shape alone; so in the payload test too (#1549)
+    ("!roster add erin", Command("roster add", other_slug="erin")),
+    # #1566: the other roster verbs, so that the payload test reaches them too
+    ("!roster sync", Command("roster sync")),
+    ("!roster remove bob", Command("roster remove", selection=sel("bob"))),
+    ("!roster restore bob", Command("roster restore", selection=sel("bob"))),
+    ("!roster rename bob robert", Command("roster rename", slug="bob", new_slug="robert")),
+    ("!roster retag bob", Command("roster retag", slug="bob")),
     (
         "!provision zulip hold all",
         Command("provision zulip", selection=ALL, keywords=frozenset({"hold"})),
@@ -105,6 +117,12 @@ VALID = [
             selection=ALL,
             unmentioned="all",
             claude_effort="high",
+        ),
+    ),
+    (  # #996
+        "!rollout v0.2.3 alice if-idle",
+        Command(
+            "rollout", version="v0.2.3", selection=sel("alice"), keywords=frozenset({"if-idle"})
         ),
     ),
     (
@@ -230,6 +248,16 @@ INJECTION = [
     "!grow-disk alice 300GB;id",
     "!roster show --yes",
     "!roster import --yes",
+    # #1549: `!roster add`'s word, which the grammar checks by its shape alone (#1534)
+    "!roster add --yes",
+    "!roster add erin --yes",
+    "!roster add -x",
+    "!roster add erin;id",
+    "!roster add $(id)",
+    "!roster add ../erin",
+    "!roster add @**all**",
+    "!roster add \u0435rin",  # Cyrillic e
+    "!roster add erin\u200b",
     "!rollout --yes all",
     "!rollout v0.2.2 --yes",
     "!rollout v0.2.2 all --claude-raw-log=content",
@@ -425,6 +453,109 @@ def test_a_duplicate_name_uses_the_id_form():
     assert isinstance(parse("@**Workshop admin|4242** !approve P-1 abcdef", CTX), Command)
 
 
+# Spaces between words (#1533). Zulip shows a run of spaces as one, so the bot reads it as one,
+# wherever it is: between any two words, after a mention, in an approval's phrase, around an
+# upload's link or a quoted value, and at the line's end. Each message reads as the second.
+NW = "!new-workshop ws-new region=us-east-2 like=base organizers=105"
+SPACED = [
+    ("!stop  alice", "!stop alice"),
+    ("!stop alice   bob", "!stop alice bob"),
+    ("!roster  show  bob", "!roster show bob"),
+    ("!rollout  v0.2.3  all  steer=off   lean-shared", "!rollout v0.2.3 all steer=off lean-shared"),
+    ("@**Workshop admin|4242**  !stop  all  ", "!stop all"),
+    ("!approve  P-42  3f9a2c  stop  35", "!approve P-42 3f9a2c stop 35"),
+    ("!reject  P-42", "!reject P-42"),
+    (f"!roster  import  {UPLOAD}  ", f"!roster import {UPLOAD}"),
+    (f"!roster  import\n{UPLOAD}", f"!roster import\n{UPLOAD}"),
+]
+SPACED_GLOBAL = [
+    (f'{NW}  channel="Number theory"', f'{NW} channel="Number theory"'),
+    (
+        '!new-workshop  ws-new  channel="Number theory"  region=us-east-2  like=base  '
+        "organizers=105",
+        f'{NW} channel="Number theory"',
+    ),
+    (
+        '!set-workshop  base  ami=newest   gifts_step="Read this"  ',
+        '!set-workshop base ami=newest gifts_step="Read this"',
+    ),
+]
+
+
+@pytest.mark.parametrize(("spaced", "single"), SPACED, ids=[m for m, _ in SPACED])
+def test_a_run_of_spaces_between_words_is_one(spaced, single):
+    """The command, and so its plan, its approval line and its hash, are the single-spaced
+    one's: `text()`, which the plan shows and stores, has single spaces."""
+    command = parse(spaced, CTX)
+    assert isinstance(command, Command) and command == parse(single, CTX)
+    assert "  " not in command.text()
+
+
+@pytest.mark.parametrize(("spaced", "single"), SPACED_GLOBAL, ids=[m for m, _ in SPACED_GLOBAL])
+def test_a_run_of_spaces_around_a_quoted_value_is_one(spaced, single):
+    command = parse(spaced, GLOBAL)
+    assert isinstance(command, Command) and command == parse(single, GLOBAL)
+    assert "  " not in command.text()
+
+
+def test_a_run_of_spaces_in_a_dm_is_one():
+    assert parse("!help   console ", CTX, dm=True) == Command("help", topic="console")
+    assert parse("!stop  all", CTX, dm=True) == Rejected(DM_ONLY)  # as `!stop all` is
+
+
+def test_a_quoted_value_keeps_its_own_spaces():
+    """`channel="…"` and `gifts_step="…"` are read before the words, so the white space inside
+    one is its content, held to its own rule: a channel's name has single inner spaces; a gift
+    step's text keeps what the loader's rule takes, a run of spaces or a no-break space, and
+    refuses a tab."""
+    for inner in ("  ", "\t", "\u00a0"):
+        result = parse(f'{NW} channel="Number{inner}theory"', GLOBAL)
+        assert result == Rejected(f"`channel=` takes {CHANNEL_RULE}"), repr(inner)
+    for inner in ("  ", "\u00a0"):
+        result = parse(f'!set-workshop base gifts_step="Read{inner}this"', GLOBAL)
+        assert result.gifts_step == f"Read{inner}this", repr(inner)
+    result = parse('!set-workshop base gifts_step="Read\tthis"', GLOBAL)
+    assert result == Rejected(f"`gifts_step=` takes {GIFTS_RULE}")
+
+
+#: White space other than spaces (#1533): a tab or a no-break space, which a paste can bring, and
+#: the rest of `str.isspace`'s. Outside a quoted value, it never separates words, nor is part of
+#: one: the message is refused, in words that name it, wherever it stands.
+OTHER_BLANKS = [
+    "\t", "\u00a0", "\u3000", "\u2002", "\u202f", "\u2028", "\r", "\x0b", "\x1f", "\x85",
+]  # fmt: skip
+BLANK_PLACES = [
+    (CTX, "!stop{}alice"),
+    (CTX, "!stop alice{}bob"),
+    (CTX, "!stop alice {}bob"),
+    (CTX, "!{}stop all"),
+    (CTX, "!stop all{}"),
+    (CTX, "!stop all {}\nbecause"),
+    (CTX, "!roster{}show bob"),
+    (CTX, "@**Workshop admin** !stop{}all"),
+    (CTX, "!approve{}P-42 3f9a2c"),
+    (CTX, "!approve P-42 3f9a2c stop{}35"),
+    (CTX, "!help{}console"),
+    (CTX, "!roster import{}" + UPLOAD),
+    (CTX, "!roster{}import " + UPLOAD),  # `_ROSTER_IMPORT` unmatched: the link among the words
+    (CTX, "!roster import " + UPLOAD + "{}"),
+    (GLOBAL, NW + '{}channel="Number theory"'),
+    (GLOBAL, '!new-workshop ws-new channel="Number theory"{}region=us-east-2'),
+    (GLOBAL, '!new-workshop{}ws-new channel="Number theory" region=us-east-2'),
+    (GLOBAL, '!set-workshop{}base gifts_step="Read this"'),  # no value cut out: not `set-workshop `
+    (GLOBAL, '!set-workshop base{}gifts_step="Read this"'),
+    (GLOBAL, '!set-workshop base gifts_step="Read this"{}'),
+]
+
+
+@pytest.mark.parametrize("blank", OTHER_BLANKS, ids=[repr(b) for b in OTHER_BLANKS])
+def test_other_white_space_between_words_is_refused_by_name(blank):
+    for ctx, place in BLANK_PLACES:
+        for dm in (False, True):
+            result = parse(place.format(blank), ctx, dm=dm)
+            assert result == Rejected(ONLY_SPACES), (place, dm, result)
+
+
 # `all` is required for a fleet-wide action: an empty selection is an error.
 NO_SELECTION = [
     "!status",
@@ -551,8 +682,7 @@ REJECTED = [
     "!stopp all",
     "!",
     "! stop all",
-    "!stop  alice",
-    "!stop alice  bob",
+    "!  stop all",
     "!status all please",
     "!version now",
     "!plans all",
@@ -601,6 +731,12 @@ REJECTED = [
     "!adopt-spare alice",
     "!adopt-spare alice zab-spare-3",
     "!adopt-spare alice zab-spare-1 bob",
+    # !roster retag (#1522): one row, never `all` or a spare, and no tag of the sender's
+    "!roster retag",
+    "!roster retag all",
+    "!roster retag alice bob",
+    "!roster retag zab-spare-1",
+    "!roster retag alice zab-spare-1",
     # !grow-disk (#553): one row, a size in GB up to MAX_DISK_GB, nothing more
     "!grow-disk alice",
     "!grow-disk 300GB",
@@ -667,9 +803,10 @@ def test_rejected(message):
 
 
 def test_an_unknown_word_rejects_even_with_valid_ones():
+    """The word is the hint's to name, where another roster has it, never the reason's (#1158)."""
     result = parse("!stop alice bob eve", CTX)
-    assert isinstance(result, Rejected)
-    assert "eve" in result.reason
+    assert isinstance(result, NotInRoster) and result.slug == "eve"
+    assert result.reason == "one slug names no row of this workshop's roster (!stop SEL|spares)"
 
 
 def test_later_verbs_say_so():
@@ -681,8 +818,176 @@ def test_later_verbs_say_so():
 def test_unsafe_words_are_described_not_echoed():
     result = parse("!stop al\u0456ce", CTX)
     assert isinstance(result, Rejected)
-    assert "\u0456" not in result.reason and "characters outside" in result.reason
-    assert "`--yes`" in parse("!stop --yes", CTX).reason
+    assert result.reason == "one word is not an argument of !stop (!stop SEL|spares)"
+    assert "--yes" not in parse("!stop --yes", CTX).reason  # a free word: never quoted (#1158)
+    assert parse("!st\u0456p", CTX).reason == "unknown command: try !help"
+    assert parse("!stopp", CTX).reason == "unknown command: try !help"  # never the word
+
+
+#: A key pasted where a fixed argument goes: a Zulip key's shape (32 letters and digits), a
+#: GitHub token's, a lowercase hex one (a slug's shape)
+PASTED = [
+    "Zq7" * 10 + "Ab", "ghp_" + "x9" * 18, "deadbeef0123cafe4567",
+    "739184", "4111111111111111", "1234-5678-" + "9012",  # a code, a card, a recovery code
+    "correct-horse-battery-staple",  # a passphrase, as an unknown command (`!{}`)
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("key", PASTED)
+@pytest.mark.parametrize(
+    "message",
+    ["!upgrade-files {}", "!keep-until {} bob", "!rollout {} all", "!plan {}", "!approve P-1 {}",
+     "!audit {}", "!grow-disk bob {}", "!help {}", "!roster remove {}", "!{}"],
+)  # fmt: skip
+def test_a_key_in_a_fixed_argument_is_never_shown(message, key):
+    """Review of #1198, B1: a fixed argument that doesn't parse is quoted only in a shape no
+    key has; a pasted key is named by what was expected alone, and an unknown command never
+    (round 2). A word the argument takes (`739184`, a plan's hash) is a command, no refusal."""
+    ctx = GLOBAL if message.startswith("!upgrade-files") else CTX
+    result = parse(message.format(key), ctx)
+    assert isinstance(result, Rejected | Command), result
+    if isinstance(result, Rejected):
+        assert key not in result.reason and key[:6] not in result.reason, result.reason
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("!keep-until 2026-11-30T8:30 bob", "got `2026-11-30T8:30`"),  # review of #817, N4
+        ("!audit 99999", "expected a count from 1 to 50: !audit [n]"),  # bare digits: never
+        ("!upgrade-files v0.3", "got `v0.3`"),
+        ("!plan P-0", "expected a plan ID like P-12, got `P-0`"),
+        ("!grow-disk bob 300G", "got `300G`"),
+        (
+            "!keep-until 2026-11 bob",
+            "expected a date like 2026-11-30, or 2026-11-30T15:00 (UTC), or none: !keep-until",
+        ),  # not a whole date's shape
+        ("!upgrade-files ZHVtbXkx", "expected a release tag this server takes: !upgrade-files"),
+        ("!stop bob region", "`region` is not an option of !stop"),  # the review's N1
+    ],
+)
+def test_a_fixed_argument_in_a_keyless_shape_is_still_shown(message, reason):  # fmt: skip
+    result = parse(message, GLOBAL if message.startswith("!upgrade-files") else CTX)
+    assert isinstance(result, Rejected) and reason in result.reason, result
+
+
+#: A command of each verb, its optional arguments given, so that a word after it stands in a
+#: free position (#1158): for `!approve`, three phrase words, the most its phrase takes
+EVERY_VERB = {
+    "help": "!help rollout", "version": "!version", "plans": "!plans", "plan": "!plan P-7",
+    "audit": "!audit 20", "console": "!console", "status": "!status all",
+    "roster show": "!roster show bob", "roster import": "!roster import",
+    "roster sync": "!roster sync", "roster add": "!roster add erin",
+    "roster remove": "!roster remove bob",
+    "roster restore": "!roster restore bob", "roster rename": "!roster rename bob robert",
+    "roster retag": "!roster retag bob",
+    "provision zulip": "!provision zulip hold all",
+    "provision repos": "!provision repos no-invite all",
+    "launch": "!launch all spares=2 protect", "protect": "!protect on bob",
+    "trust-fix": "!trust-fix all", "rollout": "!rollout v0.2.2 all steer=on",
+    "idle-stop": "!idle-stop 60 all", "start": "!start bob", "stop": "!stop bob",
+    "adopt-spare": "!adopt-spare bob zab-spare-1", "grow-disk": "!grow-disk bob 300GB",
+    "keep-until": "!keep-until 2026-11-30 bob", "month-end schedule": "!month-end schedule",
+    "month-end show": "!month-end show", "month-end cancel": "!month-end cancel bob",
+    "waker": "!waker on bob", "final-sync": "!final-sync bob", "export": "!export bob",
+    "uninstall": "!uninstall bob", "teardown": "!teardown bob unsynced",
+    "deactivate-bots": "!deactivate-bots bob", "retire": "!retire bob export unsynced",
+    "new-workshop": "!new-workshop mit-2027 region=us-east-2 like=harvard-2026 organizers=105",
+    "set-workshop": "!set-workshop harvard-2026 ami=newest",
+    "show-workshop": "!show-workshop harvard-2026",
+    "upgrade-server": f"!upgrade-server v0.2.3 sha256={'a' * 64}",
+    "upgrade-files": "!upgrade-files v0.2.3",
+    "set-server": "!set-server files_host_url=https://files.example.org",
+    "approve": "!approve P-42 3f9a2c teardown bob now", "reject": "!reject P-3",
+}  # fmt: skip
+#: Pasted keys a word may look like: base64, base64 with its padding, and hex, which a slug's
+#: shape takes too
+TOKENS = ["ZHVtbXkxQUJDZGVm", "ZHVtbXkxQUI=", "deadbeefcafe0123"]
+
+
+def test_every_verb_has_its_command_with_no_stray_word():
+    assert set(EVERY_VERB) == set(SPECS)
+
+
+@pytest.mark.parametrize("token", TOKENS)
+@pytest.mark.parametrize("verb", list(EVERY_VERB))
+def test_a_stray_word_is_refused_without_being_shown(verb, token):
+    """#1158: a key pasted into a command by mistake is refused, and the reply, which the bot
+    posts in the channel, doesn't hold it."""
+    ctx = GLOBAL if SPECS[verb].only_global else CTX
+    upload = f"\n{UPLOAD}" if verb == "roster import" else ""
+    assert isinstance(parse(EVERY_VERB[verb] + upload, ctx), Command)
+    result = parse(f"{EVERY_VERB[verb]} {token}{upload}", ctx)
+    assert isinstance(result, Rejected), result
+    assert token not in result.reason and token[:6] not in result.reason, result.reason
+
+
+def placed(message: str):
+    """`message` with `{}` in each argument's place, and before each, and after the last."""
+    words = message.split(" ")
+    for i in range(1, len(words)):
+        yield " ".join([*words[:i], "{}", *words[i + 1 :]])
+        yield " ".join([*words[:i], "{}", *words[i:]])
+    yield message + " {}"
+
+
+@pytest.mark.parametrize("verb", list(EVERY_VERB))
+def test_no_refusal_shows_a_pasted_key_wherever_it_stands(verb):
+    """Review of #1198, round 2: every shape of `PASTED` in every argument's place of every
+    verb, and before each, as ORGANIZERS §2.1 promises: never in the grammar's refusal."""
+    ctx = GLOBAL if SPECS[verb].only_global else CTX
+    upload = f"\n{UPLOAD}" if verb == "roster import" else ""
+    for template in placed(EVERY_VERB[verb]):
+        for key in PASTED:
+            result = parse(template.replace("{}", key) + upload, ctx)
+            if isinstance(result, Rejected):
+                assert key not in result.reason and key[:6] not in result.reason, (
+                    template, result.reason,
+                )  # fmt: skip
+
+
+#: A word in the shape of one argument, and that argument (#1218, Codex on #1198): `2345G` is a
+#: disk size's shape, as a few short one-time codes are
+SHAPED = {"2345G": "size", "v0.3": "version", "P-0": "plan", "2026-11-30T8:30": "until"}
+
+
+@pytest.mark.parametrize("verb", list(EVERY_VERB))
+def test_a_word_is_quoted_only_where_its_shape_is_expected(verb):
+    """#1218 (Codex on #1198): `_got` checked a word against every quoted shape, whatever
+    argument was expected, so `!plan 2345G` answered ``got `2345G` ``. Every shaped word in
+    every argument's place of every verb, and before each: quoted only as the argument whose
+    shape it has."""
+    ctx = GLOBAL if SPECS[verb].only_global else CTX
+    upload = f"\n{UPLOAD}" if verb == "roster import" else ""
+    for template in placed(EVERY_VERB[verb]):
+        for word, name in SHAPED.items():
+            result = parse(template.replace("{}", word) + upload, ctx)
+            if isinstance(result, Rejected) and word in result.reason:
+                assert result.reason.startswith(f"expected {_EXPECTED[name]}, got `{word}`: "), (
+                    template, result.reason,
+                )  # fmt: skip
+    plan = parse("!plan 2345G", CTX)
+    assert isinstance(plan, Rejected) and plan.reason == "expected a plan ID like P-12: !plan P-n"
+
+
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        ("!status all hold", "`hold` is not an option of !status (!status SEL)"),
+        ("!stop bob idle-stop=ZHVtbXkx",
+         "`idle-stop=` is not an option of !stop (!stop SEL|spares)"),
+        ("!stop bob zab-spare-7", "`zab-spare-7` is not an available spare (!stop SEL|spares)"),
+        ("!stop bob bob", "`bob` is given twice"),
+        ("!stop zab-spare-1 zab-spare-1", "`zab-spare-1` is given twice"),
+        ("!rollout v0.2.2 all steer=on steer=on", "`steer=` is given twice"),
+        ("!upgrade-files v0.2.3 ZHVtbXkx",
+         "one word is not an argument of !upgrade-files (!upgrade-files VERSION)"),
+    ],
+)  # fmt: skip
+def test_a_refusal_quotes_only_what_the_grammar_knows(message, reason):
+    """#1158: a keyword, a `key=` without its value, a row, a spare; nothing else."""
+    result = parse(message, GLOBAL if "upgrade-files" in message else CTX)
+    assert isinstance(result, Rejected) and result.reason == reason, result
 
 
 # A slug this workshop lacks may be another's: the bot can point to that workshop's bot.
@@ -1011,6 +1316,8 @@ AS_CODE = [
     "`!roster import`",  # a verb group
     "`!new-workshop mit-2027`",  # the global bot's
     "`!stop alice;rm -rf /`",  # the verb decides: nothing inside is ever parsed or run
+    "`!status\tall`",  # the verb ends at any white space (#1543): sent plain, `ONLY_SPACES`
+    "```\n!stop\u00a0bob\n```",
 ]
 #: Code that is not one command: no answer at all.
 NOT_AS_CODE = [
@@ -1020,6 +1327,7 @@ NOT_AS_CODE = [
     "`!Stop all`",
     "`!stopall`",
     "`! stop all`",
+    "`!\tstop all`",  # white space right after the `!`, as `! stop all`
     "`!`",
     "`stop all`",
     "please send `!stop bob`",  # a backticked command inside a sentence

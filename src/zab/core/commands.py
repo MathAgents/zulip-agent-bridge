@@ -35,7 +35,6 @@ HELP = """In your own channel, `@claude` or `@codex` talks to one agent; naming 
 `!file PATH` — upload an allowed file from the workspace.
 `!handover` — have the agent update HANDOVER.md, commit and push.
 `!session` — session details.
-`!approve`, `!approve-session`, `!deny` — answer an approval request.
 `!attach [ID]`, `!detach` — list, attach or detach a native session.
 `!login` — connect your subscription (in a direct message to this bot).
 `!unmentioned [all|last]` — naming neither agent: to both, or to the topic's last named (in a DM).
@@ -93,6 +92,12 @@ NEW_DM = "!new works in a channel topic: send it in a new topic, and it starts a
 def is_new(text: str) -> bool:
     """Whether a command is `!new`, with or without options and a prompt."""
     return text.split(maxsplit=1)[:1] == ["!new"]
+
+
+def has_verb(text: str, verb: str) -> bool:
+    """Whether the command `text` is `verb`, alone or followed by white space of any kind, a
+    tab, a no-break space or a line break as well as a space (SPEC §4.6, #1543)."""
+    return text.startswith(verb) and not text[len(verb) : len(verb) + 1].strip()
 
 
 def _new_parts(command: str) -> tuple[bool, bool]:
@@ -188,7 +193,7 @@ async def status_login_hint(backend: t.Backend) -> str:
 
 async def run_command(actor: SessionActor, command: str, delivery: Delivery | None) -> bool:
     """Keep read-only command failures from changing the agent session state."""
-    if command not in {"!session", "!usage", "!diff", "!file"} and not command.startswith("!file "):
+    if command not in {"!session", "!usage", "!diff"} and not has_verb(command, "!file"):
         return await _run_command(actor, command, delivery)
     try:
         return await _run_command(actor, command, delivery)
@@ -236,7 +241,7 @@ async def _run_command(actor: SessionActor, command: str, delivery: Delivery | N
             await actor.post("No changes since session start.")
         else:
             await actor.post(await actor.renderer.render_diff(diff, actor.context))
-    elif command == "!file" or command.startswith("!file "):
+    elif has_verb(command, "!file"):
         path = command.removeprefix("!file").strip()
         if not path:
             await actor.post("Usage: !file PATH (relative to the workspace).")

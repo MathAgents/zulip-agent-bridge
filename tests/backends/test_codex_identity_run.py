@@ -14,6 +14,7 @@ import asyncio
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -203,9 +204,16 @@ def test_a_run_is_the_boot_and_the_process_id_and_start_time(tmp_path):
     shutil.copy(shutil.which("sleep") or "/bin/sleep", odd)
     child = subprocess.Popen([odd, "30"])  # noqa: S603 - a fixed test argv
     try:
-        theirs = app_server_instance(child.pid)
+        # Popen returns when the exec closes its close-on-exec pipe, which the kernel does
+        # before it gives the child its new name: until then the stat still says `(python)`
+        # (#1257). Wait for the name, briefly, so that the read below parses the odd one.
+        name, deadline = b"(a) (b\xff\xfe c)", time.monotonic() + 5
         stat = Path(f"/proc/{child.pid}/stat").read_bytes()
-        assert b"(a) (b\xff\xfe c)" in stat
+        while name not in stat and time.monotonic() < deadline:
+            time.sleep(0.001)
+            stat = Path(f"/proc/{child.pid}/stat").read_bytes()
+        assert name in stat
+        theirs = app_server_instance(child.pid)
         assert theirs == f"{boot}/{child.pid}/{stat.rpartition(b')')[2].split()[19].decode()}"
     finally:
         child.kill()

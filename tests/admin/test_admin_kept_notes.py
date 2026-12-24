@@ -3,6 +3,7 @@ value that would change on a row, old and new and why, or that none does; the ro
 the values a rollout that didn't end done gave; and what a rollout from before #1147 put back."""
 
 import dataclasses
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,7 @@ from zab.admin.actions import Live, build, digests, plan_hash
 from zab.admin.fleet import Ledger
 from zab.admin.fleetwide import build_fleetwide
 
+from .botkit import fake_wheel
 from .test_admin_actions import FLEET, OTHER, command, layout
 from .test_admin_fleetwide import every
 from .test_admin_kept import DEFAULTS, OLD, WS, both, fleet_of
@@ -105,8 +107,9 @@ def test_what_an_old_rollout_put_back_is_shown_unless_named_now():
     # counted in the head, so that it alone shows a stop (review of #1157)
     assert got[0].startswith(f"{HEAD}from the record, 1 set back before 0.2.24, below.")
     assert got[-1] == (
-        "**Set back before 0.2.24:** `steer=off` on carol (named by P-1; P-2 recorded the "
-        "default); `multi-party=off` on carol (named by P-1; P-2 recorded the default)"
+        "**Set back before 0.2.24:** `steer=off` on carol (recorded for this row by P-1; P-2 "
+        "recorded the default); `multi-party=off` on carol (recorded for this row by P-1; P-2 "
+        "recorded the default)"
         f"{kept.BACK}"
     )
     assert "`multi-party=off` on carol" not in notes(ledger, {"multi-party": "off"})[-1]
@@ -115,6 +118,7 @@ def test_what_an_old_rollout_put_back_is_shown_unless_named_now():
 def test_the_plan_puts_them_first_with_the_releases_defaults(layout):
     """Through `build`: the settings' notes come first, with the defaults of the release rolled
     out (v0.2.2, which has no `bridge.unmentioned`: the bridge's own `all`)."""
+    fake_wheel(Path(layout.wheels) / "zulip_agent_bridge-0.2.2-py3-none-any.whl", faithful=True)
     ledger = Ledger()
     both(ledger, "P-1", ["v0.2.23", "all"], ["alice", "bob", "carol", "dave"])
     action = build(command("!rollout v0.2.2 all"), fleet_of(ledger), layout=layout)
@@ -122,11 +126,12 @@ def test_the_plan_puts_them_first_with_the_releases_defaults(layout):
         f"{HEAD}no change on any row from the record. {ALL_DEFAULTS}".replace(
             "unmentioned=last", "unmentioned=all"
         )
-    ).replace("no change on any row from the record", "from the record, 4 of 4 rows change, below")
+    ).replace("no change on any row from the record", "from the record, 3 of 3 rows change, below")
     assert action.notes[1].startswith("**Changes:** `unmentioned` last → all on every row")
 
 
 def test_adopt_spare_says_what_the_spare_gets(layout):
+    fake_wheel(Path(layout.wheels) / "zulip_agent_bridge-0.2.2-py3-none-any.whl", faithful=True)
     fleet = dataclasses.replace(FLEET, settings=("multi-party=off", "idle-stop=30"))
     action = build(command("!adopt-spare carol zab-spare-1", fleet), fleet, layout=layout)
     assert action.notes[0] == (
@@ -252,8 +257,29 @@ def test_a_value_an_old_release_ignored_is_said_as_its_outcome():
     both(ledger, "P-1", ["v0.2.23", "carol", "raw-log=meta"], ["carol"])
     both(ledger, "P-2", ["v0.1.0", "carol", "raw-log=meta"], ["carol"])
     assert notes(ledger)[-1] == (
-        "**Set back before 0.2.24:** `raw-log=meta` on carol (named by P-1; P-2 recorded the "
-        f"default){kept.BACK}"
+        "**Set back before 0.2.24:** `raw-log=meta` on carol (recorded for this row by P-1; P-2 "
+        f"recorded the default){kept.BACK}"
+    )
+
+
+def test_an_adoption_that_replayed_a_value_is_said_to_have_recorded_it():
+    """#1166 (Codex on #1157): before 0.2.24, P-1 named `multi-party=off` for every row,
+    P-2's adoption of a spare for bob replayed it, and P-3 rolled out bob without it: the
+    entry says P-2 recorded the value for bob, never that P-2 named it."""
+    ledger = Ledger()
+    both(ledger, "P-1", ["v0.2.23", "all", "multi-party=off"], ROWS)
+    both(ledger, "P-2", ["bob", "zab-spare-1"], ["bob", "zab-spare-1"], verb="adopt-spare")
+    both(ledger, "P-3", ["v0.2.23", "bob"], ["bob"])
+    assert notes(ledger)[-1] == (
+        "**Set back before 0.2.24:** `multi-party=off` on bob (recorded for this row by P-2; P-3 "
+        f"recorded the default){kept.BACK}"
+    )
+    ledger = Ledger()  # several rows: these
+    both(ledger, "P-1", ["v0.2.23", "all", "multi-party=off"], ROWS)
+    both(ledger, "P-2", ["v0.2.23", "bob", "carol"], ["bob", "carol"])
+    assert notes(ledger)[-1] == (
+        "**Set back before 0.2.24:** `multi-party=off` on bob, carol (recorded for these rows by "
+        f"P-1; P-2 recorded the default){kept.BACK}"
     )
 
 
@@ -265,6 +291,6 @@ def test_the_entry_names_the_rollout_that_recorded_the_default():
     both(ledger, "P-2", ["v0.2.23", "carol"], ["carol"], exit=1)
     both(ledger, "P-3", ["v0.2.23", "carol"], ["carol"])
     assert notes(ledger)[-1] == (
-        "**Set back before 0.2.24:** `raw-log=meta` on carol (named by P-1; P-2 recorded the "
-        f"default){kept.BACK}"
+        "**Set back before 0.2.24:** `raw-log=meta` on carol (recorded for this row by P-1; P-2 "
+        f"recorded the default){kept.BACK}"
     )

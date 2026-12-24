@@ -2,6 +2,7 @@ import itertools
 
 import pytest
 
+from backends.codex_schemas import validator
 from zab.backends.codex_events import (
     EventMapper,
     error_info,
@@ -40,13 +41,40 @@ def test_final_tracks_completed_item_not_empty_turn_items():
         ("usageLimitExceeded", t.ErrorKind.USAGE_LIMIT),
         ("unauthorized", t.ErrorKind.AUTH),
         ({"responseStreamDisconnected": {"httpStatusCode": 500}}, t.ErrorKind.NETWORK),
+        # a limit on requests a minute, not a usage limit (#842, #1565)
+        ({"responseTooManyFailedAttempts": {"httpStatusCode": 429}}, t.ErrorKind.NETWORK),
+        ("serverOverloaded", t.ErrorKind.NETWORK),
+        ("internalServerError", t.ErrorKind.NETWORK),
         ("sandboxError", t.ErrorKind.SANDBOX),
         ("newCode", t.ErrorKind.OTHER),
+        ({"responseStreamNew": {"httpStatusCode": 503}}, t.ErrorKind.OTHER),  # by name (#1521)
+        ({"responseStreamNew": {"httpStatusCode": 401}}, t.ErrorKind.AUTH),  # any variant's 401
         (None, t.ErrorKind.OTHER),
     ],
 )
 def test_schema_error_shapes(code, kind):
     assert error_info({"codexErrorInfo": code, "message": "failure"}).kind == kind
+
+
+@pytest.mark.parametrize("variant", ["responseStreamConnectionFailed", "httpConnectionFailed"])
+def test_an_http_401_is_a_sign_in_failure(variant):
+    """#1439: a 401 the daemon forwards in `httpStatusCode` is `AUTH`, never `NETWORK`, so the
+    participant is told to send `!login` and the store keeps the kind alone (#1382). The shape
+    is the pinned schema's (`docs/protocol/codex-<PIN>`): no failed Codex turn is recorded, and
+    whether Codex reports an expired sign-in this way is unverified."""
+    variants = validator("ErrorNotification").schema["definitions"]["CodexErrorInfo"]["anyOf"]
+    (shape,) = [v for v in variants if v.get("required") == [variant]]
+    assert "httpStatusCode" in shape["properties"][variant]["properties"]
+    error = {
+        "message": "unexpected status 401 Unauthorized",
+        "codexErrorInfo": {variant: {"httpStatusCode": 401}},
+    }
+    validator("ErrorNotification").validate(
+        {"error": error, "threadId": "s", "turnId": "t", "willRetry": False}
+    )
+    assert error_info(error).kind == t.ErrorKind.AUTH
+    error["codexErrorInfo"] = {variant: {"httpStatusCode": 503}}
+    assert error_info(error).kind == t.ErrorKind.NETWORK
 
 
 def test_user_id_echo_and_recovery_summary():
@@ -124,6 +152,20 @@ def test_an_error_outside_a_turn_is_a_notice_that_names_codex():
         )
         assert key[:8] not in notice.message.replace("\x00", "")
         assert "[redacted" in notice.message
+
+
+def test_a_sign_in_error_outside_a_turn_posts_none_of_its_text():
+    """#1439: an `unauthorized` error without a turn id posts the `!login` sentence, never its
+    text, which can hold what a sign-in gives and which redaction leaves (as a failed turn's
+    sign-in error, SPEC §4.6)."""
+    from zab.backends.codex_events import SIGN_IN_OUTSIDE
+
+    text = "Token revoked for zab-decoy-1439@example.org; https://auth.example.org/?code=D1439"
+    (notice,) = EventMapper().notification(
+        "error", {"threadId": "s", "error": {"message": text, "codexErrorInfo": "unauthorized"}}
+    )
+    assert notice.level == "error" and notice.message == SIGN_IN_OUTSIDE
+    assert "zab-decoy-1439" not in notice.message and "D1439" not in notice.message
 
 
 def test_a_command_title_is_redacted_before_it_is_cut():

@@ -1,5 +1,3863 @@
 # Changelog
 
+## 0.2.27
+
+What is new since 0.2.26, for a workshop's organizers first:
+- **A failed turn says what happened** and what to do next, in a sentence, and a stopped VM still
+  wakes after an outage of a few minutes or a restart of the waker.
+- **A link in an answer** opens for 30 days, and one made after the VM's update no longer shows the
+  whole repository. An agent can revoke it, or make a share link that ends by itself.
+- **Fewer rows by hand:** `!roster add` makes the row of one person whom `!roster sync` left out,
+  and `!roster retag` puts a VM's tags right. `!status` names what is out of step, and what to send.
+- **`!rollout … if-idle`,** from the next release on, updates only the VMs that nobody is using.
+- **New images** have Lean v4.36.0 with its Mathlib. VMs that already run keep theirs.
+
+**Upgrade notes.** From 0.2.26, in this order: the checks before it, the server, the files host,
+then the VMs. Read each answer whole, in its attachment where the message is cut. An answer other
+than the one given here is a reason to stop there.
+
+- **Before it,** while the server runs 0.2.26. Where `!protect` or `!provision` below finds a row,
+  the bot refuses the plan, `❌ P-<n> refused: the dry run failed: …; nothing was done`, with the
+  row's line under it, and there is nothing to `!reject`.
+  - **No row is named `if-idle`** (ORGANIZERS §3.1), a word this release reserves: the bots don't
+    load the roster of a workshop that has such a row. `!roster show if-idle` to each workshop's bot
+    answers ``❌ expected a slug of this workshop's roster, got `if-idle`: …``. A row shown: rename
+    it with `!roster rename`, which works only before anything is made for the row; if that is
+    refused, don't upgrade yet.
+  - **The server's roster names each spare that a deployer gave a row by hand** (ORGANIZERS §7 and
+    §7.2, *A broken VM*). Where only the deployer's copy does, stop until the server's does too: a
+    rebind, `!waker on` and a rollout would act on the row's old VM, and can end `✅` there, while
+    the VM in use goes on admitting whom it did.
+  - **Each VM's `participant` tag names its row** (#1407). From this release on the waker starts a
+    VM only for the row whose slug its tag has, in any case, or for the row that names a spare.
+    `!protect on all` in each workshop with a VM, only to read its plan: a line for each row,
+    `<slug> i-… (…): …`, then `dry run: nothing changed`. Then `!reject` it.
+    `<slug>: no live instance with workshop=…` names a row whose VM has another tag, or has ended.
+    Right after the server's upgrade, `!roster retag <slug>` corrects the tag, where the row's
+    `host` names the one that the VM has. Where it doesn't, settle the row before the upgrade (ADMIN
+    §3.3, *A deployer's fix of a refused row*). A spare given by hand keeps its tag.
+  - **Whoever holds a bound row's e-mail loses access** (#1459): from this release on, a row's bots
+    and waker obey its Zulip ID alone. `!provision zulip all` in each workshop, only to read its
+    plan, then `!reject` it. `binding changed: refused (… now matches user <id>)` names a row whose
+    address another Zulip account has. Ask the participant whether that account is theirs and, if
+    it is, which of the two they will use here (ORGANIZERS §3.3). Only if that is the other account,
+    rebind the row first (ADMIN §2.5, *A rebind by hand*). Otherwise, or if they can't be asked,
+    note the row, which is closed right after the server's upgrade (below). Where the line ends
+    `now matches no single user); …`, no account shows the row's address: go on.
+  - **A waker config edited by hand names each bot `codex-<slug>` or `claude-<slug>`** (#1407), or
+    the waker refuses the file and wakes nobody. On the server,
+    `sudo grep -n '^name' /var/lib/zab-admin/waker/config.toml` prints those names and the
+    workshops', and no others. `push_waker.py` writes no other.
+  - **The maintainer's two checks before signing are by hand once more** (#1177, #1179), since
+    0.2.26's `upgrade.py` has neither. The public clone fetches from and pushes to the public
+    repository's HTTPS address alone: `git -C ~/zab-public/repo remote get-url --all origin`, and
+    the same with `--push`, each print `https://github.com/MathAgents/zulip-agent-bridge.git` and
+    nothing else. And the Python 3.12 that uv gives the export's suite makes a venv with pip, for
+    which Ubuntu 24.04's own needs `sudo apt install python3-venv`.
+- **The server, in-band** (ADMIN §1.6; BOOTSTRAP §13.4, *Each release*). Review the published tag
+  with 0.2.26's own `deploy.sh --review <commit> --since v0.2.26`, then send
+  `!upgrade-server v0.2.27 sha256=<the review's SHA-256>` to the global admin bot. (The maintainer
+  publishes the release with 0.2.26's `upgrade.py --publish`, #991.)
+  - **When:** not from 05:45 to 07:30 of the server's clock (UTC on Ubuntu's EC2 images), nor in the
+    first 90 minutes after its boot. The server gets its needrestart drop-in only from this upgrade,
+    so Ubuntu's daily upgrade could restart its units in the middle of the apply (#1186; ADMIN
+    §1.9).
+  - **The plan** says `privileged files changed: 18`, `render_policy.py: unchanged since v0.2.26`
+    (no IAM policy changes) and `files host: its code changes since v0.2.26`. No `admin.toml` key is
+    new. The release paths are 69, two more than 0.2.26's: `workshop/admin/check_keys.py` and
+    `workshop/admin/regenerate_bots.py`.
+  - **After its `✅`,** once the bots are back, `!version` starts ``zab v0.2.27+…`` and its next line
+    ends `· differs`, until the files host's update. Six minutes later, a `!status` line
+    ``⚠ <slug>'s waker …: send `!waker on <slug>`.`` names what to send (#1407).
+  - **Then, before the files host, close each row noted for its e-mail** (#1459). Its VM still obeys
+    the other account, until a rollout by the upgraded server. To the row's workshop's bot:
+    `!waker on <slug>`, only where the row's waker is on; then, even if that failed,
+    `!rollout v0.2.26 <slug>`, without `if-idle`. It interrupts the row's running turns, and only
+    its `✅` ends that account's access to the VM. ORGANIZERS §3.3, *A row's Zulip ID onto its VM and
+    its waker*, says how to see whether the waker is on, and what to send if `!waker on` fails. A
+    row without a VM needs neither.
+- **The files host: `!upgrade-files v0.2.27`** to the global admin bot (ADMIN §1.6), before the VMs,
+  since `zab share --days` needs it (#1595). After its `✅`, `!version`'s second line reads
+  `files host: zab v0.2.27+… · up to date`.
+  - **When:** as for the server, by the host's own clock and boot. A files host bootstrapped before
+    this release has no needrestart drop-in, and this update brings none
+    (`workshop/files/README.md`, *Library updates*).
+  - **From then on every answer's link older than 30 days stops opening,** those posted before the
+    update included.
+  - **A repository whose record of revocations can't be read is refused,** each of its links with a
+    503 (#1606). On the host, `sudo journalctl -u zab-files --since -1h -o cat | grep 'record
+    unreadable'` prints nothing, or names it.
+  - **A revocation by hand that said `revoked` only on a second try,** before this release, may not
+    have held (#1608). Open its link in a private window: a 404 says that it holds. If the link
+    opens, run the `unshare` again, which finds a share only once its link was opened, and check
+    that the link answers 404.
+- **The VMs: a plain `!rollout v0.2.27 all`** in each workshop, at a break, since it interrupts
+  running turns. Its result is `✅`, and `!status all` then reads `0.2.27` under `zab` for each
+  running row. Until then the VMs run 0.2.26, wake and answer, but for a row that the checks before
+  the upgrade name.
+  - **Not `if-idle`:** it skips every VM before this release, `skipped: no admission gate (zab <
+    0.2.27): use !rollout without if-idle`.
+  - **No row needs `restart-codex`:** the agent CLIs' pins are 0.2.26's (Codex 0.177.3, Claude Code
+    2.1.311), and the Codex daemon's unit doesn't change. No default of the five settings changes
+    either, and each row keeps its own (#1147).
+  - **`all` is now the rows with a VM** (#1559), so the count in the phrase `rollout <n>` may be
+    smaller than before. A rollout that refreshes the waker's keys of at least one row restarts the
+    waker once, and a row that its output names `not refreshed: …` needs `!waker on <slug>`, once
+    any fault named there is put right (#1489).
+  - **A row launched again before the upgrade keeps its earlier VM's settings** (#1559):
+    `!status <slug>` shows them, and a setting named in the row's rollout changes it.
+- **No step of this release needs `!trust-fix`,** for a new workshop or an old one: a rollout puts
+  the pinned agent CLIs on each VM without it. `!trust-fix all`, on any later day, also turns off
+  Claude Code's own updates on the VMs that already run (#1413), which a rollout doesn't do. New
+  images have that setting. Its result is `✅`, with `ok` under `check` for each row.
+- **A `zab` on your own machine that sets `approval` for Codex** (#1520): write
+  `approval = "never"`, or take the setting out, before you upgrade it. Codex can no longer be set
+  to ask through Zulip.
+- **`lean-project` on a VM that already runs** changes only by a rollout with `lean-shared`. Then
+  `lean-project --repair DIR` puts right a project whose name had a hyphen (#1676).
+- **A fleet wheel that the server has no record of placing is refused** (#1462). Up to 0.2.26,
+  `deploy.sh` placed a wheel before it recorded it, and a run cut between the two left one that no
+  record names; a deploy of an earlier release still can. The block below these notes, run on the
+  server once it runs this release, lists such wheels, and changes nothing.
+  - `exit 0` alone: each wheel is checked against its record.
+  - A release's own name, `zulip_agent_bridge-X.Y.Z-py3-none-any.whl` with its numbers and nothing
+    else: `!rollout` refuses that wheel with the one command that places it again (BOOTSTRAP §11).
+  - A name that ends in `.whl.new` is a copy that a cut run staged: leave it. Never paste any other
+    name that the list prints into a shell.
+  - A traceback that ends in `PermissionError`: the bots can't read the record, and
+    `sudo chmod 0644 /opt/zab-admin/deploys.jsonl` puts that right.
+- **Going back to 0.2.26.** The server's way back is by hand (BOOTSTRAP §13.4): its waker and its
+  pushes then admit a bound row's e-mail beside its ID again. A files host that goes back opens
+  again the answers' links that have ended or that were revoked there, and serves shares made for a
+  time until they are revoked: first revoke each line of `server.py shares` that shows `, ends `
+  (`workshop/files/README.md`, *Rollback*). A VM that goes back and later comes forward again may
+  post the answer of a stopped turn a second time (#1442).
+
+The list of fleet wheels that no record names (#1462):
+
+```sh
+sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -c 'import hashlib, os, stat, sys
+from zab.admin import kept
+d = sys.argv[1]
+kept.recorded_sha256("")  # the record read whole first: an error stops it before any name
+for n in sorted(os.listdir(d)):
+    p, sha = os.path.join(d, n), None
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                with open(fd, "rb", closefd=False) as f:
+                    sha = hashlib.file_digest(f, "sha256").hexdigest()
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    if sha is None or kept.recorded_sha256(n) != sha:
+        print(ascii(n))
+' /var/lib/zab-admin/releases/wheels; echo "exit $?"
+# exit 0
+```
+
+**Changes since 0.2.26**
+
+**The admin server**
+
+- **`!adopt-spare` refuses a wheel whose `zab/config.py` it can't read** (#1166; ADMIN §3,
+  action 6). An empty or cut wheel, a file that isn't a zip, or a wheel without
+  `zab/config.py` passed adoption's check, which then went by the release's version, so the
+  plan was approved and push_config refused the wheel only after the spare had been
+  retagged and its bots and waker set up; `!status` meanwhile said what the spare would get.
+  The plan is now refused first, in push_config's words, `cannot read zab/config.py of the
+  wheel …: move it aside, …, then run deploy.sh --wheel again`, and `!status` says so. Where
+  adoption's check fails itself, `!status` now says `**A spare gets** the workshop's: …; the
+  others not known: the bot couldn't check !adopt-spare.`, never "its release's default",
+  which a 0.2.24 server's adoption doesn't write. A plan's `Set back before 0.2.24` entry
+  credits the plan whose record gave a row the value, `(recorded for this row by P-2; P-3
+  recorded the default)`, which an adoption may have replayed from the rollout that named
+  it: it said `named by P-2`.
+- **The grammar's refusals never quote a word that could be a key** (#1158; ADMIN §2.2,
+  ORGANIZERS §2.1). A word in a command's free positions that the verb doesn't take came back
+  quoted in the bot's refusal, `` `ZHVtbXkx` is not an argument of !upgrade-files ``, whenever
+  it was made of the characters a key or token in base64 or hex is made of. So a credential
+  pasted by mistake was posted again under the bot's name. Such a word is now named by its
+  kind, then the verb's usage: `one word is not an argument of !upgrade-files (!upgrade-files
+  VERSION)`, and `one slug names no row of this workshop's roster (…)`, whose hint still names
+  the workshop whose roster has that row. A refusal quotes only a keyword, a setting's `key=`
+  without its value, a row or a `zab-spare-N`. A fixed argument that doesn't parse, where a
+  pasted key was quoted as well (`expected a release tag this server takes, got `…``), is
+  quoted only in a shape no key, code or card number has (a date or a time, a version, a plan
+  ID or a disk size, never bare digits), and an unknown command never. `!show-workshop`,
+  `!set-workshop` and `!new-workshop … like=` don't name a workshop the server lacks either,
+  whose name could be a lowercase key. A command the grammar takes goes on to its plan, whose
+  dry run may still name an argument it can't find, as `!new-workshop`'s names a user ID that
+  isn't a user.
+- **The config helper keeps `admin.toml`'s line ends** (#1156; ADMIN §2.10). `!new-workshop`,
+  `!set-workshop` and `!set-server` wrote an `admin.toml` saved with CRLF line ends back with
+  LF ones, a change the plan's diff didn't show, and the `before_sha256` of `changes.jsonl`'s
+  record, and so of the audit chain's `config` record, was not the SHA-256 of the
+  `admin.toml.bak` kept beside it. The helper now writes the file back with the line ends it
+  had, and the record's digests are of the two files' bytes. A file that mixes CRLF and LF line
+  ends, or has a CR alone, is refused, and nothing changes. `zab-admin-config.path` names
+  `!set-server` too. BOOTSTRAP §13.4 step 3's hand install of `admin.toml` checks with `cmp`,
+  just before the install, that the server's file is still the one copied, which narrows the
+  window in which it could undo a change the bots applied since.
+- **Inline output is cut at a line's end, and `!roster show` attaches the whole roster**
+  (#1081; ADMIN §2.7, ORGANIZERS §3.1). The bots' fenced blocks of a file's or a script's text,
+  a refused or unchanged plan's output, `!audit`, `!roster show` and `!show-workshop`, were cut
+  at 4000 characters wherever that fell, so the last line shown could stop inside a word. A
+  block now ends with the last whole line that fits, and a line too long to fit even alone is
+  left out whole, with `[a line of 5,210 characters: in the attachment]` in its place.
+  `!roster show` attached nothing when its table was cut, so a long roster showed its first rows and
+  no way to read the rest at once. It now attaches the whole table, as `roster.txt`, and so do
+  `!roster show <slug>`, `!audit` and `!show-workshop` when their block is cut. Of a table over 1 MB
+  the attachment holds the first part, and its note says so (#1270). The table
+  starts with `slug`, `excluded` and `zulip`, the columns checked before a launch, where a
+  phone shows them.
+- **`zulip_provision.py` reads a recorded user that the bulk `GET /users` leaves out** (#1093;
+  ORGANIZERS §4.1). Zulip's bulk user listing can leave out a user who exists and is active.
+  `!roster sync` reads such a subscriber on its own, and so linked a late joiner's row by their
+  Zulip ID, but the provisioner's `--no-rebind`, which links a synced row by that ID, looked
+  for it in the bulk listing alone. So it refused the row, `binding changed: refused
+  (zulip_user_id … kept; the roster e-mail now matches no single user)`, and a late joiner's
+  `!adopt-spare` stopped at its third step. It now reads each recorded ID the listing lacks
+  from `GET /users/<id>`, one request a row, said on one line with no address (`user <id>:
+  not in GET /users; read from GET /users/<id>`), and links an active human by it. A bot, a
+  deactivated user or no such user is refused as before, and any other failure of that read
+  (a 5xx, a rate limit) stops the run. `provision_repos.py`, which looks a recorded ID's GitHub
+  field up in the same listing, reads it the same way, for every row of the roster, so that
+  an unlisted row's claim to a login still counts under `--only`, and no longer reports
+  `Zulip user … not found` for such a row. So does the provisioner under `--no-rebind --only`, which
+  then refuses a row whose e-mail is now another row's user, as a whole run does (#1218).
+- **The waker step prints a line per VM, and no address** (#1088; ORGANIZERS §3.5, ADMIN
+  §2.4). `push_waker.py --config-dir`, the waker step of `!waker on`, `!waker off`,
+  `!adopt-spare` and each row of a `!retire`, printed the workshop's whole waker entry, every
+  remaining row's two bots with their allowlists' e-mail addresses, to report one row: about
+  350 lines a step, repeated for each row of a batch, and kept in the audit's stored output.
+  It now prints a line for each VM it opts in or out (its instance ID, its bots, and how many
+  Zulip user IDs and e-mail addresses its allowlist holds), then the workshop's totals after
+  it, `harvard-2026's waker after it: 12 VMs, 24 bots`. The warning for a row with no bot
+  there stays. A deployer's `--show-entry` prints the whole entry as before.
+- **needrestart no longer restarts the zab units; the bots take library updates up at a quiet
+  moment** (#1186; ADMIN §1.9). Ubuntu 24.04's unattended-upgrades runs needrestart after each
+  upgrade, and needrestart restarted every service that maps a replaced library at once. On
+  Dec 4 that restarted the bot in the middle of an apply, whose plan ended interrupted.
+  - `deploy.sh` installs `/etc/needrestart/conf.d/zab.conf` at every deploy. It sets
+    `override_rc` to 0 for `^zab-.+\.service$`, so needrestart restarts no zab unit itself.
+    Every other service is restarted as before.
+  - Every 30 minutes the bot compares, with no privilege, the end of apt's newest run that upgraded
+    or removed a package (`/var/log/apt/history.log`) with the starts of the long-running zab units
+    (`systemctl show`). When one started before it, the first quiet moment holds a round, at most
+    once a day, never while unattended-upgrades runs, or while `systemctl` can't say whether it does
+    (#1226). Quiet means no command from its arrival until its answer is posted, no plan being
+    planned, approved or applying, no month-end DM under way, and no disk growing.
+  - The round holds every workshop (an approval is answered `busy:`). It rewrites
+    `/var/lib/zab-admin/restart-request`, which starts a new root oneshot,
+    `zab-admin-restart.service`, of one fixed command: `systemctl try-restart` of the collector,
+    the console, the waker and the starter's service. It writes a `lib_restart` audit record of
+    which restarted, read back by their `InvocationID`. When the bot started before the upgrade,
+    the bots then restart themselves.
+  - The drop-in applies only while the running release has `src/zab/admin/librestart.py`: after
+    a downgrade to an earlier release, needrestart restarts the zab units again, with no step by
+    hand. The path unit and its oneshot carry the same condition.
+- **A missing waker config alerts, where it read as every workshop opted out** (#1178; ADMIN
+  §1.8, ORGANIZERS §4.1). The waker monitor read a missing config as "no opt-ins", so a config
+  lost in an upgrade, say, would have stopped every wake with no `⚠ waker down` line and no
+  alert. The server's record now keeps each row's last successful `!waker`, of any selection,
+  and an `!adopt-spare`'s row while the fleet's waker is on, until a `!teardown` or `!retire`
+  may remove its VM. A workshop with rows on there, whose config, missing or not, names none of
+  those rows, gets one `⚠ **waker config missing:** …` post in its `alerts_channel` (topic
+  `waker`), once two checks in a row find it so, and `⚠ waker config missing: …` at the end of
+  `!status`. `✅ waker back` follows once the config names a row again and the waker says it
+  serves the workshop. A config that can't be read gives no alert, as before, but in a workshop
+  with rows on, `!status` now ends with `⚠ waker config unreadable: …`. While a missing config
+  stands, a waker down for the rows the config still names is said too (#1200): `!status` gives
+  both lines, and the bot posts `⚠ **waker down since …** for the rows of <ws> its config still
+  names` as a second alert, or in the same one when both come at once; a config restored while
+  the waker is still down gets `⚠ **waker config:** it now names …`, which says how many of the rows
+  with the waker on it names, and which it still doesn't (#1223), and a back for the rows still
+  named waits for the waker's own word.
+- **`deploy.sh`'s review shows a code point above U+10FFFF as `!upgrade-server`'s plan does**
+  (#975; ADMIN §1.6). Perl's lax `utf8::decode` takes such a code point (`F4 90 80 80` is
+  U+110000, up to perl's own 7- and 13-byte forms), and `sanitize` wrote it back raw, in perl's
+  encoding, where the plan helper, which decodes strictly, showed the line's bytes as `<XX>`.
+  Now `sanitize` takes such a line as not UTF-8 too, and both show each of its bytes above 0x7F
+  as `<XX>`. The deployer reviews with the running release's `deploy.sh`, so the deployer's
+  `.review` and the plan's review agree on such a line from the upgrade *from* this release on;
+  the upgrade to this release is still reviewed with 0.2.26's `deploy.sh`. A10b's review now
+  holds such a line. `deploy.sh` is privileged; of the plan helper, only a docstring changes.
+- **The server's GitHub token's expiry, said ahead** (#1238; ADMIN §5). The bot reads the
+  expiry GitHub gives for the token, in the header of a `GET /rate_limit` sent with it. It reads
+  it every hour, and the server's bot posts in its channel, `#zab-admins`, 30 days before and 7
+  days before, each once, a restart included. `!version` on the server's bot says it:
+  `GitHub token: expires 2027-05-31 00:00 UTC, in 177 days`, or why there is none (a 401 for a
+  token expired or revoked). Kept VMs need the token through their last month: an expired
+  invitation is sent again with it, and a kept row's end checks with it that the repository
+  still exists. Nothing tracked its expiry before.
+- **The console keeps up with 500 VMs** (#918; ADMIN §4.1). It read every VM's termination
+  protection in one pass, every ten minutes, a call each: for 500 VMs, at 0.1 s a call, 50 s of the
+  minute that a pass has. Each pass now reads about a tenth of them. No VM's is older than it could
+  be before. Only the first pass after a start still reads them all.
+- **The starter answers for up to 1,000 VMs in a workshop** (#918; ADMIN §11.1). With a 501st, it
+  refused the waker's question about all of them, so nobody's message woke a VM in that workshop.
+- **Many wakes at once start their VMs sooner** (#918; SPEC §13.4.1). The starter let the waker
+  read EC2 10 times at once and then once a second, which the wakes of ten workshops at once used
+  up. Now it is 20 times and then 10 a second, of the 100 and 100 that AWS allows an account. In an
+  offline measurement with 500 VMs, the last of 50 wakes at once started its VM after 26 s; at the
+  old pace it took 46.
+- **Scrubbing no longer slows down with the number of keys** (#918; ADMIN §2.7). Everything that the
+  server posts, logs or shows is searched for each secret it knows, two bots' keys for every
+  participant ever provisioned among them. One look at the text now tells which of them it can hold,
+  and only those are searched for. What is redacted is the same, character for character. In an
+  offline measurement with 500 VMs, the console's collector spent 0.3 s of CPU a pass on it, where
+  a search for each key took 10.9 s (the runs of Dec 23 that ended at 20:19Z and 18:46Z; ADMIN
+  §2.7). With 2,000 keys, which are random characters, a long output takes about the time that it
+  takes with none.
+- **After an outage of Zulip's, the waker's bots take turns** (#918; SPEC §13.4.3), eight at a time,
+  as they do at its start, and while it lasts each waits up to 30 seconds between its tries. An
+  outage is one line of the journal for each kind of failure, not one for each try, and one more,
+  `Waker: Zulip answers again each of the workshop's bots that had failed`. A bot whose poll still
+  hangs then hasn't failed yet: if it times out later, both lines come again (#1639; ADMIN §1.8).
+- **A message sent just before a restart of the waker, or while Zulip was away, wakes its VM however
+  long the catch-up takes** (#918; SPEC §13.4.3). Its 5 minutes count from when its bot stopped
+  listening, not from the bot's turn in the catch-up, which hundreds of participants, or a slow
+  Zulip, put off by minutes; at its turn it may be 9 minutes old at most. What is left out is a line
+  of the journal, with a count.
+- While the starter is away, the waker asks for a start again until its message is 9 minutes old
+  (#918), then writes `Wake not started: … (given up: sent over 9 minutes ago)` in its journal.
+- **After a wave of starts, the waker still hears Zulip** (#918; SPEC §13.4). Its calls to the
+  starter have threads of their own. They shared six with its name lookups, which each new
+  connection to Zulip needs, and which waited behind the starts until the connection timed out.
+- **The waker's owner check reads the owner alone** (#918; SPEC §13.4.1), `GET /users/<id>`, where a
+  bot's entry holds IDs. It read all of the organization's users at each check, about three times a
+  wake.
+- **The waker may hold 4,096 files open** (`LimitNOFILE`, #918), in place of systemd's 1,024, which
+  the connections of 500 participants' 1,000 bots exceed.
+- Automatic disk growth's script reads `df` once more just before `ModifyVolume`, as it did, and
+  now acts on it: `grow_disk.py --auto-threshold 85` requests no new `ModifyVolume` when the root
+  file system is below 85% by then, its participant having freed space since the collector's
+  read, up to about 30 minutes before (`freed`, not said, not counted). A file system finishing
+  a growth within EBS's 6 hours still grows, at no cost. A row a `!retire` ended, which the snapshot
+  may show a while longer, is skipped without its script, where `!grow-disk`'s refusal made one
+  spurious "didn't grow" line (`retired`). ADMIN §3.4 and ORGANIZERS §7.2 say that a spare
+  handed over by hand can't be grown, by `!grow-disk` or automatically (#1005).
+- Automatic disk growth clears a VM's failed tries and its cap only on a read below 80%, 5 points
+  under its 85% threshold, where any read below 85% did: a disk hovering about 85% was tried
+  again at each rise, one more cap line or three more failing tries per swing. A workshop whose
+  newest disk read of a running VM is older than 30 minutes, which grows nothing, is logged by the
+  bots once every 30 minutes (#1005; ADMIN §3.4).
+- **The console and `!status <slug>` show the tokens of each VM's recent turns** (#1108; ADMIN
+  §4.1, §4.2). On the console, a column *Tokens (hour)*, to sort by, such as `Claude 3.4M, Codex
+  120k`, and on a VM's page its turns, input, cache and output tokens for each backend. They are
+  the tokens recorded for the turns that ended in the hour before the row's read: not what was
+  used in that hour, and they can be less than what those turns used. A VM on a zab before 0.2.27
+  shows `?`, and so does one last read more than an hour ago, such as a VM stopped since.
+  `!status` of one VM has a line with the same numbers per backend, and none for a VM whose read
+  has no figure; `!status` of several has no such line. `status.py --json` has the same figures as
+  `tokens_last_hour`, and never a cost.
+- `!upgrade-server`'s plan of a release without its own `## X.Y.Z`, such as an rc tagged before
+  its version PR, whose tree holds CHANGELOG fragments, ends its CHANGELOG section with a line
+  that counts them, which it doesn't show, and says how to see them all: ``(not shown: 3
+  CHANGELOG fragments in changelog.d/, entries of this release too: at vX.Y.Zrc1, `python3
+  tools/changelog.py show X.Y.Z` prints the whole section)``. Where git can't list them, the line
+  says that whether there are any is unknown. The plan showed `## Unreleased`'s older entries
+  alone, or that there was no section, and nothing said some were missing (#1281). The plan
+  helper is the running release's, so this acts from the release after the one that ships it.
+- Automatic disk growth's log line about stale reads judges each running VM by its own reads,
+  where the workshop's newest disk read stood for all of them (#1299; ADMIN §3.4). A VM whose
+  reads came back without the disk's use went unnamed for as long as another VM of its workshop
+  was read, hours if need be, and the line named the workshop alone. The line now names, the
+  oldest first, at most ten VMs whose last disk read is over 30 minutes old, or that have had
+  none for over 30 minutes since the bots first saw them so, counting from their boot at the
+  earliest, then how many more, once every 30 minutes for each workshop: `harvard-2026: alice,
+  bob had no disk read for over 1800 s (2 of its 12 running VMs, the oldest 1900 s): …`. A
+  snapshot from a collector whose EC2 read hasn't worked since its start forgets no VM's reads.
+  A spare, which is never read, starts no clock: an adopted one counts from its adoption.
+  Growth itself is unchanged: it always went by each VM's own read.
+- **A replaced secret's old value stays scrubbed until the bots restart** (#1300; ADMIN §2.7,
+  BOOTSTRAP §16). The bot reloaded its scrubber's secrets from disk before it scrubbed an apply's
+  output, and the reload replaced the registry. So a step still using a secret's old value after
+  BOOTSTRAP §16 installed a new one, such as the old GitHub token in git's Basic header, which
+  works until §16 step 5, was scrubbed against the new value alone, and the old one could reach
+  the saved output and Zulip. §16's check before the install, a quiet moment, avoided that in the
+  documented procedure. Now a reload adds what it reads and drops nothing, in the bot and in the
+  collector, so every value read since the process started stays registered until it restarts;
+  the registry grows only by distinct values. The runner also registers the GitHub token it gives
+  a step as it reads it. §16 keeps its check, which a server on 0.2.26 or older still needs.
+- A progress edit that looks at the secrets' files while the bots' loop is reloading them reloads
+  too, where it took them for read and could post a key the loop had seen but not yet registered:
+  a reload records what it saw of the files only once their values are registered (#1320).
+- **The bots' 👀 on a command is decided, and takes its place in the request budget, as the
+  command is taken** (#1375; SPEC §4.10). The check that keeps the last third of the budget for
+  answers ran in the reaction's own task, whose first step could come after the command's answer
+  had taken a slot: always for an answer sent before the command's work first waits (a refusal,
+  say), and, under Python 3.13 and later, at times for any. So at the reserve's edge whether a
+  command got its 👀 depended on the command and on scheduling. The check now runs before that
+  task is made, and the task starts at once, so that the reaction's request takes its slot
+  before the command's answer.
+- **The waker loses fewer messages, and checks each start in either mode** (#1407, #1639; SPEC
+  §13.4.1). When EC2 can't be read during a wake, the message now waits for the next poll that
+  reads it, instead of being dropped; so does a message for a VM's new owner that came while the
+  previous row's wake was ending. One bot's failed owner check, such as a rate limit or a dead
+  key, no longer holds back a message that the VM's other bot received too. The notice that a VM is
+  gone or another's is sent again if Zulip refused it both to the participant and to the alerts
+  channel, and is also sent for a message found at the waker's restart. In direct mode, a start
+  now reads its VM alone just before, and compares its `participant` tag, as the admin server's
+  starter does; its starts are made one at a time, in turns of half a second or more, as AWS
+  takes two a second; and `systemctl restart` ends its run as it does the admin server's, so that
+  the next run makes the starts still waiting their turn. At most six of
+  the waker's calls to the starter are out at once, whatever the host. **Upgrade note:** the waker
+  refuses a config in which a bot isn't named `codex-<slug>` or `claude-<slug>`, and then wakes
+  nobody; `push_waker.py` writes no other name, so this concerns a config edited by hand. Before the
+  upgrade, `sudo grep -n '^name' /var/lib/zab-admin/waker/config.toml` on the admin server, or the
+  same for `/etc/zab-waker/config.toml` on a direct-mode host, lists the names (on the admin server,
+  each workshop's own too).
+- **A waker config damaged by hand is read, or refused, in words** (#1407). A `workshop` that is
+  `true`, a number or a date no longer ends each pass of the wake monitor, of the waker-down check
+  and of the console's collector: it opts nobody in, and the bot says `waker config missing` for a
+  workshop whose waker is on in the server's record. The waker refuses such a value, in `workshop`
+  or in `bots`, with a sentence.
+- **The bot says when a waker entry is no longer its row's** (#1407; ADMIN §1.8). A waker entry
+  keeps the VM and the Zulip ID or e-mail that the last `!waker on` wrote. Once the roster names
+  another VM, or another user, for the row, as after a relaunch, a hand-over by hand or a new
+  binding, the workshop's bot posts one line per row in `#<ws>-fleet-alerts`, topic `waker`:
+  `⚠ alice's waker names another VM than the roster's: send !waker on alice.` It waits for two
+  checks a minute apart with no plan of the workshop approved or applying. It changes no entry.
+- **A waker config over 1 MiB, or nested too deep to parse, is one that can't be read** (#1407;
+  ADMIN §1.8). The wake monitor and the waker-down check could take the first 1 MiB of a longer one
+  as the whole, so that rows past it looked opted out; a nested one ended each of their passes, and
+  the console's. Now such a config neither starts nor ends an alert, and no start is judged by it.
+  It takes a config edited by hand, or one of thousands of bots.
+- **A wake whose three starts fail says so, whether for want of capacity or past AWS's request
+  limit** (#1639; SPEC §13.4). The participant is told `Could not confirm that your VM started,
+  after three tries; please contact the organizers.`, and the alerts channel each try's error
+  code. Before, only three starts without capacity were said: one that AWS refused for its request
+  limit ended the wake, and told the participant nothing.
+- **The waker never starts a VM that is no longer the row's, and says so** (#1407; SPEC §13.4.1).
+  A row's waker entry keeps the VM that `!waker on` found. If that VM's `participant` tag has
+  become another participant's since, as a spare's does when it is adopted, a message from the
+  first one no longer starts it. When a participant writes to a bot whose VM is gone or
+  another's, the bot tells them in a DM to ask the organizers for `!waker on <slug>`, and says so
+  in the alerts channel, topic `VM wake failures`, at most once a day; before, nothing was
+  said. A broken VM replaced by hand (ORGANIZERS §7.2) keeps its tag: send `!waker on <slug>`
+  as that section says. In direct mode, `push_waker.py` refuses a VM tagged `zab-admin`, as the
+  admin server's mode did. **Upgrade note:** nothing to run for a row whose VM was not replaced
+  since its last `!waker on`; for one that was, send `!waker on <slug>`. A VM whose `participant`
+  tag is neither its row's slug, in any case, nor a spare's, such as a GitHub login that the slug
+  doesn't repeat, no longer wakes, and `!waker on` refuses it: send `!roster retag <slug>` first
+  (#1522).
+- **The waker's owner check costs less and refuses more** (#1449; SPEC §13.4.1). A stranger's
+  message to a stopped VM costs no request to Zulip where the entry holds the participant's Zulip
+  ID. A user whom Zulip's list gives without a boolean `is_active` is refused, no longer read as
+  active, with one warning. While a read fails for want of an answer, each poll makes one check
+  per VM instead of one per waiting message, and the journal names the read once: `Owner check
+  deferred to the next poll: GET /users/<id> failed …`.
+- **What an organizer sees of a stopped row, and of instances** (#1408; ADMIN §4.2, §11.2):
+  - `!status` refuses a row whose `instance` names a VM tagged as another participant's when that VM
+    is stopped too: `alice's VM i-… is tagged participant=bob, not alice: fix the roster's
+    instance`, where it read `stopped`.
+  - `!status alice` reads EC2 in every region of the roster, as `!status all` does, so that a row
+    whose `region` cell is wrong reads the same in both.
+  - `!roster show` has an `instance` column, `-` for a row without one.
+  - A roster with an `instance` cell that is no EC2 instance ID is refused by the bot, with the
+    row's name, before anything is planned, as every script refuses it.
+  - The console's page of a participant's VM is their row's own VM's, or `no VM` (ADMIN §4.2 says
+    which VM is a row's). An old VM that still carries their tag and isn't the row's keeps its line
+    in the table, without a link.
+  - The cost estimate charges a VM without an Elastic IP for its public address only while it runs.
+    What was estimated before the update stays as it was.
+- **The starter, the bot's plans and the collector recover by themselves when the instance's
+  metadata service was late with their AWS credentials** (part of #1430). botocore asks that
+  service once, for a second, as it makes a client, and each of the three kept the EC2 client it
+  made then: one without credentials failed every call until its unit restarted, and while it was
+  the starter's, no message woke a participant's VM. No such client is made any more: the request
+  that finds no credentials fails as before (`NoCredentialsError` in the journal), and the next one
+  looks again.
+- **The waker wakes a VM for its owner when Zulip's bulk user list leaves the owner out**
+  (#1449; SPEC §13.4.1). It looked each sender up in the bot's `GET /users` alone, so a
+  participant that list left out, as #1093's late joiner was on Nov 21, never woke their VM once
+  idle stop had stopped it: no `⏳`, no ⏰ and no answer. Now an ID that the bot's waker entry
+  holds is read from `GET /users/<id>` at each owner check, and kept no longer: a deactivated user
+  or a bot is refused at the check after the change, and so is an answer that doesn't give
+  `is_active` and `is_bot` as booleans. A stranger's ID is never read there. A refused read, as of
+  an ID that Zulip doesn't know, wakes nothing, and is a warning in the journal, once per ID:
+  `Owner check: user <id>: GET /users/<id> (BAD_REQUEST, HTTP 400): refused (workshop=<ws>)`. A
+  timeout, a 429 or a 5xx of that read is handled as the owner check's other requests' are (#1022):
+  a wake waits for Zulip, `Wake delayed:`. A row bound by e-mail alone, with no Zulip ID, is still
+  looked up in the bulk list alone, where a user without the two booleans is refused too.
+- **The console's VMs table sorts by any of its columns** (#1515; ADMIN §4.2, ORGANIZERS §3.9).
+  Each heading of a workshop's VMs table is a link to the page sorted by that column, and again
+  the other way; the server sorts, from the request's query (`?sort=last-activity&dir=desc`),
+  so no script is added and the content security policy is unchanged, and the order survives
+  the page's refresh and a bookmark. A time sorts by the time, zab's version in release order (a
+  release candidate before its release), a number by the number (idle stop's `off` first), the
+  rest by their text with case aside; a row without a value in the column (`?`, `never`,
+  `unknown`, blank, in State `unreachable`, and in zab a text that names no release, as
+  `0.3.0.dev1`) comes last either way, and ties keep the default order, problems first. Any
+  other query gives the default page, whose only change is that its headings are links.
+- **A damaged number in a file no longer stops the collector or fails a console page** (#1582;
+  ADMIN §4.1, §4.2). Only a file damaged on disk holds one: `NaN`, `Infinity`, a number too large
+  for a float, or a time no clock reaches. One in the waker's status file could end every pass
+  of the collector before it wrote its snapshot, and the console then went stale until the file
+  was repaired; one in a snapshot, an open plan or an audit record could make a page answer 500.
+  Now the collector reads such a number as unknown, and the console shows such a time as `?` (a
+  VM's last wake as none) and sorts its row as one without a value. A workshop's waker whose own
+  last-served time can't be read shows `waker down since ?`; an `Infinity` there, as any time
+  later than now, still reads as up. When the snapshot's own time can't be read, the workshop
+  list says so, not that there is no snapshot yet.
+- **A waker status file nested past Python's limit no longer stops the console's figures** (#1627).
+  It counts as unread, as one cut short does. The waker writes no such file.
+- **The console checks a VM's `participant` tag before it shows the VM as a row's, in a roster that
+  names a VM by its `instance`** (#1627; ADMIN §4.2). By the rule `!status` has, the tag must be
+  the row's slug, a spare's name or the tag in the row's `host`. With any other tag, a VM that the
+  row's `instance` names by mistake, or an old one at an address the row had, is no longer shown
+  as the row's; before, the console could show another participant's VM under the wrong name. One
+  case is wider than `!status`'s: a VM tagged with the row's own slug in another case, which
+  `!status` refuses, stays the row's; so does one with a space beside the slug, but not where the
+  row names it by its `instance`. A roster that names every VM by its address reads as before.
+- **A `ready_at` that is no time, in a damaged status file of the waker, no longer hides an
+  outage** (#1627; ADMIN §1.8): one that is not finite, or is past 2^53, counts as none, so the
+  alert, `!status` and the console say the waker is down since its config was written. Before, one
+  such value ended every check, so that no workshop's alert went out, or read as up. Nor does a
+  value of a wrong type in that file, or in a kept status read, stop the console's snapshot.
+- **A minute of trouble at EC2 no longer loses a wake** (#1639; SPEC §13.4). When EC2 answered a
+  start with a fault of its own (`Unavailable` or `InternalError`, say), the waker dropped the
+  message. It now tries again after 60 and 120 seconds, as when EC2 has no capacity, and tells the
+  participant and the organizers only when the third try fails too. Their notices now say that no
+  start was confirmed, since EC2 may have made one that it answered so.
+- **Wakes outlast a restart of the waker or of its starter** (#1639; SPEC §13.4.3). `!waker on` and
+  `!waker off` restart the waker; a deploy and a library update restart both. A wake that the
+  waker's exit cuts short leaves no cooldown, and the next run, which catches up on the messages of
+  the last few minutes, asks for its start again. A start that finds the starter away, or that it
+  never answers, is asked for again at the waker's next poll. The starter still reads the VM before
+  each start, and starts one at most once in 30 seconds. In offline measurements with over forty
+  wakes at once, none was lost at any of these restarts. The waker's process no longer waits, before
+  it ends, for the starter's answers, which could take minutes when EC2 was slow: the starter
+  finishes the starts it has, unless it is stopped too. A message whose wake ended so, or because
+  EC2 couldn't be read, is given up once it was sent over nine minutes ago (#918), with a line in
+  the waker's journal: its sender isn't told, and writes again.
+- **A start that the starter can't record is told to the organizers** (#1639; SPEC §13.4, ADMIN
+  §1.2). When the disk is full after the start's line in its log, `starts.json` can't be written and
+  no start is made. The starter then answered nothing, and nobody was told. Now it answers
+  `unlogged`, as when the log itself can't be written, and the organizers are told, as of any
+  refused start (#1746, below). On a full disk the waker may be unable to write its own records
+  either, which ended each wake before its start was asked for, with a line in the journal alone. It
+  now keeps them in memory while it runs. If a waker can't open its store at its start, as on a full
+  disk after a clean stop, it wakes nothing until there is room.
+- **Many VMs woken at once start sooner** (#1639; SPEC §13.4.1). When participants write to their
+  stopped VMs in the same moment, as after a break, their wakes no longer queue for one EC2 read
+  each: one read serves all that wait for it, and the starter gives starts turns of their own, 3 at
+  once and then 2 a second, within AWS's limit. In an offline measurement with over forty at once,
+  the last start came after 23 s, where 0.2.26 took 79 s. A start that AWS still refuses for its
+  limit, which an organizer's `!start` or a rollout shares, is tried again after one minute, then
+  two. Which VM may start, and for whom, is unchanged.
+- **A waker that runs but can't read EC2 is said to be down** (#1746; SPEC §13.4, ADMIN §1.8). When
+  every read of the VMs fails, because the starter has no credentials or EC2 doesn't answer, no
+  message starts a VM; before, only the waker's journal said so until its next restart. Now the
+  workshop's bot posts `⚠ waker down since …` in the alerts channel, topic `waker`, 5 to 7 minutes
+  after the reads began to fail, and `✅ waker back` once one works again; `!status` and the console
+  say it meanwhile. A short outage of EC2's answers (a few minutes) usually posts nothing.
+- **A start that is refused is said to the organizers** (#1746; SPEC §13.4). When AWS refuses to
+  start a participant's VM (`UnauthorizedOperation`, say), or the server's starter can't write its
+  start log (`unlogged`), the waker doesn't ask again before their next message, and before told
+  nobody. It now posts the VM, the slug and the error code in the alerts channel, topic `VM wake
+  failures`, at most once a day for each VM, and that a deployer needs to look. The participant is
+  told nothing. Three starts that fail for want of capacity, for AWS's request limit or by a fault
+  of EC2's have a notice of their own (#1639, above).
+
+**The files host**
+
+- **A live link moves when its owner opens the new version, so a link holder can't stall it**
+  (#1112; `workshop/files/README.md`, *Live links*; SPEC §10.7). Anyone holding a dashboard's
+  live link could ask its recheck every 10 seconds. That kept the repository's 4 moves a minute
+  spent, so the owner's next `zab share --live` left the link on the old version until the
+  hourly check, up to about an hour. It also spent the repository's 30 revocations an hour in
+  about 15 minutes. The server now moves a live link when the new share is first opened, which
+  `zab share --live` does right after pushing it. That takes the new share's commit, which only
+  its owner knows. The recheck no longer moves anything. It lists the repository's refs on
+  GitHub, with no API call while the link's ref is there, and only a ref the owner deleted
+  spends the revocations' budget, so the first recheck after a revocation takes the link
+  within about 10 seconds, even while someone holding it asks the recheck too. That holds while
+  the hour's listings last, a quarter of them at most for one repository (#1219, #1287, below).
+  `zab share` works with the server before
+  and after the update. The release needs `!upgrade-files` after `!upgrade-server`:
+  `workshop/files/server.py` changed, so its `files_tree` differs. While someone floods the
+  recheck, a `zab share --live` of a release before this one may report a failed move that the
+  opening made (below): its VMs take the fix at their rollout.
+- **The bootstrap's scratch repository, made after a check of `gh`'s role** (#1181;
+  `workshop/files/README.md`, *The scratch repository, in B*; BOOTSTRAP *Before you start*,
+  item 6). A deployer whose `gh` account wasn't an owner of the organization met GitHub's 403
+  at `gh repo create`, after the steps before it had run. The README now gives the block that
+  makes the repository, private, and turns off its Actions. It checks first, before it changes
+  anything, that the account is an owner of the organization, or admin on a scratch repository
+  that is there already, and otherwise stops, naming both ways out: sign `gh` in as an owner,
+  or have an owner make the repository as the block does and grant the account Admin on it. A
+  repository that is there already is taken only as the block makes it (its description, one
+  commit with a short `README.md` alone, no tag), so a mistyped name that reaches a
+  participant's repository stops, nothing changed in it, its contents not shown.
+- **needrestart no longer restarts the files host's units; `zab-files` takes library updates up
+  itself, at a quiet moment** (#1186; `workshop/files/README.md`, *Library updates*). needrestart
+  restarted every service that maps a replaced library after an unattended upgrade, which could
+  cut an update's run or the checks after its switch.
+  - `/etc/needrestart/conf.d/zab.conf` (`workshop/adminserver/files-host/needrestart.conf`) keeps
+    the files service's units (`^zab-files(-.+)?\.service$`) out of needrestart's restarts; a
+    direct-mode waker's stays in. The in-band update's bootstrap installs it, before its first
+    install too, and removes it while the running release has none, as the hand *Rollback* does.
+  - `zab-files` reads its own mappings every 10 minutes. Once a file it runs was replaced, it
+    exits with 75 (EX_TEMPFAIL) for systemd's restart, at the first moment no update is under way
+    and no request is in flight (about a minute at most). It leaves out the mappings needrestart
+    leaves out (temporary files, JIT code, devices), and restarts at most once an hour for the
+    same files.
+  - `zab-files-update` is a new process each minute, so it runs on the new files from its next
+    run.
+  - **Upgrade.** This changes the files host's code (`workshop/files/server.py`,
+    `files-host/needrestart.conf`), so its `files_tree` changes: the release needs
+    `!upgrade-files` after `!upgrade-server`. The helper can't install the drop-in, so a files
+    host bootstrapped before this release keeps none. needrestart may then restart `zab-files`
+    and the helper's run itself after the daily upgrade, which matters only for an update
+    applying at that moment. The upgrade starts between 06:00 and about 07:00 of the host's
+    clock (UTC on Ubuntu's EC2 images), or within the first hour after a boot that missed it
+    (the timer's random delay applies to its catch-up too), and runs some minutes; an update
+    takes about 12. On such a host, don't apply an `!upgrade-files` from 05:45 to 07:30 of its
+    clock, nor in the first 90 minutes after a boot unless `apt-daily-upgrade.service` has run
+    since (the README says how to tell).
+- **The bootstrap's README says how to start the update helper's timer that a cut paste left
+  stopped, and what to run after a power loss in step 7** (#1138; `workshop/files/README.md`,
+  *The timer, after a cut*). Between step 7's stop of the timer and its `enable --now`, the
+  block's clean-up enables and starts the timer on every way out, a Ctrl-C included, but nothing
+  runs after a `kill -9` or a power loss, and a sudo that fails inside the clean-up starts
+  nothing. The README gives a block that asks systemd and runs `sudo systemctl start
+  zab-files-update.timer` where the timer is enabled and stopped, with what it prints, and says
+  that a reboot or a paste of the block again starts it too. After a power loss during step 7's
+  own run, where that run was an update, a paste can stop short of step 7, so the README has the
+  helper's run started first, with what it prints. Where that run ends `broken` on a first
+  paste, whose timer starts no run, it has each of the helper's three tries at its rollback
+  started by hand, until the release serves or `broken`'s procedure by hand is left; a line
+  about the service alone, which no try counts, goes to its own paragraph instead.
+- **The bootstrap's apt step removes no package and asks nothing** (#1162; the block's step 1,
+  where a host without the helper lacks `python3-venv`, and the update by hand's step 2, which
+  run the same command, as a test pins). `apt-get install` takes `--no-remove`, so that apt
+  stops, with nothing installed, where the install would remove a package (`-y` alone would
+  remove one that isn't essential), and `-o Dpkg::Options::=--force-confold`, so that a
+  configuration file changed on the host is kept with no prompt, which
+  `DEBIAN_FRONTEND=noninteractive` doesn't cover. The words say no more than apt does: the
+  block's line is now `ok: python3-venv, installed with apt-get` (it said "from the
+  distribution's archive", which nothing checks: a PPA among the host's sources counts too,
+  and so does a package left unpacked on the host, which apt only configures), and its
+  comment no longer says the lock's timeout waits out unattended-upgrades: only the install
+  waits for dpkg's locks, and `apt-get update` stops at once while another apt holds the lists'
+  lock, before anything is installed. Step 2 now chains the install on the update (`&&`), as
+  the block does, so that a paste there skips the install where `apt-get update` exits non-zero,
+  as at the lists' lock (an update that only warns of a source out of reach exits 0, and the
+  install runs, as apt's own lines say). Tried live on a test files host without
+  `python3-venv`.
+- **A Ctrl-C during the first install says to paste again** (#1162, from Codex's review of
+  #1154; `workshop/adminserver/files-host/first.py`). One in the relay's last reads of the
+  journal, after `systemd-run --wait` returned, said `goes on in its unit` of an install that
+  had ended, and pointed at `journalctl -f`, which then waits for lines that never come. The
+  launcher can't tell that case from one where the install still runs (systemd-run may return
+  just before the Ctrl-C, or for it), so every Ctrl-C now says the printing was cut, not the
+  install, which may be at work still, and to paste again, whose step 1 says whether it is.
+  The exit is 130, as before. `first.py` is the files host's code, so the release's
+  `files_tree` changes, and it needs `!upgrade-files`.
+- **No update can start under a bootstrap paste on a host bootstrapped already, and nothing is
+  checked by hand before one** (#1164; `workshop/files/README.md`, the block, before its step 3).
+  The helper's timer polls once a minute, so a request approved just before a paste could start an
+  update while steps 4 to 6 rewrite the files it verifies with and read the running release's units
+  and Caddyfile; the README asked the deployer to check `systemctl show … zab-files-update.service`
+  first, and that no `!upgrade-files` be approved meanwhile, which a check by hand can't hold for
+  the minute after it. The block now stops the timer before step 3 where it runs (enabled, or
+  disabled, as a `disable --now` cut midway leaves it) or its start is pending (a job queued, as at
+  a boot, which the stop cancels), and, wherever the helper's units are installed, waits up to a
+  minute for a run of the helper's under way, or a start the timer queued, to end, as step 7 does;
+  it stops if one still runs, with nothing from step 3 on changed. Every way out from the timer's
+  stop on starts it again, enabled or not as it was; a timer that was stopped, by hand say, stays so
+  until step 7. A request approved during the paste is taken by step 7's own run, as before. Where a
+  paste cut before step 7 installed the units and never enabled the timer, the helper's run is
+  waited for all the same, and the timer stays off until step 7; a first install's host, with no
+  units, has nothing to wait for. Step 7's own wait now asks for a pending job too. Tried live on
+  test files hosts, idle, during an update and at a first paste.
+- **Step 8 of an update by hand moves the helper's status aside where the helper never took a
+  request, whatever the admin server answers but a `2xx`** (#1164; `workshop/files/README.md`,
+  *Updating a running server*, step 8). It moved it only at `404`, which kept the old status, and
+  the timer off, while the admin server didn't answer, though only a request taken before can be
+  replayed, and a run that reads none writes `ready`. Its block now asks root first whether
+  `taken.jsonl` holds a request, as *After an update by hand* does: at `none taken`, any answer but
+  a `2xx` (each a body the helper reads as a request, a `200` whose body was cut included) moves the
+  status; at `requests taken`, only `404`, as before. It asks within the helper's own 30 s. It also
+  says that a request whose `expires` hasn't passed may be a killed apply's, served until its
+  `expires` (25 minutes after it was published) and after, and to run the block again until it says
+  `moved aside`.
+- **A bootstrap paste cut between Caddy's new file and its restart is put right by the next**
+  (#1167; `workshop/files/README.md`, the block's step 6). A paste whose session was lost, or
+  that was ended with Ctrl-C, after the release's Caddyfile was in place and before Caddy's
+  restart left that file under a Caddy that ran the one before: the next paste took the file on
+  disk for what Caddy ran, said `already`, and stopped at step 7, the old configuration still
+  serving, until `sudo systemctl restart caddy` by hand. The block now puts down a mark,
+  `/etc/caddy/Caddyfile.restart-pending`, before it puts the file in place, and removes it once
+  Caddy has restarted with it and served `files.css`; a paste that finds the mark restarts
+  Caddy and checks it as the cut paste would have, and puts the old file back if that fails.
+  Where the old file couldn't be put back after a failed check, the next paste likewise
+  restarts and checks Caddy with the release's file again, where it said `already`. Tried live
+  on a test files host, with a paste cut by hand at that point.
+- **A live link's move cut short is finished at the next recheck** (#1219;
+  `workshop/files/README.md`, *A move cut short*). A move that the server cut between taking
+  the new share and pointing the link at it (a lock's timeout, a restart), a first run's
+  included, waited for the hourly check, since the retried opening serves the share without a
+  move. The live recheck, which `zab share --live` asks, now finishes it, under the
+  repository's gate after a fresh fetch, so never back past a newer version, and only to a
+  share the server holds already, at the cost of a fetch and one API call. The same recheck
+  follows a live ref put back to a version the server holds, which `zab share --live` does
+  after a failed opening from #1219's bridge half (#1284). A git error in a recheck, the
+  finish's or any other, answers 503, never the 404 that the bridge takes for a revocation,
+  and a ref lock that a restart left is swept first.
+- **Rechecking a share or live link whose ref is listed no longer spends the budget its owner's
+  revocation needs, while the hour's listings last** (#1219; `workshop/files/README.md`, *Share
+  links* and *Live links*; SPEC §10.7). The listings are 3,600 an hour for every repository, and 900
+  for one (#1287): someone holding one live link with ten versions can spend their repository's in
+  about 14 minutes, and its revocations then wait for the hourly check only once its share rechecks'
+  budget below is spent too. A renamed repository is an exception too: its refs can't be listed
+  under the old name, so its holders' rechecks and its owner's revocation share the rechecks' budget
+  below.
+  - A share's recheck (`POST /_zab/recheck/<repo>/<sha>`, which `zab share --revoke` asks) now
+    lists the repository's refs first, as the live recheck does, and answers `kept` while the
+    share's ref is there, with no API call. Anyone holding a share link, or a live link, whose
+    redirect names its current share, could ask that recheck every 10 seconds and spend the
+    repository's 30 share rechecks an hour in about 5 minutes; the owner's revocation then
+    waited for the hourly check.
+  - A revocation, a recheck that finds a ref gone, which only the owner can make so, has a
+    budget of its own: 30 an hour for each repository, 120 an hour for all of them. It checks
+    every share of the repository the recheck's share or link came from, so one revocation
+    takes every version of a live link. The share rechecks' budget, also 30 an hour for each
+    repository and 120 for all, is left to rechecks whose refs can't be listed (a renamed
+    repository, or the hour's 3,600 listings spent). Four repositories' rechecks could spend
+    those 120 for every other repository before.
+  - With the hour's listings spent, the live recheck answers 503, and a share's recheck still
+    checks, on the share rechecks' budget, every share of its repository, so `zab share
+    --revoke` can stop a live link's current target through it.
+- **One repository's rechecks spend at most a quarter of the hour's listings, and a revoked
+  share's URL answers at once** (#1287; `workshop/files/README.md`, *Live links*, *Limits*;
+  SPEC §10.7). Someone holding one live link with ten versions could spend the hour's 3,600
+  listings for every repository in about 55 minutes; each repository now has 900 of them, past
+  which its own live recheck answers 503 and its share rechecks check by the repository's ID, as
+  for refs that can't be listed. The live recheck finishes a cut move only to a commit GitHub
+  lists under a share ref the server follows, so a nested ref no longer spends a recheck, a
+  fetch and an API call at each recheck. A revoked share's URL answers 404 without a fetch, so
+  `zab share --revoke`'s probes of a live link's versions no longer wait 5 seconds each. A
+  deployer's `unshare` of a link recorded but not taken yet can no longer be undone by the
+  hourly check taking its version at the same moment; that check makes a discarded mirror
+  within the new mirrors' budget, as requests do; and `unshare` of a share lists the shares
+  once.
+- **A revoked share's files no longer stay on disk after a failed deletion, and a first run's
+  live link cut short is no longer lost with its mirror** (#1287; `workshop/files/README.md`,
+  *Share links* and *A move cut short*). A deployer's `server.py unshare` whose ref deletion
+  failed, a lock left in the store say, said `revoked` and exited 0, and nothing deleted the
+  ref later while GitHub still had it: the share was never served, but its files stayed. A
+  revocation now removes git locks older than 35 seconds first, `unshare` exits 1 and says so
+  while a ref stays, and the hourly check deletes the ref of anything recorded revoked. A first
+  run's move cut between taking its share and writing the link, with the mirror discarded since
+  (as while the service is stopped), answered its recheck 404, which a `zab share --live`
+  before #1284 reads as the organizers' revocation, and the hourly check never took the link.
+  The server now records the link's repository ID before taking its share, so the recheck
+  finishes the move, and the hourly check makes the mirror again for it, or revokes the token
+  once that fetch shows its ref gone, as a failed run deletes it; a deployer's `unshare`
+  revokes such a recorded link too.
+- **A rollback left `broken` on a first paste is tried again only while its count of tries
+  rises** (#1295; `workshop/files/README.md`, *The timer, after a cut*, and `broken`'s *Paste
+  again first*). The block that starts each of the helper's three tries by hand now prints its
+  markers, `switch-pending` and `rollback-pending`, whose `"attempts"` is the count, before the
+  run and after it, and the README says to start the next while that count rises, and once more
+  after a run that counted none, stopping once a run leaves the markers as it found them and
+  says what the run before it said. Some `broken` lines count no try and come back the same at
+  every run, and the block named only two of them: a marker of another version, `… don't say
+  which of its steps it made` and `… is missing, and no cut switch or rollback explains it` go to
+  `broken`'s *Anything else: stop*, a line about the service alone to its own paragraph, and the
+  disk's own error to *Paste again first*, whether `/var`'s disk refused the count or `/opt`'s a
+  switch's rename put back. The run more puts right a step whose sync failed after it was made,
+  a marker's removal or a cut switch's rename put back. A disk's error where the count rose is no
+  longer said to count nothing: the helper wrote the count, then the rollback's rename in `/opt`,
+  its unit in `/etc` or its markers' removal failed, and each try against that disk spends one of
+  the three. *Paste again first* says so, and checks all three directories' disks.
+- **The bootstrap reads a unit's state and its pending job in one answer of systemd's** (Codex on
+  #1297, folded into #1295; `workshop/files/README.md`, the block). Its stop of the helper's
+  timer before step 3 and its wait for a run of the helper's read `ActiveState` and `Job` apart,
+  so a queued start of the timer that began between the two reads showed in neither: the paste
+  could leave the timer running under steps 4 to 6. Both now come from one `systemctl show -p
+  ActiveState -p Job`. The wait for a run reads both the same way: there, a oneshot's start job
+  stays through `activating`, and two reads were safe (#1348).
+- **Step 8 of an update by hand withdraws a request served after the wait only by the nonce noted
+  first** (Codex on #1297, folded into #1295; `workshop/files/README.md`, *Updating a running
+  server*, step 8). After waiting out a request's `expires`, it said that a request still served
+  was a killed apply's, but a new apply may have put its own there meanwhile, and a withdrawal by
+  the nonce served then would take it. The README now has the nonce and `expires` noted at the
+  first read, a request with another nonce waited for in turn, and the withdrawal made by the
+  nonce noted, whose `expires` is past; it says what `another request, kept` means.
+- **The update helper starts `zab-files`, and has it answer, when it finds a cut switch's
+  release in place with its marker** (#1336, from #1305's review). Its run removed the marker,
+  said `rolled back: cut` and started nothing, and no run after it looks at the service at that
+  phase, so a `zab-files` that was down and not retrying then (one that exited 78, which the
+  unit doesn't restart, or one stopped by hand) stayed down, under a status that said the
+  release before serves. The double fault #1305's review named (a power loss between a switch's
+  renames, then `/opt`'s sync failing at the put-back) doesn't by itself leave it so: the
+  unit's `Restart=on-failure` retries a start that found no release every 5 seconds, and it
+  serves again within about 5 seconds of the put-back's rename (systemd 255, #1363's review).
+  That run now starts the service and has it answer (its unit active, `files.css` on its port)
+  before it removes the marker. Where it doesn't answer, the run says `broken` and keeps the
+  marker, so each run after starts and asks it again, a run cut in that wait included; a
+  running one is left as it is. A run that finds no marker at `rolled back: cut` still leaves a
+  `zab-files` stopped by hand alone. The helper that recovers is the running release's: after
+  `!upgrade-files`, this acts from the update after the one that ships it; a first install's
+  paste runs it from the copy of the release it installs. The README's *The timer, after a
+  cut* keeps its `systemctl start zab-files` at `rolled back: cut`, for a helper from before
+  this, and `broken`'s *A line about the service alone* takes that marker too.
+- **A bootstrap paste cut by a lost connection at step 6 no longer starts a timer it never
+  stopped** (#1374; `workshop/files/README.md`, the block, step 6). The clean-up's trap tested
+  `STOPPED` as it ran: with bash 5.2, a hangup acted on just after the shell forks a command
+  runs the EXIT trap at once, before the shell waits for that command, and the trap's first
+  simple command waits for it and takes its status, here that test, and so started the update
+  timer on a first paste, before step 7 enabled it, where the helper's run then started on a host
+  whose bootstrap wasn't done. The block now sets one of two traps, the timer's start in it or
+  not, as step 2 left `STOPPED`, and no trap of the block tests anything. Paste the block as
+  before; nothing else changes.
+- **The update helper has `zab-files` answer after every recovery that puts a release back**
+  (#1376, from #1363's review). Three of its recoveries started or restarted the service and
+  took a start that succeeded for one that serves: a switch cut between its renames, with its
+  marker or without one, and a rollback cut between its renames with no marker (one made by
+  hand). `zab-files` is `Type=simple`, so `systemctl start` returns before the server can exit,
+  and one that exited at once (78, for a missing organization, which the unit doesn't restart)
+  was left down at `rolled back: cut`, which no run after checks, under a status that said the
+  release before serves. Each now asks the service to answer (its unit active, `files.css` on
+  its port), as #1336 made the branch of a switch cut before its renames do, and keeps the
+  switch's or the rollback's marker until it does: a cut found with no marker gets the one its
+  own switch or rollback would have written, first. Where the service doesn't answer, the run
+  says `broken`, and the runs after it start it again and ask, a run cut in that wait included.
+  A switch's recovery starts the service, which leaves a running one as it is; a rollback's
+  restarts it with the unit saved for it and checks its journal too, as any rollback does,
+  three tries in all. One stopped by hand with `/opt/zab-files` in place and no marker is still
+  left alone, unless the status says `broken`: then the next run starts it and checks it, as
+  before (#1124). The README's *The timer, after a cut* keeps its `systemctl start zab-files`
+  at `rolled back: cut`, for a helper from before this.
+- **The README's block for a run of the helper started by hand reads its lines by time**
+  (*The timer, after a cut*). It read them by the run's `InvocationID`, which systemd forgets
+  once a run ends well with the timer off, so it showed nothing on that path (#1363's live
+  check, on systemd 255).
+- **A share made for a time ends by itself** (#1595; `workshop/files/README.md`, *Share links*,
+  *For a time*). The host reads a share's `Days: N` line, which `zab share --days N` writes, at
+  each request, and serves the share until N days after its commit's date, its responses cached
+  no longer (`max-age` the seconds left, `must-revalidate`, `Expires` its end); then every URL
+  of it answers `410` with a page in a share's words, which holds nothing of the share. A limit
+  that doesn't read (two lines, a value out of range) ends the share at once, as does a share
+  commit over 256 KiB, which `zab share` never makes, and whose message the host doesn't read;
+  a revocation still answers the plain 404. Shares without the line are served until revoked,
+  as before, whatever their commits' dates. `server.py shares` shows the end after a limited
+  share's date. Roll out in this order: `!upgrade-files`, then the release to the VMs. Before
+  any rollback by hand to an older release, which would serve those shares until revoked,
+  revoke each line of `server.py shares` that shows `, ends `.
+- **An answer's link now ends 30 days after its answer: once the files host is upgraded, every
+  answer's link older than 30 days stops opening** (part of #1595; SPEC §10.7;
+  `workshop/files/README.md`, *An answer's link ends*). A turn snapshot, the copy of the
+  repository an answer's links open, is served for 30 days after its commit's date, which the
+  VM's clock gave it; this holds for the snapshots and links made before the upgrade too, from
+  the upgrade on. Then every URL of it, whatever its path, answers `410` with one page, which holds
+  nothing of the snapshot: the link has ended, its files may still be in the participant's
+  repository, and to get a link again, ask the agent to link the file again, or for a share link
+  to pass on. A snapshot's responses are cached until its end at most (`max-age` the seconds
+  left, `must-revalidate`, `Expires` its end), where they were cached for a year; a browser's
+  copy from before the upgrade keeps its year. Share links and live links are served as
+  before, until they are revoked, whatever their commits' dates, or a share link made for a
+  time (`zab share --days`) until its own end. A link the host never knew
+  stays the plain 404. The
+  30 is the host's: a line `ZAB_FILES_SNAPSHOT_DAYS=<days>` in `/etc/zab-files/zab-files.env`, 1
+  to 3650, changes it (README §3); nothing turns the rule off, and any other value stops the
+  service at its start with status 78, so that an `!upgrade-files` with one is refused before its
+  switch. A path under a commit the host doesn't know yet now fetches whatever it is, so that no
+  path of an ended snapshot answers otherwise than another. The quickstart, ORGANIZERS §4.1,
+  "Start here" (new sandboxes) and the agents' instructions (from the next `!rollout`) say that
+  an answer's link opens for 30 days. Updating the host by hand: the snapshot link of its step
+  0.1 is an answer's from the last 29 days, or the selftest's, since an older one answers 410
+  after the update, which step 7 would take for a failure.
+- **A deployer can now revoke an answer's link on the files host, after the participant's VM
+  has ended: `server.py unshare-answer <repo> '<link>'`, or `server.py unshare-answers <repo>`
+  for every answer the host has fetched** (part of #1596; SPEC §10.7; `workshop/files/README.md`,
+  *Share links*, *By hand*).
+  The command records the answer's commit in the repository's share store (`zab-revoked`),
+  which every request reads first. From then on every URL of that commit under the repository's
+  name answers the plain 404 at once, even while its turn ref is still on GitHub and in the
+  mirror, and even after it is pushed again under another ref. Nothing is deleted, and nothing
+  is pushed to GitHub. A
+  repository with no share store gets one, a directory with its lock and that record, and the
+  command makes no API call. `unshare-answer` takes the whole link, or the 40 hex digits that
+  follow `/<repo>/` in it (#1606); anything else is refused, exit 2, before anything is read. A
+  commit the store keeps as a share or a live link's version is
+  left to `server.py unshare`. An answer the host hasn't fetched is refused, `no such answer of
+  <repo>`, exit 1, with nothing recorded. `unshare`, its shares and live links, and every request
+  run as before. ORGANIZERS §5.9 and its troubleshooting row say so. It reaches a host by
+  `!upgrade-files`, before or after the VMs' release.
+- **A request of a share's or an answer's link costs the host little, whatever its commit** (#1599,
+  #1600; SPEC §10.7; `workshop/files/README.md`, *An answer's link ends*, *Operations and bounds*).
+  The host reads a commit's date and time limit once, and keeps them in memory for the last 4,096
+  commits it read; each request still reads the refs and the record of revocations, and compares the
+  end with the clock. It reads a commit no further than its header unless it is a commit of 256 KiB
+  at most, and never the commit's parents: a turn ref at anything else (a tag, or a commit with a
+  long message) answers the plain 404. The bridge's snapshot commits carry a line or three, so no
+  answer's link changes; only a ref pushed by hand loses its link. A fetch is unchanged: git still
+  reads whole each commit at a ref of the repository it fetches.
+- **`server.py unshare` revokes a live link that only the mirror names** (#1386): one that was
+  fetched and whose first version was never opened. It said `no such share`, and in a repository
+  with a share store the next hourly check then took the link. By its name, its link or `all`, it
+  is now recorded as revoked. With a
+  mirror that can't be read, the command says so, revokes the rest, and exits 1.
+- **Smaller changes to the host's own commands and checks** (#1606). Before the command says
+  `revoked`, the system is asked to write the revocation to the disk, its record's replacement
+  and a new store's entry included; a disk that fails just then is reported by the kernel's log,
+  not by the command. A record that can't be read or written is
+  said so, no longer as `the store is busy`. `unshare` takes the link of a repository whose name
+  is 32 or 40 hex digits. `unshare-answer` makes no store for a repository when there is nothing
+  to record. One repository whose store can't be checked no longer stops that hour's check of
+  the later ones; the journal says `share check failed repo=…`. `share check: … repositories with
+  shares` no longer counts a store that holds only a record of revocations.
+- **The files host's journal says when a bad `ZAB_FILES_SNAPSHOT_DAYS` refused an
+  `!upgrade-files`** (#1599): `journalctl -u zab-files-update` there has `the staged server doesn't
+  answer files.css: it says "not a number of days: …"`, where it had the first half alone. In
+  Zulip the result says `refused` and names that journal, as before. The helper of the release
+  that runs says it, so from the update after this one on.
+- **The host's commands say more when they can't revoke** (#1606). `unshare`, `unshare-answer` and
+  `unshare-answers` run as another user than `zab-files`, root included, end at once with one line,
+  exit 2, where `unshare` could end in a traceback. A full disk no longer stops `unshare` at the
+  first link it can't record. `unshare` says when the repository's mirror was cut short as it was
+  made, and exits 1. An hourly check that
+  can't record a revocation says so in the journal, `share check: … not revoked: …`.
+- **The files host's README says how to remove a live link's version for good, step by step**
+  (#1386; *Live links*): every ref at its commit deleted on GitHub, a turn ref pushed by hand
+  included, then a restart of `zab-files`, a fetch, and `shares <repo>`. "A minute later", which
+  it said before, was no bound: a slow check can take a version later than that from a mirror it
+  fetched before the deletion. *Rollback* now says to open an answer's link from the last 29
+  days (#1599), since step 0.1's may have ended by then. It also says that at `rolled back: cut`
+  no later run of the update helper checks a service that an earlier helper left down (#1441),
+  and that `unshare-answers` may leave out an answer fetched while it runs (#1606).
+- **When the files host can't read a repository's record of revoked links, it stops serving that
+  repository until it can** (#1606; `workshop/files/README.md`, *The record*). It took such a
+  record for an empty one, so every revoked link of the repository could open again. Now each of
+  its links answers 503, `Retry-After: 300`, and the other repositories' links are served as
+  before. The journal says which repository and why, once for each cause (for 256 repositories at
+  most at a time), and the README says how to put it right. A repository with no record yet is
+  served as before. **Upgrading:** `!upgrade-files`. A repository whose record can't be read
+  already is refused from the restart on, and `!upgrade-files` doesn't say so. Once it ends, on
+  the host, `sudo journalctl -u zab-files --since -1h -o cat | grep 'record unreadable'` prints
+  the first share check's line that names it, and nothing when there is none.
+- **The hourly check says when it can't check a repository's share links** (#1606;
+  `workshop/files/README.md`, *Another part of a store that can't be read*). While a store's
+  `zab-share-ids` can't be read, the check revokes no link of that repository, nor ever a share
+  that the file has lost. Its line in the journal said `revoked 0`, as when all is well; it now
+  ends with `; not checked, record unreadable: alice (zab-share-ids: Permission denied)`, or
+  `(zab-share-ids: a share without its ID)`. `unshare` revokes such a share by hand.
+- **A revocation no longer deletes the files of other share links when part of a repository's share
+  store can't be read** (#1606; `workshop/files/README.md`, *Another part of a store that can't be
+  read*). With the directory of the shares' refs closed to the service, by a `chmod` or a `chown`
+  by hand say, git took it for empty, and the prune after a revocation, by hand or by the hourly
+  check, deleted every share kept there for good. Now what is revoked stops, nothing is deleted
+  while that directory can't be listed, or the store's `packed-refs` is empty (a failing disk, say),
+  and the hourly check deletes the revoked files once that is put right.
+  `unshare` says that the files stay, and that a share it can't see isn't revoked, and exits 1;
+  the journal says why.
+  - The lists of the shares' GitHub IDs and names are no longer written over when they can't be
+    read: a new share of that repository waits, 503, until they can.
+  - `zab share --revoke` was told `Not found` of a share that the host couldn't look up, and said
+    that the link no longer opens; it opened again after the repair, until the hourly check. The
+    host now answers 503 to that check.
+  - The hourly check says when it can't list the share stores at all, where it said `0
+    repositories with shares`.
+  - `server.py purge` names what it couldn't delete, and exits 1, where it said `removed mirror`
+    and exited 0.
+  - What an earlier prune deleted isn't brought back: such a link says `This link has ended`, and
+    the participant's agent can make a new one with `zab share`.
+- **A revocation on the files host is no longer voided by a write cut short or by a bad byte in its
+  record** (#1608; SPEC §10.7; `workshop/files/README.md`, *Share links*, *The record*). Each
+  revocation of a share or a live link was appended to the repository's `zab-revoked`, which every
+  request reads. An append cut short, by a full disk or a kill, left part of a commit with no
+  newline, and the next append ran onto it: `server.py unshare` then said `revoked`, while the link
+  opened again at the next fetch of its ref, still on GitHub. One byte that is no
+  ASCII anywhere in the record voided every revocation of the repository. Now every write puts the
+  whole record in a file of its own in the store, which then replaces it, under the store's lock: a
+  write that fails changes nothing, and is reported as before (`not revoked: …: the store is busy:
+  try again`, in other words since #1606). The record is read as before, its words split at
+  whitespace, but a word that is no commit or token, a fragment or one with such a byte, now revokes
+  nothing by itself, and the others hold. A record already cut short is repaired at its next write,
+  which leaves such a word out. A fragment alone is what a write reported as failed left, so nothing
+  that held is lost. But an `unshare` that said `revoked` on a retry after a failed write, before
+  this release, may have revoked nothing: its commit or token ran into the fragment, and still
+  revokes nothing. Run it again. For a live link that works at once: `unshare` still finds the link,
+  recorded but not held (*A move cut short*), or held again by the hourly check. A share's ref it
+  had deleted from the store, so it finds nothing (`no such share`) until the host takes the share
+  back while its ref is on GitHub, which opening its link does (one that answers 200 is not
+  revoked); then run `unshare` again. Check that the link answers 404. Nothing else to do: it
+  reaches a host by `!upgrade-files`.
+
+**The bridge, on the participants' VMs and your own machines**
+
+- **An admission gate, for a rollout that interrupts no turn** (#996, PR #1060; SPEC §7.4.1,
+  §13.1). `zab gate close`, as the bridge's user, closes it, waits for the turns being started,
+  and prints the running turns, zab's last activity and the background jobs, read under it; `zab
+  gate open` opens it again. It fails unless the running bridge is one that honors the gate,
+  which an older release's doesn't. While it is closed the bridge starts no turn: a message stays
+  held under a note (⏳ Waiting: zab is being updated on this VM) and runs once the gate opens.
+  A bridge keeps a closed gate across its restarts, and opens one older than 5 minutes, so a
+  rollout that died never leaves it closed for long.
+- **A `!login` sign-in under way counts as busy for `if-idle`** (#1196; SPEC §7.4.1; ORGANIZERS
+  §3.5; `workshop/admin/README.md` §2.4). A participant waiting for a sign-in code had no turn,
+  no job and no recorded activity, so an `!rollout … if-idle` could stop the bridge in the
+  middle of it: "Login failed or cancelled", and `!login` to send again. A sign-in now holds a
+  mark that `zab gate close` reads (`"sign_in": true`), and the rollout skips that VM: `not idle
+  once the gate closed (a !login sign-in under way)`. A `!login` sent while the gate is closed
+  waits for it to open, under the gate's note by DM; if the bridge stops first, the bot says to
+  send `!login` again. A sign-in takes as its code only a reply sent after its prompt, by Zulip's
+  message IDs (#1223). Nothing of the sign-in is stored.
+- **A Claude turn logs the MCP servers not connected when it starts** (#1106; SPEC §9.1). Each
+  Claude turn waits up to 30 s for its MCP servers, and restarts them, so one that hangs, such
+  as a remote endpoint that stops answering, delayed every turn without a trace. The bridge now
+  logs one warning per turn, at the CLI's `system/init`, with how long after the spawn it came
+  and each server not connected, by name and state only, the first 20 and then how many more,
+  only those shown redacted (#1227): for example `MCP servers not connected at init (30.2 s
+  after spawn): lmfdb=pending`. Search the bridge's log for `MCP servers not connected`.
+- **A turn that ends as the bridge starts keeps its model, effort and actions** (#1079; SPEC
+  §7.8.1). A message caught up at the bridge's start, such as the one that woke a VM, could
+  begin a turn that failed at once, as on a model that needs usage credits. Its status then
+  read "❌ Failed · 0 actions · model default · effort default". The start's reopen had read
+  that turn as finished from the backend while the turn's own events still waited behind it,
+  and settled it from that summary, which names no model, effort or action; the events were
+  then dropped as late. A turn whose own completion is already queued is now left to it, so
+  its status names what it ran with.
+- **Codex's model list is read again after 5 minutes, and before a model is refused** (#1061;
+  SPEC §7.9, §8.4). The bridge read Codex's model list once per connection to the Codex daemon,
+  which can last for days, so a model OpenAI released after the bridge connected was missing
+  from `!model`'s answers and refused by `!model <name>` and `!new --model`, though Codex would
+  take it. The bridge now reads the list again once its copy is 5 minutes old, the life of
+  Codex's own copy, and at once before it refuses a model its copy doesn't list. A failed read
+  keeps the last list it had. And `!restart` or `!restart codex` in a channel topic now gets,
+  from one bot, that they work in a one-to-one direct message to either bot, rather than
+  "Unknown command".
+- **`zab share --live` confirms a move by its redirect, whatever its recheck answers** (#1112;
+  SPEC §10.7). Someone holding the link could keep its recheck answering 503, its 10 seconds
+  taken, so a run waited 45 seconds and said the link still opened the old version, though the
+  file server had moved it at the new share's opening (above). The run now looks at the link's
+  redirect after any answer but 404, and a redirect to the new share ends it.
+- **A share or live link is the answer's link to click** (#1180, #1199; the agents'
+  instructions, *Sharing results in Zulip*). On Dec 4 a live-link answer linked the file's name
+  to the answer's own snapshot link, which then opened the whole repository snapshot. That link was
+  the only one a reader could click: the live link came as a bare URL in bold, which Zulip
+  doesn't make clickable (its URL pattern wants a space or one of a few characters before a
+  URL, and `*` isn't one; inside the bold, Zulip doesn't look for URLs again). The bridge leaves
+  a URL as it is, and a file named in plain text, such as `dash.html`, stays plain, while a file
+  name in backticks or a markdown link to its path becomes a link of the answer's own: a Zulip
+  upload for an image or a PDF the bridge can upload, else the answer's snapshot link, as for
+  any other file. So the instructions now say: give a share or live link as a markdown link
+  whose text says what it opens (the file's name, the folder's, or "the shared files" for
+  several; for a live link, the path its first run gave its URL: that run's one file or folder,
+  or the newest version's listing if it shared several), never a bare URL in bold. Name the
+  files in plain text, and label any snapshot link of one as this version in the repository, not
+  for sharing. The VMs take the new instructions at this release's rollout (`!rollout`), which
+  writes the agents' instructions; an agent of a VM not yet rolled out keeps the old ones. A
+  `zab` on your own machine has no such instructions.
+- With steering on, the default, a message sent while a Claude turn waits for a background
+  command no longer waits for the command to end (#1065). Claude Code 2.1.311 holds a turn open
+  until a command it ran in the background ends or reaches its time limit; the bridge now keeps
+  the turn's input open for as long as the command runs, so the message is taken in and
+  answered by a loop of its own. The turn still shows Working until the command ends, then
+  posts all its answers. The agents' instructions say what a background command costs the
+  turn, and to run anything longer than a few minutes as a `zab job`.
+- `[backends.claude] task_tools = true` sets `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` in Claude's
+  turns and side questions, which brings back the task tools, the source of the status
+  message's plan, that Claude Code 2.1.311 leaves out of `-p` for current models (#1065). On
+  the pinned release it adds the four tools, and a planning turn showed its plan. The switch
+  is off by default for now.
+- The bridge keeps a small log of each turn's tokens, and `zab status --json` gives the totals of
+  the turns that ended in the last hour (part of #1108; SPEC §6.2, §13.1). A row per finished turn
+  holds when it ended, whether Claude or Codex ran it, and its input, cache read, cache write and
+  output tokens: numbers alone, never anything of a message, an answer, a topic or a model's name,
+  and no cost. The store keeps the last 1000 turns at most, and clears those older than a day when
+  it next logs a turn or starts. `tokens_last_hour` has, for `claude` and `codex`, the turns
+  counted and those sums, a turn's whole usage in the hour it ended; it is absent from an older
+  zab. A `!btw` isn't counted, nor a turn whose backend gave no counts, such as a Claude turn that
+  a restart of the bridge interrupted, or the first turn of a Codex thread after such a restart. A
+  turn that the bridge settles from Claude's own summary, as it opens the session again, now shows
+  its tokens in its Done status, as other turns do.
+- **`zab status --json` reports the five rollout settings: the defaults the bridge started with,
+  what the participant chose over them, and what its config has** (#1163;
+  SPEC §13.1's `zab status`). `zab run` records, once every bot has started, the `steer`,
+  `multi-party`, `raw-log`, `unmentioned` and `claude-effort` it started with in its store (`kv`,
+  key `settings`, with the time): `multi-party` and `unmentioned` from `[bridge]`, `steer` and the
+  effort from its Claude backend (the value its Claude backends share, else null), `raw-log` from
+  its own environment, where `zab service install` put `ZAB_CLAUDE_RAW_LOG`; a start that fails
+  leaves the last ready bridge's. `zab status --json` adds `settings`: `running`, that record,
+  and `ready_at`, its time, null until a bridge of this release has been ready; `chosen`, what
+  the participant chose on the VM over a default, `unmentioned`, the rule their DM `!unmentioned`
+  set for every bot of the VM, which is what they get where it is set and `bridge.multi_party`
+  is on, and which a rollout doesn't change; and
+  `file`, the five of the config as it is now, `raw-log` from its `service_env`. A null value
+  says nothing. It still opens no credential. `workshop/admin/status.py --json` passes them on per
+  VM (`settings`), each value of `!rollout`'s shape (`[a-z]{1,16}`) or null, since the VM's owner
+  writes them, `ready_at` as a time or null, and null from a zab before 0.2.27; the admin
+  server's collector keeps them with each VM's read. `!status` and a rollout's plan compare them
+  with the record (the admin bot's entry on #1163).
+- **`zab share --live` recovers from three rare failures, and never overwrites a concurrent
+  run's update** (#1219; SPEC §10.7; `workshop/files/README.md`, *Live links*):
+  - **A failed opening no longer leaves the live link on a withdrawn share.** The files host
+    moves the link while the new share is opened, so a run that never got the opening's 200 may
+    have moved it all the same. The run withdrew the share and left the live ref on it, so the
+    hourly check revoked the share and the link answered Not found until the next successful
+    run. Now the run first puts the live ref back on GitHub to the version before, or deletes a
+    first run's, only while it still names this run's share, and asks the server to follow it.
+    A files host with #1219's server half follows at once; an older one at its next hourly
+    check that reaches GitHub, the link leading to the withdrawn version until then. When the
+    ref can't be put back, or another run has moved it on since and may put it back to this
+    version, or the move's answer was lost and it may land yet, the share is kept and the run
+    says so, with its link (after a lost answer, not to be removed before a later run has moved
+    the link on); a move that GitHub refused for its lease landed nothing, and its share goes.
+  - **A run moves the live ref only from the value it read**, all its tokens or none: a run
+    started before another one's update no longer overwrites it.
+  - **`zab share --revoke` of a live link stops its current version even while the live recheck
+    answers 503** (the hour's listings taken by others). It retried that recheck for all but 3
+    of its 45 seconds, leaving the share rechecks one try at most, the oldest version's first.
+    It now asks the live recheck alone for 11 seconds, each request within them, the last past
+    the token's 10 that the run's own recheck may hold; then each version's recheck, the link's
+    current version first, and the live one after them.
+  - **A first run's link that the server doesn't hold yet is no longer called revoked by the
+    organizers**, with advice to revoke the name. Its token is new, so no one can have revoked
+    it: the run follows it as a move not taken yet.
+- With `[backends.claude] steer = false`, a Claude turn that a background sub-agent or command
+  keeps going now posts every answer it gives, in order, at its end, as it does with steering on
+  (#1271). It used to post the first answer alone and drop the answer that came after the
+  sub-agent or the command had ended, including the agent's word that a command was stopped at
+  its time limit. Such a turn's token count, on its ✅ Done line and in `!session`'s total, now
+  covers every loop, where it counted the first alone, so it is higher. Steering is on by default
+  and on the workshop VMs, where nothing changes.
+- **When a signal kills Claude Code during a turn, the bridge ends the commands it had started**
+  (#1276, #1340, #1389; on Linux). Claude Code runs a shell command, in the background or not, in a
+  session of its own, which the bridge's stop never reached. After a `!stop` that had to kill a CLI
+  that wouldn't exit, or after the kernel's OOM killer took the CLI, such a command ran on, and kept
+  the VM busy. The bridge now looks every 2 s of a turn for what Claude Code has started so, on
+  threads that its other work doesn't hold up. Once a signal has killed the CLI, it ends what it saw
+  and can still verify, and logs what it can't verify, such as a worker whose recorded parent has
+  exited. A CLI that exits by itself, on `!stop` too, stops such commands itself, and a bridge
+  restart's cgroup cleanup ends them on a VM, as before.
+  - Not covered: a command that the bridge hadn't seen before the CLI died, such as one started less
+    than about 2 s before; a process that left the CLI's process group but not its session; one that
+    left the CLI's processes, as a daemon does, before the bridge saw it; and machines without
+    `/proc`, macOS among them.
+  - A Claude turn cancelled while its prompt is still being written, as when the bridge's event loop
+    shuts down, now freezes Claude Code's process group (SIGSTOP) and drops the rest of the prompt,
+    looks once more for what Claude Code started in a session of its own, then kills it, and ends
+    what it found and can still verify. A frozen Claude Code never gets the end of its input, so it
+    runs neither a prompt cut short nor the cancelled turn's whole prompt.
+  - A turn whose Claude Code died while a long prompt was still being written, with a process it had
+    started holding its input open, no longer waits for good: the bridge drops the rest of the
+    prompt and the turn ends.
+- The Lean reaper now recognizes Claude Code as the bridge runs it on a VM, the native installer's
+  `~/.local/share/claude/versions/<version>`, whose process name is the version (#1340). Before, a
+  Lean server under an agent's own `codex app-server` inside a Claude turn was taken for Codex's and
+  could be stopped when idle; that was harmless, since the next Lean call starts it again.
+- **`zab share --live` tells a refused move from a lost answer, and withdraws what no link can
+  lead to** (#1287; SPEC §10.7). A move GitHub refused outright (two runs past git's own check
+  of their leases at once) was taken for a lost answer and its version kept; git's
+  `--porcelain` now tells a refusal, `[rejected]` or `[remote rejected]` for every ref, which
+  lands nothing, so that version is withdrawn. A failed run that finds its live link gone, a
+  `zab share --revoke` meanwhile, withdraws its version too, where it read the link as moved
+  by another run and kept it. A failed opening's message no longer says no new version was
+  shared: the server may have taken it unseen, and its own URL may open until the server's next
+  check of it. A first run whose move's answer was lost names the URL that must lead to a later
+  run's version before that version can go.
+- **`zab share --revoke` of a live link gives the link's current version the last recheck of
+  the hour** (#1287; SPEC §10.7). A files host before #1219's server half spends one of the
+  repository's 30 rechecks an hour on each version's recheck, and revokes that version alone.
+  With the live recheck at 503 all along and the link's current version refused for its own 10
+  seconds (someone else's recheck), `--revoke` went on to the older versions, and with one
+  recheck left, an older one took it: the current version, which the link leads to, stayed
+  served until the hourly check. The older versions now wait until the current one has
+  answered, or has been asked again 10 seconds or more after its first try, and never into
+  the last 11 of the 45 seconds, which the current one's requests leave them until each has
+  had a try. On a newer host, where any version's recheck revokes them all, that wait can
+  delay the revocation: from 34 of the 45 seconds on, the older versions are no longer held
+  back, and a current version's request is then capped at it until every older version has had
+  its first try. A current version so skipped is asked after them, in the time they leave: none
+  where an older version takes all 11 seconds, so that with two current versions (two first
+  runs at once, never moved since) the second may go unasked, where before it could be asked
+  then. The older versions' first recheck came 14 seconds later than before when the live
+  recheck never answered and the current version answered its retry at once, and up to 23 when
+  that retry stalled too. These are scheduling cutoffs, as every time budget of `zab share`'s:
+  httpx's timeouts bound each operation of a request (connect, read, …), not its whole time, so
+  a slow request can run past them.
+- The agents' instructions say that only a command Claude starts in the background itself holds
+  its turn open until it ends; one that a sub-agent starts is stopped a few seconds after the
+  last reply, and Claude isn't told, as Claude Code 2.1.311 was recorded doing (#1291). So a
+  sub-agent runs its commands in the foreground, and what must outlast it is a background job.
+  SPEC §7.14 says the same. The VMs take the new instructions at the rollout.
+- **A turn that loses its sign-in after answering now posts the answer before the `!login`
+  line** (#1329; SPEC §4.6). A Claude turn that a background sub-agent or command keeps going,
+  or one that a message sent meanwhile extends, can answer and then fail on sign-in in a later
+  loop; a Codex turn can fail on sign-in after an agent message. The bridge used to post the
+  one line asking for `!login` alone, and the answers stayed in the transcript. It now posts the
+  agent's own text so far as any answer, then the line in a message of its own, with steering
+  on or off and for both agents. That line then mentions the participant, the turn's one
+  mention, as a failed turn's is; there is still no error text and no "turn failed" ping. A
+  turn that fails on sign-in before saying anything or changing a file gets the line alone, as
+  before.
+- `zab service install --keep-codex` (#1350; SPEC §13.3): where the install would restart an
+  active Codex daemon, its unit changed in more than the lines a reload takes, or stop one, a
+  managed `codex-app-server*.service` it no longer writes, it leaves every Codex daemon's unit as
+  it was, unwritten, unremoved and not restarted, installs the other units as usual, and prints
+  one line saying so. Otherwise it is the install without the flag, which is unchanged.
+  `push_config.py --if-idle` passes it, so that a Codex sub-agent running in the daemon is never
+  ended by a rollout of idle VMs.
+- `zab status` reads a store with a value edited into it by hand that failed the whole read, and
+  `--json` prints no `NaN` or `Infinity` for one (#1351). A TEXT value that isn't UTF-8 made the
+  whole read fail (`{"error": "OperationalError"}`), hiding the sessions and running turns: it
+  now reads with U+FFFD, and so does a BLOB; a `site:` row that doesn't read gives no topic link;
+  an infinite or NaN number reads null, and a turn's `started_at` reads as `ready_at` does (a
+  finite time or null). `last_activity` is null only for no activity at all: when the newest is a
+  time no number reads, it is absent, and so is `zab gate close`'s `activity`, so that a rollout,
+  which reads that as unknown, leaves the VM running, as before. Idle stop's `--in-use` read,
+  which runs `zab status --json`, and `zab gate close`, which reads the same, get the same.
+- **`zab share` prints no token or commit of GitHub's words, nor of a command cut at its time,
+  and its message for a live link gone says both causes, and what not to do** (#1360; SPEC
+  §10.7). GitHub's refusal of a live link's move, seen live on #1334, quotes the live ref and
+  the commits it found and expected: `[remote rejected] (cannot lock ref
+  'refs/zab/live/<name>/<token>': is at … but expected …)`, so the run printed the link's token
+  and two versions' commits, each a link's capability, in its output, which its agent may post
+  in a topic. It now says git's reason with each run of 32 to 64 hex digits cut. A push cut at
+  its time said the whole command, the leases with their tokens and commits among it: it now
+  says `the push to GitHub didn't finish (TimeoutError)`, and any other timeout `zab share`
+  prints has those digits cut too. A run whose version is withdrawn because the live link's
+  refs it tried to move are gone no longer names `zab share --revoke` alone, since another
+  run's failed first opening puts them back the same way, and it says what `--revoke` says:
+  don't delete the repository before the link answers Not found; to be sure that both
+  are gone, or to have them removed at once, ask the organizers. The file server keeps
+  serving what it took of a repository deleted first, and a 404 can also be a read of its store
+  that failed, so both messages now say "to be sure".
+- `zab status` reads a lone surrogate edited by hand into a `kv` string, as JSON's `\ud800`
+  escape or as its UTF-8 bytes in a BLOB, as no value (#1370): a `site:` row then gives no topic
+  link, and a `settings.running` value reads null. Its UTF-8 bytes in TEXT, which aren't UTF-8,
+  give no link either, and read with U+FFFD in a `settings.running` value, as such bytes do
+  elsewhere (#1351). Plain `zab status` failed printing such a site, with a traceback, and
+  `--json` printed both as `\ud800` escapes, which a strict reader refuses. So `--json` now
+  prints strict JSON whatever the store holds: it loads with `json.loads`, holds no `NaN` or
+  `Infinity`, and every string in it re-encodes as UTF-8 (SPEC §13.1). Its `chosen` reads the
+  rule as the bridge reads it.
+- The bridge reads a value of its store that doesn't read, edited in by hand (text that Python's
+  JSON parser refuses, or bytes that strict UTF-8, -16 or -32 doesn't decode, a lone
+  surrogate's included), as absent when it reads it by its key, and logs it by the key's prefix
+  alone (`Stored … unreadable (…): read as absent`), where the read failed, or took a BLOB's
+  surrogate bytes as one (#1370). What that parser takes reads as before, `NaN` and `Infinity`
+  included, which zab writes for such a float. With
+  `bridge.multi_party` on, such a value in place of the rule that the DM `!unmentioned` sets made
+  the bridge skip every message in a topic without a mention, `!session` there, and the DM
+  `!status` and `!unmentioned`: the default rule (`bridge.unmentioned`) now applies. A stored
+  rule that is JSON but no rule, `null` included, is logged too, and the default applies, as
+  before (SPEC §6.1).
+- **The bridge no longer writes a sign-in error's text to its state database** (#1382; SPEC
+  §6.3). When a turn ends, the bridge writes its completion to its state database, `zab.db`,
+  before posting it, and keeps it there until the answer is delivered. For a turn that failed
+  on sign-in, that included the error's message: Claude's redacted, which leaves an account's
+  e-mail and a login URL's code, and Codex's as Codex sent it, a key in it included. SQLite's
+  write-ahead log, `zab.db-wal`, kept copies after every such turn, whether its answer went out
+  at once or later. The bridge now keeps the failure's kind alone, which is all a retry needs,
+  and any other error as the topic shows it: redacted, at most 1000 characters. What is posted
+  changes in two cases. Where the answer shows an error whose message isn't text, such as a
+  `null` (an answer shows any error but a sign-in failure's), the turn now posts its answer with
+  the error shown as `(no message)` and settles, where earlier releases failed its delivery at
+  every attempt and left the turn `delivery_pending`. And the error's text is now redacted again
+  after its cut to 1000 characters. That matters only for a Zulip API key written as a zuliprc
+  line (`key=` and 32 letters and digits), which redaction recognizes only on a line of its own,
+  in an error whose first line pads that key with some 960 blanks and goes on past the cut: the
+  cut left the key alone on its line, and earlier releases posted it; this one redacts it. A
+  `key=` line with other text after the key, within the first 1000 characters, is posted by
+  this release as by earlier ones.
+- **An answer whose delivery Zulip refused is retried exactly as it was first rendered, and
+  every message after it once, mentioning whoever started the turn** (#1385; SPEC §4.8, §6.3).
+  A retry (`!status`, Zulip answering again, a restart) rendered the answer again and posted
+  the parts past those already sent: a render that came out shorter dropped the rest of the
+  answer, one that came out longer posted parts after the diff, the `turn failed` mention or
+  the `!login` line, and one that failed kept the turn waiting even when only that line was
+  left. The answer is now rendered once and its parts kept until the turn ends; the diff, the
+  `@… turn failed` mention and the `!login` line each go out once, in order. Those mentions,
+  and a long turn's, now name the person whose message started the turn, not whoever wrote
+  last. An answer of nothing but invisible NUL characters and blanks, which Zulip refuses, is
+  taken for no answer: "(no final message)", or the `!login` line alone, instead of a turn
+  that never finished delivering; a blank part of a longer answer is left out.
+- A pending message's row in the bridge's store (`pending_delivery`) that was damaged by hand no
+  longer stops its bot from starting, nor keeps delivered messages held (#1427). The row is logged,
+  left out and kept as it is: only its own message is not delivered, and is to be sent again.
+- A catch-up or peer-context cursor in the store that isn't a message's id reads as absent, and is
+  logged (#1427). An `Infinity` there made the bridge drop every message without a log line. A start
+  whose catch-up rows don't read is no longer taken for the bot's first, which skipped the messages
+  sent while the bridge was down.
+- A background job whose command line has bytes that aren't UTF-8 no longer puts its session in
+  error when its report turn is due: the report's prompt gives such a byte as an escape
+  (`\udcff`) (#1427).
+- `Stored … unreadable (…): read as absent` is logged once per key while the bridge runs, not at
+  each read, and its JSON log line names the bot whose row it is, if it is one bot's (#1427; SPEC
+  §6.1).
+- **More sign-in failures ask for `!login`** (#1439; SPEC §8.5, §9.9, §9.10). A Claude turn that
+  failed with a sign-in text in a failed result alone, with no API-error message before it, such as
+  "Failed to authenticate: OAuth session expired and could not be refreshed" or "Invalid bearer
+  token", counted as an ordinary failed turn: the topic showed the error's text under the answer,
+  and the state database kept it as shown (#1382). It is now a sign-in failure: the answer, then the
+  line asking for `!login`, and the failure's kind alone kept. `!btw` gains the same words. A
+  sign-in failure whose text has none of them and that comes with no API-error code, such as
+  "Authentication required · Sign in again to continue", is still shown as an `other` error, as
+  before: under `!btw` in the topic alone; in a turn, where it comes in a failed result alone or on
+  stderr alone, it is also kept as shown. That fixed sentence of the CLI's carries nothing of the
+  account.
+  A Codex error that forwards an HTTP 401 (`responseStreamConnectionFailed` or
+  `httpConnectionFailed` with `httpStatusCode` 401) is now a sign-in failure too, where it was a
+  network error. Whether Codex reports an expired sign-in that way is not recorded.
+- **Less of a failed turn is kept, and nothing of a sign-in error's text** (#1439; SPEC §4.9, §6.2,
+  §6.3, §7.8.1, §8.5, §10.5, §14).
+  - Claude's raw log in `content` mode (`ZAB_CLAUDE_RAW_LOG=content`, set by hand) no longer writes
+    the text of stderr's lines, of a line that isn't a JSON object, of an API-error message or of a
+    failed result: each keeps its shape, as in `meta`, since a sign-in failure's text can hold an
+    account's e-mail or a login URL's code.
+  - A Codex sign-in error that comes without a turn now posts the sentence asking for `!login`
+    instead of its text.
+  - A settled turn's `completion:` row in the state database is deleted, where earlier releases set
+    it to `null` and kept it for good. The row no longer keeps Codex's own diff of the turn, which
+    nothing read and which can show a change to a file the topic's diff hides, such as `.env`.
+  - A start deletes what earlier releases left: those rows, an undelivered answer of a detached
+    session, which is never retried, and the mark that a settled turn's "Answer delivery is pending"
+    note went out.
+  - A start no longer sends a detached topic's status message a summary that the edit limit had held
+    back. What a user loses: in the rare case where the first summary edit never landed, that
+    message keeps its last state, and where the turn's stop had timed out and the turn then ended,
+    it still says "Stopped".
+  - SPEC §14 now says never to turn on DEBUG for another library's logger on a VM: `websockets` logs
+    every frame of the Codex socket at DEBUG, a sign-in error's text included.
+- **An answer that comes after "No stop confirmation after 30 seconds." reaches the topic** (#1442;
+  SPEC §7.7, §7.8.1). When `!stop` got no confirmation within 30 seconds, the turn's answer could
+  still come, and the topic might never show it: where a `!status` or a reconnect of Codex found the
+  agent idle first, where Zulip had refused the warning, where the bridge was stopped while it
+  posted the answer, or where a Codex turn ended while the bridge was down. It is now posted after
+  the warning, with the turn's diff, as any answer is.
+  - Where Zulip had refused the warning and a `!status` posts it, that `!status` replies "Error:
+    session needs recovery; use !status again": a second one then asks the agent whether the turn
+    still runs, where one used to free the session unasked. An answer that comes before the session
+    is freed, or the bridge restarts, is posted.
+  - If a turn started in a terminal runs by the time of `!status`, the stopped turn's answer is
+    posted first.
+  - The diff posted with such an answer also names a bot that began to work in the same folder after
+    the warning.
+  - After `!detach`, a turn whose stop was never confirmed no longer holds one of the bot's
+    `max_concurrent_turns`.
+- **A turn that changed files and then lost its sign-in now shows what it changed** (#1442; SPEC
+  §4.6, §6.3). Such a turn posted its answer, then the line asking for `!login`, and never its diff.
+  The diff message now comes between the two, or before the line alone when the turn had no answer.
+  And where a restart had begun to deliver the answer before the failure was known, the line, which
+  could be missing, now follows it.
+- When Zulip refused the "(no final message)" or `!login` line of a turn that a reopened session
+  reported without an answer, and the answer came after all, the answer is posted (#1442; SPEC
+  §7.4). Before, only that line was.
+- A message that waits for a free slot, while the bridge takes up a turn that runs in a terminal on
+  its topic's session, no longer costs the bot one of its `max_concurrent_turns` until the next
+  restart (#1442; SPEC §7.10). The turn could also run beside as many others as the setting allows.
+- When Zulip refuses a turn's diff message, the line in its place now reads "This turn's diff could
+  not be posted. !diff shows the changes since the session started." (#1442; SPEC §4.6). It said "No
+  diff available for this turn.", which now says only that the message could not be made.
+- **`!approve`, `!approve-session` and `!deny` are gone** (#1520; SPEC §7.6), with the reactions 👍,
+  🔁 and 👎 on an approval message: neither agent asks through Zulip any more, and the bridge
+  answers each of the three as an unknown command. A request that an earlier release left open
+  counts as answered elsewhere from the first start on; its message in the topic stays as it was.
+- **Codex can no longer be set to ask before it runs commands** (#1520; SPEC §7.6). `never` is now
+  the one approval policy zab sends Codex, as it always was on the workshops' VMs
+  (`push_config.py`) and for `zab init`'s configs. **Before you upgrade your own machine,** look
+  for `approval` under `[backends.codex]` in `config.toml`, and under a project's
+  `backend_defaults` for Codex: with `on-request`, `untrusted` or an empty value, write
+  `approval = "never"`, or take the setting out. If you don't, the bridge and its Claude bot start
+  as before, but a new Codex topic starts no session: a line in it says why, and that
+  `!new --approval never` starts one. The journal and `zab doctor` name the key.
+  - A Codex session that was set to ask, or to an empty value, by the config or by
+    `!new --approval`, isn't run without asking either: its next message starts nothing, and the
+    line in the topic says how to go on. Its conversation goes on only in a terminal (`!session`
+    shows how).
+  - What Codex asks all the same, in a turn begun before the upgrade, is declined, with a line in
+    the topic and in the journal.
+  - `answer_external_approvals` does nothing now, and may stay in the config. A turn started in a
+    terminal asks there, and no longer in Zulip.
+  - Claude's permission modes are unchanged.
+- **A session that can't go on says why** in its topic, where it said `SessionRefused; use !status
+  to retry`: also when Codex's thread is loaded by another client, such as a terminal's `codex`
+  (SPEC §5.5).
+- **A Codex turn that fails on a spend limit is a usage limit** (#1521; SPEC §7.9, §8.5). Codex
+  0.177.3, the pin since 0.2.26, has three error codes that 0.169.1 didn't, for a spend limit
+  reached on an API key, a project or an organization (`apiKeySpendLimitExceeded`,
+  `projectSpendLimitExceeded`, `organizationSpendLimitExceeded`). The bridge took them for
+  errors it didn't know: the failed turn's note read `other: ` and Codex's message. It now says
+  that a usage limit was reached, what to do, and Codex's message, as for Codex's other limits
+  (the entry for #1565 has the words); the bridge adds no reset time to either, and Codex's error
+  carries none. 0.177.3's fourth
+  new code, `bioPolicy`, a policy's refusal, stays `other`, as `cyberPolicy` is: its note is
+  Codex's message. Every error code of the pinned Codex schema now has its kind named in the
+  backend, and a test fails on a schema that adds one, so that the next pin move decides each.
+  A code that no committed schema names is `other`, also one whose name starts as the network
+  errors' do, which made it `network` before; an object variant that forwards an HTTP 401 is
+  still a sign-in failure, whatever its name.
+- **`!model`, `!effort` and `!session` name the default for new topics wherever a topic's value
+  differs from it** (#1529, #1588; SPEC §7.9). After a change of default, an older topic answered
+  with its own value and nothing else, or with `(default)` after it, which read as if new topics got
+  it too. It now answers
+  ``model: `gpt-6.2-astra` (the default for new topics is `gpt-6.3-astra`)``, and so does a topic
+  where somebody set another value, where a terminal changed Codex's, or where the agent refused the
+  configured default when the session began. The reply to a command that sets or clears a value
+  (`!model X`, `!model ""`, `!effort X`, `!effort ""`) gives the value without the note.
+  - A topic on the default answers as before, and so does one where the config names no default, or
+    where a project's `backend_defaults` names the field for that agent.
+  - Codex keeps a thread's model; Claude's turns, with no model set, run on Claude Code's own
+    default, so there the answer names that. For a stored Claude model the note needs two full
+    names: where the configured one is an alias, such as `opus`, or the topic's is one that no turn
+    or check has resolved since the bridge started, the bridge can't tell whether they are the same
+    model, and gives the topic's alone.
+  - Nothing else changes: the stored settings, what turns run on and the status line.
+- `!queue clear` with two or more spaces between its words clears the topic's queue, as the bots'
+  other commands read their words; it answered `Unknown command; use !help.` (#1533).
+- `!stop NAME`, `!stop jobs`, `!file PATH` and `!attach ID` take a tab, a no-break space or a
+  line break after their verb, as `!queue clear`, `!model`, `!login cancel` and the bridge's
+  other commands do; they answered `Unknown command; use !help.` (#1543). `!new` read its
+  options only after a space or a line break: after a tab or a no-break space it started a
+  session with none of them, and sent the whole command to the agent as the prompt.
+- The options of `!new` and `!fork` are separated by any white space, a no-break space
+  included, as a command's verb already was (#1560; SPEC §4.6). Between them only a space, a tab
+  or a line break counted: with a no-break space before the prompt, `!new --effort high` took
+  the prompt's first word into the effort, and `!fork --name` with one after it named the fork
+  `--name …`.
+  What changes for a value that holds such a space: it now needs quotes, as one with a plain
+  space does. A prompt is sent as typed.
+- A failed Codex turn whose answer was cut off, and cut off again at each of Codex's retries, now
+  says to send the message again in a minute, as any network error does, and so does a failed
+  `!btw` (#1565; SPEC §8.5): it said `other: stream disconnected before completion: …`.
+- **A failed Claude turn whose result has no text is read from the API error's text** (#1565; SPEC
+  §7.9, §9.4), and so is a failed `!btw`. An empty result hid that text: a busy service could read
+  as "Usage limit reached", and a lost sign-in without its code as `other`, with no `!login` line.
+  The note now shows the text in place of `claude exited without a result` or `claude reported …`.
+- **Two failures no longer get the advice of another kind** (#1565). Claude Code's "Usage credits
+  required for 1M context" is no usage limit: the note is `other: ` and that sentence, which says
+  what to do. And where a failure's own text reports a usage limit or a full context window,
+  "overloaded" or a limit on Claude Code's stderr no longer changes the advice.
+- **A failed Claude turn no longer asks for `!login` for nothing in these cases** (#1565). The last
+  user text, which the note shows after `claude reported …`, is no longer read as the error: one
+  that said "401 Unauthorized" was. In a failed `!btw` too, an API error is over once Claude has
+  answered after it, so that a later failure with no text of its own isn't read as that one; and a
+  later API error with only a code no longer keeps the earlier one's text.
+- A failed `!btw` to Claude asks for `!login` where its last result failed on a lost sign-in and the
+  model answered after it (#1565; SPEC §9.10): it said `Claude couldn't answer (other): ` and the
+  result's text.
+- A turn that fails on a model that needs usage credits says how to pick another also where Claude
+  Code's result is blank and its sentence is in the error's message alone (#1565; SPEC §7.9).
+- A failed turn whose error has a blank message says `other: (no message)`, or `sandbox: (no
+  message)`, where nothing stood after the colon (#1565; SPEC §7.9). A failed `!btw` to Codex gives
+  the turn's status there.
+- A turn whose Claude process ends without a result no longer gives Claude Code's warning of a model
+  newer than itself as the reason, and one ended by a signal, for want of memory say, reads `claude
+  was killed by signal 9 without a result` (#1565; SPEC §9.4): it said `exited with code -9`.
+- An HTTP credential is redacted in what the bridge posts, whatever its form (#1565; SPEC §11.6):
+  what follows `Bearer`, as in `Authorization: Bearer [redacted token]`, and what follows `Basic`
+  after `Authorization`. Only credentials with a form of their own were, such as `sk-…` or
+  `ghp_…`. One of fewer than 20 characters, or all in lower case, stays, and so does
+  `$TOKEN` in its place.
+- **A failed turn tells the participant what to do** (#1565; SPEC §7.9), for the three kinds of
+  error where they can do something, for Claude and Codex alike. The bridge's note was the kind
+  and the message, `usage_limit: …`; it is now advice, then "The error: " and the same message:
+  - a usage limit, spend limits included: "Usage limit reached. Send your message again once the
+    limit resets or is raised. If it applies to one model only, another may work (!model). !usage
+    shows the limits the agent reports."
+  - a full context window: "The conversation doesn't fit in the model's context window. Start a new
+    topic; if the agent still answers here, send !handover first, to have it write down where the
+    work stands."
+  - a network error: "This looks like a network error, or an error at the model's service. Send
+    your message again in a minute."
+
+  The other kinds' lines are unchanged. The bridge adds no reset time; where the agent's message
+  names one, it is shown. A failed `!btw` gives the same words after "Claude couldn't answer. " or
+  "Codex couldn't answer. ".
+- **An overloaded service is no longer called a usage limit** (#1565; SPEC §8.5, §9.4): Claude's
+  "Overloaded", "(not your usage limit)" and "experiencing high load" are network errors, as are
+  Codex's `serverOverloaded` and `internalServerError`, which were `other`. And a failed `!btw` to
+  Claude reads the error's code, as a turn does: a spend limit is a usage limit there too, and a
+  failure with a sign-in code asks for `!login` whatever its text.
+
+  **Upgrade note:** the lines participants read after a failed turn change with this release. A
+  script that looks for `usage_limit: `, `context_window: `, `network: ` or `couldn't answer
+  (network)` in the bots' messages no longer finds them.
+- **A project whose `backend_defaults` clear the model or the effort for Claude** starts its topics
+  on Claude Code's own (#1588). Where that left neither of the two set, they got the backend's
+  configured ones.
+- **Claude: a topic with no effort set keeps none after a restart** (#1588; SPEC §7.9). In a topic
+  whose effort isn't set (`!effort ""`, a model that took no effort, or a topic begun before the
+  config named one), each reopen of the session, as at a restart of the bridge, took the
+  configured effort and stored it: `!effort` answered ``effort: `default` `` before and
+  ``effort: `medium` `` after, and the topic's turns, which had run on Claude Code's own default,
+  ran at `medium`. Such a topic now stays on Claude Code's own default until an `!effort`, as its
+  model has since 0.2.22. A topic that a restart on an older release gave the configured effort
+  keeps it: the bridge can't tell it from one set there, and `@claude !effort ""` clears it. A new
+  topic starts at the configured effort as before, and a topic with an effort set keeps it.
+  Codex's sessions are unchanged.
+- **`!model ""` and `!effort ""` take effect at the topic's next turn, and are kept across a
+  restart until then** (#1588; SPEC §7.9). In a Claude topic that had run a turn, `!model ""`
+  answered the agent's own model, and every later turn went on with the one before: without
+  `--model`, Claude Code resumes a conversation on the model it was saved with. In a Codex topic
+  the reset was lost when the bridge restarted before the next turn, as when an idle VM stops.
+  The bridge now marks a reset in the topic's stored settings until a turn has run on it, and
+  asks Claude Code for `--model default` meanwhile, which passes over a `model` in the
+  participant's own Claude settings. A topic reset on an older release has no mark and stays as it
+  is: send `!model ""` there again.
+- **`!model` and `!effort` in a Codex topic name what its turns run on** (#1588) also after a
+  change and a turn, where they could name the model the thread had before, and after a VM's
+  restart, before the next turn.
+- The bridge no longer resumes a Codex thread again after Codex answered "Server overloaded" (#1592;
+  SPEC §8.2). It checks that no other client, such as a terminal's `codex`, holds the thread, and
+  then resumes it; the resume was sent again up to four times, seconds after that check, and would
+  have attached the topic to a thread another client loaded meanwhile. So while Codex is
+  overloaded, the first message of a topic after its VM wakes can fail sooner than before, with
+  `RpcError; use !status to retry.`. After a restart of the bridge alone, a topic whose thread
+  Codex still holds can fail to reopen, and its next message then gets `This session needs
+  recovery; use !status to retry.` In both cases the message stays held, and `!status` runs it.
+- **`zab share --days N`: a share link that ends by itself** (#1595; SPEC §10.7, *For a time*).
+  When the participant asks for a time limit, the agent runs `zab share --days N PATH…`, 1 to
+  3650: the share's commit carries `Days: N` beside its nonce, the link is given with its end,
+  `It keeps working for N days, until <UTC time>, after this VM ends too, then ends by itself`,
+  and `zab share --list` shows `, made for N days` after its date, never an end, which is the
+  files host's to keep (#1600), or, for a share made on another VM, that a limit, if any, isn't
+  known there. Without `--days`, a share link keeps working until it is revoked, as before.
+  `--live` with `--days` is refused: a live link
+  has no limit. **Update the files host first:** `zab share --days` gives its link only when
+  the share's first opening carries the share's end as `Expires`, which a files host before
+  this release never sends, since it would serve the share until it is revoked; against one, the
+  share is withdrawn and the run says to share without `--days` only if the participant
+  agrees. The agents' instructions (from
+  the next `!rollout`), the quickstart and "Start here" (new sandboxes) say that a share link
+  opens until it is revoked, or for the time asked for.
+- **An answer's link now opens only the files that answer and its diff link (an HTML or
+  Markdown page outside the repository's root with its folder). Links posted before keep
+  opening their whole snapshot until their 30 days end** (part of #1596; SPEC §10.7, §11.3;
+  `workshop/files/README.md`, *An answer's link ends*). The turn's snapshot holds, of what it
+  held before (the same denylist and caps), only what the answer and its diff link: a linked
+  file, the files of a linked folder, and for a linked `.html`, `.htm`, `.md` or `.markdown`
+  file the rest of its folder, which a page at the repository's root doesn't bring; the root
+  itself brings nothing. The snapshot's root then lists those alone, and any other file of the
+  repository under the same commit answers `Not found`. The push to GitHub carries only those
+  files, and an answer that links none still pushes nothing. The commit's message carries a
+  `Nonce:` line, 256 random bits as a share's, so that no one who has the files can compute the
+  link. The files host doesn't change. The quickstart, "Start here" (new sandboxes) and the
+  agents' instructions (from the next `!rollout`) say so; the instructions ask for a page with
+  files of its own in a folder of its own, and a page at the root self-contained.
+- **An agent can now revoke an answer's link, `zab share --revoke <link>`, or all of a repository's,
+  `zab share --revoke-answers`** (#1596, #1606; SPEC §10.7; `workshop/files/README.md`, *Share
+  links*). The tool deletes every turn ref at the link's commit on GitHub, in one atomic push, and
+  in the checkout, each only while it is at the commit revoked. Then it asks the files host, once,
+  for a fetch, which drops the refs deleted. It says what it revoked, the answer's date and its
+  first files, or "every answer of this repository so far", and that the host stops serving them at
+  its next fetch of the repository; never whether a link still opens, which the host's answer can't
+  tell. Another answer's link to the same file keeps working. Answers' links made before this
+  release are revoked the same way. The agents' instructions (from the next `!rollout`), the
+  quickstart and "Start here" (new sandboxes) say so, and the last two now say that a link opens the
+  files changed during that turn, those its list of changes leaves out too.
+  - The same command run again finds nothing on GitHub and exits 2, and asks the files host for one
+    more fetch, in case the first run's failed. Where the host refuses it (a 503: it is busy, or
+    can't read its record of revocations), the run says to run the command again in a few minutes.
+  - An answer whose posting is retried doesn't push its snapshot again when GitHub doesn't have it:
+    it was revoked, perhaps from another VM, or it never arrived, and the VM can't tell which. The
+    answer then gets the links it has without the files host. On the VM that ran the revocation, a
+    retry makes a new snapshot, with a new link.
+- **`zab share --revoke` says what became of a share or a live link when an answer is lost** (#1606,
+  #1600, #1599, #1386; SPEC §10.7). No configuration changes, and the files host doesn't need an
+  update for it.
+  - When the deletion's push fails or its answer is lost, the run looks on GitHub again, for a share
+    by its commit and for a live link by its token: with the refs gone it goes on as after any
+    revocation, where it said `weren't revoked` and didn't ask the files host to fetch. When GitHub
+    can't be read either, it says that the links `may not be revoked`, and to run the same command
+    again.
+  - When the files host could check nothing and the link answers `Not found` all the same, the run
+    says that the link doesn't open now but may again, and not to delete the repository yet. It said
+    `the link no longer opens`.
+  - Where a live link is found gone during an update, the message gives the link to look at, and
+    says that the version withdrawn stops at a later check of the files host than the link may.
+  - Links of a repository whose name is 40 hexadecimal digits are revoked, and its live links
+    confirmed; the name was taken for the commit. The files host is asked under the checkout's
+    repository name as well as the link's, when they differ.
+- **A snapshot and a share are dated by the VM's clock,** never by a `GIT_COMMITTER_DATE` in the
+  environment (#1606). Their nonce is no longer on git's command line, which another user of the
+  machine could read. A share that names more paths than its commit's message can hold (128 KiB) is
+  refused in words. `zab share --list` says `(no usable date)` for a share whose commit, made by
+  hand, has a date git can't read, where it showed `%cI` or a date in 1970.
+- A Codex thread that the bridge has loaded for a message, and that closes again before the bridge's
+  last look at it, just before the message is sent, no longer gets that message (#1626; SPEC §5.5,
+  §8.6). A close noted while the bridge loaded the thread for that message was forgotten: a
+  terminal's `codex` could have loaded the thread since, and the turn then ran in that terminal's
+  environment. The topic now says `Codex closed this session's thread before your message went in;
+  use !status to retry.`, the message stays held, and `!status` runs it, or refuses the thread if a
+  terminal holds it. A close noted before the bridge has handled Codex's answer to the load is still
+  taken for an earlier load's, and one noted after that last look comes too late, both as before.
+- Before the bridge sends a turn or a `!btw` to Codex again after "Server overloaded", it checks
+  again what the pause could have changed (#1626; SPEC §5.5, §8.2, §8.10). If Codex closed a turn's
+  thread in the pause, which a terminal's `codex` could have loaded since in its own environment,
+  the turn isn't sent again: the topic says `RpcError; use !status to retry.`, and the message stays
+  held. A `!btw` checks again that the agent's MCP servers are off for it.
+- An `!attach` that Codex refuses while it closes the thread no longer leaves the bridge trusting
+  the thread's next load, whoever made it (#1626; SPEC §5.5).
+- A session that fails to reopen because Codex is closing its thread no longer keeps the stored
+  record of the bridge's earlier load (#1646; SPEC §5.5). After another restart of the bridge, a
+  thread that a terminal's `codex` had loaded meanwhile was resumed on that record; it is now
+  refused, as any thread another client holds.
+- `!stop` with no turn of the topic running leaves alone the sub-agents of a turn that a terminal
+  starts while the bridge looks for sub-agents to stop (#1626; SPEC §8.4).
+- What it costs that a thread isn't resumed again after "Server overloaded" (#1592): after a restart
+  of the bridge alone, one "overloaded" answer to the reopen of a detached session whose turn still
+  runs leaves that turn recorded as running. No message is lost, but its VM isn't stopped when idle
+  until the bridge next connects to Codex, or restarts, and reads how the turn ended (#1626; SPEC
+  §7.8.1).
+- A Claude session whose settings in the bridge's store are no longer a JSON object, which takes a
+  hand edit, doesn't stop the bridge, every bot of the VM, from starting any more (#1628; SPEC
+  §6.1). That session alone needs recovery, and its messages are held; `!detach`, then a mention,
+  starts a new one. Nor does a session so damaged, Claude's or Codex's, that was detached while its
+  turn ran end its bot's recovery at each start.
+- An answer that holds half of a surrogate pair, such as an emoji that a tool cut in two, is posted,
+  with `�` in the half's place (#1628; SPEC §4.10). It was never posted, and each `!status` failed
+  as the turn's end had. The same goes for the status or a diff that quotes such text.
+- **The topic of a session whose stored settings can't be read names the way out** (#1628). It takes
+  a hand edit of the bridge's store. The topic, and `!status` there, said to use `!status`, which
+  fails each time on such a session. They say now that `!detach`, then a mention, starts a new
+  session. And a task of the bridge's that failed, such as a bot's recovery or, on a full disk, the
+  one that reads its messages, no longer keeps the bridge from closing its bots and agents in order
+  when it stops: the journal has `A task had failed before the stop (<task>: <error>)`.
+- The journal has no `Future exception was never retrieved … BackendUnavailable` any more when the
+  Codex daemon goes away while a request is being sent (#1646): it named no fault.
+- A value in the bridge's store that is JSON of another shape than its readers take, such as a list
+  where an object belongs, reads as absent and is logged once (#1628). No read changes it; the
+  bridge replaces or deletes it where it would a good one. Before, it failed its reader: such a
+  `completion` of a turn whose answer was still to come stopped the bridge, every bot of the VM,
+  from starting, and a message delivered already stayed held beside such a record of whom it
+  addressed. Now that turn's answer comes from the agent's own record of the turn, or, without
+  one, as for Claude after a restart, the turn shows as interrupted.
+- The report of a background job whose command line has a byte that isn't UTF-8, stored by 0.2.26
+  or earlier and still waiting at the upgrade, is delivered, with the byte as an escape (`\udcff`)
+  (#1628). Such a report that waited as a note no longer fails each turn of a Claude session.
+- A stored rule for messages without a mention that isn't a rule is logged as any other such value,
+  once while the bridge runs, not at each read (#1628).
+- A `!model`, `!effort` or `!stop` that waits behind a message whose turn can't start is told what
+  frees it (#1646; SPEC §7.3), as is the topic at each failed start: "If a turn still can't start,
+  !queue clear drops every message held here, and the held commands then run." These lines named
+  `!status` alone, which can fail each time.
+- A `!stop` sent right after a message, as its topic's session was being reopened after a restart
+  of the bridge, stops that message's turn (#1646; SPEC §7.8.1). It could be answered "No
+  turn is running", and the turn then ran to its end. `!model` and `!effort` sent so now also
+  apply after that turn has begun, as they do when they come before the reopen starts.
+- Codex topics recover after a restart of the bridge alone (#1646; SPEC §7.8.1, §8.4, §8.6). About
+  a minute after such a restart, as a rollout that keeps the Codex daemon makes, Codex closes
+  the threads left idle and refuses to resume them meanwhile, and their topics stayed in `error`
+  until someone sent `!status`. Such a topic now opens at once, and its next message waits until
+  Codex has closed the thread, 30 s at most, then runs. If the thread hasn't closed by then, the
+  message is held and the topic says to send `!status`. A `!fork` doesn't wait: before Codex has
+  closed the thread it is refused, as for a thread that another client holds; send it again a
+  minute later.
+- `!status` in a topic that still can't be reopened says what to do: `⚠️ Error: RpcError; use
+  !status to retry` (#1646).
+- `Detached turn recovery failed (…)` in the log gives the request, the code and Codex's message,
+  as `Session recovery failed: …` does (#1646).
+- After a restart of the bridge alone, a Codex thread that Codex was closing, and whose session
+  couldn't be opened from its history either, could be resumed by `!status` though a terminal's
+  `codex` had loaded it meanwhile, in that terminal's environment. It is now refused, as any thread
+  another client holds (#1646; SPEC §5.5, §8.6).
+- The log's `Waited … s for thread … to close` lines are exact (#1646; SPEC §14): none for a thread
+  that had closed before the message came, and a turn and a `!btw` that wait together no longer say
+  `closed` where the wait was given up.
+- The line that refuses a Codex thread another client holds names `!fork` too: once the thread is
+  let go, send the `!fork` again (#1646).
+- The log says why a Codex session failed to reopen (#1646; SPEC §14). `Session recovery failed: …`
+  and `Status refresh failed: …` gave only `RpcError`; they now give the request, the error's code
+  and Codex's message, redacted and cut, as in `RpcError method=thread/resume code=-32600: …`.
+- Each `!model`, `!effort` or `!stop` sent to a session that needs recovery is answered with
+  `This session needs recovery; use !status to retry.` (#1646; SPEC §7.3, §7.8.1). Only the first
+  one was, and the next ones got ⏳ and no answer. The line moves below the newest command, the
+  earlier one is struck out, and `!status` runs the commands that wait once it reopens the session.
+- **`zab service uninstall` names what it leaves** (#1648). Where something that zab didn't write
+  stands under one of its units' names, someone's own file, a FIFO or a link to `/dev/null`, it is
+  left as before, and a unit of that name that runs may run on: the Codex daemon's does, and the
+  bridge's until systemd's watchdog ends it, within 5 minutes (a file that keeps `Type=notify`,
+  `WatchdogSec=` or `NotifyAccess=`, as a copy of zab's own does, lets it run on). The uninstall
+  said nothing of it. Now it prints a line for each, `zab.service left: not a
+  unit file zab wrote; its unit, if running, may run on; to stop it: systemctl --user stop
+  zab.service`, and still exits 0. The row of `push_config.py --uninstall` (`!uninstall`) shows the
+  line as a note. A VM on an older release prints none: its row is still a bare `ok`, but for the
+  sentinel's own note, and `!status` shows whether its bridge runs.
+- **`!restart codex` finds the Codex daemon beside a unit it can't read** (#1648). One unreadable
+  unit file, such as `codex-app-server-9.service`, made it answer that the VM has no Codex daemon
+  that zab manages. It now restarts the others, and its reply says that a unit's file can't be read
+  and that a daemon of that unit was not restarted.
+- **`zab doctor --service-env` takes its environment only from a `zab.service` that `zab service
+  install` would manage** (#1648): a regular file with one link that begins with zab's marker, read
+  without following a link. A linked unit's `Environment=` lines, `PATH` among them, applied
+  before, also in a rollout whose install had just refused that unit, and a FIFO hung the doctor.
+  Now it runs no check and fails with `zab.service is linked or not zab's: not read, no other
+  check was run`, which a rollout's row shows after the install's own refusal.
+- **`zab service install` writes each unit through a new file** (#1648). A link left under its
+  temporary name (`zab.tmp`, in the units' directory) was written through and then became the unit.
+- **`!restart codex` on a VM without a Codex daemon of zab's** (#1648) answers `Nothing was
+  restarted: this VM has no Codex daemon that zab manages.` It said the VM had none, untrue where
+  the daemon's unit is linked or isn't zab's.
+- **A Claude topic keeps the approval mode it began with, also when its project clears it**
+  (#1704; SPEC §7.2). Where a project's `backend_defaults`, or `!new --approval ""`, clear the
+  mode, the topic runs in Claude Code's own default one. The bridge put the configured mode, such
+  as `bypassPermissions`, back in when it restarted and at an `!attach`, and from the first turn
+  where no model or effort was configured, so that the agent could do more without asking than the
+  project's configuration says. A topic to which an older release already gave the configured mode
+  keeps it: `!session` shows a topic's mode, and a new topic gets the project's. A mode configured
+  later is for new topics, also where older ones have none.
+- `!attach` shows the last message a person sent, and its list the first one, for a Claude session.
+  Where the session's last loop was started by a background task's notification, the recap showed
+  Claude Code's own record of it, `<task-notification>…` (#1772).
+- **`!attach` lists the project's detached sessions, wherever they ran** (#1777; SPEC §8.7). Without
+  an ID it listed only those of the project's checkout: none where each topic has a worktree of its
+  own, as on the workshops' VMs. Now it lists this bot's own detached sessions too, the ten most
+  recent in all. Whoever can read the channel sees the list, with each session's first message: so
+  in a public channel, or one with other people, it has only sessions from that channel's topics,
+  and no longer a terminal's in the checkout, unless a topic there had it. A session that a topic
+  still has, which `!attach ID` refuses, isn't listed any more, nor one that another bot detached,
+  nor one whose worktree is gone.
+- The bridge's start no longer reads the whole `kv` table of its store twice for each session
+  (#1784). It did so to find the messages taken in and not yet handed to a session, and the time
+  grew with the square of the VM's history: a fraction of a second with a few hundred sessions,
+  about 45 s on the test VM with 4,630. Those messages are now found by the table's index, for
+  all the sessions at once: in one read as the start confirms its cards, made again after each card
+  confirmed, and in one as it makes the sessions ready. On a made-up store of the test VM's size,
+  with no such message, the two bots' starts went from 14 s to 0.5 s. The two reads that the bridge
+  makes as a session's turn takes in messages, before it deletes old peer context, use the index
+  too. What is delivered, and in what order, is as before.
+
+**Workshop scripts and the admin bot**
+
+- **`!rollout … if-idle` rolls out only the VMs nobody is using** (#996, PR #1059; ORGANIZERS §3.5;
+  `workshop/admin/README.md` §2.4), through `push_config.py --if-idle 10`: no turn, job or login
+  open, no message or turn for 10 minutes, a load under 0.5 and no other run's hold, read by
+  `idle_stop.py --in-use`, which the run sends. Then it closes the VM's admission gate (above),
+  reads the turns under it again, and only then stops the bridge and installs; it opens the gate and
+  starts the bridge again however the row ends, at a deadline's SIGTERM too. Any other VM is
+  skipped, unchanged (`skipped: not idle (1 turn(s) running)`), and so is one before 0.2.27, which
+  has no gate (`skipped: no admission gate (zab < 0.2.27)`), or one whose running bridge is older
+  than its zab. The service step starts the bridge it stopped once, with no restart after, and a
+  timer set on the VM before the stop starts it within the hour should the run be killed in between.
+  A skip isn't a failure: the plan ends `✅` when no row failed, and a rollout of `all` records its
+  release for the fleet, which `!adopt-spare` gives, while the rows skipped keep their old release
+  until another rollout reaches them. The settings it changed stay not confirmed, since it may have
+  skipped a row, so the next plan never reads them as no change. It never restarts a Codex daemon,
+  where a sub-agent may still run (#1350): it doesn't go with `restart-codex`, and it skips a VM
+  whose Codex the release would move, or whose daemon's unit the install would change (`its Codex
+  daemon's unit would change (…): …`, after a changed `raw-log`, say), where that can be read before
+  anything is installed. Where it shows only at the install, the release's own `zab service install
+  --keep-codex` leaves the daemon's unit as it was, and the row reads `ok`, with `note: codex daemon
+  kept: the bridge is on the new release, but its Codex daemon runs on under its old unit, …`: roll
+  such a VM out without `if-idle` at a break. A release whose install has no `--keep-codex`, any
+  before 0.2.27, is refused before a VM is started. By hand, `push_config.py --if-idle` refuses a
+  `--codex-binary` other than the default, whose Codex its check doesn't read. A restart timer the
+  run can't remove once it has started the bridge is a note on the row: it would start the bridge
+  within the hour, after a stop made meanwhile (#1203). `if-idle` becomes a reserved slug: a roster
+  row named so must be renamed before the upgrade (ORGANIZERS §3.1).
+- **`idle_stop.py --in-use` also reports the load and the idle-stop hold** (#996, PR #1058), for
+  `idle_stop.not_idle`: a VM's use read over its last N minutes rather than since its boot,
+  with its 5-minute load and another rollout's or final sync's hold, toward rolling out idle VMs
+  alone. `--start-stopped`'s reading (`in_use`) is unchanged.
+- **One agent-CLI step at a time on a VM, no version in use pruned, and a rollback that keeps
+  the Codex package its daemon still runs** (#1072, #1228; ORGANIZERS §3.5,
+  `workshop/admin/README.md` §2.4). `agent_clis.py`, a rollout's step that brings Codex and
+  Claude Code to the release's pins, goes on to its 720 s bound when a deadline or a cancel
+  stops the rollout's `push_config.py`. A second rollout's step meanwhile could read the first's
+  switch as its previous version, and remove the version before it, the copy a rollback
+  relinks. Every step now holds a lock in agent's state directory from its look at the links to
+  its last removal, and one that can't take it within two minutes changes nothing and fails the
+  row, `another agent_clis.py run holds …`: send it again once 12 minutes have passed since the
+  earlier rollout was cut off, which allows for a `--version` check that hangs to its 60 s
+  limit. A step waiting for another's lock takes it within its two minutes, never a poll later
+  (#1228). A rollback's step at the VM's own pins waits too, where it said `current` while the
+  cut-off step went on to switch. It never removes a version that a process of agent's still
+  executes, as a Codex daemon not restarted may. Nor does a rollback replace the Codex package
+  its daemon still runs (#1228): a rollout cut off before its service install left the daemon
+  on the old package, its link switched to the new one; the rollback's step then downloaded the
+  old version again and replaced its directory, removing the tree the daemon ran from, which
+  `zab service install`, the unit unchanged, didn't restart. A package directory at the pin that
+  a running program uses now stays and is linked again, where it holds the release's package as
+  checked; otherwise the row fails, nothing changed, and its note says to close any other Codex
+  client that runs from that directory, such as an editor's app-server (#1232).
+- **A `restart-codex` plan's dry run says what its apply would do** (#1051). The dry run
+  doesn't connect to the VMs, and its answer to `zab status --json` wasn't JSON, so every row of
+  a `!rollout … restart-codex` plan noted `codex daemon NOT restarted: zab status unreadable;
+  rerun later`, which the runbook says to rerun for. It now answers as an idle VM does, and
+  each row notes `codex daemon: would restart (if no Codex turn runs)`, the restart named
+  among its steps. The apply's notes are unchanged. A `lean-reclaim apply` dry run, which
+  reads the same status, now names its steps too.
+- A `!retire` that stops after uninstalling a row's bridge suggests putting the row back with
+  a `!rollout` at the row's own release, that of its last rollout or `!adopt-spare`, which the
+  ledger now keeps per row. It named the fleet's last release, whose plan a canary's own
+  settings could refuse, and which would have moved the canary back (#1221).
+- `!adopt-spare`'s plan refuses a wheel whose `zab/pins.py` push_config refuses, before the spare is
+  retagged (#1218).
+- **A VM named by its instance is reached at the address EC2 shows for it now, its host key pinned
+  under the instance ID** (#917): `push_config.py` (and its `--start-stopped`), `status.py`,
+  `scan_hosts.py`, `trust_fix.py`, `final_sync.py`, `collect_exports.py`, `provision_repos.py`,
+  `join_server.py` and `grow_disk.py` read the address of a row with an `instance` from EC2 before
+  connecting (`--region` and `--scope-tag`, which the admin bot now passes to each), never keep it
+  across runs, read it again for a VM that wasn't running at the first read, and refuse a VM tagged
+  as another participant. SSH pins the key with `HostKeyAlias=<instance>` and `CheckHostIP=no`, so
+  that an address AWS gives another VM can never meet this one's key. A row without an `instance` is
+  reached at its `ip`, its Elastic IP, as before, and needs no EC2 read. Two rows named by their
+  instances that kept one former address are no longer a roster error; a row without one that shares
+  it still is. No two rows may reach one VM, one by its instance and the other at an address EC2
+  shows on it: with any `instance` in the roster, every script that connects reads EC2 for every row
+  it takes and refuses both rows (`… is also <slug>'s in the roster: fix the roster`),
+  `--start-stopped` neither starts nor works on that VM, and `!status` shows both `unreachable`, a
+  stopped VM included. A row whose VM can't be told (EC2's read failed or not made, or, for a row
+  named by its address, its VM in another region, not of the scope, or another participant's) is
+  refused the same way, never reached at a stored address; a roster that names no VM by its instance
+  runs as before, but for `--start-stopped`, which refuses a VM two rows reach at two Elastic IPs
+  ("One VM, one row", workshop/admin/README.md §4). `scan_hosts.py` records a VM named by its
+  instance under that instance, and `scan_hosts.py --rekey` names each row's VM by its instance, the
+  key pinned at its Elastic IP copied under the instance, with no new trust, never over a pin the
+  VM's console fingerprints contradict, nor for a row changed in the roster, or a pin changed in
+  `known_hosts`, while it runs (each scan_hosts.py run now writes only its own pins, under a lock).
+  A VM launched before keeps its Elastic IP until it ends. Every script refuses at its read a roster
+  whose `instance` cell isn't an EC2 instance ID (`i-` and 8 or 17 hex digits), naming the row, or
+  in which two rows name one instance. `grow_disk.py` refuses a VM that another row names too. A VM
+  stopped at the run's read and started since (by the waker, say) is read again at its turn once
+  that read is over a minute old. SSH also gets `UpdateHostKeys=no`, so that no ssh config makes it
+  record a key of the VM's choice. `push_config.py --auto-result` (#996) says a row refused before
+  any connection as the update counts it: `skipped`, `unread`, when its VM can't be told now (EC2's
+  read failed, the VM stopped or with no address), `refused`, `roster`, when the roster names it
+  wrongly; a run refused before any row exits 2 with no `auto result:` line.
+- **A VM is found by its instance ID, the roster's new `instance` column** (#917):
+  `power.py` and the admin bot's `power.StartStop`, `status.py`, `grow_disk.py`,
+  `spare_idle_stop.py`, `push_waker.py`, the bot's plan targets and `!retire`'s check, the
+  console's collector, and the available spares find a row's VM by its `instance`, and a spare's by
+  its `instance_id` in `spares.json`, never then by an address: an address AWS assigns changes at
+  each start, and AWS gives it to another VM once its own has stopped. A row without an `instance`,
+  launched before, is found at its `ip`, its Elastic IP, as before; so nothing changes for a fleet
+  until its rows have one. `power.py --wait` and the spares' idle stop try port 22 at the address
+  EC2 shows for the VM in each round, never the roster's. Two rows that name one instance are a
+  roster error, and a VM that two rows name, one by its instance, the other by its address, is
+  never started or stopped for one of them alone. A spare that a row names, by its instance or its
+  Elastic IP, is never offered, started, stopped or torn down as a spare: `teardown.py --roster`
+  refuses it unless `--handed-over`, the deployer's own teardown of a VM handed over by hand
+  (ORGANIZERS §7.2), and the bot's `!start spares` and `!stop spares` name the spares their plan
+  lists. `push_waker.py` opts a row in only to a VM that is the row's alone, as `power.py` starts
+  it: tagged as the row's (or a spare's, or as its `host` records), and named by no other row of
+  the whole roster, `--only` or not; else it refuses, naming the row.
+- **New VMs take no Elastic IP** (#917): `launch.py` (`!launch`) asks EC2 for an
+  address it assigns (`AssociatePublicIpAddress`), which doesn't count against the Elastic IP
+  quota, costs nothing while the VM is stopped, and changes at each start; the row records its VM's
+  `instance`, and its address now in `ip`. A rerun reads an existing VM's address and allocates or
+  associates no Elastic IP, a tagged one left free included; a VM launched before keeps its Elastic
+  IP, and its row, named by that address, until `scan_hosts.py --rekey`. A row that names another
+  instance than the VM tagged with its slug is left alone, and said. `adopt_spare.py`
+  (`!adopt-spare`) takes a spare without an Elastic IP, reaches it at the address of its start,
+  records its instance in the row, and refuses a spare a row names by its instance already (handed
+  over by hand); it never probes a spare at an address EC2 no longer shows on it, refuses a spare
+  that lost its Elastic IP to anyone but the row still holding that address with its fingerprints,
+  and its next steps carry the lookup's flags. `teardown.py --roster` clears the `instance` and
+  `ip` of a row whose instance it terminated, and `--spares-file` drops such a spare's entry, and
+  drops a spare's entry with an `instance_id` only with its instance; `launch.py` no longer drops
+  another spare's entry at a spare's address (#607), now that spares are found by their instance.
+  `launch.py`'s `~/.ssh/config` snippet pins a VM's key under its instance (`HostKeyAlias`); it
+  reads a new VM's address until EC2 shows it, two minutes at most, its dry run writes nothing to
+  the roster, and its save leaves a row handed a spare, or cleared by a teardown, while it ran as
+  that wrote it, failing that row; its `~/.ssh/config` blocks name only an address it read, never a
+  stopped VM's old one, and none for a failed row; it drops a spares.json entry from before #154,
+  without an instance, at the address of a spare it records; its `--admin-key` warning names a
+  stopped VM without an address, never the one it had. A row named by an Elastic IP its VM no
+  longer has fails, left as it is, never given AWS's address; a row named by its instance that kept
+  another row's Elastic IP has its `ip` cleared by that row's run. `adopt_spare.py` clears, or
+  refuses, a row launched before that holds the address of a spare's start too, and `teardown.py`
+  forgets the instances whose termination EC2 took, even when its wait for them fails, and those an
+  earlier run left recorded, clearing a row's `instance` and `ip` together or not at all. The bot
+  offers a spare named by its instance at an address a row named by its own instance once had. A
+  spare whose fingerprints a row holds, at whatever address, is never offered by the bot nor
+  adopted, and `launch.py` keeps the entry of a spare that lost its Elastic IP at the address
+  recorded while a row named by that address holds it, reported (`check …`): a hand-over by hand
+  before #917. `launch.py` and `adopt_spare.py` never record an instance another row names by then,
+  and `adopt_spare.py` never writes over a row changed while it ran; `adopt_spare.py` names a row's
+  `instance` when it refuses a row that has a VM. `!set-workshop`'s DryRun launch check sends the
+  request `launch.py` makes. A row whose `instance` names a VM that no VM tagged with its slug is
+  gets no new VM over it, and keeps every cell: a live VM of the scope by that ID (a spare handed
+  over by hand) is left alone and reported, an unknown or terminated one fails the row until its
+  `instance` is cleared. `adopt_spare.py` refuses a spare whose Elastic IP moved to another VM
+  during its start, before holding or retagging anything.
+- **A teardown with `--roster` never ends a VM a row outside it names** (#917, "One VM, one row"):
+  with `--roster` and `--only`, `teardown.py` refuses the whole run, nothing terminated, released or
+  written, when a VM it selects is named by a row outside `--only`, by that row's `instance` or at
+  an address EC2 shows on the VM, naming the VM and the rows; its dry run says the same, so the
+  admin bot's `!teardown` and `!retire` plans are refused at plan time, and a `!retire` row's own
+  teardown refuses it again at apply. A roster that doesn't read refuses the run; without `--only`
+  no row is outside it. `--handed-over`, by hand only, lifts the check once the other row's work is
+  synced. A protected participant's VM counts too, since `!retire` lifts its protection before its
+  teardown. After an interactive confirmation, and before each try of a VM alone once EC2 refused a
+  call, the roster and the VMs are read and checked again, a spare a row names included; a VM EC2
+  already ended goes as any ended VM, its row cleared and its address released.
+- **The trust fix's row of a stopped VM named by its instance reads `not reached: `** (#917):
+  `trust_fix.py` gives a VM it can't tell now (stopped, or EC2's read failed) `not reached: ` and
+  EC2's reason under `check`, such as `not reached: alice's VM i-… is stopped: it has an address
+  only while it runs`, as a stopped VM at its Elastic IP reads `not reached: ssh: …`. A row the
+  roster names wrongly reads its refusal, never `not reached`.
+- **A halted rollout's later failure is named; the halt runs on into reads alone** (#1031
+  items 8–10; ADMIN §2.4, ORGANIZERS §3.5). After `!rollout`'s `push_config.py` exits 3 (it
+  halted its starts, with every row done), its status read, if it fails, is now named in the
+  result's title first, `… admin/status.py exited 1.
+  Nothing after it ran; step 1 had halted its starts: tell a deployer`, where the title named
+  only the halt and said the steps after it ran, while the release went unrecorded. The halt's
+  own title, and the release recorded as for a `✅`, now go with the same test (`halted_done`):
+  every step ran and exited 0 but the halted one. The apply runs on past such a halt only into
+  steps that read (`READS_AFTER_HALT`, the rollout's status read; `!trust-fix` has no step
+  after its fix), so a later verb that chains a change after one stops there, as at any
+  failure. Under the trust fix's table, a VM whose stop after
+  its fix failed no longer reads `stopped after its fix`: its line says that the stop failed,
+  and may have reached EC2 all the same (an answer lost), and still gives `!start <slug>` first,
+  harmless on a VM that runs.
+- **`!status` and a rollout's plan compare the five rollout settings each VM reports with the bot's
+  record** (#1163; ADMIN §2.4, §3). `!status` says, above its line from the
+  record, which of the rows read run with another `steer`, `multi-party`, `raw-log`, `unmentioned`
+  or `claude-effort` than the record has; what a VM's config has that its bridge doesn't run with
+  yet; each `!unmentioned` a participant chose that the read gives, the default's own value too,
+  which neither a rollout nor a restart rewrites (zab before 0.2.19 doesn't use it);
+  and which rows or settings couldn't be compared, and why: a VM stopped or unreachable, a bridge
+  that isn't active or whose state didn't read, a zab before 0.2.27, which reports none, a value
+  that doesn't read. A VM stopped, unreachable or with no state of its bridge has no choice named.
+  Those are never taken to match. A `!rollout`'s plan says, under its first line on the settings,
+  what the rollout overwrites on a VM beyond the changes from the record, with a command that keeps
+  a VM's own value. What a VM reports is shown only as one of a setting's known values, or as
+  unreadable. It is shown, not hashed; it changes neither the record nor what a rollout writes.
+- `provision_repos.py` reads every page of a repository's deploy keys, where it read the first
+  100 alone, so that a repeat `!provision repos` of a repository with more than 100 found the
+  VM's key unread and posted it again, which GitHub refused (`HTTP 422 Validation Failed`) (#1352).
+  Its invitations are read whole too, as `roster_import.py`'s check of a login is, and its private
+  repositories were already. A refusal from GitHub now says GitHub's own words after its message,
+  such as `key is already in use`, each on one line, redacted and cut, at most three of them.
+- **A fleet wheel that is damaged, or that no record names, is refused before anything reads it**
+  (#1364, #1462, #1258, #1273, #1286, #1299, #1335). `!rollout`'s plan, `!adopt-spare`, `!status`
+  and `push_config.py` compare a wheel of the server's with the SHA-256 that `deploy.sh` recorded as
+  it placed it, before they open it. In 0.2.26 none of them did: a wheel with a damaged
+  `zab/pins.py`, say, was taken for a release without pins, which leaves the agent CLIs as they are.
+  - Other bytes are `… is damaged (its SHA-256 isn't the one deploy.sh recorded as it placed it)`.
+    A wheel that no line of the record names, copied by hand, or left by a run of a release before
+    0.2.27 cut before its record, is `… can't be checked: /opt/zab-admin/deploys.jsonl, deploy.sh's
+    record of the wheels it placed, doesn't name it: …`. The upgrade notes say how to find one
+    before a rollout does.
+  - Each refusal of a server's wheel that must be placed again ends with the one command that does
+    it, for a deployer's own machine (BOOTSTRAP §11): it moves the wheel aside, then runs that
+    release's `deploy.sh --wheel`, which records it.
+  - `zab/config.py` and `zab/pins.py` are read from a wheel only as stored or deflated members of 1
+    MiB at most, by the size the wheel lists, and as Python compiles them, from their bytes. What
+    Python refuses is the release's own fault, not the copy's: `the release's zab/config.py: doesn't
+    parse: …: give the fleet a release whose zab/config.py parses`, and the same for `zab/pins.py`.
+    A wheel that lists no `zab/config.py` is `cannot read zab/config.py of the wheel …`. A hand
+    run's `dist/` wheel has no record, and is read with these checks alone.
+- A plan's note holds 900 characters, not 600, so that such a command is never cut (#1462).
+- **Idle stop never reads a VM in use as idle for a time edited into zab's store** (#1371;
+  `workshop/admin/idle_stop.py`). Its timer read the store's newest activity with `float`, and
+  SQLite's `max` puts text above every number, so a time edited by hand to `'nan'`, `'-inf'` or
+  any text that `float` reads as a past time hid a message taken a minute ago, and the VM could
+  power off in use. It now reads that time as `zab status` does (#1354): one that isn't a finite
+  number is unknown, which holds the VM, and its log names it: `cannot read zab's newest
+  activity (not a finite time)`, or, for a blob, which the timer's read as `agent` can't pass on,
+  `cannot read zab's database (…)`. A running turn's start that isn't a time gives it no age;
+  and the time the background jobs became unknown, its own record, is read as unreadable when it
+  isn't a finite number (from now), not lifted at once. It takes effect on a VM with the next
+  rollout that installs idle stop.
+- **Idle stop and the sentinel read a rollout's hold alike, and no damaged value holds a VM up
+  unexplained** (#1387; `workshop/admin/idle_stop.py`, `zab.tools.sentinel`). A hold
+  (`/run/zab-idle-stop.hold`) that isn't text or isn't a finite number now counts for an hour from
+  its file's mtime for both, and no hold counts for more than a day from it. Before, `nan` counted
+  as no hold, `inf` or a time far ahead held for good, and one that isn't text failed the sentinel's
+  `!restart` and `!vm`. A running turn whose recorded process group can't be one (2^31 and more, for
+  one) ended idle stop's every tick with a traceback, so that the VM never stopped and no log said
+  why; it now holds the VM and, when no other turn runs, is named: "a claude turn whose process
+  group can't be checked". A newest activity in the future still holds the VM until the timeout
+  after it, and the verdict now says so, "zab's newest activity is dated 42 min in the future", not
+  "zab active 0 min ago"; so does the check of a rollout's `if-idle`, and of a VM it started.
+  `--dry-run` no longer restarts the grace after a login. The bridge's recovery after a restart read
+  the same process group and failed on such a value: it now signals nothing for it, and settles the
+  turn as interrupted. The sentinel's part comes with a rollout, and idle stop's with the next
+  rollout that installs idle stop.
+- **A `!retire` checks the roster's claims before it lifts a VM's protection** (#1404, item 1;
+  ADMIN §3, ORGANIZERS §5.3): `protect.py --off --roster`, the step before each row's teardown
+  in `!retire` and the month end, and `!protect off`, refuses the whole run, nothing changed, dry
+  run or not, when a VM it selects is named by a row outside `--only`, by that row's `instance`
+  or at an address EC2 shows on the VM, which `teardown.py --roster` refuses to end (#917).
+  Before, a row changed after the plan, or weeks after a month-end schedule, left that VM running
+  unprotected, and the row's line said its VM "may be gone". Now the row stops at `protect`, its
+  cell `failed: another row names its VM`, its termination protection unchanged; the refusal says
+  which row is likely wrong, by the VM's `participant` tag (a stale `ip`, as a rule). A conflict
+  that appears after the protection off, by a hand edit within the apply, or by any change while
+  a month-end run interrupted by a restart waits to be resumed (its protection off, on record, is
+  not run again), is still refused by the teardown after the
+  protection off ran: `teardown.py` exits 3 when it was refused, with VMs it read and none of
+  them seen ended, before it sent any termination, such a row stops at `teardown` with
+  `failed: nothing terminated`, and its line says that its VM is still there and, when the
+  `!retire`'s protection off ran, that it may no longer be protected (#1484, below).
+  `protect.py` now writes termination protection on whatever EC2 reads (`set termination
+  protection on again`), since a read can lag behind a `--off` of moments ago.
+- **`teardown.py` checks each VM just before its own try, and reads less to do it** (#1404,
+  items 2 to 5 and 7; its module doc, "Read again"). After an interactive confirmation, and for
+  each round of tries alone once EC2 refused the call for all, the VMs are read again in one call
+  per 100 of those IDs, live and ended together, their tags checked locally, rather than every
+  `--only` slug's lookups again; and just before each try alone, the protection of a live one
+  read unprotected first is read again, and with `--roster` the roster too, a local file, parsed
+  again only when its bytes changed. So a row written during one VM's call is seen before the
+  next VM's, and so is a protection set then, once EC2 reports it: EC2 may still report a
+  protection set moments ago as off (#378), and that VM is then submitted. A VM read unprotected
+  first that a read again finds protected is not submitted after that read (`protected since the
+  first read: kept`), its address kept.
+  `--handed-over`, and a run without `--roster`, still refuse a VM no longer selected (retagged,
+  or gone): `--handed-over` lifts the roster's checks alone. Exit 3 now also needs a VM read,
+  none of them seen ended (a `--strict` run whose kept VM was ended by hand meanwhile exits 1),
+  nor its protection read again failed, and `--help` gives the exit codes. After the question,
+  with `--only`, a roster that doesn't read refuses a run that found no VM too, its free
+  addresses kept (exit 1).
+  The `keep` line's hint gives `protect.py --off --roster … --only <slug>`. The refusal of a VM
+  one row outside the run alone names speaks of a spare handed over by hand only when the VM is a
+  spare's. A `!retire` row stopped after a failed start that `unsynced` tolerated no longer says
+  that its VM runs: `its VM may be stopped (its start didn't succeed), with …`.
+- **`!launch` no longer points a row back at a VM that was replaced by hand** (#1405). A row with no
+  `instance`, launched before #917, names its VM by its Elastic IP. If the VM tagged as the row's
+  has another one, `launch.py` wrote that address into the row; a broken VM replaced by hand keeps
+  the row's tag, so the row could go back to it. Such a row now fails, and its line says what to
+  check before the next `!launch` of it. As before, an `ip` that another row's VM has now is
+  cleared. Also:
+  - a row whose `instance` is another participant's live VM fails the launch; one whose `instance`
+    is gone fails with every cell to clear in one line (`host`, `ip` and `instance`);
+  - an Elastic IP tagged as a row's or a spare's that is on no VM is listed with the command that
+    releases it: it costs money;
+  - `!adopt-spare` no longer refuses a spare that it started because EC2's instance list was late
+    to show the spare's Elastic IP, which its address list had shown on it.
+- **Two scripts that write a roster at once keep each other's changes** (#1406). Each re-read the
+  file just before its write, but two run by hand at the same moment could read before either wrote,
+  and the later write dropped the other's cells. Every script now holds the roster's lock from that
+  read, or from its check that the file is the one it read, to the write. Of two that set the same
+  cell, the later one's value stays, as before.
+- **The spares' record, `spares.json`, keeps every spare** (#1406). A spare that was stopped at a
+  rerun of `!launch` with `spares=N` has no address and was left out: missing from the record, it
+  was never written back, and the host keys read from its console were lost. It is now recorded by
+  its instance, and the bot offers it. A record that doesn't read refuses the launch, where it was
+  replaced by that launch's spares alone. And `!adopt-spare` puts its mark into the record as it is
+  at the end of the run, no longer into the copy it read minutes before.
+- **`!start` and `!stop` of a spare refuse one whose host keys a roster row holds** (#1406), as
+  `!adopt-spare` does: it was handed over by hand and never marked. So does the step that gives a
+  spare its idle stop. And a row that kept the address of a VM torn down, which AWS then gave a
+  spare, no longer starts or stops that spare, when the host keys of both are recorded: the refusal
+  says to clear the row's `ip`.
+- **Two rows at one `ip` refuse the roster in every script that reads it before it acts** (#1406),
+  unless each has an `instance`, as `workshop/admin/README.md` §4 said. The scripts of
+  `workshop/aws/` took such a roster: `!grow-disk` grew one row's VM and never said that the other
+  row was stale, and `!start` and `!stop` left the two rows out and served the rest. They now
+  refuse it before anything is done, with the fix: `!launch` of the row whose VM has the address,
+  which clears the other row's; if both rows keep it, as when neither's VM has it now, a deployer
+  corrects the roster.
+  A run that had begun still writes its work, and another workshop's `!roster sync` or import is not
+  stopped. `teardown.py` refuses it where it reads the roster before it ends a VM, which
+  `workshop/aws/README.md` says; elsewhere it ends the VMs and clears both rows, as before.
+- **`!adopt-spare` keeps on the waker of a row opted in alone** (#1407). With the waker on for the
+  row and not for the whole workshop, the row's waker entry named the VM that the spare replaced
+  until somebody sent `!waker on alice`. The hand-over now opts the new VM in, before its idle
+  stop, as it does where the whole workshop's waker is on; its plan shows the step.
+- **`!status` ends with a line for each waker entry that is no longer its row's** (#1407), five at
+  most: `⚠ alice's waker names another VM than the roster's: send !waker on alice.` It is the line
+  that the bot posts in `#<ws>-fleet-alerts`. No line while a plan of the workshop is approved or
+  applying.
+- **A `!rollout`'s plan no longer fails on a waker config damaged by hand,** nested too deep to
+  parse, or with a number of thousands of digits for a bot's name (#1407): the first is one that
+  can't be read, which the plan says, and the second names no row.
+- **Refusals for a VM's tag name `!roster retag`** (#1522): `!waker on`'s, and `!retire`'s where the
+  VM isn't tagged as the row's. The plan of a `!roster retag` is refused where a volume or an
+  address on the VM is tagged `zab-admin`, which the server's role refuses to tag.
+- `trust_fix.py --start-stopped`, and so `!trust-fix`'s apply, says `not reached: ` and why of a VM
+  whose EC2 read failed, as its plan does; the row gave EC2's error alone when the read that starts
+  VMs had worked. A row with no VM is skipped there too, where, in a roster that names a VM by its
+  `instance`, it counted as not done. `workshop/admin/README.md` §10 gives the hand run without a
+  server with the region and scope tags such a roster needs (#1409).
+- **What `--start-stopped` says of a VM it started** (#1410), in `!rollout` and `!trust-fix`. A VM
+  that EC2 no longer lists after its start read `left running`, with a `!stop` that would find no
+  VM; it now reads that it is no live VM of the workshop's scope. The line of a halt says that the
+  use `or the start` of 3 started VMs in a row couldn't be read. And one whose start could be read
+  ends a run of those that couldn't, so the halt no longer comes a VM early.
+- **`status.py` and `!status` say that a VM stopped during the read though another region can't be
+  read** (#1410). A VM that SSH can't reach is looked up in EC2 a second time, since it may have
+  stopped meanwhile. One region's failed read skipped that for every row, and since the read takes
+  every row's region, `!status alice` too read `unreachable` for a VM that had stopped. The regions
+  that could be read are now read again. The failure is said, as `EC2 lookup failed (…)` and in
+  `--json`'s `ec2_error`, only while a VM is still unreachable.
+- A rollout or a trust fix that halts its starts now says `as the use or the start of 3 VMs in a
+  row that it started couldn't be read`: since 0.2.27 a start that can't be read counts too.
+- **A VM stopped or started during a rollout or a trust fix is seen as it is now** (#1410;
+  workshop/admin/README.md, "Either way" and §2.4). For VMs named by their `instance`:
+  - A row whose `region` is another than the run's is refused before `--start-stopped` starts
+    its VM: `alice's VM i-… is in us-east-2, not us-west-2`. Its VM was started, then stopped.
+  - A VM that was running when the run read EC2, and has been stopped and started since, is
+    reached at its new address: EC2 is read again once the read is a minute old, and when the
+    first connection to a VM fails before the login. The host key is still the one pinned under
+    the instance, and every check of the row is made again. A later read that fails no longer
+    refuses every row left.
+  - A VM that the waker or a `!start` started in the run's first minute is worked on, where its
+    row said `not reached: … is stopped`; it is left running, as before.
+  - A VM that AWS gives, at its start, the address another row still keeps is refused at once,
+    `started, but alice's VM i-… is also carol's in the roster: fix the roster: stopped again`,
+    where its row waited 5 minutes and said `lets no login in`.
+  - A VM the run started, that someone else stopped and started again before the run's own
+    stop, is left running: `started, left running: someone else started it again since; if
+    nobody uses it: !stop alice`. The run compares EC2's `LaunchTime` just before each stop, and
+    where it can't be read it leaves the VM running too, and says so; such a VM was stopped.
+- `scan_hosts.py`, with `--rekey` or without, says `known_hosts NOT written` and why, and exits 1,
+  when it can't write its first pins or take the file's lock, where it ended in a traceback. No key
+  is recorded then, and the roster is as it was (#1411).
+- `scan_hosts.py --rekey`, new in this release (#917), takes the rows it named from the roster's
+  save itself, not from a second read of the roster. If the pins of rows it could not name can't be
+  taken back from `known_hosts`, it names each with the command that removes it and exits 1. It
+  refuses a row recorded in another region than `--region`, naming both (#1411).
+- **A rollout's `agent_clis.py` judges a VM's Codex by its program's SHA-256, and no longer runs it
+  to ask** (#1413; `workshop/admin/README.md` §2), as it judges Claude Code. Before, another program
+  that printed the pin's version stayed, and the rollout said nothing. Now it is replaced, and the
+  row says `codex 0.177.3 (not the pin's file) → 0.177.3`; where the VM's Codex daemon still runs
+  from the changed package, the row fails with nothing changed, and says to stop the daemon first.
+  The hash is `CODEX_BIN_SHA256` in `src/zab/pins.py`. A rollback to a release before v0.2.27, which
+  has none, asks Codex its version, as before. The doctor that the rollout runs afterwards still
+  runs `codex --version`, also where Codex couldn't be replaced. Where either CLI is replaced at the
+  pin's own version, no older version is removed: the previous one stays for a rollback.
+- **A rollout's `agent_clis.py` no longer runs the VM's Claude Code to see whether it is at the
+  pin** (#1413; `workshop/admin/README.md` §2): Claude Code is current when `~agent/.local/bin/
+  claude` resolves to `versions/<pin>`, an executable file with the pin's SHA-256, as
+  `build.sh`'s check has it. Its `--version` ran whatever the link named, unchecked. The pin's
+  path holding other bytes is replaced, and the row says `claude 2.1.311 (not the pin's file) →
+  2.1.311`. A `~/.local/share/claude/versions` reached through a link fails the row, nothing
+  changed.
+- **`!roster remove` and `!roster restore` take several slugs in one plan** (#1428; ORGANIZERS
+  §3.1, ADMIN §3.1a): `!roster remove alice bob carol`, one plan, one approver, no phrase, as for
+  one row. The rows are named as `!retire` names them, each once, never `all`, `spares` or a
+  spare, and the usage lines are `!roster remove slug...` and `!roster restore slug...`. The
+  dry run, and the result, have one line per row, each a one-row removal's. All or none:
+  `roster_sync.py` checks every row before it changes any, at the dry run and again at apply,
+  and when a row is refused (named twice, not in the roster, its mark already as asked, or, for
+  `--remove`, anything provisioned for it) prints a `refused:` line for each such row and writes
+  nothing, so that the plan's refusal shows them all. Otherwise it writes the roster once, with
+  its `.bak`. `roster_sync.py --remove SLUG…` and
+  `--restore SLUG…` take one slug or more, one argument each (a flag given again adds to the
+  first's). One slug prints what it always did, so the setup runbook's step 5 stays right.
+  `!help retire` no longer explains SEL, which its usage doesn't have: it never takes `all`.
+- **One slow answer of the server's metadata service no longer fails a rollout's row** (part of
+  #1430). The scripts take their AWS credentials from the admin server's role, through that service,
+  which botocore asks once, for a second; a script that got none failed with
+  `Unable to locate credentials`, and the command had to be sent again. The scripts, `!waker on`'s
+  among them, now look up to four times over about 7 seconds. Run by hand on a machine without AWS
+  credentials, a script says so up to 13 seconds later than before.
+- **`zab service install` and `uninstall` take as zab's only a unit that zab wrote** (#1435, #1528):
+  a regular file with one link that begins with zab's marker, read without following a link. No byte
+  of a file that isn't UTF-8 reaches a rollout's row. Such a file under a `codex-app-server*` name
+  that the install doesn't write no longer fails it: without the marker it is left alone; with it,
+  the install stops and removes it. Under a name the install writes, a file without the marker still
+  fails it, and changes none (`refusing to overwrite unmanaged unit: …`). `uninstall` names a linked
+  unit and fails, before it stops anything. `zab service install` takes a unit as stopped only where
+  systemd says `inactive` or `failed`.
+- A rollout removes a VM's sentinel only after a `zab service install` that succeeded and wrote
+  none, no longer before every install, so a failed one doesn't cost the VM its sentinel (#1435).
+  The row of a failed service step shows the install's own error, not systemd's `Removed "…"` line.
+- The note of a row whose `config.toml` didn't go in after its release now reads `the new release is
+  installed, but not its config.toml: a bridge already running there runs on, and its next start
+  would run the new release on the old config; roll this row out again` (#1435), true of a fresh VM
+  too, where no bridge runs.
+- `push_config.py --if-idle --auto-result` prints last one bounded, redacted JSON line per row: its
+  outcome (`updated`, `skipped`, `refused` or `failed`), kind and reason, and what the row was left
+  with (#996). It is for an automatic update of idle VMs by the admin server, which isn't built:
+  nothing passes the flag.
+- **A script's ssh session stays open while its command is silent** (part of #1445;
+  `workshop/admin/README.md` §0). ssh now asks the VM for an answer after each 30 s of silence, as
+  the image build's sessions do, and ends the session when the VM has given none for 5 minutes. A
+  command may be silent for many minutes, long enough for a NAT or a firewall to drop its
+  connection, and since the scripts read no ssh config file, a deployer's own `ServerAliveInterval`
+  no longer applied. A VM that is gone in the middle of a command now fails its row after about 5
+  minutes.
+- **The scripts' ssh and scp to a VM read no ssh config file** (part of #1445;
+  `workshop/admin/README.md` §0). `admin_common.ssh_options`, which every session to a VM takes
+  its options from, the bot's and a deployer's by hand, now starts with `-F /dev/null`, as
+  `join_server.py`'s own sessions did. Before, `~/.ssh/config` and `/etc/ssh/ssh_config` applied
+  to what the options left open: they could send a session through a proxy or to another host,
+  add a key to those offered, or name another source of trusted host keys. **Upgrading:** nothing
+  changes on an admin server set up by BOOTSTRAP, nor for a deployer who follows BOOTSTRAP §2.1
+  (the key in `ssh-agent`, named by `ZAB_SSH_IDENTITY`). If you run the scripts by hand and your
+  own config file supplied something for the VMs' addresses, supply it otherwise: a key
+  (`IdentityFile`) by `ZAB_SSH_IDENTITY`, an agent (`IdentityAgent`) by `SSH_AUTH_SOCK`, and a key
+  macOS's keychain held by `ssh-add`. A proxy (`ProxyJump`, `ProxyCommand`) has no replacement:
+  run the scripts from a machine that reaches the VMs' port 22. `deploy.sh` still reads your
+  config file, whose entry for the server BOOTSTRAP §3.6 has you write.
+- **`!new-workshop`'s plan is refused when another user has the new bot's address already**
+  (#1449; ADMIN §2.9). It looked for a taken name in Zulip's bulk user list, which can leave a
+  user out (#1093), and never looked at the address: Zulip then refused the bot at the apply,
+  after the participants' channel was made. The plan and the apply now read that one address
+  (`GET /users/<name>-admin-bot@<organization>`), and say `MISSING: a user has the new bot's
+  address, …, already (a renamed or deactivated bot keeps its address): choose another workshop
+  name`, with nothing made. A read that fails, but for no such user, makes nothing either.
+- **`!roster sync` counts the name of a bot in the participants' channel that the bulk list leaves
+  out** (#1449; ADMIN §3.1a), as when the list has it: the slug it is named after is taken, and
+  that slug's row, once its person has left the channel, is left alone, not removed.
+- **A rebind by hand no longer clears a recorded Zulip ID because the bulk list leaves its user
+  out** (#1449; ADMIN §2.5). `zulip_provision.py` without `--no-rebind` now reads that user from
+  `GET /users/<id>`, as it does with the flag, and decides the row as if the list had them: the
+  ID stays when that user is an active human and the only match for the roster's e-mail among the
+  addresses `zab-provisioner` sees. When another row has that user's e-mail now, a run of the
+  whole roster moves the ID to that row, and a run with `--only` that row refuses it. A read that
+  fails stops the run with nothing changed.
+- **A rebind by hand that clears a row's recorded Zulip ID says so** (#1449; ADMIN §2.5).
+  `zulip_provision.py` without `--no-rebind` clears the ID of a row whose roster e-mail binds
+  nobody, and its output said only `not on Zulip: invite …`. The row's notes now add `warning:
+  zulip_user_id <id> cleared: no active user this key sees has the roster e-mail (they may hide
+  it)`, in the dry run too. A row whose ID it clears for another reason, such as two rows that
+  match one user, names the ID beside that reason. The bots always pass the flag, and clear none.
+- **`!provision zulip` says which rows may still admit their roster e-mail** (#1459).
+  - **After an apply,** a line under its table names the rows it bound that have a VM:
+    `newly bound, with a VM: alice, bob`. Until each row's next rollout and next `!waker on`,
+    its bots and waker may still admit whoever holds its roster e-mail. ORGANIZERS §3.3 gives
+    the sequence, the waker first, that writes the Zulip ID.
+  - **A row refused with `… now matches user <other id>`** gets a line naming the row, the
+    recorded ID and the other user's, who may still drive its agents and wake its VM until the
+    row's next rollout and next `!waker on`. Ask the participant first whether the account is
+    theirs: if so, a deployer rebinds the row by hand (ADMIN §2.5); if not, or if they can't
+    be asked, the sequence closes the row at once.
+- **A participant is admitted by their Zulip ID alone from the first push after their roster row
+  records it** (#1459). Until that push, the row's e-mail still admits whoever holds that
+  address, as before: the items below say which push, and when the upgrade's own restart does
+  it for the waker. From then on the address admits nobody: not another member who comes to
+  hold it, and not the participant's own second account, which waits for a rebind by hand.
+  Before, `push_config.py` and `push_waker.py` wrote the e-mail beside the ID, and the bots and
+  the waker admitted both, so a member who came to hold a row's address could drive the
+  participant's agents and wake their VM.
+  - **The bots** take the ID alone at each row's next `!rollout` from a server on this release.
+    Until then a VM keeps the config it has.
+  - **The waker** takes it at once, from the restart of `!upgrade-server`: it reads no e-mail in
+    an entry that has a Zulip ID, whichever release wrote the entry (SPEC §13.4). A row bound
+    after its last `!waker on` keeps its e-mail there until a `!waker on` that names it.
+  - **A participant whose Zulip account was replaced by a new one** is no longer admitted by an
+    address the new account holds. The organizer confirms with them that both accounts are
+    theirs, and a deployer rebinds the row by hand (ADMIN §2.5, *A rebind by hand*); its
+    `!waker on` and `!rollout` then admit the new account alone.
+  - `!waker on`'s dry run reads `allowlist 1 Zulip user ID(s), 0 e-mail(s)` for a bound row.
+- **`!upgrade-files` reads the deploy record as the upgrade's plan does** (#1462 item 6). Its
+  read of the running release's last bootstrap or upgrade record, `upgrade_files.deployed`,
+  now takes the rule of `deploy.sh`'s and `upgradehelper`'s readers: lines as a text file
+  splits them, a line holding a `[` or other than one `{` skipped before any parse, and one too
+  deeply nested skipped rather than raising. Every difference is on a line `deploy.sh` never
+  writes. The two readers of `wheel` records say, at their code, why they need no such rule.
+- **A `!retire` row's line says what its steps did to its VM, under `unsynced` too** (#1463,
+  item 5, from Codex on #1453). A row with no VM at apply, whose VM steps are `skipped: no VM`,
+  is said to have none: `no VM was found; the waker is off` where its waker step ran, rather than
+  `its VM may be stopped (its start didn't succeed)`. A row left by an apply that stopped after
+  its protection off reads its `start` and `final-sync` cells: `its VM may be stopped (its start
+  didn't succeed)` and `its final sync didn't succeed` where `unsynced` tolerated their failure,
+  rather than always `its VM runs, synced`.
+- **`teardown.py` reads each address again just before it releases it, and keeps a failed
+  chunk's read to its own VMs** (#1463, items 1 and 2, from Codex on #1453). After every
+  termination and its wait, each Elastic IP is read again just before its own release: one that
+  EC2 now shows on anything but a VM the run ended (associated by hand since the first read, with
+  a VM outside the run too), or no longer selected (retagged, or gone), is kept, `keep …:
+  associated with … since the first read: not released`, and so is one whose read fails; the run
+  then fails (exit 1, or 3 for a `--strict` run that kept its VMs and sent no termination).
+  Before, an address free at the first read was released whatever held it by then, and in a
+  default VPC that disassociated it. In a round of tries alone, a read again of more than
+  `IDS_PER_READ` (100) VMs whose one chunk fails refuses that chunk's VMs alone: a VM another
+  chunk found ended goes as any ended VM, its row cleared and its address released, where it was
+  refused before, to be cleared by the next run.
+- Three scripts no longer print a bare `ssh ubuntu@…` to paste, which goes by your own SSH
+  configuration and lists of host keys (#1484). `launch.py`'s warning about `--admin-key` names
+  ORGANIZERS §7.1's login by hand, which pins the VM's key, and §7.2's for a spare. `export.sh`
+  names `collect_exports.py`, which also checks the archive. When `adopt_spare.py` can't start a
+  spare's idle stop again, its command reads no configuration and no list of host keys, so that
+  ssh asks about the key each time, and the line says where to find the answer.
+- **The line of a row that an earlier month-end run held no longer guesses at its VM** (#1484;
+  ORGANIZERS §5, ADMIN §11.5). In a run that went on after a restart, a row stopped at its start
+  could read `its VM is as it was` though its idle stop and its waker were off already; one that
+  the run never came to, `its VM runs`, which nobody had looked at, or `not reached`. Such a row
+  now reads `an earlier run may have done some of its steps, so its idle stop and its waker may be
+  off, and its bridge uninstalled`, then
+  that `!status alice` shows whether its VM runs, and has the whole way back into service, as a
+  cancelled row does.
+- **Where the fleet's waker isn't on, a stopped row's way back says when to leave idle stop off**
+  (#1484; ORGANIZERS §5.3). The line gave `!waker on bob` (if it was opted in), then a rollout with
+  `idle-stop=60`: for a row never opted in, a VM that stops and that no message wakes.
+  The line now gives that rollout without `idle-stop=60` too, for a row that wasn't opted in. With
+  the fleet's waker on, the line is as it was, but for a row whose VM only lost its idle stop, the
+  waker's own step having failed: its `!idle-stop 60 bob` now says `(if it was opted in)`, since
+  `!waker off bob` may have opted it out by name.
+
+  **Upgrade note:** a script or a runbook that matches these lines reads the new words.
+- **The lines after a `!retire` that stopped say only what its cells establish** (#1484, items
+  9 to 14). Where a row's protection off ran, or may have, and its teardown isn't on record as
+  `ok`, the result and the restart report end its line with one sentence: `Its protection off ran:
+  its VM, if it is still there, may no longer be protected (ORGANIZERS §5.3).`, or its `may
+  have run` form when the step failed after it may have lifted the protection, or a restart may
+  have cut it (never after a timeout, which stops the whole apply). A month-end run's row
+  cancelled or stopped by its guard before its teardown gets it too. A row with no VM, one
+  whose protection off didn't run, and one whose teardown is on record as `ok` get none. The line
+  offers no `!protect on` (a teardown that failed after its protection off offered it before):
+  whether it reaches the VM lifted depends on what changed since, so ORGANIZERS §5.3 says
+  once how to protect the VM again, checking that `!protect on`'s plan names each instance the
+  protection off's own output named, and when a deployer does it. A row whose start ran and no
+  step after it says `its VM was
+  running after its start`, where it said `its VM is as it was`. A row left part way after its
+  export ran is sent again without `export`, as a stopped row already was, so its archive isn't
+  made twice. A row with no VM at apply is offered no way back into service (`!waker on bob`
+  before), and the restart report lists its `skipped: no VM` steps as skipped, never done, and
+  says `No VM was found` where it said `Its VM is as those steps left it`, or, retired,
+  `retired, no VM found (… skipped)` where it said `every step done`.
+- **A `!retire` stops a row whose tag moved to another VM since its approval, and names the VM
+  approved where its protection off ran** (#1484, items 24 to 27; ADMIN §3.3, ORGANIZERS §5.3).
+  Just before a row's protection off, and just before its teardown, the bot reads which VM
+  carries the row's tag, as a month-end run already did. On another VM, a second one or none, or
+  when EC2 can't be read, the row stops there, its cell `stopped: its VM changed (i-… → i-…)` or
+  `stopped: its VMs can't be read`, where the script acted on whatever had the tag by then, and
+  a teardown that found nothing counted as done. The sentence on a row's protection off, in the
+  result and in the restart report, now ends with ``The VM it was approved for: `i-…`.``, and
+  the step's audit record holds it as `vm`. ORGANIZERS §5.3 says to approve `!protect on bob`'s
+  plan when its dry run names that VM, even beside a second one that carries the tag.
+- **A month-end row cancelled during its run gets the commands that put it back in service**
+  (#1238): `To put it back in service instead: …`, the waker and a rollout with the row's own
+  release and the fleet's idle-stop minutes, whichever steps before its teardown ran, where the
+  line spoke of `the commands below the steps it ran` and gave none. It says that the rollout
+  restarts the bridge, which interrupts a turn running on the VM.
+- **A `!retire … export` never names an archive that isn't there** (#1484, item 17). For a row not
+  provisioned `collect_exports.py` has nothing to export and exits 0, and the row's `export` cell
+  read `ok`. When no new archive was stored it now reads `failed: no archive`, which stops the row,
+  or under `unsynced` is said in the headline (`torn down unsynced: bob (export failed)`).
+- Under `unsynced`, a row whose idle stop off failed is no longer said to run: `its VM ran after its
+  start, and may have stopped since (its idle stop off didn't succeed)` (#1484, item 18).
+- A row stopped at its own start reads `its VM may have been started with the other
+  rows', and is otherwise as it was`, where it read `its VM is as it was`: the plan first starts
+  every row's VM at once (#1484).
+
+  **Upgrade note:** a script or a runbook that matches `the commands below the steps it ran`, or a
+  row's line that ends `(ORGANIZERS §5.3).`, reads the new words.
+- **`scan_hosts.py --rekey` and `!waker on` take a spare's VM for a row only by the row's
+  `instance`** (#1484, items 6 and 7). A row without one, whose `ip` is stale (its VM gone, its
+  Elastic IP released by hand), may find at that address a spare that AWS gave it since, and the
+  waker's opt-in took it, so the waker could start the spare for that row. Both now refuse such a
+  VM, nothing changed: `the VM i-… at its ip is
+  tagged participant=zab-spare-N, a spare …`. A spare handed over by hand before #917, named by
+  its Elastic IP, is refused the same way, since neither can tell it from a stale address: name
+  it as ORGANIZERS §7.2 names one now (its `instance` and `host_keys` from `out/spares.json`),
+  run `scan_hosts.py` without `--rekey`, then `!waker on` it. `teardown.py` reads each address
+  just before its release by its allocation ID, one record however many Elastic IPs the
+  workshop has; and a run refused at its first check, the roster not reading, whose only VMs
+  read are protected spares, exits 3 (no termination sent, each VM still there), where it
+  exited 1.
+- **A refused `!adopt-spare` says what it leaves** (#1488). After a refusal, a stopped spare that
+  the adoption had started is left running, and one that was handed over by hand may have no idle
+  stop to stop it: the refusal now ends with the `!stop` for it, unless the VM is going down
+  already. A refusal because the spare's key couldn't be pinned said `nothing changed`, even after
+  that start; it now says `nothing held, retagged or written`, as the others do.
+- **`!adopt-spare` asks the VM itself before it retags it** (#1488). A deployer who gives a row a
+  spare by hand (ORGANIZERS §7.2, "A broken VM") changes their own copy of the roster, so the
+  server still offered that VM, and an adoption retagged it as the late joiner's before
+  `push_config.py` refused it. `adopt_spare.py` now reads the VM's own record and hostname, over
+  the SSH connection it already pins, before it holds the spare's idle stop or retags anything,
+  and refuses unless they are that spare's. A stopped spare is started first, since only a
+  running VM can be asked, and is left running after a refusal. A spare without `host_keys` in
+  `spares.json` is now refused at the dry run: its record can't be read over a pinned connection.
+  ORGANIZERS §3.7 says how to record its fingerprints, or to replace it.
+  A hand-over by hand cut before its step 4 still reads as the spare, so the rule stays: never
+  name such a spare in `!adopt-spare`.
+- **`check_keys.py` says which rows still hold a bot key that no longer works** (#1489). After every
+  bot was given a new key, each workshop needs a `!provision zulip`, a `!waker on` and a
+  `!rollout`, and nothing said that one was forgotten. A deployer now runs this read on the admin
+  server (BOOTSTRAP §17 step 7): one request to Zulip, then a table of the rows whose copy in
+  `out/`, at the waker or on the VM isn't the current key, with the plans that write it again. It
+  changes nothing and prints no key.
+- **`!provision zulip all` is no longer refused whole for one row it refuses** (#1489), such as one
+  whose binding changed. The plan names the rows it skips first, `refused, and skipped by the apply
+  too (1): carol`, each with its reason in the table, and approving it provisions the others; the
+  result ends `❌` while a row is skipped. The apply never provisions a row that its plan showed as
+  refused, whatever changed in Zulip meanwhile: send the plan again for it. A plan in which every
+  row is refused, or a row has a note of another kind, is refused whole as before.
+- **A bot's key file is replaced whole** (#1489). `!provision zulip` emptied a row's
+  `codex.zuliprc` in `out/` and then wrote it, so a full disk, or a run killed at that moment, left
+  the row a damaged key. The new file is now written beside the old one and renamed over it.
+  `push_waker.py` does the same with the copies it installs on a waker's own host.
+- **`!start`, `!stop`, `!grow-disk` and `!teardown` count a row without a name too** when they look
+  for two rows at one `ip` (#1406), as the admin scripts do. Such a row, its name deleted by hand,
+  was passed over.
+- **`!status` gives no `!waker on alice` that is refused** (#1407). A row whose VM a `!teardown`
+  ended keeps its waker entry until a `!waker off`; the entry is compared with the row again once
+  the row has a VM.
+- **`!adopt-spare`'s plan says when the waker's config can't be read** (#1407), where it said that
+  the row's waker isn't on.
+- **After a compromise, every bot the provisioner owns gets a new key, the admin bots aside**
+  (#1489; BOOTSTRAP §13.3 step 6, §17 step 7; ADMIN §1.7). `GET /bots` gave the provisioner's
+  old key the current key of every bot it owns, not only of the rows a backup holds. The new
+  `workshop/admin/regenerate_bots.py` regenerates the key of every bot that `GET /bots` lists for
+  the new key, once per server. It leaves the admin bots, which it knows by the e-mails of the
+  secrets' `global.zuliprc` and `bots/*.zuliprc`, never by name. It reads no roster, keeps none
+  of the new keys, and deactivates, deletes and unsubscribes nothing.
+  - Its dry run lists each bot it would regenerate or leave. It names apart, under `look at:`,
+    a bot unlike those zab makes. Under `WARNING:` it names a bot named like an admin bot whose
+    e-mail no secrets file holds, and a bot a secrets file names that isn't named like one,
+    which makes it exit 1 until the file is put right or the bot given back its name.
+  - A failure partway is a `FAILED:` line and exit 1. A second run is safe.
+  - BOOTSTRAP §13.3's step 6 is now this pass, in place of a roster run per workshop.
+  - In §17's step 7 the pass runs first, then each workshop's `!provision zulip all`, which
+    writes the bots' new keys to `out/` and regenerates nothing. It replaces a roster run by
+    hand, which took a retired row too and so never exited 0 in a workshop with one.
+  - That plan names a row it refuses, and skips it. The row loses its agents until a deployer
+    rebinds it (ADMIN §2.5).
+- **After a compromise, the runbook says what the pass over every bot leaves to the plans after
+  it** (#1489; BOOTSTRAP §13.3 step 6, §17 step 7; ADMIN §1.7). A bot's owner can change its
+  name and its e-mail, and the plans find a row's bots by name: nothing in the pass or the plans
+  detects a bot that the provisioner's old key changed, or made, to pass for a row's. Only its
+  user ID says which bot it is.
+  - BOOTSTRAP §13.3 step 6's end rule now takes a run that failed on a bot only once that run
+    printed its last line and no warning that ends `The pass exits 1 until then`, and each bot
+    it failed on had a new key by hand since.
+  - After a regeneration Zulip refused, the warning for a bot named like an admin bot that no
+    secrets file names says its key is unknown, new or not, no longer that its new key is saved
+    nowhere.
+- **A `!rollout` never replaces a VM's working key files by a damaged one** (part of #1489), as an
+  edit by hand, or a `!provision zulip` killed at its write, may leave in the workshop's `out/`.
+  The row failed only once both files were on the VM and its bridge was restarted: with a file
+  that doesn't parse both bots were down, with a blank key that bot. The row is now refused before
+  any file goes to its VM, in the plan's dry run too, in the reader's words and never the file's
+  text: `…/out/alice/codex.zuliprc: the key in [api] is blank, or holds a space`. `!provision
+  zulip hold alice` writes the file again. `push_config.py` run by hand still does the other rows;
+  a plan is refused with the row named, as for a key file that isn't there.
+- **A `!rollout` gives the waker a row's new keys too** (#1489). The waker holds copies of the bots'
+  Zulip keys, and only `!waker on` wrote them: a row whose bots got new keys after it couldn't be
+  woken until someone sent `!waker on` again. A rollout now begins with `push_waker.py --refresh`,
+  which copies the keys of its rows whose waker is on. It turns no row's waker on. A row whose VM
+  is no longer its own, or whose participant was rebound, or bound to their Zulip ID since its
+  last `!waker on`, is left as it is, with a line `not refreshed: …`: it needs a `!waker on`.
+  - **A rollout that copies a row's keys restarts the waker once.** One waker serves
+    every workshop on the server. It stops within 30 seconds, starts again about 5 seconds later,
+    and catches up: a message sent meanwhile still wakes its VM, a little later. The catch-up
+    goes back 5 minutes and 100 messages a bot at most.
+  - **A run killed among its writes** may leave a row with one new key and one old. The next
+    rollout, or `!waker on`, copies both again. Every run that writes the waker's directory, `!waker
+    off` too, first removes the temporary copy of a key that a killed run may have left there.
+- **`!waker on` never gives the waker a bot's key file that no client can use** (part of #1489), as
+  an edit by hand, or a `!provision zulip` killed at its write, may leave in the workshop's `out/`.
+  Such a file was copied and reported as a success. One that doesn't parse, or lacks a line, then
+  stopped the workshop's waker; one with a blank key left that bot alone without wakes. The plan is
+  now refused, with the row, the file and what is wrong with it, never its text: `waker deployment
+  refused: alice: …/out/alice/codex.zuliprc: the key in [api] is blank, or holds a space`. Nothing
+  is written, for any row, and the waker keeps the copies it has. `!provision zulip hold alice`
+  writes the file again.
+  - A key file that can't be opened is refused before anything is written too. Before, the other
+    bot's new key could be copied first.
+  - A `!rollout` leaves the waker's copies of such a row as they were, as before; its line
+    `not refreshed: alice: …` now says what is wrong with the file, not only that it is malformed.
+- **A `!rollout`'s first step waits for AWS credentials that come late,** as the other scripts do
+  (part of #1430): one slow answer of the server's metadata service no longer stops it with
+  `EC2 can't be read: NoCredentialsError`.
+- **The admin scripts refuse a zuliprc that no client can use** (part of #1489): one whose e-mail or
+  key is blank or holds a space, or whose `site` is no server's address, such as one with a port
+  that isn't a number. The refusal names the file and what is wrong with it, never its text. Before,
+  a script took such a file and failed at its first request to Zulip. No command of zab writes one:
+  only an edit by hand makes it. Every other `site` is read as before, with a `/` at its end, a port
+  or a path. For a participant's bot whose file doesn't read, `!deactivate-bots` and `!retire` now
+  fail the row in the same words and leave the bot, and `!provision zulip hold` for the row writes
+  the file again. Before, they could say `absent`, a success, with another account's bot active.
+- `!roster retag alice` corrects the tags that say whose a VM is (#1522): `participant=alice` and
+  `Name=ws-alice` on the VM that alice's row names, its volumes and its Elastic IP, as `launch.py`
+  sets them. Until now a VM with another tag, a login from before slugs, say, needed a deployer's
+  AWS commands, and `!protect`, `!teardown`, `!retire` and the waker didn't take it as alice's. The
+  VM is the one of the row's `instance`, or, for a row without one, the VM at its `ip`, only if its
+  `host` names that VM's present tag or the tag is the slug already. A VM not shown to be that
+  row's alone is refused: tagged as another row's or a spare's, named by another row or a spare's
+  record, without a `participant` tag, outside the workshop's scope tags, with a volume on another
+  VM too, or with a second VM tagged as the row's. The plan takes two approvers, or one global
+  admin, and the phrase `retag alice`; with every tag right already the bot answers `☑`. ADMIN
+  §3.3 and the upgrade notes send it where they had blocks for a terminal. It runs
+  `adopt_spare.py` with a new flag, `--retag`; the server's role needs no new permission.
+- **The admin bots read a run of spaces between a command's words as one space** (#1533). Zulip
+  shows two spaces in a row as one, and the bots refused them with `❌ separate the words with
+  single spaces`, which nothing in the message showed. Every command they read, in a channel,
+  after their mention or by DM, `!approve`'s phrase and `!roster import`'s line with its link
+  included, now takes any run of spaces between two words, and at the line's end, as one. The
+  plan, its approval line, its result and its hash are the single-spaced command's. A quoted
+  value keeps its own: a channel's name in `channel="…"` still has single inner spaces, and a
+  gift step's text in `gifts_step="…"` keeps what admin.toml's loader takes, and the name in
+  `!roster import`'s upload link its own. Any other white space after the `!`, such as a tab or
+  a no-break space from a paste, is refused in words that name it, ``❌ separate the words with
+  ordinary spaces: the command has a tab, a no-break space or other white space``, where the
+  refusal named an unknown command or another word. It is never read as a space: where Zulip
+  shows a space, no white space can make another command, row or value than the sender sees.
+- **`!roster add other-slug` gives a row to someone `!roster sync` left out** (#1534; ORGANIZERS
+  §3.1, ADMIN §3.1a), named by the slug on their `o` line, their row in the other workshop: an
+  organizer who wants a test VM in the new workshop, or someone who is to have a second VM. The
+  row is the one a sync gave them before, its slug from their name and unique on the server,
+  which `!roster rename` changes before anything is made for it. The plan, one approver and no
+  phrase, is the sync's `+` line for them, then `; their VM in <ws> (<slug>) stays theirs`, and
+  the sync's `next, …` line. The script finds the person again at each dry run and at apply,
+  never from an earlier plan, and refuses, with `nothing written`, a slug of this roster, a
+  person with a row here already, and a slug that leaves nobody out now; an apply whose row is
+  no longer the approved one is refused too. ORGANIZERS §4.1 and the setup runbook's step 19 say
+  `!roster add` first for a late joiner who was left out, since `!adopt-spare` takes no other
+  workshop's slug, and ORGANIZERS §3.8 gives the announcement a sentence for those people. Admin
+  e2e A22 takes the left-out path where e2e's roster records a VM for `zab-tester2`.
+- **`!roster sync` gives no row to a subscriber who has a VM in another workshop** (#1534;
+  ADMIN §3.1a, ORGANIZERS §3.1). A new subscriber whose Zulip user ID is on a row of another
+  workshop on the server that is not excluded and records a VM (an `ip` or an `instance`) keeps
+  that VM and gets no row here. Before, they got a row with a suffixed slug (`<name>-2`), which
+  organizers then removed one by one. The plan names each on an `o` line of their own, after the
+  `+` lines, with that row's slug and workshop and, when it has one, its `keep_until`; the
+  summary line counts them last (`…, 5 unchanged, 1 with a VM elsewhere`). A sync whose only
+  news they are ends `nothing to change: every subscriber has a row here or a VM in another
+  workshop, and every row is theirs`, and an apply that would add someone whose VM there ended
+  after the plan is refused, as for any other change. A row of theirs elsewhere with no VM
+  (provisioned only, torn down or retired), excluded there or without their ID leaves no one
+  out, and another person's row and a retired slug still give a suffixed row: once no other
+  workshop has a VM of theirs, the next sync adds them. `!roster add <slug>` gives them a row
+  all the same. Rows already in a roster are unchanged.
+- **`!stop all` and `!start all` no longer send you to another region for a row with no VM**
+  (#1536; ADMIN §3, action 6). In a workshop outside us-west-2, `power.py --all` listed a row
+  with no VM, such as one `!roster remove` excluded before the launch, as `skip <slug>: its VM
+  is in us-west-2, not <region>`: it read the row's empty `region`, which only the first
+  fleet's VMs have, before it looked for a VM. A row with no `ip` and no `instance` is now
+  told so first, in any region: `skip <slug>: excluded from the roster (!roster remove), no
+  VM` for an excluded row, and for any other `skip <slug>: no ip in the roster (no VM yet)`,
+  the words the workshop's own region already printed. `--only` refuses such a row in the
+  same words. A row with a VM in another region, recorded or the first fleet's, reads as
+  before, and the counts are as before: a row with no VM is no failure.
+- `!roster sync` says on a new row's line when its person hides their address from the key that
+  reads the channel. What it writes is unchanged. ORGANIZERS §3.1 gives the line's bracket, and
+  what to compare when the roster also has rows from a CSV; ADMIN §3.1a gives when the bracket
+  is printed (#1538).
+- **Every VM is told the Lean version it has, from the VM, whatever release is rolled out to it**
+  (part of #1539, ahead of the image's move to Lean v4.36.0). The agents' instructions, which
+  every rollout sends every VM, and the participants' quickstart name no Lean or Mathlib version
+  any more: the instructions send the agents to the Lean entry of their tools section, made from
+  the VM's own `/etc/zab/tools.json` as `!tools` is, and to `lean --version` in
+  `~/lean/workspace`; comparator "on one Lean version only: the one its entry in the tools
+  section above names" or, without one, the image's `comparator-run` in its first three lines.
+  Before, the next image's pins would have told the agents on every older
+  VM that it had the new version. The quickstart says `!tools` shows the version ("where it lists
+  no Lean, ask an agent"). The Oct 9 image's list, which a rollout installs where an image has
+  none, goes only to an image built before the images' own lists, never to a later one that lost
+  its own (`tools: left alone: this image writes its own list
+  (/usr/local/share/workshop/tools.toml)`), and its comparator entry names v4.34.1.
+  `lean-project`'s note on a project it can't link names every shared copy, "the shared copies
+  are …", where a VM has more than one.
+- **A command sent as code with a tab or a no-break space right after its verb gets the hint**
+  (#1543), `❌ not run: your message is formatted as code, …`, as one with a space there does: the
+  bot read the verb up to the first space only, and left such a message unanswered, while its
+  plain resend gets `❌ separate the words with ordinary spaces: …` (#1533). Nothing else changes:
+  the hint still answers only a message that is, whole, one command formatted as code.
+- **A row that keeps only its host no longer reads as having a VM** (#1545; ADMIN §3.1, §3.1a,
+  ORGANIZERS §3.1). A teardown, `!retire`'s included, keeps a row's `host` so that its slug goes
+  to nobody else. As before, `!roster import` refuses to remove or rename such a row,
+  `!roster remove` and `!roster rename` refuse it, and `!roster sync` keeps it when its person
+  leaves; they now say `<slug>: keeps its host (<host>), with no VM in the roster` where they
+  said `has a VM (<host>)`: what the roster records, since its VM may still be there. The
+  last three name its end `!retire <slug> unsynced, unless retired already: approve it only
+  if its plan finds no VM for <slug>`, since `!retire` takes such a row only `unsynced`, and
+  that plan ends unsynced any VM it finds with the row's tag. The import's
+  refusal for a row with a VM and its `host` no longer says
+  `tear it down first`, since the teardown keeps the refusal: it says `…, after a teardown too,
+  so that its slug goes to nobody else; keep it in the CSV, under its slug, and send !roster
+  import again`, and its refusal of a region change says to leave the cell empty.
+  `!roster import` still doesn't read what is named after a new row's slug, as the
+  sync does; ADMIN §3.1 says why.
+- **`!stop all` and `!start all` are the rows with a VM** (#1550; ADMIN §2.5, §3 action 6;
+  ORGANIZERS §1.2, §3.7), as `all` of `!protect`, `!trust-fix`, `!waker on`, `!final-sync`,
+  `!export` and `!uninstall` already was. A row without one, not launched yet or torn down, was
+  among the plan's targets and counted in its phrase `stop <n>`, while `power.py` skipped it: a
+  workshop whose rows had no VM got a plan whose dry run said `nothing to do`, offered for
+  approval. Such a row is no target now, so `<n>` is the number of VMs the plan names, one
+  already stopped included (its dry run's `unchanged`); the dry run still lists the row as
+  `skip` where the bot passes `power.py --all`, as when no row retired or excluded keeps a
+  VM. A workshop with no VM at all gets no plan: ``❌ P-n refused:
+  !stop: `all` names no row with a VM (an ip or instance in the roster), so nothing runs; nothing
+  was done``. A row with no VM recorded for another region no longer refuses the whole plan.
+  Named, a row with no VM is refused as before: by the plan's dry run, or by the bot for one
+  recorded for another region, excluded or retired. Beside an excluded row with a VM, which
+  only a launch by hand gives, a `!stop all` of at most half the fleet's VMs takes no phrase,
+  as for rows named: the rows without a VM no longer make one.
+- **A row with no VM says so, in the scripts' words too** (#1550). `power.py` lists a row whose
+  `host` is kept, as a teardown keeps it, as `skip <slug>: no ip in the roster (no VM recorded,
+  its host kept)`, no longer `(no VM yet)`. `launch.py` and `admin_common.Addresses.shared`
+  (through `--start-stopped`) no longer say `its VM is in <region>` of a row with no `ip` and
+  no `instance`: `launch.py` reads `no VM yet, recorded for <region>; rerun with --region
+  <region>`, or `no VM in the roster, its host kept, recorded for <region>; rerun with
+  --region <region>`; in a roster that names a VM by its instance, `--start-stopped` refuses
+  the row as `no VM in the roster (no ip or instance)`, with `, recorded for <region>` where
+  it records another. A row with a VM reads as before.
+- **A rollout of `all` that leaves rows out no longer makes the others' shared setting the
+  workshop's, and its plan says so** (#1559; ADMIN §2.8; ORGANIZERS §2.4, §3.5). A done
+  `!rollout VERSION all` that didn't name one of the five settings kept since 0.2.24 (#1147:
+  `steer`, `multi-party`, `raw-log`, `unmentioned`, `claude-effort`) gave the workshop the value
+  that every row it reached had, or cleared the workshop's where they all followed the default.
+  `all` leaves out a row with no VM and an excluded one, so a value named for one row alone,
+  rolled out before the others were launched, reached every VM launched or adopted later; and a
+  `multi-party=off` that an earlier `all` had set could be cleared by one row that had missed
+  it. Now, when `all` left out a row that is still in the workshop (one with no VM, or an
+  excluded one that has a VM), such a value becomes the workshop's only if the last rollout of
+  `all` to name that setting asked for it, as in the bare retry of an `all multi-party=off` that
+  failed; otherwise the workshop's stays as it was. With no row left out, nothing changes.
+  **What it costs:** a setting changed row by row, never with `all`, isn't passed on to a later
+  VM while a row is left out, the kill switch `multi-party=off` included. **The plan says so
+  before you approve it:** right under its first note, a line `**Not passed on** (#1559): …`
+  names each such value, what a VM launched or adopted later gets instead, and the command that
+  passes it on, such as `!rollout VERSION all multi-party=off`. Where the workshop so keeps a
+  setting that the release rolled out doesn't have (`unmentioned` before 0.2.19), another line
+  says that `!adopt-spare`, or a bare `!rollout` of a VM launched later, is refused. **After the
+  upgrade,** no workshop's recorded settings change: a rollout recorded before it is read as it
+  was then. `!status all`'s last line, **A spare gets**, shows them, and `!rollout VERSION all
+  <setting>=<value>` corrects one, for every row it reaches too.
+- **A VM that `!launch` gives to a row that had one before starts from the workshop's settings**
+  (#1559; ADMIN §2.8, §3 action 4; ORGANIZERS §3.5, §4.1), as one from `!adopt-spare` does. Of
+  the five settings kept since 0.2.24 (#1147: `steer`, `multi-party`, `raw-log`, `unmentioned`,
+  `claude-effort`), such a row kept its earlier values: torn down, then launched again after a
+  `!rollout … all multi-party=off`, it came back with multi-party on. The launch now drops the
+  row's record, and its first rollout gives it the workshop's. A value named for that row alone
+  must be named again in that rollout: the launch's plan says so, and lists each such value. A row
+  whose VM is still there keeps its settings. **After the upgrade,** this holds for each `!launch`
+  that the new server applies. A row launched again before the upgrade still
+  has its earlier values, rolled out since or not: `!status <slug>` shows them, as not confirmed
+  until a rollout has written them, and naming a setting in its rollout changes it.
+- **`launch.py` says `no VM in the roster yet`** (#1559 item 7) of a row never launched that is
+  recorded for another region, where it said `no VM yet`: the row can have a VM that the roster
+  doesn't record.
+- **`!rollout VERSION all` and `!idle-stop N all` are the rows with a VM** (#1559; ADMIN §2.5, §3
+  action 4; ORGANIZERS §1.2, §3.5, §4.2), as `all` of `!stop` already was (#1550). A row without
+  one, not launched yet or torn down, was among the plan's targets, and `push_config.py` failed
+  it (`no IP address for '<slug>' in the roster …`), so the dry run failed and the plan was
+  refused: one such row kept `all` from working. It is left out now, of the plan and of
+  `<n>` in the phrases `rollout <n>` and `idle-stop <n>`, and of `!rollout VERSION
+  every-workshop`'s count. A workshop with no VM gets no plan: ``!rollout: `all` names no row with
+  a VM (an ip or instance in the roster), so nothing runs``. The settings kept since 0.2.24
+  (#1147) follow: a row without one keeps the record it had. Named, such a row fails the dry run
+  as before.
+  **After the upgrade,** a `!rollout` or `!idle-stop` of `all` no longer tells you of a row whose
+  VM is missing: `!status all` does.
+- **A row with no VM is said to have none when its `region` is another's** (#1559 item 1; ORGANIZERS
+  §3.7). The bot refused it with `a selected row's VM is outside this workshop's region
+  <region>`; it now reads `<slug>: no VM in the roster (no ip or instance), recorded for <its
+  region>, outside this workshop's region <region>`. A row with a VM reads as before.
+- **`!roster import` warns of a new row's slug that a bot or a sandbox is still named after**
+  (#1561; ADMIN §3.1, ORGANIZERS §3.1). Its plan gives each such row a line under the counts,
+  `warning: <slug>: a bot named Codex · <slug> exists: !provision zulip may give it to a row with
+  the slug; if it is not theirs, reject this plan and give the row another slug`, or the same for
+  a key in the workshop's `out/` or a `#<slug>-sandbox`, and refuses nothing, so that a roster
+  made again for the same people can get their bots back. It is the rule by which a row taken
+  out or renamed is warned of a bot or a sandbox found by name alone. A row warned of for a bot
+  or a sandbox alone, once imported, can still be taken out by a CSV only until the first thing
+  is made for it: its `!launch` (the roster keeps its `host`, after a teardown too) or its
+  `!provision zulip` (a bot's key in `out/`, its `zulip_channel_id`), whichever comes first,
+  holds it from then on. One warned of for a key in `out/` is refused from its import on, so
+  reject its plan unless the key is theirs. The plan's dry run makes three Zulip reads for it,
+  `GET /users`, `GET /bots` and `GET /streams`, with the provisioner's key, and a read that fails
+  gives one warning in place of these lines.
+- **`!roster import` keeps a row for which `!provision zulip` wrote a bot's key or recorded the
+  sandbox, as `!roster remove` does** (#1561; ADMIN §3.1, ORGANIZERS §3.1). A CSV that leaves
+  out or renames a row whose bot's key is in the workshop's `out/`, or whose `zulip_channel_id`
+  is recorded, is refused, nothing
+  written: `<slug>: its codex bot's key is in out/<slug>/: removing or renaming it is refused, so
+  that no new row with its slug may get its bots and sandbox; keep it in the CSV, under its
+  slug, and send !roster import again`, in the words `!roster remove` and `!roster sync` use for
+  the same hold. Before, such a row was removed when it had no VM and nobody on Zulip, which
+  freed a slug whose bots and sandbox `!provision zulip` may give, by name, to the next row with
+  it. For someone who will not come, keep the row and `!retire <slug> unsynced`. A bot or a
+  sandbox found by name alone, with nothing recorded for the row (a leftover of the slug's
+  earlier life, or of a provisioning run cut short), doesn't hold it: the row goes, as before,
+  with a `warning:` line under the counts, where `!roster remove` and the sync keep it. The bot
+  now passes `--out-dir` to `roster_import.py`, which requires it, as `roster_sync.py` does. The
+  warning's names are read with the provisioner's key, `GET /bots` and `GET /streams` once, and
+  a failed read refuses nothing; a refusal for a check that fails says `cannot check its bots'
+  keys, VM, address and login`.
+- **`!roster remove`, `!roster rename` and `!roster sync` name an end that works for a held row
+  that was never launched** (#1587; ADMIN §3.1a, ORGANIZERS §3.1). For a row with bots, a sandbox
+  or a repository and no VM in the roster, they named a plain `!retire`, which refuses such a row.
+  They now name `!retire <slug> unsynced, unless retired already (no VM in the roster: any VM its
+  plan finds with its tag goes too, unsynced)`. A row with a VM, and one that keeps only its host,
+  get the words they had, and `!retire` itself is unchanged.
+- **Where the server can't read a workshop's `out/`, the roster commands say who repairs it, and
+  such a slug is never taken for a free one** (#1587; ADMIN §3.1a, ORGANIZERS §3.1). A departed
+  row whose keys can't be read, and the refusals of the sync, `!roster remove` and
+  `!roster rename`, now end `a deployer repairs out/ on the server first, then request … again`,
+  where the sync's said only to request it again. A departed row that can't be checked, for this
+  or because EC2 can't tell, no longer has `!retire` named as its end: it may hold nothing. A new
+  row's slug whose `out/<slug>` is a symbolic-link loop read as free, and `!provision zulip` then
+  had nowhere to write its keys: `!roster sync` and `!roster add` now pass over it to the next
+  suffix, and the `+` line says `<slug> counts as taken: out/<slug>/ can't be read (…), which a
+  deployer repairs on the server`; `!roster rename` to it is refused. With an `out/` that can't be
+  searched, `!roster add`, and a sync with a row to add, are refused with the reason, where the
+  script ended in a traceback.
+  **Upgrade note:** a script or a runbook that matches `its end is !retire's` or `(!retire)` for a
+  row with no VM, or `request !roster sync again`, reads the new words.
+- **`!roster sync` says when another Zulip user has a row's old e-mail now** (#1587; ADMIN §3.1a,
+  ORGANIZERS §3.1). Under the line that names the rows with a VM whose e-mail it replaces, a
+  second one, `old e-mail held now by another Zulip user: alice. …`, names those whose old
+  address an active user has, as far as `zab-provisioner` sees: that account may drive the row's
+  agents and wake its VM until ORGANIZERS §3.3's sequence, and once the plan is approved
+  `!provision zulip` no longer refuses the row for it. The line gives neither the user's name nor
+  their ID.
+- **A bot's key in `out/` that the server can't read refuses a row's removal, by any path**
+  (#1587; ADMIN §3.1, ORGANIZERS §3.1). `!roster import`, `!roster remove`, `!roster rename` and
+  `!roster sync` read a row's keys in `out/<slug>/`, or in the legacy `out/<login>/` when
+  `out/<slug>/` is missing and the login differs from the slug by case alone, and now take any
+  error but a missing path as records they can't read: a symbolic-link loop, a file where a
+  directory goes, or a directory they can't search, on either directory or on a key. Before,
+  a loop or a file there read as no key, so a CSV could take out a row whose keys were in the
+  other directory, and the sync remove it. Now the import
+  refuses, nothing written, `<slug>: removing it: cannot check its bots' keys, VM, address and
+  login: [Errno …] …`; `!roster remove` and `!roster rename` say `refused: <slug>: what it holds
+  can't be checked: …`; the sync keeps the row and says so. Only a hand on the server makes such
+  a path: ask a deployer to repair `out/` there, then send the command again. A new row's slug
+  with such a path gets a `warning:` line, never a refusal, as before.
+- **`!roster sync` keeps a row's e-mail to its person's address in Zulip,** as it keeps the name
+  (#1629; ADMIN §3.1a, ORGANIZERS §3.1). It wrote the e-mail once, when it made the row. Now an
+  address that changed, or that `zab-provisioner` sees where the row had Zulip's placeholder, is a
+  line of the plan, `~ alice: e-mail "…" -> "…"`, and the counts end `, 1 with a new e-mail`; it is
+  part of what is approved. A hidden address, or one the scripts refuse, never replaces the one
+  the row has. An address that another row still has changes neither row, says so on an `=` line,
+  and never refuses the sync. Approving writes the roster alone: git's `user.email` is set at a
+  VM's first boot or a spare's hand-over. A line near its end, `new e-mail, with a VM: alice. …`,
+  names the rows whose VM and waker may still admit whoever holds the old address, until ORGANIZERS
+  §3.3's sequence (#1459). ADMIN §3.1a says why no plan line links a row from a CSV to a
+  subscriber whose address the key can't see, and what organizers do instead; ORGANIZERS §3.1
+  says what to compare for such a row without a name (#1558).
+  **Upgrade note:** the first `!roster sync` after the upgrade may show `~ …: e-mail` lines for
+  rows made earlier, whose participants have since changed their address or let moderators see
+  it. Approve it; for a row the `new e-mail, with a VM` line names, send §3.3's sequence too.
+- **A script's table no longer ends its lines in blanks** (part of #1648). Its last column was
+  padded, so one row's long note made every line as long, and a result's post in Zulip, which shows
+  the last 4000 characters of a long one, held fewer rows.
+- **`push_config.py --uninstall` (`!uninstall`, `!retire`) removes the sentinel's unit only where it
+  is zab's own file** (#1648): a regular file, no link and with no other link, that begins with
+  zab's marker. A FIFO under its name held the uninstall until its 180 s were out, and a link or a
+  hard link to a file with the marker was taken for zab's and removed. Now each is left as it is,
+  and its sentinel, if one runs, and a row that is `ok` says so in a note:
+  `zab-sentinel.service left: …`. For a linked one the row fails with the refusal of `zab service
+  uninstall`, which names it: `uninstall refused, this unit's file is linked: stop it, remove the
+  file, retry: …`. (On a VM still on 0.2.26 or older, that command itself removes a linked unit
+  whose target has the marker.)
+- **`zab setup-repo`'s last words on a clone without files, and on an empty repository** (#1718). A
+  directory whose `.git` has no index is now said to be that, `has no git index (an unfinished
+  clone, or nothing added yet)`, since `git clone --no-checkout` leaves one too. On a repository
+  without a commit, by hand, the failed test push says to commit and push first. With `--yes`, a
+  refused deletion of the test branch is tried again, as the push is, for about half a minute.
+- A rollout's row whose Codex package a process still runs, changed, says to stop the Codex daemon
+  where `~/.local/bin/codex` is npm's or a wrapper (#1413), in place of a rollout of `the release
+  its link names`, which there is none of.
+- **`zab setup-repo` after a clone that was cut short, and with a new key for an old checkout**
+  (#1718; SPEC §13.1). A clone killed at its 600 s limit left a `.git` without a commit, which every
+  later run took for a checkout, to fail at the test push; one whose files didn't fit on the disk
+  even passed it, with files missing. Now this run and the next say that it is unfinished, and to
+  remove it, if nothing in it is needed: nothing is removed by itself, since it can't be told from
+  what someone else put there.
+  The test push is tried again as the clone is, for the same two refusals and as long: where the
+  checkout exists, as after a deleted deploy key, it is the new key's first use. The advice to add
+  the deploy key again comes only where the key is the reason, no longer without a network, `zab
+  preflight`'s too. What GitHub says is reported before ssh's complaint of another key file. A path
+  through a symlink (`link/../x`) is recorded for `zab preflight` where git put it.
+- **A repository whose clone fails says why, and a refused one is tried again** (#1718; SPEC §13.1,
+  `zab setup-repo`, which `!provision repos` runs on each VM). A failed clone was reported with the
+  first line of git's output, `Cloning into '…'...`, whatever the cause. Now the row quotes the line
+  in which git, ssh or GitHub names it, such as `git clone failed: ssh: Could not resolve hostname
+  github.com: …`; so do a failed test push and its deletion, `zab preflight`'s too. With `--yes`, as
+  `!provision repos` runs it just after it registers the key, a clone that GitHub refuses for its
+  key, or because it sees no such repository, is tried again 5 s after each refusal, no try
+  beginning more than 30 s after the first. Any other failure ends at once, and so does a refusal
+  when a person runs the command by hand without `--yes`, which then says to add the key. The
+  command runs on the VM, so the VM must have the release, from its image or by a rollout.
+- **A VM whose tag is one row's slug and the login that another row's `host` records is never taken
+  for the first row's** (#1760). A VM launched before slugs is tagged with its participant's login;
+  where that is another participant's slug, the scripts took it for the other's. `!teardown` of the
+  other row could end it, with the two rows' `instance` cells swapped or with the VM's own row
+  naming no VM, and `!launch` of a row without a VM recorded it as that row's. `!teardown`,
+  `!protect off`, `!retire`, `!start`, `!stop`, `!grow-disk`, `!waker on`, `scan_hosts.py --rekey`
+  now refuse it for that row, as a VM that two rows name, and so do the scripts that connect,
+  unless no row names its VM by an `instance`: they read no EC2 then. `!launch` fails both rows
+  and gives neither a VM, and `!adopt-spare` gives neither a spare. The refusal names both, for a
+  deployer to correct. The login and the slug are compared exactly: `Alice` isn't `alice`.
+- `!teardown`'s plan begins with `check i-…` for a VM with a row's tag that no row names, while
+  that row names another (#1760): a stray, or another participant's. It ended such a VM without a
+  word.
+- A rollout's or an `!adopt-spare`'s apt source step (`apt_repair.py`, #947) waits up to 2 minutes
+  for dpkg's lock, trying again every 2 s, and its line says so when it waited more than 5 s
+  (#1779). It failed at once, so that a late joiner's `!adopt-spare` ended there when the spare,
+  just started, was still running a package job of its own. Past the 2 minutes, the source stays
+  for the next rollout, and the row notes it, with dpkg's own words, the lock and the PID that
+  holds it, and that process's name; it doesn't fail, so an `!adopt-spare` goes on, and its
+  second rollout step tries again. A trust fix still fails on it (`FAILED: apt: …`). Another
+  failure of `apt-mark` still ends the step at once, now with its first error line, the cause, and
+  not `Executing dpkg failed. Are you root?`.
+
+**Deploying**
+
+- **The maintainer's publication checks the export's Python first** (#1179; BOOTSTRAP §13.4).
+  The release's export could refuse after its tag was signed: one test of its offline suite
+  makes a venv with pip, as the files host does, on the Python 3.12 that uv gives the suite.
+  On an Ubuntu 24.04 machine with no uv-managed 3.12, that is Ubuntu's own, which has no
+  `ensurepip` without `python3-venv`. `upgrade.py --publish` now tries it at the end of its
+  preflight, before the review and any signature, unless the export is done already. First
+  `uv venv`, with the suite's environment, which picks the interpreter as the suite's `uv sync`
+  does. It runs from a scratch test-tree beside the public clone, as deep as the export's, so
+  that a `uv.toml` above the export's test-tree applies to it too, and a relative uv path
+  resolves as there (#1187); its venvs go under `$TMPDIR`, as the export's do. Then that venv's
+  `python -m venv` and `pip --version` in the new venv, with the environment the test gives
+  them. A step that fails stops the run with the fix, `sudo apt install python3-venv`. The
+  release's own `tools/publish/export.py` checks the same before its suite, for an export run
+  alone. `upgrade.py` runs from the previous release's copy, so its check first acts when this
+  release's copy publishes the next release. The export runs from the new release's own copy,
+  so its check acts from this release's own export on, after the signature but before the
+  suite.
+- **The maintainer's publication checks where the public clone pushes** (#1177; BOOTSTRAP
+  §13.4). `upgrade.py --publish` pushes the release with `git push --atomic origin` from the
+  public repository's clone. That sends it to every push address of `origin`, and the
+  read-back from the public repository passes whatever else got it. The preflight read one
+  value of `remote.origin.pushurl`, or the fetch address, and only to decide whether to check
+  `gh`'s `workflow` scope. Now, before the review, and again right before the public push, it
+  reads every push address as the push finds them (`git remote get-url --push --all origin`,
+  with your git configuration and its `pushInsteadOf` and `insteadOf` rewrites) and stops
+  unless there is exactly one. That one, and the address the clone fetches from, must name the
+  public repository that the release's own `pyproject.toml` names (`[project.urls]
+  Repository`), not just each other: a clone of a writable fork would push where it fetches.
+  The fetch address must be that repository's HTTPS address, since the export fetches the clone
+  with no SSH agent; the push address may be it too, or, on github.com, its SSH form
+  (`git@github.com:owner/repo`). Neither may hold a credential, and off github.com the path
+  counts as written, its case and `.git` included. The stop prints each address it recognizes,
+  and `(another address: not shown)` for any other, which may hold a credential. `upgrade.py`
+  runs from the previous release's copy, so the check first acts when this release's copy
+  publishes the next release. Until then, check by hand before the run. This must print one
+  line, the public repository's HTTPS address; it prints `(another address: not shown)` for any
+  other, which may hold a credential:
+
+  ```sh
+  git -C ~/zab-public/repo remote get-url --push --all origin | while IFS= read -r U; do case $U in https://github.com/MathAgents/zulip-agent-bridge.git) printf '%s\n' "$U" ;; *) echo "(another address: not shown)" ;; esac; done
+  ```
+- **`upgrade.py` ends a command that a signal interrupted as it started** (#1185). SIGTERM
+  or SIGHUP sent to the driver after a command's fork, before Python's `Popen` returned, stopped
+  the run without passing the signal on: the command went on running, unwaited, after the
+  driver's clean-ups. The driver's own ssh-agent, started at that moment, was left running too.
+  The driver now holds such a signal until it has the command, then passes it on and gives the
+  command its `END_WAIT` as for any other. `upgrade.py` runs from the previous release's copy,
+  so this first acts when this release's copy signs the next release, or in a run from this
+  release's own copy with `--since`, once its tag verifies.
+- **`deploy.sh` tells whether a target checks the plans in flight by its own `deploy.sh`**
+  (#1039; ADMIN §2.4 step 6). The laptop half looked only for `src/zab/admin/inflight.py` in
+  the target. It now reads the target's `deploy.sh`, whether its server half runs
+  `zab.admin.inflight`, and refuses before its prompt a target that has the module without
+  that run, or that run without the module (`vX.Y.Z is broken: …`). Only a broken release is
+  either: one with the run but not the module was taken for a release without the check, and
+  its server half then refused every deploy with `No module named zab.admin.inflight`. The
+  laptop half is the `deploy.sh` you run, so this acts from this release's copy on.
+- **The maintainer's publication takes the signing key out of the agent while the export runs**
+  (#1040; BOOTSTRAP §13.4). The export runs the release's whole offline suite as you, and keeping
+  `SSH_AUTH_SOCK` out of its environment doesn't keep it from the agent's socket. `upgrade.py
+  --publish` now runs `ssh-add -d` with the dedicated key's `.pub` in the agents it reaches, this
+  terminal's and its own, before the export, and stops unless `ssh-add -l` lists the key in neither.
+  The public tag then asks for the key's passphrase again, into the driver's own agent, which ends
+  with the run. A stop in between leaves the key out, unless your agent is locked (`ssh-add -x`),
+  which keeps the key through `ssh-add -d` and can use it again once unlocked. A rerun whose private
+  tag verifies asks for the key only for the public tag. A process the suite leaves running, or a
+  file it plants, can still reach the key once the public tag adds it back: the removal covers the
+  export itself. When the public clone's origin is over SSH because a `url.<base>.insteadOf` of your
+  git configuration rewrites the public repository's HTTPS address too, the refusal now names that
+  rule and its file, to change before setting origin to that address, which alone changed nothing.
+  Where several such rules fit the address, change each, until `git ls-remote --get-url` with the
+  public repository's HTTPS address prints that address. `upgrade.py` runs from the previous
+  release's copy, so this first acts when this release's copy publishes the next release.
+- The export's refusal of a release whose tree holds a CHANGELOG fragment also offers deleting one
+  whose entry the section has already, and points to `tools/publish/README.md`'s *When it
+  refuses*. That says what "tag its merge" means: with `upgrade.py --publish` the private tag is
+  not pushed yet, and its rerun says how to clear it; by hand it is on origin already, and is
+  never moved for this. *Each later release*'s step 1 deletes the fragments its merge of the
+  last release's branch brings back after `assemble`, and the upgrades runbook's check at `<C>`
+  says to delete, not move, such a fragment (#1285).
+- **A deploy or a restart of the bots by hand cuts no plan, and needs no `!plans` round before it**
+  (#1055, #1298, #1337, #1338, #1356, #1422; ADMIN §2.4 step 6; BOOTSTRAP §6.5, §13.4, §16). In
+  0.2.26 `deploy.sh` waited until no plan applied or was approved, and then restarted the bots: a
+  plan approved in between was cut, and so were the result and the backup of one that had just
+  ended. The restarts by hand asked you to send `!plans` to every bot first.
+  - `zab.admin.inflight --hold` now asks the running bot to hold every workshop. From within a
+    second, an approval is answered `busy: the bot restarts shortly (ADMIN §2.4 step 6). Nothing was
+    recorded: send the approval again after it, …`, and no month-end run, disk growth or
+    library-update round starts. The bot says when it is quiet: no plan being planned, approved or
+    applying, no result or backup under way, no request or `!status`. The check waits for that, 15
+    minutes at most, then lets the restart run, which ends the hold.
+  - `deploy.sh` runs it, and so do BOOTSTRAP's restarts by hand (a new region, `release_repo`, a
+    replaced secret, and the restart after an in-band upgrade the bot didn't see end).
+  - Without a restart, the hold ends 10 minutes after the check's wait. A check that is
+    interrupted or gives up withdraws it, and so does a deploy that stops before it has switched
+    `current`. One that stops later keeps the hold for the restart by hand: its last line is the
+    one command that takes the hold over and then restarts the bot, and the lines before it enable
+    and restart the other units as the deploy would have.
+  - The hold outlasts a bot that crashes, is killed, or is stopped by systemd itself, as when a
+    child runs out of memory: its next start holds again. Only a stop or a restart asked of systemd
+    ends it.
+  - A second check is refused while one waits or holds. A deploy says that its hold was refused, or
+    ended first, where that is why it stopped, and `bot --check` says when the bot can't hold.
+  - A bot of a release before 0.2.27 holds nothing: the check then waits for the plans alone, as in
+    0.2.26. ADMIN gives the older form for a restart by hand there.
+- **`deploy.sh`'s clean-up at the exit reads its state first** (#1374). With bash 5.2, a signal
+  that ends the shell (a lost connection, Ctrl-C), acted on just after it forks a command, runs
+  the EXIT trap at once, and the trap's first simple command waits for that command and takes
+  its status. So the laptop half's check of whether the wheel was due, and the server half's of
+  whether it asked the bots for a hold (#1337), could go either way: notes on a wheel that
+  wasn't due, or none on one that was; the bots' hold left to its own time, `--plan-wait` plus
+  10 minutes from the request (25 by default), rather than withdrawn; or a withdrawal tried
+  with no ID, which is refused and changes nothing. Each now reads its state into a variable
+  first, and tests it after.
+- **A deploy record cut short by a full disk no longer swallows the next one** (#1422; ADMIN
+  §2.4 step 6). Every append to `/opt/zab-admin/deploys.jsonl` first ends a last line that has
+  no end, so that the cut bytes stay a line of their own: a record cut short, which the bot's
+  readers and `deploy.sh --base-signers` skip and the bot copies once into the audit log as
+  `unreadable`, or a whole record that lost only its newline, which they then read, and the bot
+  copies, as written. Before, the next record joined the cut line, which the JSON readers
+  skipped, so a deploy's commit, or a wheel's SHA-256, could go unrecorded, and which the old
+  `--base-signers` read took the later record's commit from. The command a failed append leaves
+  to paste is that same append, under the deploy lock, and truncates nothing.
+- **A fleet wheel's run says what happened, and never takes a failed look for "no wheel there"**
+  (#1462, small lines). `deploy.sh --wheel`, and the in-band upgrade's `--build-wheel`:
+  - A look for a wheel of that version that fails or is killed now stops the run, `whether … is
+    there could not be read, so nothing was placed or recorded`. Before, it read as none there,
+    and the wheel in place was replaced.
+  - `… is there with other content` now means that the bytes differ. Where the
+    wheel there can't be read, the run says `… is there, but its SHA-256 could not be read, so
+    it was not compared with this build and nothing was changed` instead. A name there
+    that is not a regular file, a link too, is refused unread.
+  - Where the wheel is there and its SHA-256 can't be read, `!upgrade-server` stops before it
+    installs anything, `… is there, but its SHA-256 could not be read`. Before, it went on, and
+    its result could give the SHA-256 of an empty file as the wheel's.
+  - A record that could not be made whole is said (`The record of vX.Y.Z's fleet wheel could not
+    be made whole, so none was added.`) above `… was not placed`.
+  - `!upgrade-server`'s result says `the fleet wheel's run failed (…), so nothing was installed`,
+    no longer `was not built`: the run can fail after its build.
+  - After a `--with-wheel` deploy whose wheel's run failed, the laptop's one next step is the
+    `--wheel` command it prints, which `places it, or says it is already there`.
+  - BOOTSTRAP: §13.1 has an entry for a `deploy.sh` upgrade that failed, was cut or was killed;
+    §13.4 says what to do after `… is there with other content`.
+- **`deploy.sh` records a fleet wheel before it places it** (#1462). It renamed the wheel into
+  `releases/wheels/` and then appended its `wheel` record, so that a run cut between the two (a
+  signal, a `kill -9`, a power loss), or a record that failed (a full disk), left a wheel that no
+  record names, and every documented next step said `… is already there` and recorded nothing. The
+  record now comes first, on disk (`sync`) before the rename.
+  - A cut leaves at most a record without its wheel, which `!rollout` refuses as `no wheel for
+    vX.Y.Z on this server: deploy.sh --wheel first`, and which the same `--wheel` again places,
+    recording it once more.
+  - A record that fails stops the run before the rename, with `… was not placed: its record, …,
+    failed (above). Once its cause is fixed, run the same deploy.sh --wheel, or !upgrade-server,
+    again`. So does a SHA-256 that `!upgrade-server`'s build of the wheel failed to read.
+  - After a `--with-wheel` deploy whose wheel run failed, the laptop no longer says `only its wheel,
+    … was not placed`: it says the wheel `may not be placed, or be recorded and not placed`, and
+    gives the `--wheel` command to paste, which places and records it or says it is already there.
+  - The server half is the deployed release's own `deploy.sh`, so a deploy of a release before
+    0.2.27 still places the wheel first, and may leave one with no record. Such a wheel is refused
+    (the workshop scripts' entry on fleet wheels), and the upgrade notes say how to find one.
+- **A release once built on the admin server is never built again** (#1464, security; ADMIN
+  §1.6). `deploy.sh`'s server half used to remove an existing `releases/vX.Y.Z` and build it
+  again in place, owned by `zab-build` until root took it back, under any process that still ran
+  from it: a unit not yet restarted after a cut upgrade, then a downgrade (the bot and the
+  collector among them, which read the server's secrets), a root helper that resolved `current`
+  before a switch, or a cut bootstrap's key pair import. A module imported late in that window
+  came from files the build's user could have written. The window has existed since v0.2.4,
+  which brought `deploy.sh`; the collector has been in it since v0.2.7.
+  - Root now marks a release finished once it has taken the tree back and checked it, in a
+    directory of its own, `/opt/zab-admin/built/`. A deploy of a finished release uses it as it
+    is (`Using the finished install of vX.Y.Z, <commit>, as it is: …`), after the tree's owners
+    and modes, its blobs and the self-checks again. Anything else there is refused, and nothing
+    is removed: a tree with no marker (a build killed before its end, or one an older
+    `deploy.sh` built) and a marker whose tree is gone included.
+  - A deploy that fails or is cut after its build keeps the release, finished, where it used to
+    remove it, and the same command again uses it.
+  - One version at another commit than the one built here is refused, by the laptop before the
+    review and the prompt, by the upgrade's plan helper before a plan passes, and by the server
+    half: deploy it from a clone whose tag names the commit the refusal gives. The server half
+    alone refuses the other trees, as it reaches its build.
+  - The clean-up ends `zab-build`'s processes on every exit, not only during a build.
+  - This holds for deploys by `deploy.sh` of this release or later. A downgrade to an earlier
+    release runs that release's own `deploy.sh`, which still builds in place.
+- **`upgrade.py`'s lines that make the right copy** (#1483, item 21), printed when it refuses the
+  copy it runs from, check the tag as BOOTSTRAP §6.5 does: `git verify-tag`'s verdict, then the
+  tag object's own name, then its `Good "git" signature for …` line, read from git's stderr
+  alone. Before, `tag -v`'s exit status alone made the copy, which a tag signed with an OpenPGP key
+  of the deployer's own keyring passes, and the copy then ran on a line of its own, whatever
+  `~/zab-<release>` already held. Pasted at once, they are now one chain, which makes and runs the
+  copy only after that Good line, and only from a copy at the tag's commit.
+- **A review never labels a file it could not read, and a wheel's run says what to do next**
+  (#1671, #1462, small lines):
+  - `deploy.sh`'s review asks `git` once for all its files' `text` or `binary`, no longer once per
+    file. Where `git` doesn't read each of them the review now stops (`… git cat-file did not read
+    every file of the changes`), where before such a file was labelled `text`.
+  - Where `git` prints nothing, the refusal says it gave `0 answers`, no longer `1 answers`.
+  - `… is there, and is not a regular file, so it was not read and nothing was changed`, of a
+    fleet wheel's name, now goes on with the next step: move it aside, then run the same command
+    again.
+  - A file over 64 MiB under a fleet wheel's name is refused unread, with the same next step.
+    Before, it was read to its end while the deploy lock was held.
+
+**Images**
+
+- **The image installs no agent plugin** (#1302; DECISIONS D47, `workshop/ami/README.md`):
+  `build.sh` no longer installs lean4-skills' `lean4` plugin, for
+  Claude Code or for Codex, and its pins `LEAN4_SKILLS_TAG` and `LEAN4_SKILLS_SHA` are gone. The
+  smoke tests of `build.sh` and `build_ami.py --smoke` no longer check it, nor warn about Codex's.
+  A build on an older workshop image (`build_ami.py --base-ami`), which still has the plugin,
+  stops in step 6 with a message, as it does on any other plugin installed for either agent,
+  since the build removes none, and when Claude's plugin list or Codex's `config.toml` can't be
+  read; Claude Code's own built-in plugins pass. lean-lsp-mcp and the
+  other Lean tools are unchanged. The agents' instructions (`agent-instructions.md`) no longer
+  name the plugin's commands. A rollout installs that text, so the VMs launched from the images
+  of AMI v2 through the Nov 18 one, which keep the plugin (Claude Code's, and Codex's where its
+  best-effort install succeeded), are no longer pointed to it either. Removing it from them would
+  be a decision of its own.
+- **The agents' instructions make the lean4 plugin's cache advice conditional** (#1328;
+  `workshop/ami/files/agent-instructions.md`). The sentence that its advice to prime a cache or
+  give each worktree its own `.lake/packages` doesn't apply now begins "If the lean4 plugin is
+  installed". A rollout installs the same text on every VM: those from the images through the
+  Nov 18 one keep the plugin, and those from the January image have none. The sentence goes once
+  no VM has the plugin (`workshop/ami/README.md`).
+- **`build.sh` checks the installed Claude Code against the pin** (#1328; `workshop/ami/README.md`).
+  Step 6, which places the pinned binary itself (#1413), then stops the build, before `build.sh`
+  first runs the CLI, unless `~agent/.local/bin/claude` resolves to
+  `~agent/.local/share/claude/versions/<version>` and that file's SHA-256 is `CLAUDE_SHA256`, by
+  default the pin's in `src/zab/pins.py`. The same check, not the installed CLI's `--version`,
+  decides whether to install, and both smoke tests run it again, stopping before `claude` runs if it
+  fails. A build with another `--claude-version` needs `--claude-sha256`, its binary's sha256 from
+  that release's `manifest.json`: `build_ami.py` refuses the version without it, as it refuses
+  another `--codex-version` without `--codex-sha256`.
+- **The image's offline `lake build` check removes its scratch project when a hangup cuts its
+  build** (#1388, from #1378; `workshop/ami/build.sh`'s `LAKE_FRESH`, `build_ami.py`'s smoke
+  check). Its exit trap began with `cd / && rm …`: with bash 5.2, a signal acted on just after
+  the shell forks a command (the build's session lost, the builder stopping) runs the trap at
+  once, and its first command takes that command's status, so a failing `lake build` stopped
+  the chain at `cd /` and left the project in the builder's `/tmp`. `cd /` now stands alone;
+  the link to the shared Mathlib still goes before the project, and never what it points to.
+- **On a new VM, `claude update` and `claude install` refuse** (#1413; SPEC §8.3). Claude Code's
+  managed settings gain `DISABLE_UPDATES=1`, in the image and at the first boot, beside
+  `DISABLE_AUTOUPDATER=1`, which stops only the background check. A participant or their agent who
+  runs either command gets `Updates are disabled by your administrator. Contact your IT team to
+  get the latest version.`, and nothing changes. Claude Code and Codex are upgraded by a rollout
+  of a release that names newer versions, as before: it downloads each pinned file, checks it and
+  links it itself, and runs neither command. A VM already running gets the setting from
+  `!trust-fix`, not from a rollout: until then its row's `claude store` reads `system, current;
+  DISABLE_UPDATES unset: would set 1`, or `unset: would set system; DISABLE_UPDATES unset: would
+  set 1` on a VM from an image built before #882, and its `check` reads `FAILED`.
+- **The image build checks uv's and Miniforge's installers before it runs them** (#1413). uv's
+  and Miniforge's installers, each the newest release's, were run as `agent` with nothing
+  checked, uv's piped to `sh`. uv is now release 0.13.7's tarball, the admin server's pin, and
+  Miniforge (`--with-sage`) release 26.9.4-2's installer, each checked against its SHA-256 before
+  anything reads it. `uv self update` no longer works on a VM from the new image: it needs a
+  receipt that only uv's own installer writes.
+- **Both image smoke tests check Claude Code's install configuration** (#1413): `claude doctor`
+  says `Config install method: native` and `Auto-updates: disabled (set by env: DISABLE_UPDATES)`,
+  with no install-method warning. `build_ami.py --smoke-only` on an image built before this fails
+  the second.
+- **`build.sh` installs the pinned Claude Code without running any installer** (#1413;
+  `workshop/ami/README.md`). Step 6 no longer pipes `https://claude.ai/install.sh` to `bash`,
+  which ran the newest release, `latest`, as `agent` (passwordless sudo) on the builder to install
+  the pin, before any check. It downloads the pin's own linux-x64 binary from
+  `downloads.claude.ai`, checks it against `CLAUDE_SHA256` before anything runs it, and places it
+  as the native installer and a rollout's `agent_clis.py` do: `~agent/.local/share/claude/versions/
+  <version>`, with `~/.local/bin/claude` a link to it. It removes any other version kept there
+  (from a `--base-ami` builder), checks the link and the file again before the first `claude`,
+  and writes the three keys of `~agent/.claude.json` that 2.1.311's `claude install` writes, so
+  that `claude doctor` doesn't advise running it. A download with another digest stops the build
+  with a line naming both, as `fetch_checked` now does for every pinned download. Step 6's
+  plugin check names `claude plugin list`'s last line of stderr when it fails. `build_ami.py
+  --smoke` logs why the instance's Claude Code isn't the pinned binary, and passes a smoke stage
+  only when it exits 0 with `SMOKE-RESULT 0` as its last line.
+- **A build stopped by Ctrl-C, or by a signal to its process group, ends its instance**
+  (#1445; `workshop/ami/README.md`, "Build"). `uv run` passes such a signal on, so
+  `build_ami.py` got it twice, and the second cut its clean-up short: the builder, its security
+  group and its key pair could stay. Now the first signal stops the build and later ones are
+  ignored, and the log says near its start which process to `kill`. A build stopped so leaves
+  no instance, group or key pair (an image already requested stays), with `--keep` too, which
+  keeps an instance after a failure only; its line now says that the instance may have no safety
+  shutdown, and then runs until you terminate it. A termination that AWS refuses, as it can for
+  an instance just created, is tried again, 12 times in all, 10 s apart.
+- **The image build's `known_hosts` path is passed to ssh quoted** (#1445): with a space in the
+  temporary directory's path, ssh read other files' keys.
+- **`build.sh` installs the pinned Codex at every run, and runs none it finds** (#1413): on a
+  reused builder it asked the installed `codex` its version, unchecked. Its downloads go under one
+  directory, removed when the script ends, also after a failure; it sets its own umask; and it
+  replaces `~agent/.claude.json` whole.
+- **`workshop/ami/claude_pin.py X.Y.Z` prints the SHA-256 of a Claude Code release's binary**
+  (#1413) once gpg has checked the release's manifest against Anthropic's release key, for
+  `--claude-sha256` and for a pin bump. `build_ami.py --smoke-only` with another
+  `--claude-version` now needs `--claude-sha256` too, instead of running that image's `claude`
+  unchecked.
+- **`build_ami.py` checks the builder's host key, and no longer trusts one unchecked** (#1445;
+  `workshop/ami/README.md`). Its console read lacked `Latest=True`, so on the builder and the
+  smoke instance, both Nitro types, it saw no fingerprints, logged `WARNING console output never
+  showed fingerprints; trusting SHA256:… on first contact` after 5 minutes, and went on with the
+  key `ssh-keyscan` had read. It now reads the latest output, as `launch.py` does, and logs
+  `host key SHA256:… matches the console output` for each instance. A console that shows no
+  fingerprints in 61 reads, 15 s apart (about 15 minutes, as long as `launch.py` waits for
+  them), now stops the build before its first ssh session to that instance, as a key the
+  console didn't print already did: nothing is copied there or run. Each instance's checked key
+  is pinned under its ID (`HostKeyAlias`), so that the smoke instance's sessions no longer
+  accept the builder's key should AWS give it the builder's address, and the build's ssh and
+  scp read no ssh config file (`-F /dev/null`), so that neither `~/.ssh/config` nor the
+  system's can add a source of trusted keys, a proxy or an identity: the agent, or
+  `--ssh-key-file`, serves the key. `--instance-type` and `--smoke-instance-type` must be
+  Nitro-based types, as their defaults are: EC2 serves the latest console output on those only.
+- **`comparator-run` gives its systemd unit a name of its own each time** (#1446): a name that
+  systemd chooses could be one that another unit of the user still held, and the run was refused.
+- **The image moves to Lean v4.36.0 with Mathlib's tag v4.36.0** (#1539; `workshop/ami/build.sh`
+  steps 10 and 11, DECISIONS' pins and verification log). `LEAN_TOOLCHAIN` is
+  `leanprover/lean4:v4.36.0`, checked by the commit its binary reports (`611c117b`), and Mathlib's
+  tag `v4.36.0` by its commit too (`MATHLIB_COMMIT`, `fc4f59e5`): the build stops where the tag
+  names another, and fetches Mathlib by the commit, never by the tag, since Lake runs Mathlib's code
+  as soon as it has fetched it (#1542). The image keeps one toolchain. comparator is at `865edc14`,
+  built for v4.36.0, with lean4export `df81913e` (its tag v4.36.0-rc1) written into comparator's
+  manifest and checked after the build; `/usr/local/lib/comparator/LEAN4EXPORT` records that pin and
+  the toolchain, and a change of either rebuilds. Lean v4.35 and later ship a `nanoda_bin` of their
+  own, which `lake env` puts first on PATH, so `comparator-run` and the build's run of comparator's
+  suite name the image's (`COMPARATOR_NANODA`). The smoke project, `tools.toml`'s Lean entries and
+  `comparator-run`'s header say v4.36.0, and a test holds them to build.sh's pin. Rehearsed on the
+  development machine: the workspace in 48 s from scratch, `.lake` 7.4G, comparator's suite 20/20. A
+  VM from an older image keeps Lean v4.34.1, and a rollout tells its agents so, from the VM.
+  Comparator itself is deprecated upstream in favour of `lake comparator`.
+- **`lean-project` links no project whose manifest names another URL for a package** (#1539).
+  Lake v4.35.0 and later compare the URL even at the pinned revision and set the checkout's
+  remote, which the read-only shared copy refuses, so Lake would fail there. Such a project gets
+  `not linked: … another source for mathlib (kind, URL or directory)` and needs a private copy,
+  on any toolchain: on a VM from an older image, a fork of Mathlib at the same commit was linked
+  before.
+- **`lean-project --repair` says what is linked, and what would link the rest** (#1542). A linked
+  project is "already linked to the shared Mathlib (v4.34.1)", its version named, and so is one that
+  an earlier release linked and #1539's rule on URLs would not, on Lean v4.34.1, where it works,
+  with the package whose URL differs. A project that differs from the shared copy in URLs alone is
+  told the shared copy's URLs, which link it in megabytes.
+- **A new Lean project builds without Lake's warning about `module`** (#1542). Mathlib v4.36.0 has
+  Lake warn about each plain file that imports it, so `lean-project`'s template now sets
+  `allowNonModules = true` in `lakefile.toml`.
+- **`lean-project my-project` makes a project that builds** (#1676). Where the directory's name or
+  `--name` had a hyphen, or a digit before letters, `lean-project` wrote it into
+  `lake-manifest.json` as it was, and every Lake command there failed: ``lake-manifest.json:
+  name: expected a `Name`, got '"my-project"'``. It now writes Lake's own form, `«my-project»`.
+  In a project made before,
+  `lean-project --repair DIR` writes the name so and says to commit it; `--repair-all`, which
+  runs in each new topic's worktree, changes no file and names that command. A VM that exists
+  gets this with a rollout that has `lean-shared`; a default rollout leaves its `lean-project`.
+- **`lean-project mathlib` builds, and a URL is refused** (#1676). A project named as a package that
+  Mathlib brings (`mathlib`, `aesop`, …) didn't build; its package is now `mathlib-project`. Nor
+  did one whose library had the name of another of Mathlib's or its packages' libraries (`cache`,
+  `wanted`, `mathlib-test`); its library is now `CacheProject`.
+  `lean-project https://…` made a project under `./https:/…`; it now says that it takes a directory,
+  as it does for `git@github.com:…` and any other name with a colon, where `lake env lean` doesn't
+  find the project's own modules.
+- The agents' instructions say what to do when `lean-project --repair` corrected a name: commit it.
+
+**Docs**
+
+- SPEC and ADMIN describe 0.2.27. ADMIN §1.9 is new: needrestart's drop-in and the bots'
+  library-update round (#1186).
+- ADMIN §2.1 gives the procedure for refreshing settings when VMs run different releases,
+  where it pointed to #1222: one rollout per release, naming its rows, with each VM's
+  release taken from `!status all`'s `zab` column, and a stopped VM's `?` resolved first. The
+  procedure for admin servers before 0.2.24 is now "upgrade the server first", since none
+  runs a release that old (#1222).
+- ADMIN §1.9 explains the "changed on disk … daemon-reload" warning that
+  `zab-admin-restart.service`'s restarts may print after an apt run. Where zab's units are as the
+  last deploy installed and reloaded, it is harmless and not caused by zab's files: after any enable
+  or disable made without a reload, systemd marks every loaded unit as needing one, and neither
+  `--no-warn` nor `--quiet` silences it. The next deploy's reload clears it. After a deploy that
+  stopped at its units, the warning is real, and that deploy's message lists the commands to run
+  (#1224).
+- The files host README's **`broken`** covers two more cases of a rollback's tries (#1260).
+  A disk error, `No space left on device` or `Read-only file system`, with
+  `rollback-pending`'s `attempts` unchanged after each paste, whether in two pastes' same `the
+  rollback failed: …`, an earlier step's error or the helper's journal, means the disk kept the
+  try from being counted (full, read-only or out of inodes): stop pasting and put the disk
+  right first. Its rename by hand compares `REVISION` with the commit of the release that
+  failed: a first install's, from the paste's own line, or, where the status names a plan,
+  that `!upgrade-files` update's, from its plan message. It named only the paste's line, which
+  a host that has the helper doesn't print. After that rename, an update's release isn't tried
+  again, since the helper acts on a request once: a new `!upgrade-files` tries it again, once
+  the cause of its failure is put right.
+- **What expires during a long keep** (#1238): ADMIN §5.1 lists each key and certificate that
+  kept VMs rely on, whether it renews itself, and how to check it against the keep's last day.
+  The server's GitHub token and the files host's need a deployer, and only the first is warned
+  of. The TLS certificates renew themselves, and the section gives a check that renewal works.
+  The Zulip and SSH keys never lapse. ORGANIZERS §5 says that for the 2026–27 season every
+  workshop's VMs stay through May, earlier ones included, and how such a keep runs; the
+  one-month keep stays the mechanism's default, for later seasons.
+  §3.4 says that a GitHub invitation expires after 7 days and that `!provision repos
+  invites-only` replaces it, through the keep too.
+- **No emSign ECC Root CA - G3 found in Claude Code 2.1.311 or Codex 0.169.1**, the pins of
+  v0.2.22 to v0.2.25 (#859; DECISIONS, 2026-12-07).
+  A byte search of Claude Code 2.1.311's binary and of Codex 0.169.1's release package, each
+  checked against its pin's SHA-256, found none of G3's forms in either, with ISRG Root X1 found
+  as the control; streams compressed inside the files weren't decompressed for it. G3's SHA-256
+  is in 2.1.311, as the first entry of the CLI's own root deny list (#1328). `build.sh`'s
+  comment, `workshop/ami/README.md` and `workshop/admin/README.md` §10 no longer say that the
+  pinned Claude Code's bundled roots hold G3: that was 2.1.283, the pin before v0.2.22, which a
+  VM keeps until a rollout of v0.2.22 or later. `CLAUDE_CODE_CERT_STORE=system` and
+  `ca_env.py`'s check are unchanged.
+- ADMIN.md §3's argument lists give `--region RG --scope-tag K=V…` to each step that connects to
+  the VMs (`scan_hosts.py`, `push_config.py`, `final_sync.py`, `collect_exports.py`,
+  `provision_repos.py`), §1.7's manual path runs those scripts with boto3 and those flags for a
+  roster with an `instance`, and §3.3, §6 and §11.9 say how a VM named by its instance is reached:
+  where EC2 shows it now, its key pinned under the instance (#917).
+- BOOTSTRAP §17 and the compromise's step 5 (`join_server.py` with boto3, the profile, `--region`
+  and the scope tags), ORGANIZERS §1 (the quotas), §7.1 (a disk grown over SSH by hand reaches a VM
+  named by its instance at the address EC2 shows, its key pinned under it), §3 (`!launch`'s dry
+  run), §4.2 (a stopped VM keeps its address only with an Elastic IP), §5 (teardown and `!retire`)
+  and §7.2 (a hand-over by hand fills the row's `instance`, and the scripts after it take
+  `--region` and `--scope-tag`) and `workshop/aws/README.md` ("The VMs", `launch.py`, stops and
+  starts, and the scripts after a launch in another region) describe VMs without Elastic IPs
+  (#917). So do BOOTSTRAP §6.4 (the quotas count Elastic IPs only for VMs launched before #917),
+  ORGANIZERS §7.2 (the spare's address read from EC2, never from `!console`) and ADMIN.md §11.9;
+  ADMIN.md §3.3's recipe for a row with two VMs keeps the one the row's `instance` names, its block
+  checking the stray against that instance.
+- ADMIN §1.9 names the library replacement a round doesn't see: a package installed anew that
+  takes over another's files with `Replaces:`, and leaves the other installed, can log only
+  `Install:`, which isn't counted. ADMIN §2.1 sends a plain rollout of a group on 0.2.25 at a
+  break, since its bridge restarts can cut a turn started after its plan was read, and has a
+  delayed retry read `!status <slug>` again and roll out the release the row runs then
+  (#1270).
+- ADMIN §2.4 step 6 and BOOTSTRAP §16 say when a bot on 0.2.26 or older drops a replaced secret's
+  old value: at its first reload after the install, its loop's, a progress edit's or an apply's
+  end's, whichever comes first, not only as an apply ends (#1320). ADMIN §2.7 says the bot and
+  the collector reload the secrets whenever one of their files changes, not only `out/`, and
+  that the console and the waker have no scrubber: the waker posts fixed texts and, as it
+  handles a wake, logs IDs, error codes and exception types. A timing test bounds what 300 kept
+  values cost a scrub.
+- **Which roots two agent CLIs trust, probed on the test VM** (#1328). Claude Code 2.1.311, the pin,
+  and Codex 0.169.1, the pin before v0.2.26, were probed as 2.1.283 and 0.157.1 were for the
+  2026-11-06 row. The results are DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07),
+  and `build.sh`'s comment, both READMEs, `trust_fix_remote.py`, `ca_env.py` and `aws_common.py`
+  point to it. `workshop/ami/README.md` adds three things Codex 0.169.1 did in the probes, with
+  `check_for_update_on_startup = false` as on the image: its curated plugin sync at start, which
+  attempted to fetch from GitHub, then from `chatgpt.com` after the GitHub attempts failed, with no
+  credential present; retries of a failed stream connection despite `request_max_retries = 0`; and,
+  in the one probe that logged connection starts, two connection attempts to `ab.chatgpt.com`, 60 s
+  apart.
+- `workshop/files/README.md`, the files host's bootstrap (#1348): the entry for step 1's stop
+  promises the helper's run by its timer only where one runs, and sends a first paste, whose
+  timer was never enabled, to start it; *Paste again first*, once the disk is put right, sends a
+  first paste whose step 7 met it back to *The timer, after a cut*'s block, and one whose
+  `first.py` did, before the helper's units are installed, to paste again; the list of what a
+  paste prints says what a read prints while systemd re-executes, `Failed to get properties: …`,
+  and what the block then does; and the block's comment says that its reads take systemd's order
+  of the properties, and that a paste stops rather than go wrong were it ever to change.
+- **The files host's README no longer says that `unshare <repo> <NAME>` revokes every token of
+  the name** (#1360; `workshop/files/README.md`, *Live links*). It
+  revokes those the share store holds or has recorded, and, since #1386, those its mirror names;
+  deleting every share ref on GitHub at the version's commit keeps any check whose fetch comes
+  after it from taking it; one that fetched just before may still take it, until its recheck or
+  the hourly check. The README's steps (#1386) end with the check to rely on, `shares <repo>` on
+  the host: the version's URL answering `Not found` is a spot check alone, since a read of the
+  store that fails answers the same.
+- **The files host's README says what the update helper logs while the admin server doesn't
+  serve its request's URL** (#1360; `workshop/files/README.md`, *Requests are read from step 7
+  on*): each run, a minute or so apart, fails with one line, `zab-files-update: the request's
+  URL answered …`, `… can't be read: …` or `… took over 30 s`, beside systemd's own, and
+  nothing is to be put right while that server is down. Lines that go on while it runs are the
+  URL's or its Caddy's to put right, and a success that is no request, an empty 204 included, is
+  said otherwise (`… unread: the request is not JSON`). The helper keeps that line at each run,
+  with no backoff, which would delay the pickup of an `!upgrade-files` once the server answers
+  again.
+- **The files host's README: four wordings left by #1358's review** (#1369;
+  `workshop/files/README.md`, *The in-band update's bootstrap*). Its note on systemd's re-exec
+  names every `systemctl show` read of the block that can print `Failed to get properties`, with
+  the line each one stops at, where it stops; the step-1 stop's entry gives the reader a check
+  for a timer that doesn't run, `systemctl is-active zab-files-update.timer` saying anything
+  but `active`; and *Paste again first* counts a rollback whose first rename was refused among the
+  states a paste goes on from, where its run is started first all the same. A prose test ties
+  each stop the note quotes to the read it follows.
+- **What to do when bash hangs after a Ctrl-C** (#1388, from #1378's review; BOOTSTRAP's
+  plans-in-flight list, `workshop/files/README.md`'s `another paste of this block is at work`).
+  Rarely, bash 5.2, Ubuntu 24.04's, hangs when a Ctrl-C lands in the few instructions where it
+  starts waiting for a command it just started: a bug of bash's (`jobs.c`'s `wait_for` installs
+  its SIGINT handler before it saves the one it replaced), which bash 5.3 fixes. The shell then
+  spins at a whole CPU, and where an exit trap is set, as in `deploy.sh` and the files host's
+  block, only SIGKILL ends it, and its clean-up never runs. `deploy.sh`'s may be its server
+  half, which runs under `ssh -t` from a terminal, so that a Ctrl-C reaches it on the server.
+  Both places say how to find it (`ps`) and end it (`kill -9`); a paste's shell left so holds
+  the block's lock; and before the deploy runs again, `current` says where it was cut: on the
+  release before, nothing to undo; on the target, the wheel's own run (its arguments held
+  `--wheel`) leaves only the wheel to place, and any other run may have been cut anywhere in
+  the units' install and restarts, so the earlier release's `deploy.sh --downgrade` comes first.
+- **ADMIN's way out of a hand block that stopped after its check, made exact** (#1422, from the
+  hold's reviews; ADMIN §2.4 step 6, BOOTSTRAP §13.4, §16). A block that stopped at `sudo -v`
+  installed nothing. The digests are read with `ssh -t`, and a `sudo:` line told from a missing
+  file. A matching digest is followed by the file's owner and mode, set where a failed `chmod`
+  left them wrong. The staging directory's removal stops at an empty `T`, and `bot --check` ends
+  the block as its own tail did. While its staging is there, a secret's block is finished by its
+  second line with the same `T` and `F`, never by the whole block, which left the old staging,
+  the new secret in plaintext, behind; once that line's `rm` has run, a new secret that is
+  itself wrong is staged and installed again, both lines. And `admin.toml` is put back beside
+  the file, then renamed into place. A deploy cut by a second signal during its clean-up, whose
+  lines may then stop anywhere, is finished by what `current` names, read under the deploy lock:
+  the deploy again where it names the release before; where it names nothing (a first bootstrap
+  cut before its switch) or the release deployed, it stops there and changes nothing, since a
+  child of the cut run, or units, may still run from the release that a bootstrap run over it,
+  or a downgrade, would rebuild under them (#1464). A run that ended on its own gives its lines
+  whole. The bot's journal line for a hold kept at a stop gives its time as the most it lasts,
+  and points to ADMIN before any restart of the bots, where "until a restart of the bot" read
+  like the way out ADMIN forbids.
+- **BOOTSTRAP §13.3: the spares and the VMs a backup can't know, after a lost or compromised
+  server** (#1461). §13.3 ends no VM: a spare may be a participant's VM, handed over by hand in
+  a deployer's copy of the roster, which no backup holds. Step 5's spare teardown is gone. After
+  main's key removal, step 5 now protects every VM of the workshop's scope, and lists every live
+  VM with what the backup's roster says of it: `row <slug>` only where one row names the VM, its
+  owner check passes and a match by address isn't a spare's; `UNPLACED: <why>` for every other.
+  After a compromise it stops what may still have the old key: each running `UNPLACED` VM, by a
+  stop that reads its instance again within the scope first, and each row whose key removal
+  didn't end `ok`. After a lost server nothing is stopped. Step 7 removes the restored
+  `spares.json` before the new bots start, so that they offer, start, adopt and end no spare
+  from before, says which roster the new key is given with, keeps the new bots stopped after a
+  compromise while a row's key removal ended other than `ok` or naming no live VM, and tells the
+  organizers which tags nobody launches or retires until a deployer has decided their VMs by
+  hand: no command decides that, and the guide says that it gives no steps for it (#1488).
+  A lost server still running is stopped first; one deployer runs the section. ADMIN §3's
+  `!start spares` row now says that the bot names each spare `fleet.read_spares` offers.
+- **A first bootstrap cut after its switch** (#1462, its phase 1 and the fresh review of it).
+  BOOTSTRAP §13.4's bullet for a `deploy.sh` killed outright still says to stop there, and now
+  says what ends it: the next deploy of a later release from your machine, without
+  `--bootstrap`, which builds that release at its own path and restarts every unit onto it (its
+  check passes at once where no bot runs); or #1483's finish, where the release's own
+  `deploy.sh` has one. It gives the reasons not to take `current` away and run §11 again, says
+  what runs meanwhile and to seal `~/zab-admin/secrets` now, and gives a read-only check (every
+  unit of zab active and enabled, and the IMDS rule loaded; Caddy is §12's) that tells a
+  bootstrap that finished and lost only its last lines. The bullet also says that the temporary
+  directory a killed `deploy.sh` leaves on your machine holds, at a bootstrap, a copy of the
+  secrets. §11's *If it stops* is for
+  a run that stopped on an error, with a new *If it was cut* for a cut or a kill; §13.1 and
+  ADMIN §2.4 step 6 point there. Where an upgrade or a first bootstrap was cut before its
+  record, the bullet says that record stays missing from the audit log (#1462 item 2). ADMIN
+  §1.6 says where a process started before a deploy's switch takes its third-party packages
+  from (#1462 item 19).
+- **A failed restart in BOOTSTRAP §16 step 2, and `bot --check`'s lines in step 3** (#1462 items
+  14 and 15, from #1458's Codex and review). Where step 2's restart job failed, the deployer
+  reads the unit's state first: a bot active since before the line ran is the old one, its job
+  canceled before its stop, so nothing is to be fixed and the checked restart runs at once,
+  waiting only where its check refuses, for the time it names, while the old bot holds the
+  line's grant; any other state is a restart to find the cause of, as before. In step 3,
+  `GET /users/me failed (ConnectError)` or `(ConnectTimeout)` is a connection to Zulip never
+  made, the request never sent: the bot's zuliprc is unverified, not cleared; wait, and check
+  again. Every other line, another error's name in parentheses included, is handled as before.
+- **ADMIN §2.4 step 6's words** (#1462 items 16 and 18). After a clean-up cut twice, the deploy
+  again may be refused by the cut run's check still waiting, which names no time: run it again
+  once that check has ended. *A pending plan stays pending* is a state of the restart of its
+  own, no longer under *The hold ends*; the `deploy.sh` item's "Both ends need #1298" is an item
+  of its own; and "`deploy.sh`'s check is the same `--hold`" points above, where it is.
+- **BOOTSTRAP's reads of `deploys.jsonl` by hand take its readers' rule, on every line
+  `deploy.sh` writes** (#1462 item 6): the rollback's (§13.4), §15 step 7's and §17's two
+  commit reads, and the two lines a deployer reads by eye. Each first splits lines as the
+  readers do, a carriage return ending one as a newline does, and keeps only lines that are one
+  whole record. A commit read then takes the last record of the release, and its commit only
+  where it is one. Before, a record an append cut short after its commit, or one an older
+  `deploy.sh` joined to the next, could give the cut commit or another release's, where
+  `deploy.sh` and the server skip that line; §15's and §17's form gave a cut line's whole text.
+  A doc test runs the four commit reads as pasted against the server's reader. A line edited by
+  hand can still read otherwise (a blank after its `}`, a `,}`), which the rollback's sentence
+  says.
+- **BOOTSTRAP §16 step 2, after a restart that failed** (#1462 items 21 and 22, from #1480's
+  last reviews). The two states of the bot now part at the line's restart, its last command,
+  not at its start: a bot that systemd started again after a crash during the line's check,
+  then a restart job canceled before its stop, still runs and holds the line's grant, where
+  the step said that systemd's stop had ended the hold. Both states now quote the check and
+  the restart alone, as ADMIN §2.4 step 6 gives them, instead of pointing to §13.4's block,
+  whose first lines are about an in-band upgrade. The first state no longer says the running
+  bot is "on the old secret", which holds only of an admin bot's own key. In step 3, "Other
+  names in parentheses" replaces "Any other name": a `ProxyError` comes before any request is
+  sent.
+- **ADMIN §3.3's stray guard holds in any locale and with `nocasematch` on** (#1463, items 7
+  and 8, from Codex on #1451). Its sets are spelled out, as BOOTSTRAP §13.3's spares block has
+  them: under a UTF-8 locale bash's `[0-9a-f]` and `[a-z0-9-]` take hundreds of other
+  characters, such as `²` and `é`. The block turns `nocasematch` off first, which would let an
+  upper-case `INST` pass for an instance ID, and the participant's own VM for the stray. The
+  spares block's test quotes its stand-in's log path, which broke under a `--basetemp` with a
+  blank.
+- **`teardown.py`'s exit code is stated in one place** (#1463, item 3, and the review of #1470).
+  The exit paragraph, the module doc's and `workshop/aws/README.md`'s alone, states what each
+  code guarantees: 0 no refusal and no failure, and outside a dry run every VM selected ended but
+  one kept as protected without `--strict`; 2 nothing changed; 3 no termination sent, at least
+  one VM read and each still there; 1 anything else. A test lists the cases. `--help` gives the
+  same in brief. The other sentences say that the run fails, with no number. The module doc says
+  where a roster that doesn't read refuses the whole run (its first check, and after the
+  question, with `--only` or for a spare, a protected VM read as a spare by then included),
+  where it refuses one VM (before a try alone), and that a whole-scope run otherwise needs it
+  only at its end.
+- **A deploy cut after its switch** (#1464; BOOTSTRAP §13.4, ADMIN §2.4 step 6). After a cut by a
+  TERM or a hang-up, run the lines the cut run printed. After a kill (SIGKILL), or a second signal
+  during its clean-up, stop there and change nothing: nothing is exposed, and the next deploy from
+  the deployer's machine ends it (where the release before is 0.2.27 or later, that release again,
+  reused, and then this one end it once the cut run's hold has ended; this one is reused too where
+  it is 0.2.27 or later, and otherwise comes after the read below). Never go back to a release
+  before 0.2.27 while a unit may still run from it: its own `deploy.sh` rebuilds its tree in place,
+  under them. The modes that would finish such a deploy, or remove a release `deploy.sh` won't build
+  again, are #1483.
+- **A downgrade to a release before 0.2.27** (BOOTSTRAP §13.4, *A release `deploy.sh` won't
+  build again*) comes only after one read, just before its prompt's answer, which needs no
+  root: the root helpers each `inactive` or `failed`, the long-running units started after
+  `current` last moved, and no command started by hand through `current` before then.
+- **The rollback of *After an applied upgrade*** first reads the commit the server's deploy record
+  names for the earlier release. Where `~/zab`'s tag names that commit, it deploys from `~/zab`.
+  Otherwise, where the server took that release in-band from the public repository, it deploys with
+  `~/zab`'s own `deploy.sh` of that release and a bare clone of the public repository as `--repo`:
+  `deploy.sh` checks the published tag as it checks every tag, and nothing of the clone is checked
+  out or run.
+- **The signature checks made by hand in BOOTSTRAP** (§6.5, and step 2 of *Onto the public
+  repository's commits*) now take `git verify-tag`'s verdict and its `Good "git" signature for …`
+  line, since the old form, `tag -v … 2>&1 | grep`, could be satisfied by a tag's own message.
+- **The rollback of *After an applied upgrade*** (#1483, item 26; BOOTSTRAP §13.4) checks
+  `~/zab`'s tag by hand, with §6.5's line, before either case makes `~/zab-<release>` and runs its
+  `deploy.sh`, which runs on the deployer's machine before it checks anything; also where that
+  worktree exists already, and again after the fetch of a tag `~/zab` lacks. Where it prints
+  nothing, deploy nothing. The deploy line then runs only from a worktree at the tag's commit.
+- **The in-band upgrade's setup** (BOOTSTRAP §13.4) and the adminserver README's deploy block
+  check the running release's tag by hand before they make its worktree, whose `ssh-rule.sh`,
+  `deploy.sh --review`, `render_policy.py` and `upgrade.py` then run.
+- **Every check by hand of a release tag's signature** (BOOTSTRAP §6.5, §13.4's setup and
+  rollback, step 2 of *Onto the public repository's commits*; the adminserver README;
+  `tools/publish/README.md`) also holds the tag object's own name, read with `git for-each-ref
+  --format='%(tag)'`, between `git verify-tag`'s verdict and the Good line. A ref renamed to
+  another release's signed tag passed the signature alone.
+- **The check before the export** (#1483, item 22; `tools/publish/README.md`, *Its place in the
+  release*) takes the same form, with the tag's commit from `rev-parse`, in place of a grep of
+  `tag -v`'s output, which a tag's own message could satisfy.
+- **SECURITY.md's check of a release tag** (#1483, item 23) is `git tag -v`'s whole output, never
+  its exit status or its `Good "git" signature for …` line alone: it exits 0 also for a tag
+  signed with an OpenPGP key of the reader's own keyring, and a tag's message can hold that line.
+- **After a lost or compromised server, and `!teardown spares`: the guides corrected** (#1488).
+  The adminserver README's restore stops both units with `systemctl disable --now` and ends with
+  `enable --now`, so that a reboot during it starts neither bot nor waker, as BOOTSTRAP §13.3's
+  step 7 needs after a compromise. In §13.3's step 5, the stop of an `UNPLACED` VM refuses one
+  whose `participant` tag is blank or that has a `zab-admin` tag, as the listing does; the stop
+  of a row's VM says to add each other scope tag; `protect.py`'s line for a VM already protected
+  is quoted; and the rows that step 7's wait is for are noted. ORGANIZERS and BOOTSTRAP §17 say
+  wherever they give `!teardown spares` that a spare handed over by hand rules it out.
+- **After a spare handed over by hand, no `!teardown spares`** (#1490; ORGANIZERS §4.1, "A VM
+  is broken", and §7.2, "A broken VM"). A deployer who replaces a broken VM with a spare by
+  hand changes their own copy of the roster and `spares.json`, not the server's, so the bot
+  still lists that spare, and `!teardown spares` would end the participant's VM, which keeps the
+  spare's tag. Until the deployer says the server's copy is current, the organizers end the
+  other spares by name, such as `!teardown zab-spare-2`, and never name that one in `!adopt-spare`.
+- **Codex 0.177.3, the pin since 0.2.26: its package searched for emSign ECC Root CA - G3, and its
+  own roots probed** (#1530, #1532; DECISIONS, #1517's G3 row of 2026-12-12 and #1532's of
+  2026-12-24). `workshop/admin/README.md`, `workshop/ami/README.md` and `ca_env.py`'s comment say
+  so.
+  - A byte search of the release package, checked against its pin's SHA-256, with nothing run, found
+    none of G3's forms searched in its 44 files or in the streams inflated from them, with ISRG Root
+    X1 found as the control; nor in the package's two zstd frames, both in `bin/codex`, which hold
+    app-server schema exports.
+  - #1328's 18 probes of Codex, run again on 0.177.3 on the test VM, end as on 0.169.1. With no CA
+    variable set, as on the image, each API connection probed reached its host only through the
+    system store; `SSL_CERT_FILE` or `CODEX_CA_CERTIFICATE` adds roots of Codex's own.
+- `docs/testing/codex-workshop-settings.md` adds 0.177.3's settings as read on the test VM for
+  #1517: the default model and effort, the model catalog, the `persistent` effort, accepted and
+  tried on a short turn only, and the approvals' reviewer, which wasn't read (#1520). It says from
+  the source that the image's `config.toml` lines serve 0.177.3, and where its `!effort list`
+  sentence departs from the live check's comment (#1532).
+- **No check of the e-mail visibility on the workshop's first morning** (#1538; ORGANIZERS
+  §3.8, item 2). The organization's default for *Who can access user's email address* is set
+  once (§1.1, BOOTSTRAP §5.2), and only an administrator changes it, so the item now says there
+  is nothing to check; the items after it keep their numbers. ORGANIZERS §3.1 says that git's
+  `user.email` on a participant's VM is their row's e-mail, as `user.name` is their Zulip name,
+  and that the agents' commits carry their bots' instead (SPEC §5.5). The setup runbook drops
+  the same check from its steps 0.2 and 14, which stay as stubs, and its step 4 says how to read
+  a new row's line whose e-mail is Zulip's placeholder.
+- **The fleet of the above-half phrase rule, defined whole** (#1559 item 3; ADMIN §2.5,
+  ORGANIZERS §1.2). Both said *the fleet* is the rows with a VM. The bot counts the rows with a
+  VM that no `!retire` ended, as ADMIN §3.3 and ORGANIZERS §5.1 already said, and both now say
+  so. A row `!roster remove` excluded still counts while it has a VM, though `all` leaves it out.
+- **The VMs kept from the 2026–27 workshops end on May 31, 2027** (#1238): ORGANIZERS §5 says how
+  their organizers end them, with §5.7's schedule, and ADMIN §5.1 what must outlive that day, the
+  backups included. A token that expires on May 31 at 00:00 UTC lapses too early: the end is at
+  15:00 UTC.
+- **ADMIN §11 plans for 500 participants at once in spring 2027, not 1,000** (#918), with a table
+  of the limits there: which hold, which need a request and which a measurement.
+- **Decided, and said where the guides left it open:** a VM launched before #917 keeps its Elastic
+  IP until it ends (#917); the admin server doesn't update idle VMs by itself for now (#996); the
+  files host sets no limit on what one repository can cost it (#1599). `docs/DECISIONS.md` has the
+  entries of Dec 23, with #1488's and #1606's.
+- **An `ssh` by hand to a VM, in the guides, trusts the host keys it names, and no others**
+  (#1755). The blocks that log in to a VM with the workshop's `known_hosts` still read your own ssh
+  configuration, or took a key from `/etc/ssh/ssh_known_hosts` too. They have the scripts' options
+  now, `-F /dev/null` and `GlobalKnownHostsFile=/dev/null`; `docs/BOOTSTRAP.md` §3.6's
+  `~/.ssh/config` entry for the server has the second as a line, to add to yours.
+- **The guides say what this release's reviews found missing** (#1462, #1407, #1648, #1163 and
+  others). `docs/BOOTSTRAP.md` §16 step 3 says what to do when `bot --check` names a key whose
+  `GET /users/me` fails or that is another bot's: generate no new key, check again, and download
+  the same bot's zuliprc once more. `workshop/admin/README.md` §6 has a table of what a refused
+  uninstall has done by then. `docs/ADMIN.md` §1.8 describes the alert on a waker entry that is no
+  longer its row's, §5.1 names the domain's registration among what expires, and §7 has scenario
+  A34. `docs/ORGANIZERS.md` says where the plan and `!status` name what a VM runs with.
+- **ORGANIZERS §5.3 has the last step for a stopped row that was never opted into the waker**
+  (#1484). The rollout that puts it back in service stops again a VM that it started, and no message
+  wakes that VM: `!start bob` comes last. §3.3 says to ask a participant with two Zulip accounts
+  which of them they will use, before a deployer rebinds their row (#1587).
+- **A login by hand to the files host leaves out your machine's `/etc/ssh/ssh_known_hosts`**
+  (#1755): `workshop/files/README.md`'s commands have `-o GlobalKnownHostsFile=/dev/null` now, as
+  the ones for a VM have.
+
+**Tests and CI**
+
+- The offline test of a signal during an `upgrade.py` command signals once the command's trap
+  is set, and gives a trap the real `END_WAIT`: a slow runner had it killed mid-trap, which
+  left the trap's file empty (#1185).
+- Scenario 9 checks the live link against Zulip's own rendering of the answer
+  (`POST /messages/render`), its first `<a href>` to the file server, where it modelled
+  Zulip's markdown in regular expressions (#1223).
+- The admin end-to-end suite's A18 reads the `!waker on` plan as push_waker.py prints it since
+  #1088: zab-test-c's line, with its instance and two bots, and the second workshop's totals,
+  and fails on any `name = …` line of the entry or any e-mail address. It still read the entry,
+  and failed. An offline test reads this checkout's push_waker.py dry run as the plan shows it.
+- CI runs the public export's checks on every pull request and every push to main (#1133), in a
+  job of its own: `tools/publish/export.py --check`, a release's export less its suite and its
+  release tag, which names each finding by its rule, file and line. A test literal shaped like
+  an account ID had passed review and CI, and only the release's export caught it (#1235).
+- The admin end-to-end suite's A10 approves its held plan only once the watcher that stops the
+  plan's apply is looking (#1239). Started over SSH and sudo, the watcher could begin after a
+  short apply had ended, and then waited out its 180 seconds. An offline test runs the watcher
+  locally against an apply that ends before the watcher could have started.
+- The archive check's test of what libarchive writes passes under `LC_ALL=C` (#1052), which the
+  export's suite inherits from the maintainer's shell. In the C locale libarchive could not
+  convert the test's UTF-8 member names: its pax writers crashed the interpreter (libarchive
+  3.7.2), and its gnutar writer wrote a member with no name. The test now writes them under a
+  UTF-8 `LC_CTYPE` and checks that each name was taken, and another test runs it under
+  `LC_ALL=C`. The rest of the offline suite passed under `LC_ALL=C` as it was.
+- The test of `app_server_instance` waits, up to five seconds, for its child's new name in
+  `/proc/<pid>/stat`: `Popen` returns before the kernel renames an exec'd child, and a runner
+  had read `(python)` (#1257).
+- `zab dev record-claude` no longer crashes on a `system/permission_denied` event, whose
+  `message` is the rejection's text, not an assistant message (#1065): it read every object's
+  `message` as a dict to find the tool calls its steers wait for. SPEC §9.1 no longer gives
+  haiku as a model that takes no effort: on Claude Code 2.1.311 it names `claude-haiku-5-5`,
+  which takes one, and the backend goes by the model check's `per_turn_effort_active`.
+- The admin end-to-end suite's A26 checks the 6 hours EBS allows between growths from EC2's
+  start of the growth (the bots' next try and `!grow-disk`'s refusal), and that the console
+  shows the grown size and, in a priced region, its cost estimate prices it (#998's criterion
+  4, live). It skips before it starts a VM, and compares the bridge's marks only once each is
+  known. A6, once its fill is removed, whatever else failed, asks `!status` until the read kept
+  for the collector is below 85%, and fails when none is, since the automatic growth would then
+  act on the fill. Its collector's stop can no longer leave the collector stopped (#1047).
+- **A36, a kept VM named by its instance** (#917, provisional; ADMIN §7), in A18's module on
+  `zab-test-c`: v0.2.25's `launch.py` gives it an Elastic IP and the server's row is named by it,
+  as the kept fleets are; then `scan_hosts.py --rekey` (the pin copied under the instance, then
+  `unchanged`), `!status` and a rollout with the pin at the address deleted, a stop and a start
+  that keep the address, its release while the VM is stopped (by the rig's gate, which allows
+  `disassociate_address` on a test workshop's Elastic IP alone), a start at AWS's address with
+  `known_hosts` unchanged, and `launch.py` on the rekeyed row and on one named by the released
+  address. Its harness (`harness/rekey.py`) is tested offline.
+- The end-to-end rigs reach a VM the roster names by its instance (#917): the participant rig pins
+  its key under the instance, passes push_config.py the rig's region and scope, checks that the
+  roster's `instance` is the tagged test VM (and, for a build from before, that its `ip` is the
+  VM's address too), and follows the VM to its new address after a stop and start (`Vm.at`,
+  `cleanup.vm_up`, the cold-import part); A18's laptop passes `scan_hosts.py` and `join_server.py`
+  the second workshop's region and scope. A rig row without an `instance` is run as before.
+- `tests/waker/scale_rig.py` measures, offline and on fakes, what a fleet costs the admin server:
+  the waker's memory, open files and starts after an outage of Zulip's or its own, many
+  participants' wakes at once under AWS's documented limit on starts, and the collector's passes.
+  500 participants are its default (#918).
+- Automatic disk growth's tests kill the review of #1003's four surviving mutants: the month-end
+  run waits for a growth, two growths of one workshop run side by side, a restart takes each
+  record's own count of failures when a `cleared` record was lost, and a read made before the
+  last try, still fresh, grows nothing (#1005).
+- A new admin scenario, A37, runs the kept fleets' release path live: `!rollout <rc>
+  every-workshop`, then with `if-idle` and one VM held busy, then `!trust-fix every-workshop`,
+  each from the server's bot, approved once, with a result for each workshop, then the line for
+  both and `plan_end` in the audit log (#1031 item 7; ADMIN §7). It runs in A18's module, the
+  only place where the second test workshop has a VM, and in a run without A9, which ends the
+  first workshop's VMs before A18: `--scenarios A2,A4-A7,A18,A37`. Its readers are tested
+  offline against what the real runner posts and records for such a plan.
+- The files host bootstrap's offline test pins step 7's own `enable --now` of the timer, right
+  after its run and before the status is read, and the block's stop where that enable fails;
+  and that after each of step 7's stops the clean-up still removes step 6's temporary
+  Caddyfile and a `Caddyfile.new`, and starts the timer again (#1138). Each fails with the
+  line it pins taken out, which no test caught before.
+- A26 also checks the projection zab-test-b's console page shows against the snapshot it was
+  rendered from, and bounds the growth's price from both sides: the projection less the
+  launched size's is the volume's price from the growth, or from the month's start if the
+  growth came before it, to the month's end, within $0.011 either way, where an overcharge
+  passed (#1272).
+- Each pull request adds its CHANGELOG entry as a fragment, `changelog.d/<issue or slug>.md`,
+  whose first line names its section, and no longer edits `CHANGELOG.md`, where sibling pull
+  requests conflicted as each one merged (#1274). The version PR runs `tools/changelog.py
+  assemble X.Y.Z`, which writes the release's section from the fragments and the entries still
+  under `## Unreleased`, in the sections' order, and deletes the fragments. CI runs
+  `tools/changelog.py check` on every pull request: each fragment names a known section, and its
+  entry is a bullet wrapped at 100 characters. `changelog.d/README.md` has the format.
+- `tools/changelog.py check` reads a fence as CommonMark does for list items, indented at most
+  three spaces past the text of the item it is in, but for the corner cases #1299 lists: a `~~~`
+  line six spaces into an entry, after a blank line, is an indented code block's text, which it
+  refused as a fence never closed. It refuses a line at column 0 that isn't `- ` and the text,
+  or that is a thematic break, which would end the list of entries. A test holds the
+  export's exemption of a docs update, whose branch takes its pull requests' fragments (#1285).
+- `zab dev record-claude` stops the first turn of `background_resume` and `steer_resume` after its
+  answer, as `!stop` would, since Claude Code 2.1.311 otherwise waits for the background command
+  that the second turn is to report; and it prints the length of a result, never its text (#1291).
+- `zab dev scrub` blanks what the account's hooks print, and scrubs a record whole where its text
+  holds a raw U+2028, U+2029 or U+0085. It refuses a file, and says at which record, where an
+  object's key holds what it redacts: it rewrites no key (#1291).
+- The tests replay recordings of Claude Code 2.1.311, the version the VMs run, in place of
+  2.1.283's: every scenario of `zab dev record-claude`, `claude --help`, and, new, a session's
+  transcript with a sub-agent's notification (#1291, #1389). They read the recordings of one
+  version, set in one place, and `docs/testing/claude-fixtures.md` says how to record them on the
+  test VM at the pinned version and what to check before one is committed.
+- `zab dev scrub` replaces what a recording says of its account's limits (how much is used, when
+  they start again, credits, the plan) with fixed values, and keeps the shape. The committed Claude
+  Code and Codex recordings are scrubbed so, and the public export refuses one that isn't (#1291).
+- `zab dev record-claude` writes `steer_text`'s message 2 s after `system/init`, not after the
+  prompt's echo, which Claude Code 2.1.311 may send only with the finished answer (#1291).
+- `zab dev claude-turn --task-tools` runs a turn with the task tools, as
+  `[backends.claude] task_tools = true` does for the bridge; without the flag an inherited
+  `CLAUDE_CODE_ENABLE_TODO_TOOLS` is removed, as before (#1291).
+- `tools/changelog.py check` reads a fragment's lists, fences, Setext headings and thematic breaks
+  as markdown-it-py's CommonMark does, where it refused some valid fragments and accepted some
+  whose fence CommonMark leaves open (#1299). A Setext heading's underline and a thematic break
+  end a paragraph, so a `2.` after one starts a list; an item that starts blank has its text one
+  column past its marker, whatever spaces follow, and holds nothing after a blank line; a line
+  less indented than its paragraph's item starts a list item there, or, four columns into the
+  item it reaches, is indented code where it would end the paragraph. The fuzz of #1292 now
+  agrees with markdown-it-py on all of 180,000 random fragments, against 11 to 18 in 30,000; with
+  `- - -`, `***`, `<div>` and `> ` added, it differs only where a fragment holds an HTML block or
+  a block quote, which `check` doesn't read, and no fragment it accepts puts a line past its own
+  entry in a code block once assembled. `check` also takes time linear in a fragment's size,
+  where blank lines in a fence under many nested items took quadratic time.
+- Each pull request that resolves a VERIFY item adds its row of `docs/DECISIONS.md`'s
+  verification log as a fragment, `docs/verification.d/<issue or slug>.md`, and no longer at the
+  end of the table, where sibling pull requests conflicted as each one merged (#1330). The
+  version PR runs `tools/verification.py assemble`, which appends the rows at the table's end, by
+  date, and deletes the fragments; until then, the newest rows are in `docs/verification.d/`. CI's
+  `changelog` job runs `tools/verification.py check`: each line of a fragment is a row of the
+  table, with its six cells as GitHub splits them, a date first, and none the table has already.
+- `tools/changelog.py check` refuses a fragment that holds, on any line, code included, a link
+  reference definition, whose label would turn the same text in every other entry into its link,
+  or an HTML comment's start, or a closing tag of the page's body or of the page itself, after
+  which GitHub shows no older release (#1331). It refuses an HTML block and a block quote too,
+  which it doesn't read as CommonMark does: an HTML block before a Setext underline let a long
+  line through. `changelog.d/README.md` lists what a fragment may not hold, and each refusal says
+  what to write instead. Each fragment `check` accepts, assembled between two others, has the
+  CommonMark tokens it has alone, and leaves theirs as they are alone, but for the paragraphs a
+  blank line in an entry gives every entry of its section, as a loose list has. Raw HTML within a
+  line, which `check` doesn't refuse, can still change the page GitHub renders.
+- **A10 checks the restart's hold live on the rig at every release** (#1337; ADMIN §7). Its gate
+  and plans part read the hold's lines and files, and new parts run BOOTSTRAP's own blocks as
+  the document has them: a check interrupted by SIGINT, §13.4's in-band restart block while an
+  apply is held (an approval meanwhile answered `busy: the bot restarts shortly …`, the apply's
+  result before the restart, never `⏹`), a granted hold refusing that block and `deploy.sh`,
+  and §16 step 2 with a decoy secret. A10b checks the hold's files and `bot --check` after its
+  restart.
+- The tests that reload this user's systemd manager, the sandbox probe among them, do it through
+  `tests/workshop/usermanager.py`, under one lock in the user's runtime directory, so that two
+  xdist workers never reload it at once (#1339). A failure says what `systemctl` printed, where
+  it gave only its exit status, and a `daemon-reload` that fails is tried once more, its first
+  failure kept in a warning.
+- The admin rig's setup deletes the deploy keys that earlier runs' VMs were given on its test
+  repositories, `MathAgents/zab-test-a`, `-b`, `-d` and `-r`, once it has terminated every VM of
+  the test workshops in the rig's region: each key titled exactly `zab ws-<slug>`, and no other,
+  with the rig's token alone (#1352). They grew by one a run, and A5's two reached 101 on Dec 7.
+  A repository whose keys can't be read is named and left alone; one that GitHub names otherwise
+  or shows public, and a deletion that GitHub refuses, stop the run.
+- **`tools/changelog.py check` refuses raw HTML outside code, control characters, and holds
+  `CHANGELOG.md` to the fragments' rules** (#1355). A fragment may no longer hold, outside
+  inline code and fences, a `<` followed by a letter, `/`, `!` or `?`: GitHub drops a tag it
+  doesn't know, and a table's tags, an unclosed `<div>` or a `</ul>` move the rest of the page
+  into an entry or out of its list. Code spans are read over a paragraph's lines, links as
+  GitHub reads them, and a bare URL takes a backtick after it in, as GitHub's autolink does;
+  autolinks and `a < b` are fine. It refuses every control character but the tab, and DEL,
+  which GitHub's renderer can read as a blank inside a tag. A closing body or html tag is now
+  refused only when a blank, `/`, `>` or the line's end follows its name. `check` and
+  `assemble` refuse a `CHANGELOG.md` that breaks these rules, naming the line. Four
+  placeholders written as tags in `CHANGELOG.md`'s older entries, which GitHub showed as
+  nothing (`<ws>`, `<the agent>`, `<time>` twice), are now in inline code.
+- **A10's hold parts check more, and fail less on a slow rig** (#1356; ADMIN §7). After the
+  interrupted check, an approval is answered as with no hold. A `systemctl kill` keeps a granted
+  hold, and a refused deploy leaves no release directory. After a restart, an approval sent
+  again must be taken: a plan that the rig's 2-minute TTL expired is requested again. A failure
+  that may have restarted the bots waits for them to answer before the next part, and §16's part
+  withdraws a request left on any way out. The expected `busy` texts are written in the harness
+  from ADMIN and `planning.py`, and the check's lines are matched offline against the pieces of
+  `inflight.py`. §16's part needs no VM, and runs with A10 selected alone.
+- **`tools/verification.py` and the export read links and cells as GitHub does** (#1384, from
+  #1368's review and Codex). An escaped backtick no longer opens a code span that hides a link;
+  a link out of the checkout or into its `.git` is refused; in CI a refused link's target is not
+  printed; a `|` right after a backslash is an escaped one, as cmark-gfm reads it. With `--base`,
+  as CI's `changelog` job runs it, `check` refuses a row added to the verification log's table
+  itself, but in a version PR, which adds a release to `CHANGELOG.md`. The export no longer
+  reads a URL with a host, `//example.org/…`, or a scheme in capitals as a local path, and it
+  now sees a `<…>` destination with a blank and a raw `<a href>`, from any Markdown file. Three
+  rows of `docs/DECISIONS.md`'s log whose `|` in code made GitHub drop their last cells now
+  write it `\|`.
+- The fake Zulip refuses an empty or blank message as Zulip does (`BAD_REQUEST`, "Message must
+  not be empty"), so that no test passes on a post Zulip would refuse (#1385).
+- The EXIT-trap race of #1374 is forced in tests (#1388, from #1378's review): an `LD_PRELOAD`
+  shim (`tests/workshop/slowfork.c`, built per run with the system's C compiler) makes a
+  `fork()` in bash return only once the child exits or a signal arrives, so a child that
+  signals the shell lands in the race on every run. With it, the files host's block cut at
+  Caddy's restart, `deploy.sh`'s two clean-ups, and the image's scratch project each have a
+  test that fails on the trap before #1378 (or before #1388, for the image) and passes now.
+  Without a compiler, or with a bash the race doesn't reach, they are skipped, and the
+  unforced tests of each trap's shape and clean-up still run. `test_deploy_sh_traps.py` is
+  marked `deploy_rig`, as `deploy.sh`'s tests are.
+- End-to-end scenario 17 no longer fails a run for the model's pace, nor for a block of Claude's
+  own text (#1389). Part 1 takes for the sub-agent's notification only the one Claude Code
+  writes, naming the sub-agent's call or none, never a `<task-notification>` block in Claude's
+  own reply, which on Dec 7 made the steer look answered after the end; and it fails without
+  that notification, or with the answer later than it, which alone show the sub-agent still ran
+  when the steer was answered. Part 7 reports each topic's gaps between Claude's notes and its
+  checks with no note between them, and marks with ⚠️ a gap over 65 s or such a silent check,
+  which never fail the part on their own. It fails a topic only where Claude's instructions were
+  plainly not in effect while it waited: no note, no check, or more than half of its checks
+  silent. Before, the 65 s bound failed the scenario unless the run was a release candidate's,
+  and the runs of Dec 7 and 9 failed on one silent check in six or seven. `run.py` no longer sets
+  `ZAB_E2E_RC`, which only part 7 read; `--require rc` still requires every scenario to pass.
+- A36, the kept VM named by its instance, leaves less to chance (#1411): its first scan is tried
+  again for up to 5 minutes while sshd doesn't answer, and a wrong key still fails at once; the
+  Elastic IP is released only while EC2 shows the allocation its first part found on that part's
+  instance; `scan_hosts.py --rekey` runs beside an `ssh-keyscan` that records its calls, so that
+  "nothing scanned" is checked, not read from the output; and its last two parts run the
+  `launch.py` of the commit under test, not the working tree's.
+- Scenario 11's own clean-up, too, no longer runs `push_config.py --idle-stop 0` where the tested
+  build would connect to an address the test VM has lost (#1411): the run stops there. It and the
+  run's clean-up now say what takes idle stop off.
+- The admin rig's gate refuses more (#1411): `TagSpecifications` on a call other than the rig's
+  three creating ones, or without the created resource's own `zab-role=test`; a
+  `disassociate_address` of an address with no association; a `release_address` with any parameter
+  beside the allocation ID. The participant rig's clean-up no longer runs `push_config.py
+  --idle-stop 0` at the roster's old address when the build or the row reaches the VM by its `ip`
+  and the VM has another one since scenario 11's start: the report says why.
+- The export's check for links to dropped files (`tools/publish/export.py`, CI's `export scan`)
+  no longer reads Markdown, HTML or URLs as GitHub does (#1415). It finds text shaped like a
+  link's destination, an inline link's, a reference definition's or an autolink's, or like the
+  value of an `href`, `src`, `srcset`, `longdesc` or `cite`, in code, comments and prose alike.
+  It refuses that text if, with its entities and `%XX` decoded and its escapes taken off and
+  again left in, it holds the name of a dropped file or directory as a whole name, such as
+  `AGENTS.md` or `runbooks`, even with control characters between its characters. Nothing in
+  it is split, cut off at an anchor, skipped for a scheme or resolved, so a URL or an anchor
+  that holds such a name is refused too, with no way round it: write the link as prose. The
+  refusal names the name, and `tools/publish/README.md` lists the names. The check reads each
+  file in linear time.
+- `tools/verification.py check --base`, CI's guard on the verification log's table, no longer
+  takes a row moved, or two rows swapped, for a row added (#1415): a row inserted as it was
+  deleted elsewhere is moved. A row amended in place with its old text added at the end is
+  still added. An HTML comment, a block tag such as `<details>`, or a whole tag alone on its
+  line right after the table ends the table, as on GitHub, where it was read as a row; a line
+  that starts with a tag but no HTML block, such as `<b>x</b> | y`, is a row still. Each shape
+  was checked with GitHub's renderer.
+- `tools/changelog.py check` refuses a bare URL that holds a backtick, a bracket or a backslash,
+  outside code, in a fragment or in `CHANGELOG.md` (#1420). GitHub reads those characters into a
+  URL it links, and as markdown in one it doesn't, so two bare URLs on a line, one linked and one
+  not, could hide a raw tag from the check, which read a paragraph's URLs all linked, then all
+  not. With them refused, a URL reads the same either way, and the check reads a paragraph once.
+  The refusal asks for the URL in inline code, or a blank before the backtick, the bracket or the
+  backslash.
+- **A10's hold parts take an approval refused as expired only once its plan's expiry has come**
+  (#1422, from #1399's Codex; ADMIN §7), the expiry the store keeps, to the second, against the
+  refusal's own time: a restart that expired every pending plan early passed before.
+- CI runs a pull request's tests in two parts per Python version, `test (3.x, workshop)` and
+  `test (3.x, others)`, in place of one `test (3.x)` job, whose step had reached 17.8 of its 20
+  minutes; and the deploy rig's tests in two, `rigs (3.12, deploy)` and `rigs (3.12, others)`, in
+  place of one `rigs (3.12)`. A push to `main` runs the same two parts per version and the deploy
+  rig's tests as a third, `test (3.x, rigs)`. No test leaves a version it ran on (#1426).
+- Reads of the test VM or the admin server that failed no longer pass an end-to-end check as 0 or
+  as nothing found (#1430). In scenario 8, a `du` that failed read as 0 MB, so "the worktrees grew
+  by less than 50 MB" held, and a warm-up unit that couldn't be asked about read as not installed;
+  in scenario 12, a side question's files, transcripts and rollouts that couldn't be listed read
+  as none; in scenario 18, so did the jobs left running. In the admin suite, a waker's config
+  (A20) or a roster (A22) that couldn't be read was an empty one, and any failure to ask the
+  instance metadata service as another user was its refusal (A13). Each is now an error, and an
+  SSH failure of `du`'s is the rig's. Scenario 17's script takes the VM's clock from `python3`,
+  not from GNU `date`, so that its offline test runs on a Mac too.
+- The admin end-to-end harness's reset of the test workshops, which every session's setup runs with
+  the bot stopped, also sets the audit log and the starter's start log aside on the rig's server,
+  in `/var/lib/zab-admin/e2e-records-` and the time (the newest 10 are kept). So a session on the
+  kept server starts with no setting on record, as on a new one, and the suite's result no longer
+  depends on what earlier sessions left (#1430, #1559). The run's *Start-up* names the copy, and
+  A12 checks the chain heads posted since then.
+- The admin end-to-end harness, from its reviews' notes (#1430, #1559). A note no longer shows
+  the end of a version such as `ubuntu0.24.04.1` as an address. The guard before a VM's start
+  leaves out the very instances that the start reuses, not every VM of the same names, and A9
+  asks it before it starts `zab-test-b` for its spare. A run started while a test VM is still
+  stopping waits for it, at most 5 minutes, where it was refused. A dry run's teardown plan
+  stops the server that its own plan leaves. A `--fresh-server` run cut while EC2 answers the
+  lift of the termination protection says so in its last line. A2's count of hidden addresses
+  never shows a code of Zulip's it doesn't know, and A16 shows a refused `channel=` plan whole.
+- The end-to-end harness, what its reviews left (#1430, #1413, #1542). The `summary.md` of either
+  suite, which goes on a pull request, shows no IPv4 address, EC2 instance ID or AWS account ID;
+  `report.json` and what the run prints have them. An interrupt during the clean-up of A30, A34
+  or A37 still stops the VMs. A10b reads every page of its repository's deploy keys, and
+  its calls and the prune's go to github.com, whatever host `gh` is signed in to. A24 reads the
+  cell that names `DISABLE_UPDATES` too. A28's skip says what to select instead. A16 fails with
+  the whole of a refused plan. Scenario 8 takes its Lean project from the commit that a new
+  topic starts from, and a seed that fails before its commit removes what it made.
+- Admin scenario A22 runs `!roster remove` and `!roster restore` of two rows, one plan each
+  (#1433, for #1428): after its second sync, it appends a second row, `zab-test-sync2`, never
+  provisioned, with no Zulip ID and an `example.invalid` address, as zab-admin, so that no new
+  Zulip user is needed. The sync between them lists both rows excluded, and the last sync
+  removes both. Its report's notes hold the two plans' lines. Offline, the real `roster_sync.py`
+  takes the appended row as A22 does: it removes and restores it with another row, one run each,
+  and a sync then removes it, the other row's person still in the channel. Three tests pin what
+  the review of #1429 found unpinned:
+  `--restore` clears a mark whatever the row holds, a hand-built list goes in roster order, and
+  `!help retire` has no SEL line.
+- The admin end-to-end harness's polls of the restart's hold (`hold.answered`, `withdrawn`,
+  `kept`, `unmarked`, `said`, `restarted` and `granted`) give each SSH read only what is left
+  of the poll's time as its own timeout, so one slow read no longer carries a poll up to a
+  minute or two past it, and a read cut there is the poll's `TimeoutError` (#1462 item 13, from
+  #1457's Codex). `expires_of`'s docstring says the minute a plan's header names is a lower
+  bound on the expiry the store keeps, not the minute it ends in.
+- The admin end-to-end setup bootstraps, deleting the rig's key pairs first, only a server the
+  run itself launched. On a server it found, it reads `current` as `deploy.sh` does and
+  upgrades, or stops, with the rig's key pairs kept and nothing deployed, when `current` names
+  no release or the read fails: a failed read was taken for a new server, and a server whose
+  first deploy was cut was bootstrapped over (#1468). `run.py --fresh-server` replaces the rig's
+  server, terminated and gone before the new one is launched, so that a run can bootstrap on
+  purpose; the report names the server replaced (ADMIN §7).
+- End-to-end scenario 17's check that `!stop` aborts a Codex sub-agent's turn can fail (#1524). It
+  took any `turn_aborted` in the sub-agent's rollout for the stop's, and every such rollout begins
+  with a copy of one from the spawn, so it passed whatever the `!stop` did; its time was that of the
+  harness's own reads over SSH, which failed a run on Dec 12 whose aborts had taken 0.07 s. It now
+  wants an abort that the rollout didn't hold just before the `!stop`, stamped after it, and times
+  it by that stamp: 30 s at most, as before, or 60 s after a bridge restart, as the answer has
+  there. Reads too slow to tell are the rig's failure, not the abort's. The part after a bridge
+  restart no longer takes the log line of an earlier `!stop` for its own.
+- **Two more parts of the admin end-to-end scenarios** (#1560; ADMIN §7). A1 sends `!status all`
+  glued to the bot's mention, and reads `❌ put a space between the mention and the command` and
+  nothing else. A16 asks for its `!new-workshop` with `channel=` naming a channel nobody has,
+  reads in the dry run that the apply would make it, and rejects that plan.
+- `tools/changelog.py check` refuses a tag after a backtick string that GitHub may open no code
+  span at, in code or not, in a fragment or in `CHANGELOG.md` (#1574). GitHub opens no span at a
+  string of more than 80 backticks, and after a string that nothing as long closes, it may open
+  none at a later string though one as long follows it, so that a tag the check read as code could
+  show as raw HTML. The refusal names the string and the tag's line, and asks for the string
+  closed or its backticks escaped, or, for a string of more than 80, one of 80 or fewer. A tag
+  outside code is refused as raw HTML, as before.
+- `tools/changelog.py` and `changelog.d/README.md` say what `check` is for, and no longer promise
+  more than it gives (#1578): it catches raw HTML written by accident, as a placeholder like
+  `<ws>` left outside code, which GitHub drops, and is no proof against an entry crafted to pass
+  it, since it reads Markdown by hand where GitHub reads it with cmark-gfm. The README names
+  three table shapes known to pass with a tag that GitHub shows raw, and says that in a table the
+  refusal after a backtick string that nothing as long closes holds in its cell. What `check`
+  accepts and refuses is unchanged.
+- `tools/verification.py check --base`, CI's guard on the verification log's table, passes a
+  change that leaves the table only rows it had, as often or less, however they moved: two swaps
+  side by side, rows A, B, C, D to B, A, D, C, were refused (#1585). A row is compared without
+  the blanks at its line's ends, which GitHub doesn't show, so that a row moved with a space
+  added after it is moved still. A refusal names a row the table has more often than before:
+  among rows moved, the new one, where it was a moved one. A swap beside a row amended in place,
+  A, B, C to B, A, C', is refused still, and the refusal then says that the row it names may be
+  one amended beside rows moved.
+- The export's check for links to dropped files (`tools/publish/export.py`, CI's `export scan`)
+  reads what GitHub links bare in prose too: `http://…`, `https://…`, `www.…` and mail addresses
+  (#1586). A dropped name that ends one is found before the sentence's `.`, which GitHub leaves
+  out of the link. A `%XX` is no longer joined to the next across a control character that a
+  reference such as `&#1;` makes, since GitHub ends a raw HTML link at many of them.
+  `tools/publish/README.md` names the two kept files that can't be linked to, and a test holds
+  its list of names to the code.
+- The checks by hand of `!model` and `!effort` on a test VM are written down,
+  `docs/testing/model-and-effort.md` (#1588). They configure defaults that differ from the agents'
+  own, so that the answers don't depend on what an agent's own default is that day.
+- Through Jan 3, 2027 (UTC), one run of the participant end-to-end suite and one of the admin rig
+  may go at the same time, five test instances at most: the admin side's three, and the test VM
+  with the test waker or the test files host beside it. From Jan 4 one rig runs at a time again,
+  with no edit (#1711). The test files host is on the admin side when the admin run names it, else
+  on the participants', and one run at a time may use it. A participant run is now refused, on any
+  date, beside a test instance that none of the known tags names, even a single one, and through
+  Jan 3 beside another participant test VM. It is refused too, on any date, when its configuration
+  selects an instance that is no participant test VM, one of the admin rig's say.
+- The export's check (`tools/publish/export.py --check`, CI's `export scan`) can no longer fail
+  with `FileNotFoundError` after a clean scan (#1769). The commit in its test copy started git's
+  automatic maintenance, which runs detached from git 2.47 on, and could remove its lock file
+  while the check removed the copy. The copy's git commands turn it off.
+
 ## 0.2.26
 
 What is new since 0.2.25: Codex 0.177.3 on the participants' VMs, and `gpt-6.3-astra` as the
@@ -448,7 +4306,8 @@ cites its issue and then its pull request.
   after the row's last earlier rollout; one that a later earlier rollout of the row set back to
   the default stays there until named again. A value that follows the default changes only
   where the default did: on a row last rolled out before v0.2.23, `unmentioned` `all` becomes
-  `last` and Claude's effort `high` becomes `medium`.
+  `last` (only on a release that has it, 0.2.19 or later) and Claude's effort `high` becomes
+  `medium`.
 - **`!status` says the rows' settings on record** (#1147, PR #1160; ADMIN §3, action 6;
   ORGANIZERS §3.6): a line under its table gives the five settings a rollout writes as the
   bot has them for the rows read, `(named)` or the release's default, with the rows that
@@ -605,7 +4464,7 @@ console without the rows `!roster remove` took out (#1083); and documentation. E
   of three: further reports wait as the `[zab: background jobs]` note at the head of the person's
   next turn. A batch of jobs that all ran less than `[jobs] report_min_minutes` (default 2, from
   0 to 10080) gets no report turn of its own: its end post still goes out, and ends "Send a
-  message to have <the agent> report on it." A short job that ends with a long one is reported
+  message to have `<the agent>` report on it." A short job that ends with a long one is reported
   in the long one's turn. `zab job start --report` asks for a report turn however short the job runs
   (the cap still holds); what `start` prints names the threshold. The agents' instructions and
   the quickstart say what a report turn is and costs.
@@ -3149,8 +7008,8 @@ script (#595), and `zab init --profile personal` (#619).
 - **`!usage` no longer shows old Claude limits as current** (#647: #648; SPEC §4.6). Claude
   reports its account limits only during a turn, and `!usage` showed the last report whatever its
   age: a week-old 91%, with reset times in the past. A window whose reset time has passed now
-  shows no bar and no percentage, but "unknown until the next Claude turn" and "reset at <time>".
-  The limits table has its own line, "Account limits · as of <time>", the time the report was
+  shows no bar and no percentage, but "unknown until the next Claude turn" and "reset at `<time>`".
+  The limits table has its own line, "Account limits · as of `<time>`", the time the report was
   stored, apart from "This session · as of". The usage file is unchanged: it always recorded
   that time. Codex reads its limits for each `!usage`, so its figures were current; a reset that
   has passed there reads "unknown; try !usage again".

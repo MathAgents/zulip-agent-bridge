@@ -69,6 +69,10 @@ LINE_ANCHORS = "import zab.render.links as l; print(hasattr(l, 'SERVED_LINE_EXT'
 HAS_SHARE = "import importlib.util as u; print(u.find_spec('zab.tools.share') is not None)"
 #: `zab share --live` (#1109): live links, which the file server serves once it is updated too.
 HAS_LIVE = "import zab.tools.share as s; print(hasattr(s, 'share_live'))"
+#: An answer's snapshot holds only what it links (#1596), on any file server.
+NARROW_SNAPSHOTS = "import zab.workspace.git as g; print(hasattr(g, 'PAGE_FOLDER_EXT'))"
+#: ... and `zab share --revoke` takes an answer's link, `--revoke-answers` all of them (#1596)
+REVOKE_ANSWERS = "import zab.tools.share as s; print(hasattr(s, 'revoke_answers'))"
 #: Sub-agents across a turn's end (#660): Claude's stdin stays open while a background
 #: sub-agent runs (#814); a Codex turn that ends with one running says so (#822); and `!stop`
 #: stops a Codex thread's sub-agents (#825)
@@ -96,6 +100,8 @@ FILES_RENDER = re.compile(r"Markdown renders as on GitHub.*?#L\d", re.S)
 #: #668's line: Claude Code's warning on a background sub-agent is about its findings, so the
 #: notes are still due while it runs
 NOTES_WHILE_WAITING = re.compile(r"That is about its findings, not its\s+progress")
+#: #1180's line: an answer that gives a share or live link makes it the one to click
+SHARE_LINK_CLICKED = re.compile(r"make\s+that\s+link\s+the\s+one\s+to\s+click")
 
 
 #: `zab job start --help` of the installed zab, as `agent` (#655): background jobs, and with

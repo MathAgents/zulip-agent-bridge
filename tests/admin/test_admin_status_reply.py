@@ -8,7 +8,7 @@ import re
 
 import pytest
 
-from zab.admin import planning, wakerdown
+from zab.admin import planning, runner, wakerdown
 from zab.admin.fleet import Recorded
 from zab.admin.planning import ATTACH, Planning, status_reply
 from zab.admin.scrub import Scrubber
@@ -115,6 +115,39 @@ def test_several_vms_get_a_line_each_with_something_to_look_at_and_the_summary()
         "1 doctor FAIL",
     ])  # fmt: skip
     assert answer.text.split("\n")[-1] == STATUS.summary_line(rows)  # status.py's own words
+
+
+def test_one_vms_token_totals_are_a_line():
+    """#1108: numbers and the bot's own words alone; no line for an older VM's answer."""
+    vm = alice()
+    counts = {"turns": 25, "input_tokens": 3_400_000, "cache_read_tokens": 3_100_000,
+              "cache_write_tokens": 120_000, "output_tokens": 12_345}  # fmt: skip
+    vm.tokens_last_hour = STATUS.tokens_json({"claude": counts, "codex": "@**all** `x`"})
+    line = (
+        "- tokens recorded for the turns that ended in the hour before the read: Claude: 25 turns, "
+        "input 3.4M (cache read 3.1M, cache write 120k), output 12.3k; "
+        "Codex: ? turns, input ?, output ?"
+    )
+    assert line in reply(vm).text.split("\n") and "@" not in reply(vm).text
+    vm.tokens_last_hour = None
+    assert "tokens" not in reply(vm).text
+
+
+def test_token_totals_leave_a_whole_workshops_answer_as_it_was():
+    """#1108: eighty rows, each with the largest token totals status.py passes on, the most
+    turns and doctor failures it lists: `!status all`'s message is as without the totals, and
+    status.py's answer is under what the bot reads of it, so that no row is lost."""
+    rows = vm_rows([f"participant-number-{n:02}" for n in range(80)], STATUS.MAX_ITEMS)
+    for vm in rows:
+        vm.doctor_failures = ["x" * 160] * STATUS.MAX_ITEMS
+    before = reply(*rows)
+    most = {"turns": STATUS.MAX_HOUR_TURNS}
+    most |= dict.fromkeys(STATUS.TOKEN_COUNTS, STATUS.MAX_HOUR_TOKENS)
+    for vm in rows:
+        vm.tokens_last_hour = STATUS.tokens_json({"claude": most, "codex": most})
+    assert '"cache_read_tokens": 1000000000000' in read(*rows)
+    assert reply(*rows).text == before.text and len(before.text) <= 10000
+    assert len(read(*rows)) < runner.KEEP
 
 
 def test_the_sentinel_is_a_line_of_one_vm_and_flags_one_of_several():
@@ -239,6 +272,35 @@ def test_a_long_answer_is_cut_whole_lines_and_attached():
     assert full is not None and full.count("- **vm-") == 60 and "vm-059  active" in full
     assert "\nsigned in: 60 both, 0 Codex only" in full
     assert json.loads(full.split("The status read, as status.py printed it:\n", 1)[1])
+
+
+def test_an_answer_between_its_two_bounds_is_cut_to_the_room_its_margin_leaves():
+    """#1575 (the review of #1572): `MARGIN`, 200, is kept free below the answer's `limit`,
+    10,000 here, past which `!status`'s post would lose its footer (#767). Twenty VMs, each
+    with a line under the table under 150 characters, and a line the read holds outside its
+    JSON, so long that the whole answer is 9,850 characters: between `status_reply`'s bound,
+    10000 - 200, and its limit. So it is cut, and its lines, shown whole or not at all, fill
+    the room that is left, 10000 - 200 - `NOTE_ROOM`, to less than one of them: the text
+    before its note lands less than 150 characters under that room. A `MARGIN` of 150 or less
+    leaves the answer whole; a room that ignores `MARGIN` puts the text above it. `NOTE_ROOM`'s
+    slack let both pass every other test in tests/admin. Every length is fixed (#1357)."""
+    rows = vm_rows([f"vm-{n:02d}" for n in range(20)], 0)
+    for vm in rows:
+        vm.last_error = "status: database is locked " + "e" * 93
+
+    def answer(pad):
+        return status_reply("x" * pad + "\n" + read(*rows), Scrubber(), limit=10000)
+
+    short = answer(1)
+    assert short.full is None  # whole: one character of that line is one of the answer
+    cut = answer(1 + 9850 - len(short.text))
+    assert cut.full is not None and cut.full.count("- **vm-") == 20
+    body, _, note = cut.text.rpartition("\n\n")
+    assert note.startswith("*Cut to fit: ") and " under it left out" in note
+    lines = [line for line in body.split("\n") if line.startswith("- **vm-")]
+    assert 0 < len(lines) < 20 and all(len(line) < 150 for line in lines)
+    room = 10000 - 200 - planning.NOTE_ROOM
+    assert room - 150 < len(body) <= room
 
 
 def test_one_line_left_out_is_one_line():
@@ -388,8 +450,31 @@ async def test_the_footer_survives_an_answer_at_the_limit_with_every_line_under_
     assert len(gone[0]) == 32 and under.endswith(f"{gone[9]} ({when}), and 2 more.*")
     assert under.startswith(f"*Retired, so left out: {gone[0]} (")
     assert len(cost) + len(down) + len(under) > 1200
-    assert limit - 600 < len(text) <= limit  # at the limit, with the link and the footer
+    # at the limit, with the link and the footer: short of it by the margins and by less than one
+    # line under the table, some 250 characters here, which is shown whole or not at all
+    assert limit - 800 < len(text) <= limit
     assert "lines under it left out. The whole status: [status.txt](" in text
     assert f"\n\n{cost}\n\n{down}\n\n{under}\n`audit #" in text
     assert re.fullmatch(r"`audit #\d+ · chain [0-9a-f]{12}`", text.split("\n")[-1])
     assert ("**No readable rollout on record** for vm-" in text) is (realm == 10000)
+
+
+@pytest.mark.parametrize("busy", [None, 7])
+async def test_the_answer_says_an_entry_that_isnt_its_rows(tmp_path, monkeypatch, busy):
+    """#1407: `!status` compares the waker's entries with its workshop's roster, but not while a
+    plan of the workshop is approved or applying."""
+    asked = []
+    monkeypatch.setattr(planning, "status_line", lambda *a: asked.append(a[-1]) or "⚠ alice's")
+    site = make_site(tmp_path)
+    server = site.server(planner=Planning(Reads(read(alice()))))
+    await server.start()
+    monkeypatch.setattr(server.planner, "busy", lambda ws: busy)
+    harvard = next(b for b in server.bots if b.user_id == HARVARD)
+    try:
+        await harvard.on_message(incoming(OLGA, "!status alice", mid=5000))
+        while server.planner.tasks:
+            await next(iter(server.planner.tasks))
+    finally:
+        await server.close()
+    assert asked == ["" if busy else str(tmp_path / "ws" / "harvard-2026" / "roster.csv")]
+    assert "⚠ alice's" in site.realm.posts(HARVARD)[-1]["content"]

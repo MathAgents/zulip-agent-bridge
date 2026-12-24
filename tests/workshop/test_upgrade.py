@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -178,9 +179,10 @@ def test_any_other_copy_is_refused_with_the_lines_that_make_the_right_one(machin
     done, commit = upgrade(machine, copy=copy, sha=case == "the clone's checkout")
     assert done.returncode == 1, said(done)
     assert done.stderr.startswith(f"stopped: {copy or machine.clone}: {why}"), said(done)
-    assert "Run the copy of the release the server runs, which its signed tag makes:\n" in (
-        done.stderr
-    )
+    assert (
+        "Run the copy of the release the server runs, which its signed tag makes. It runs only"
+        " once git prints its Good line for the tag, and only from a copy at its commit:\n"
+    ) in done.stderr
     assert "  V=<the release the server runs, as !version shows it>\n" in done.stderr
     if case != "the clone's checkout":
         return
@@ -328,29 +330,129 @@ def test_the_drivers_agent_is_used_once_it_listens(driver, machine, monkeypatch)
         up.finish()
 
 
+def test_only_a_socket_that_isnt_there_or_refuses_is_no_agent(driver, machine, monkeypatch, capsys):
+    """#1040, before the export: a terminal's socket that isn't there holds no key. Another
+    error of connect, here EAGAIN, as a full backlog gives, leaves the agent unknown (Codex on
+    #1283): it is asked, its listing fails, and the run stops before the export."""
+    up = driver.Upgrade("v0.3.1", "a" * 40, SHA)
+    monkeypatch.setenv("SSH_AUTH_SOCK", str(machine.tmp / "gone"))
+    up.agent.remove()
+    out = capsys.readouterr().out  # which says that another agent may hold it (Codex on #1283)
+    assert out.startswith("key: in no agent here to check, though another may hold it, while")
+
+    class Busy(socket.socket):
+        def connect(self, address):
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(
+        driver, "socket", types.SimpleNamespace(socket=Busy, AF_UNIX=socket.AF_UNIX)
+    )
+    with pytest.raises(driver.Stop, match=r"^this terminal's agent didn't list its keys \(.+\) af"):
+        up.agent.remove()
+
+
 @pytest.mark.parametrize("ignores", [False, True])
 def test_a_signal_during_a_command_reaches_it_and_the_run_ends(driver, machine, monkeypatch,
                                                                ignores):  # fmt: skip
     """SIGTERM sent to the driver alone, as `kill` does (a terminal's Ctrl-C reaches the command
-    too): passed on to the command, which has END_WAIT seconds to end, then is killed."""
-    monkeypatch.setattr(driver, "END_WAIT", 0.5)
+    too): passed on to the command, which has END_WAIT seconds to end, then is killed. It is
+    sent once the command's trap is set, which the command marks. A command that ignores it
+    waits out a short END_WAIT; one that traps it has the real one, so that a slow machine never
+    kills it in the middle of its trap, which left the trap's file empty (#1185). How the
+    command ended is `end`'s return, not a time alone, which a late sender would skew."""
+    if ignores:
+        monkeypatch.setattr(driver, "END_WAIT", 0.5)
     up = driver.Upgrade("v0.3.1", "a" * 40, SHA)
-    mark = machine.tmp / "got"
+    ended: list[int] = []
+    end = up.end
+
+    def end_and_keep(proc, held=False):
+        ended.append(end(proc, held))
+        return ended[-1]
+
+    monkeypatch.setattr(up, "end", end_and_keep)
+    mark, ready = machine.tmp / "got", machine.tmp / "ready"
     trap = "trap '' TERM" if ignores else f"trap 'echo TERM > {mark}; kill $!; exit 3' TERM"
+    sent: list[float] = []
+    over = threading.Event()
+
+    def send_once_ready():
+        """Never after the call, nor without the mark: a late SIGTERM would raise out of the
+        test, and stop the whole run instead of failing this test."""
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            if over.is_set() or time.monotonic() > deadline:
+                return
+            time.sleep(0.01)
+        sent.append(time.monotonic())
+        os.kill(os.getpid(), signal.SIGTERM)
+
     held = signal.signal(signal.SIGTERM, up.interrupted)
-    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
-    start = time.monotonic()
+    sender = threading.Thread(target=send_once_ready, daemon=True)
+    sender.start()
     try:
         with pytest.raises(KeyboardInterrupt):
-            up.call(["sh", "-c", f"{trap}; sleep 5 & wait"])
+            up.call(["sh", "-c", f"{trap}; sleep 5 & : > {ready}; wait"])
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # nor one already on its way
+        try:
+            over.set()
+            sender.join(timeout=30)
+        finally:
+            signal.signal(signal.SIGTERM, held)
+    took = time.monotonic() - sent[0]
+    assert ready.exists() and up.signal == signal.SIGTERM and took < 4, took  # not the 5 s
+    if ignores:  # END_WAIT, then killed
+        assert ended == [-signal.SIGKILL] and took >= 0.5 and not mark.exists(), ended
+    else:  # the trap's own exit
+        assert ended == [3] and mark.read_text() == "TERM\n", ended
+
+
+@pytest.fixture
+def late_signal(driver, monkeypatch):
+    """Each process the driver starts, listed; SIGTERM reaches the driver once it has started,
+    before its Popen returns, as a signal can at any time."""
+    started: list[subprocess.Popen] = []
+
+    class Late(subprocess.Popen):
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
+            started.append(self)
+            os.kill(os.getpid(), signal.SIGTERM)  # its handler runs before this returns
+
+    monkeypatch.setattr(driver.subprocess, "Popen", Late)
+    yield started
+    for proc in started:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_a_signal_while_a_command_starts_reaches_it(driver, late_signal):
+    """Held until `call` has the command's Popen, then passed on: raised in Popen itself, it
+    left the command running, unsignaled and unwaited, after the run's clean-ups (#1185)."""
+    up = driver.Upgrade("v0.3.1", "a" * 40, SHA)
+    held = signal.signal(signal.SIGTERM, up.interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            up.call(["sleep", "5"])
     finally:
         signal.signal(signal.SIGTERM, held)
-    took = time.monotonic() - start
-    assert up.signal == signal.SIGTERM and took < 4, took  # not the command's 5 s
-    if ignores:
-        assert took >= 0.8 and not mark.exists()  # 0.3, then END_WAIT, then killed
-    else:
-        assert mark.read_text() == "TERM\n"
+    assert up.signal == signal.SIGTERM and late_signal[0].returncode == -signal.SIGTERM
+
+
+def test_a_signal_while_the_agent_starts_leaves_no_agent(driver, late_signal):
+    """The driver's own agent is kept before the signal stops the run, so that its clean-up
+    ends it (#1185)."""
+    up = driver.Upgrade("v0.3.1", "a" * 40, SHA)
+    held = signal.signal(signal.SIGTERM, up.interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            up.agent.start()
+    finally:
+        signal.signal(signal.SIGTERM, held)
+        up.finish()
+    assert late_signal[0].poll() is not None and not Path(up.agent.dir).exists()
 
 
 def phases(driver, log: list[str], fail_at: str = ""):

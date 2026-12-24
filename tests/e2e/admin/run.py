@@ -4,15 +4,23 @@ machine.
     ZAB_LIVE=admin-e2e uv run --with boto3 python tests/e2e/admin/run.py --dry-run
     ZAB_LIVE=admin-e2e uv run --with boto3 python tests/e2e/admin/run.py [--commit REV]
         [--scenarios go|all|A1,A10,A12-A15] [--require SPEC] [--setup-only] [--keep-server]
+        [--fresh-server]
     ZAB_LIVE=admin-e2e uv run --with boto3 python tests/e2e/admin/run.py --teardown
 
 Run it from a checkout of the revision under test: its harness and scenarios are used.
 
+0. **Refusals** (#1444), with nothing started: a run beside another rig (through Jan 3, 2027, UTC,
+   one run of the participant suite may be up too, five test instances in all: #1711) or beside an
+   image build, and one that needs scenario VMs while a test files host is up or named for it,
+   which says how to split it (`refusal`, `harness/limit.py`).
 1. **Setup** (`harness/setup.py`): the rig's keys, bots, channels, groups, role and server,
    made or reused; a new signed rc of the commit under test deployed with its own `deploy.sh`
-   (`--bootstrap` the first time), once SSH answers steadily, and again when it could not
+   (`--bootstrap` only on a server this run launched; on one it found, an upgrade, or a stop
+   when it runs no release: #1468), once SSH answers steadily, and again when it could not
    connect (#804); the test workshops emptied; the fleet wheel placed. The report's
    *Start-up* lists the server's start, each SSH probe and each deploy.sh run again.
+   `--fresh-server` first terminates the rig's server, found by its tags, and launches a new
+   one, so that the run bootstraps; the report names the one it replaced.
 2. **The scenarios** selected (default `go`: A1 to A7, A10 and A12 to A15, ADMIN §8.2), run by
    pytest from this checkout's `tests/e2e/admin/`, with `ZAB_LIVE=admin-e2e`.
 3. **Teardown, always**, whatever ended the run (an error, Ctrl-C, SIGTERM or SIGHUP): every
@@ -24,11 +32,15 @@ Run it from a checkout of the revision under test: its harness and scenarios are
    <sha>/`, with `deploy.log` (every deploy.sh run, whole), `pytest.log` (pytest's whole
    output, #517, mode 0600, any rig secret in it redacted and a run problem) and the rendered
    role policy. A secrets file that can't be read or parsed is named in the report, never
-   quoted (`harness/secret_files.py`, #519).
+   quoted (`harness/secret_files.py`, #519). `summary.md`, which goes on a pull request, shows
+   no IPv4 address, instance ID or AWS account ID (`report.postable`, #1430); `report.json`
+   beside it, and what the run prints, have them.
 
 `--dry-run` makes every lookup (AWS, Zulip) and prints every change it would make, the
-teardown's included, and runs no scenario. `--teardown` only tears down. One run at a time
-(`<report dir>/run.lock`). Exit codes as #263's: 0 PASS, 1 FAIL, 3 NO-RESULT, 2 could not start.
+teardown's included, and runs no scenario. `--teardown` only tears down. One run of either rig at
+a time, or one of each through Jan 3, 2027, whatever its report directory (`e2e.run.rig_locks`).
+Exit codes as #263's:
+0 PASS, 1 FAIL, 3 NO-RESULT, 2 could not start.
 """
 
 from __future__ import annotations
@@ -36,7 +48,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
-import fcntl
 import os
 import signal
 import sys
@@ -47,17 +58,26 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # `e2e` as a script too
 
+from e2e.admin.harness import files_host, upgrade
 from e2e.admin.harness import rig as rigs
-from e2e.admin.harness import upgrade
-from e2e.admin.harness.aws_rig import AwsRig
+from e2e.admin.harness.aws_rig import SETTLE_S, AwsRig
 from e2e.admin.harness.gate import Aws, Gate
 from e2e.admin.harness.release import Releases
 from e2e.admin.harness.setup import Rigged, Setup
 from e2e.admin.harness.zulip_rig import secret_values
-from e2e.harness import report
+from e2e.harness import limit, report
 from e2e.harness.config import CHECKOUT
 from e2e.harness.secret_files import described
-from e2e.run import _ALL_SIGNALS, EXIT, GRACE_S, Interrupted, command
+from e2e.run import (
+    _ALL_SIGNALS,
+    EXIT,
+    GRACE_S,
+    Interrupted,
+    LockHeld,
+    command,
+    own_directory,
+    rig_locks,
+)
 
 HERE = Path(__file__).resolve().parent
 TITLE = "Admin end-to-end"
@@ -171,8 +191,58 @@ def scenarios(parts: Parts, spec: str, state: Path, out: Path) -> report.Report:
     return ran
 
 
-#: A10b's number among ADMIN §7's scenarios (`rigs.SCENARIOS`).
-A10B = 110
+#: The states of a test instance that counts but is on its way out.
+LEAVING = ("stopping", "shutting-down")
+#: A28's and A10b's numbers among ADMIN §7's scenarios (`rigs.SCENARIOS`).
+A28, A10B = 28, 110
+
+
+def split(selected: list[int], required: list[int]) -> str:
+    """How to run a selection that needs scenario VMs apart from a test files host: without A28
+    and the host, then, for A28, what it needs beside it (ADMIN §7): A10b, whose good rc the
+    host fetches, and A10, whose public release A10b starts from. A10's plans part needs A4's
+    VMs, so the first half requires both when it has both."""
+
+    def spec(numbers: set[int]) -> str:
+        return ",".join(rigs.label(n) for n in sorted(numbers))
+
+    first = set(selected) - {A28}
+    need = set(required) - {A28} | ({4, 10} if {4, 10} <= first else set())
+    run = f"--scenarios {spec(first)}" + (f" --require {spec(need)}" if need else "")
+    text = f"Run `{run}` with the host stopped and {files_host.ENVS[0]} unset"
+    if A28 in selected:
+        text += ("; then `--scenarios A10,A10b,A28 --require A10b,A28` with it up beside the "
+                 "server alone, no scenario VM")  # fmt: skip
+    return text
+
+
+def refusal(aws: AwsRig, selected: list[int], required: list[int]) -> str:
+    """Why the run may not start beside the test instances up now, or "" (`limit`). When only
+    those stopping or ending are in the way, as the participant runner leaves its VM (it doesn't
+    wait for the stop: #1625's N2), they are waited for first, at most `SETTLE_S`; what is up
+    then is judged whole."""
+    vms = [rigs.label(n) for n in selected if n in rigs.NEEDS_VMS]
+    configured = files_host.named()
+    said: list[str] = []
+
+    def why(up: list[dict[str, Any]]) -> str:
+        return limit.admin_refusal(up, vms, configured=configured, split=split(selected, required))
+
+    def settled(up: list[dict[str, Any]]) -> bool:
+        leaving = [i for i in up if (i.get("State") or {}).get("Name") in LEAVING]
+        if not why(up) or not leaving or why([i for i in up if i not in leaving]):
+            return True
+        if not said:
+            said.append(limit.shown(leaving))
+            print(f"admin-e2e: waiting for {said[0]} to stop", flush=True)
+        return False
+
+    try:
+        up = aws.until(aws.test_instances, settled, what="room for the run", within=SETTLE_S,
+                       strict=False)  # fmt: skip
+    except Exception as exc:  # unknown is refused
+        return f"the test instances up could not be listed: {described(exc)}"
+    return why(up)
 
 
 def swept_values(rig, a10b: bool = True) -> tuple[dict[str, str], list[str]]:
@@ -229,13 +299,18 @@ def main(argv: list[str] | None = None, *, make: Callable[..., Parts] = build) -
     mode.add_argument("--setup-only", action="store_true", help="set up and deploy, then stop")
     mode.add_argument("--teardown", action="store_true", help="only terminate and stop")
     parser.add_argument("--keep-server", action="store_true", help="leave the server running")
+    parser.add_argument("--fresh-server", action="store_true",
+                        help="replace the rig's server with a new one, bootstrapped")  # fmt: skip
     args = parser.parse_args(argv)
+    if args.fresh_server and args.teardown:
+        print("admin-e2e: --fresh-server sets a server up: not with --teardown", file=sys.stderr)
+        return 2
     if os.environ.get("ZAB_LIVE") != "admin-e2e":
         print("admin-e2e: set ZAB_LIVE=admin-e2e (it acts on AWS and Zulip)", file=sys.stderr)
         return 2
     try:
         rig = rigs.load()
-        rigs.select(args.scenarios)
+        selected = rigs.select(args.scenarios)
         required = rigs.select(args.require) if args.require.strip() else []
     except ValueError as exc:
         print(f"admin-e2e: {exc}", file=sys.stderr)
@@ -243,18 +318,34 @@ def main(argv: list[str] | None = None, *, make: Callable[..., Parts] = build) -
     if rig.missing():
         print("admin-e2e: missing inputs: " + "; ".join(rig.missing()), file=sys.stderr)
         return 2
-    started = dt.datetime.now(dt.UTC)
-    rig.report_dir.mkdir(parents=True, exist_ok=True)
-    lock = open(rig.report_dir / "run.lock", "w")  # held for the whole run
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print(f"admin-e2e: another run holds {lock.name}", file=sys.stderr)
+    try:  # held for the whole run; a teardown acts on no files host
+        with rig_locks("admin", files_host=files_host.named() and not args.teardown):
+            return _locked(rig, args, selected, required, make)
+    except LockHeld as exc:
+        print(f"admin-e2e: refused: {exc}", file=sys.stderr)
         return 2
-    out = rig.report_dir / f"{started:%Y%m%dT%H%M%SZ}-{'dry' if args.dry_run else 'run'}"
-    out.mkdir(parents=True, exist_ok=True)
+
+
+def _locked(
+    rig: rigs.AdminRig,
+    args: argparse.Namespace,
+    selected: list[int],
+    required: list[int],
+    make: Callable[..., Parts],
+) -> int:
+    """The run, its rig's locks held, to its report: the exit code."""
+    started = dt.datetime.now(dt.UTC)
+    kind = "dry" if args.dry_run else "run"
+    out = own_directory(rig.report_dir / f"{started:%Y%m%dT%H%M%SZ}-{kind}")
     gate = Gate(dry_run=args.dry_run)
     parts = make(rig, gate, out)
+    # a teardown starts nothing, and is never refused; a setup alone launches no scenario VM
+    if not args.teardown and (
+        refused := refusal(parts.aws, [] if args.setup_only else selected, required)
+    ):
+        print(f"admin-e2e: refused: {refused}. Nothing was started", file=sys.stderr)
+        out.rmdir()  # empty: nothing ran
+        return 2
     result = report.Report(started=f"{started:%Y-%m-%d %H:%M:%S}Z", required=required, title=TITLE)
     previous = {s: signal.signal(s, _interrupt) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
@@ -262,12 +353,15 @@ def main(argv: list[str] | None = None, *, make: Callable[..., Parts] = build) -
     finally:
         for s, handler in previous.items():
             signal.signal(s, handler)
-        lock.close()
     try:  # written after A12 scanned the run's files: swept here (reviewer on #518)
-        values, problems = swept_values(rig, A10B in rigs.select(args.scenarios))
+        values, problems = swept_values(rig, A10B in selected)
         result.problems += problems + sweep(out / "pytest.log", values)
     except Exception as exc:  # a malformed secrets file named, never quoted (#519)
         result.problems.append(f"pytest.log not swept for secrets: {described(exc)}")
+    # a --fresh-server stopped after the lift: a run problem, and the run's last line (#1479)
+    left = getattr(parts.aws, "left_unprotected", "")
+    if left:
+        result.problems.append(left)
     if args.dry_run:
         print(f"\nadmin-e2e: dry run: {len(gate.writes)} changes planned; none made ({out}).")
         for problem in result.problems:
@@ -278,9 +372,11 @@ def main(argv: list[str] | None = None, *, make: Callable[..., Parts] = build) -
         out = out.rename(final)
     result.write(out / "report.json")
     summary = result.markdown()
-    (out / "summary.md").write_text(summary, encoding="utf-8")
+    (out / "summary.md").write_text(report.postable(summary), encoding="utf-8")
     print(summary)
     print(f"report: {out / 'report.json'}\nsummary: {out / 'summary.md'}")
+    if left:
+        print(f"admin-e2e: {left}")
     if args.setup_only or args.teardown:
         return 1 if result.problems else 0
     return EXIT[result.verdict]
@@ -292,11 +388,13 @@ def _run(parts: Parts, args: argparse.Namespace, result: report.Report, out: Pat
         if not args.teardown:
             sha = parts.setup.releases.commit_of(args.commit or "HEAD")
             result.commit = sha
-            rigged: Rigged = parts.setup.run(sha)
+            rigged: Rigged = parts.setup.run(sha, fresh_server=args.fresh_server)
             state = out / "state.json"
             rigged.write(state)
             result.wheel = rigged.wheel
             result.vm = {"server": rigged.server, "ip": rigged.ip, "release": rigged.release}
+            if rigged.replaced:
+                result.vm["replaced"] = rigged.replaced
             result.deploy = "; ".join(rigged.deploys)
             if not (args.dry_run or args.setup_only):
                 ran = scenarios(parts, args.scenarios, state, out)

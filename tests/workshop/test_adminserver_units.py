@@ -20,6 +20,7 @@ import archive_check
 import collect_exports
 import pytest
 
+from . import usermanager
 from .checker import instance_slice
 
 SERVER = pathlib.Path(__file__).resolve().parents[2] / "workshop" / "adminserver"
@@ -80,6 +81,7 @@ def test_the_units_are_the_ones_of_section_1_2():
         "zab-admin-collector.service",
         "zab-admin-config.service",
         "zab-admin-imds.service",
+        "zab-admin-restart.service",
         "zab-admin-starter.service",
         "zab-admin-upgrade-plan.service",
         "zab-admin-upgrade.service",
@@ -89,7 +91,8 @@ def test_the_units_are_the_ones_of_section_1_2():
     ]
     assert [s.name for s in SOCKETS] == ["zab-admin-starter.socket", "zab-archive-check.socket"]
     assert [p.name for p in PATHS] == [
-        "zab-admin-config.path", "zab-admin-upgrade-plan.path", "zab-admin-upgrade.path",
+        "zab-admin-config.path", "zab-admin-restart.path", "zab-admin-upgrade-plan.path",
+        "zab-admin-upgrade.path",
     ]  # fmt: skip
 
 
@@ -188,12 +191,14 @@ def test_the_upgrade_plan_helper_starts_on_a_request_in_its_sandbox():
 #: over SSH has (#569): `test_every_unit_is_hardened` leaves them out, and the next test says
 #: what they keep.
 DEPLOYING = {"zab-admin-upgrade.service"}
-#: Root's one sandboxed unit that may make an AF_UNIX socket: the IMDS loader, which runs nft on
-#: root's own file at boot. As root, such a socket reaches PID 1's private one, the system bus and
-#: the starter's, and a socketpair()'s datagram end any datagram socket by its path, which no
-#: read-only mount stops, so the helpers make none: neither by socket(), nor socketpair(), nor
-#: io_uring, whose operations make one past RestrictAddressFamilies (#896, review of #982, B1).
-ROOT_UNIX = {"zab-admin-imds.service"}
+#: Root's sandboxed units that may make an AF_UNIX socket: the IMDS loader, which runs nft on
+#: root's own file at boot, and the bots' restart of the other units, one fixed `systemctl
+#: try-restart`, whose purpose is PID 1's private socket (#1186). As root, such a socket reaches
+#: PID 1's private one, the system bus and the starter's, and a socketpair()'s datagram end any
+#: datagram socket by its path, which no read-only mount stops, so the helpers make none: neither
+#: by socket(), nor socketpair(), nor io_uring, whose operations make one past
+#: RestrictAddressFamilies (#896, review of #982, B1).
+ROOT_UNIX = {"zab-admin-imds.service", "zab-admin-restart.service"}
 
 
 def test_the_upgrade_apply_helper_is_the_deploy():
@@ -217,6 +222,132 @@ def test_the_upgrade_apply_helper_is_the_deploy():
     # it writes its outcome before systemd would stop it: the wheel's run and the upgrade's (#569)
     assert int(apply["TimeoutStartSec"][0]) > WHEEL_SECONDS + DEPLOY_SECONDS + 60
     assert "Restart" not in apply
+
+
+def test_the_bots_restart_of_the_others_is_one_fixed_command():
+    """#1186, §1.9: the bot's rewrite of its request starts a oneshot that runs one fixed
+    `systemctl try-restart` of the units that hold no plan, as `librestart` reads them back, and
+    nothing else: no capability, no network, AF_UNIX alone (PID 1's private socket), neither
+    io_uring nor socketpair. Root never reads the request, which tmpfiles makes, the bot's own."""
+    from zab.admin.librestart import OTHERS, REQUEST
+
+    watch = settings(SERVER / "zab-admin-restart.path")
+    assert watch["PathChanged"] == [f"/var/lib/zab-admin/{REQUEST}"]
+    assert watch["Unit"] == ["zab-admin-restart.service"] and len(watch) == 5  # and three more
+    # needrestart.conf's condition, on both (Codex round 3 on #1211): nothing after a downgrade
+    (dropped,) = re.findall(r"if -e '([^']+)';", (SERVER / "needrestart.conf").read_text())
+    condition = [dropped]
+    oneshot = settings(SERVER / "zab-admin-restart.service")
+    assert watch["ConditionPathExists"] == oneshot["ConditionPathExists"] == condition
+    assert oneshot["Type"] == ["oneshot"] and "Restart" not in oneshot
+    assert oneshot["ExecStart"] == [f"/usr/bin/systemctl try-restart {' '.join(OTHERS)}"]
+    assert "User" not in oneshot and oneshot["CapabilityBoundingSet"] == [""]
+    assert not {"ReadWritePaths", "ExecStartPre", "ExecStartPost", "Environment"} & oneshot.keys()
+    assert oneshot["PrivateNetwork"] == ["true"] and oneshot["IPAddressDeny"] == ["any"]
+    assert oneshot["RestrictAddressFamilies"] == ["AF_UNIX"]
+    assert oneshot["SystemCallFilter"] == ["@system-service", "~@aio:EPERM", "~socketpair:EPERM"]
+    tmpfiles = (SERVER / "tmpfiles.conf").read_text()
+    assert re.search(rf"^f +/var/lib/zab-admin/{REQUEST} +0600 +zab-admin +zab-admin +- *$",
+                     tmpfiles, re.M)  # fmt: skip
+
+
+@pytest.mark.skipif(not shutil.which("systemd-run"), reason="no systemd-run")
+def test_the_restart_runs_under_its_units_filters(tmp_path):
+    """#1186: the oneshot's own command, `systemctl try-restart`, under its unit's settings as a
+    user manager applies them (`systemd-run --user`, its paths and capability bound left out),
+    restarts a running unit of that manager: a new InvocationID. So its system call filter and
+    socket families leave systemctl what it needs."""
+    if usermanager.lacks():
+        pytest.skip(usermanager.lacks())
+    target = f"zab-test-target-{uuid.uuid4().hex[:12]}"
+    run("systemd-run", "--user", f"--unit={target}", "/usr/bin/sleep", "300", check=True)
+    show = ("systemctl", "--user", "show", "-p", "InvocationID", "--value", f"{target}.service")
+    try:
+        before = run(*show).stdout.strip()
+        skipped = {
+            "ExecStart",
+            "Type",
+            "CapabilityBoundingSet",
+            "TimeoutStartSec",
+            "Description",
+            "ConditionPathExists",
+        }  # the release's path, absent here
+        props = []
+        for key, values in settings(SERVER / "zab-admin-restart.service").items():
+            for value in values if key not in skipped else ():
+                props += ["-p", f"{key}={'read-only' if key == 'ProtectHome' else value}"]
+        done = usermanager.run_transient(*props, "--", "/usr/bin/systemctl", "--user",
+                                         "try-restart", f"{target}.service")  # fmt: skip
+        assert done.returncode == 0, done.stderr
+        assert run(*show).stdout.strip() not in ("", before)
+    finally:
+        usermanager.systemctl("stop", f"{target}.service")
+
+
+#: needrestart 3.6's own steps (Ubuntu 24.04's /usr/sbin/needrestart): needrestart.conf's loop
+#: over conf.d/*.conf, which evaluates each file in its scope, after a default `override_rc`;
+#: then, for each service to restart in its automatic mode, the default (`!$nrconf{defno}`, 1)
+#: and the first `override_rc` pattern that matches. It prints each service's choice, then the
+#: keys of `%nrconf` and the number of `override_rc` patterns.
+NEEDRESTART_LOOP = r"""
+use strict;
+use warnings;
+our %nrconf = (override_rc => {qr(^dbus) => 0, qr(^network) => 0});
+my $fn = shift @ARGV;
+eval do { local(@ARGV, $/) = $fn; <> };
+die "Error parsing $fn: $@" if($@);
+foreach my $rc (@ARGV) {
+    my $restart = 1;
+    foreach my $re (keys %{$nrconf{override_rc}}) {
+        next unless($rc =~ /$re/);
+        $restart = $nrconf{override_rc}->{$re};
+        last;
+    }
+    print "$rc $restart\n";
+}
+print join(",", sort keys %nrconf), " ", scalar(keys %{$nrconf{override_rc}}), "\n";
+"""
+
+
+@pytest.mark.skipif(not shutil.which("perl"), reason="no perl")
+@pytest.mark.parametrize("running", [True, False], ids=["round", "downgraded"])
+def test_needrestart_restarts_no_zab_unit_and_every_other_as_before(tmp_path, running):
+    """#1186, §1.9: needrestart.conf, evaluated as needrestart evaluates a conf.d file, adds one
+    `override_rc` pattern, 0 for every zab service (an archive check's instance and the files
+    host's included), and sets nothing else: the defaults stay, and a service not zab's is
+    restarted as before. Only while the running release has librestart.py: after a downgrade
+    to one without it, nothing is added, and needrestart restarts the zab units again (the
+    review of #1211, N1). The release's path, here a test's own."""
+    from zab.admin.librestart import __file__ as module
+
+    current = "/opt/zab-admin/current/src/zab/admin/librestart.py"
+    assert pathlib.Path(module).as_posix().endswith(current.split("current/", 1)[1])  # its own path
+    text = (SERVER / "needrestart.conf").read_text()
+    assert text.count(f"if -e '{current}';") == 1
+    stand_in = tmp_path / "librestart.py"
+    if running:
+        stand_in.write_text("")
+    conf = tmp_path / "zab.conf"
+    conf.write_text(text.replace(current, str(stand_in)))
+    services = ["zab-admin-bot.service", "zab-waker.service", "zab-archive-check@3-1-0.service",
+                "zab-files.service", "zab-files-update.service", "ssh.service",
+                "dbus.service", "not-zab-admin.service", "zab-.service"]  # fmt: skip
+    done = run("perl", "-e", NEEDRESTART_LOOP, str(conf), *services)
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    *choices, last = done.stdout.splitlines()
+    zab = "0" if running else "1"
+    assert dict(line.split() for line in choices) == {
+        "zab-admin-bot.service": zab, "zab-waker.service": zab,
+        "zab-archive-check@3-1-0.service": zab, "zab-files.service": zab,
+        "zab-files-update.service": zab, "ssh.service": "1", "dbus.service": "0",
+        "not-zab-admin.service": "1", "zab-.service": "1",
+    }  # fmt: skip
+    assert last == ("override_rc 3" if running else "override_rc 2")
+    deploy = (SERVER / "deploy.sh").read_text()
+    install = 'install -D -m 0644 "$src/needrestart.conf" "$PREFIX/etc/needrestart/conf.d/zab.conf"'
+    # with the units, after the switch (Codex round 1 on #1211), never before it
+    units = deploy.split("\ninstall_units() {", 1)[1].split("\n}\n", 1)[0]
+    assert deploy.count(install) == 1 and f"  {install} || return 1" in units
 
 
 @pytest.mark.parametrize(
@@ -248,6 +379,7 @@ def test_who_runs_what_and_who_reaches_imds():
         "zab-admin-collector.service": "zab-admin",
         "zab-admin-config.service": "root",
         "zab-admin-imds.service": "root",
+        "zab-admin-restart.service": "root",
         "zab-admin-starter.service": "zab-starter",
         "zab-admin-upgrade-plan.service": "root",
         "zab-admin-upgrade.service": "root",
@@ -334,6 +466,7 @@ def test_the_waker_writes_only_its_state_and_reaches_the_socket():
     """connect() needs no writable mount, so the waker gets none outside its own state."""
     waker = settings(SERVER / "zab-waker.service")
     assert not {"ReadWritePaths", "BindPaths"} & set(waker)
+    assert waker["LimitNOFILE"] == ["4096"]  # over 1,000 connections at 500 participants (#918)
     socket = settings(SERVER / "zab-admin-starter.socket")
     assert socket["ListenStream"] == ["/run/zab-admin-starter/start.sock"]
     assert (socket["SocketUser"], socket["SocketGroup"], socket["SocketMode"]) == (
@@ -472,7 +605,7 @@ def test_nftables_start_reload_restart_and_stop_run_only_ours(tmp_path):
     ours = NFTABLES.read_text().replace(FLUSH_AND_LOAD, write("flush+imds"))
     (drop_ins / NFTABLES.name).write_text(ours.replace(FLUSH_STOP, write("imds")))
     try:
-        run("systemctl", "--user", "daemon-reload", check=True)
+        usermanager.systemctl("daemon-reload", check=True)
         for action, want in (
             ("start", ["flush+imds"]),
             ("reload", ["flush+imds"]),
@@ -480,13 +613,13 @@ def test_nftables_start_reload_restart_and_stop_run_only_ours(tmp_path):
             ("stop", ["imds"]),
         ):
             state.write_text("")
-            run("systemctl", "--user", action, name, check=True, timeout=30)
+            usermanager.systemctl(action, name, check=True, timeout=30)
             assert state.read_text().split() == want, action
     finally:
-        run("systemctl", "--user", "stop", name)
+        usermanager.systemctl("stop", name)
         shutil.rmtree(drop_ins, ignore_errors=True)
         unit.unlink(missing_ok=True)
-        run("systemctl", "--user", "daemon-reload")
+        usermanager.systemctl("daemon-reload")
 
 
 @pytest.mark.skipif(not shutil.which("systemd-sysusers"), reason="no systemd-sysusers")
@@ -917,13 +1050,13 @@ def _true_runs(*cases: tuple[str, ...]) -> list[bool]:
         lines = ["[Service]", "Type=oneshot", "ExecStart=/bin/true", "PrivateUsers=yes", *settings]
         (units / name).write_text("\n".join(lines) + "\n")
     try:
-        run("systemctl", "--user", "daemon-reload", check=True)
-        return [run("systemctl", "--user", "start", n, timeout=60).returncode == 0 for n in names]
+        usermanager.systemctl("daemon-reload", check=True)
+        return [usermanager.systemctl("start", n, timeout=60).returncode == 0 for n in names]
     finally:
         for name in names:
-            run("systemctl", "--user", "reset-failed", name)
+            usermanager.systemctl("reset-failed", name)
             (units / name).unlink(missing_ok=True)
-        run("systemctl", "--user", "daemon-reload")
+        usermanager.systemctl("daemon-reload")
 
 
 @functools.cache
@@ -987,16 +1120,16 @@ def test_the_archive_check_runs_in_its_sandbox(tmp_path, what):
             tar.addfile(info, io.BytesIO(body))
     source.write_bytes(data.getvalue())
     try:
-        run("systemctl", "--user", "daemon-reload", check=True)
-        run("systemctl", "--user", "start", f"{name}.socket", check=True)
+        usermanager.systemctl("daemon-reload", check=True)
+        usermanager.systemctl("start", f"{name}.socket", check=True)
         with source.open("rb") as archive, (tmp_path / "new.tar.gz").open("wb") as dest:
             got = collect_exports.repack_file(archive, dest, checker=str(here / "s"))
         journal = run("journalctl", "--user", "--no-pager", "-o", "cat", "-u", f"{name}@*").stdout
     finally:
-        run("systemctl", "--user", "stop", f"{name}.socket", instance_slice(name))
+        usermanager.systemctl("stop", f"{name}.socket", instance_slice(name))
         (units / f"{name}@.service").unlink(missing_ok=True)
         (units / f"{name}.socket").unlink(missing_ok=True)
-        run("systemctl", "--user", "daemon-reload")
+        usermanager.systemctl("daemon-reload")
         shutil.rmtree(here, ignore_errors=True)
     want = ("EPERM EPERM EPERM EROFS EROFS EACCES EPERM EACCES: deleted", "")
     if got != (want if what == "probe" else ("", "")):

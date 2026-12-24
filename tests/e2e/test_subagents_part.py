@@ -9,13 +9,20 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
+import time
+from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
+from claude_recordings import recording
 from e2e import test_scenarios_subagents as s17
 from e2e.harness import installed, report
 from e2e.harness.cleanup import Leftover
+from e2e.harness.rig_failure import RigTimeout
+from e2e.harness.vm import RemoteError, Result
 
 
 def record(kind: str, at: str, *blocks, sidechain: bool = False, text: str | None = None):
@@ -112,6 +119,87 @@ def test_the_steer_its_answer_and_the_notification_are_found_in_order():
     assert steer == 3 and entries[4].at - entries[steer].at == 3
     assert s17.message_index(entries, "SUB-x") == 5  # the notification, as a message
     assert s17.message_index(entries, "launched") is None  # a tool result is no message
+
+
+def test_the_recorded_transcript_of_part_1_is_read_in_order():
+    """#1389, item 7: a session's transcript of part 1 on Claude Code 2.1.311, trimmed and
+    scrubbed. The first loop ends with a text, the steer is a `user` record of its own, answered
+    before the sub-agent's notification, a `user` record too, which names the Agent's call. A
+    reminder of Claude Code's own stands before it, no message of anyone's."""
+    entries = s17.transcript(recording("transcripts/subagent_notification").read_text())
+    kinds = [(e.kind, e.tool_result, e.background_agent) for e in entries]
+    assert kinds == [
+        ("user", False, False),  # the prompt
+        ("assistant", False, True),
+        ("user", True, False),
+        ("assistant", False, False),  # "I started the sub-agent …"
+        ("user", False, False),  # the steer
+        ("assistant", False, False),
+        ("user", False, False),  # the reminder
+        ("user", False, False),  # the notification
+        ("assistant", False, False),
+    ]
+    assert s17.first_loop_end(entries) == 3 and s17.steer_order(entries, "STAT-") == (4, 5)
+    assert s17.notification(entries) == 7 and entries[7].notified == entries[1].agent_id != ""
+    assert entries[6].notified is None and entries[7].queued is None  # Claude was idle
+    assert entries[8].text.startswith("DONE-") and "SUB-" in entries[8].text
+
+
+def test_the_notification_is_the_clis_never_a_block_in_claudes_text():
+    """#1389 (Dec 7's run): Claude's first reply held a `<task-notification>` block of its own
+    writing, which part 1 took for the notification, so that the steer seemed answered after
+    the end. The notification is a user record, or a queued one, naming the sub-agent's call or
+    none; another task's, naming another call, isn't it either."""
+    block = "<task-notification>\n<tool-use-id>toolu_1</tool-use-id>\n</task-notification>"
+    other = block.replace("toolu_1", "toolu_9")
+    lines = [
+        record("user", "00", text="go S17A-x"),
+        record("assistant", "03", {**AGENT, "id": "toolu_1"}),
+        record("user", "03", RESULT),
+        record("assistant", "06", text(f"Started it. It will tell me so: {block}")),
+        record("user", "10", text="What's the status? Reply with `STAT-x` and one sentence."),
+        record("assistant", "13", text("STAT-x: it is still sleeping.")),
+        record("user", "40", text=other),
+        record("user", "70", text=block.replace("</task", "SUB-x</task")),
+        record("assistant", "72", text("DONE-x SUB-x")),
+    ]
+    entries = s17.transcript("\n".join(lines))
+    # what part 1 read before: the first entry holding the tag, Claude's own reply
+    assert next(i for i, e in enumerate(entries) if "<task-notification>" in e.text) == 3
+    assert s17.first_loop_end(entries) == 3 and s17.message_index(entries, "STAT-x") == 4
+    assert s17.notification(entries) == 7  # after the steer's answer, at 5
+    assert s17.notification(entries[:7]) is None
+    # part 1's check: the steer and its answer, before the sub-agent's own notification
+    assert s17.steer_order(entries, "STAT-x") == (4, 5)
+    # with another task's notification alone, nothing shows the sub-agent still ran (round 2)
+    unrelated = s17.transcript("\n".join([*lines[:7], lines[-1]]))
+    assert s17.steer_order(unrelated, "STAT-x") == (
+        "the transcript has no notification of the sub-agent's end"
+    )
+    early = [*lines[:4], lines[7], *lines[4:7], lines[-1]]  # its notification before the steer
+    assert s17.steer_order(s17.transcript("\n".join(early)), "STAT-x") == (
+        "the steer was answered after the end"
+    )
+    # queued at 12 s, while Claude answered the steer (13 s), and written once taken in, after
+    # the answer: the answer still came after the end (Codex round 3 on #1438)
+    queued = json.dumps({
+        "type": "attachment", "timestamp": "2026-11-05T10:00:12Z", "isSidechain": False,
+        "attachment": {"type": "queued_command", "prompt": block,
+                       "commandMode": "task-notification"},
+    })  # fmt: skip
+    late = s17.transcript("\n".join([*lines[:6], queued, lines[-1]]))
+    assert late[6].queued is not None and late[6].at >= late[5].at > late[6].queued
+    assert s17.steer_order(late, "STAT-x") == "the steer was answered after the end"
+    in_time = [*late[:6], replace(late[6], queued=late[5].at + 1)]  # queued after the answer
+    assert s17.steer_order(in_time, "STAT-x") == (4, 5)
+    # the steer before the first loop's end, here before the launch (the review of #1438, 7)
+    before = [lines[0], lines[4], *lines[1:4], *lines[5:]]
+    assert s17.steer_order(s17.transcript("\n".join(before)), "STAT-x") == (
+        "the steer came before the first loop ended"
+    )
+    bare = [*lines[:3], record("user", "70", text="<task-notification></task-notification>")]
+    assert s17.notification(s17.transcript("\n".join(bare))) == 3  # one naming no call
+    assert s17.notification(s17.transcript("\n".join(lines[3:]))) is None  # no launch
 
 
 class Vm:
@@ -335,64 +423,185 @@ def test_the_answer_to_a_stop_with_no_turn_is_read_as_the_bridge_words_it():
     assert not re.match(s17.IDLE_STOP, c.UNKNOWN)
 
 
-def test_the_loaded_cost_is_the_newest_line_of_the_bridge_log():
+def test_the_loaded_cost_is_the_newest_line_since_the_stop():
     """Parts 5 and 6 note what the read of the loaded threads found and cost, from the line
-    `CodexBackend._loaded_subagents` logs."""
-    lines = [
-        json.dumps({"event": "subagent_loaded", "msg": "Loaded threads read: 3, 1 sub-agents"}),
-        "not json",
-        json.dumps({"event": "zab.bridge", "msg": "unrelated"}),
-        json.dumps({"event": "subagent_loaded", "msg": "Loaded threads read: 4, 1 sub-agents"}),
-    ]
+    `CodexBackend._loaded_subagents` logs; never an earlier stop's, as part 5's is to part 6,
+    which would show a sub-agent this stop never looked for (#1524)."""
+
+    def line(msg: str, event: str = "subagent_loaded") -> str:
+        return json.dumps({"event": event, "msg": msg})
+
+    lines = [line("Loaded threads read: 3, 1 sub-agents"), "not json", line("x", "zab.bridge")]
+    failed = [Result(255, "", "Connection reset by peer")]  # the first read's
 
     def run(argv, check=True, timeout=120):
         assert "tail" in argv and s17.BRIDGE_LOG in argv, argv
-        return SimpleNamespace(ok=True, stdout="\n".join(lines))
+        result = failed.pop() if failed else Result(0, "\n".join(lines), "")
+        if check and not result.ok:
+            raise RemoteError(argv, result)
+        return result
 
     vm = SimpleNamespace(run=run)
-    assert s17.loaded_cost(vm) == "Loaded threads read: 4, 1 sub-agents"
-    assert s17.loaded_cost(vm, "subagent_listing") is None
-    lines[:] = lines[1:3]
-    assert s17.loaded_cost(vm) is None
+    with pytest.raises(RemoteError):  # unread is not empty: the earlier line would be new
+        s17.loaded_lines(vm)
+    before = s17.loaded_lines(vm)
+    assert before == lines[:1] and s17.loaded_cost(vm, before) is None  # an earlier stop's alone
+    lines += [line("Loaded threads read: 4, 1 sub-agents"), line("y", "zab.bridge")]
+    assert s17.loaded_cost(vm, before) == "Loaded threads read: 4, 1 sub-agents"
 
 
-class Scenario:
-    def __init__(self) -> None:
-        self.timings, self.notes = [], []
+STOP = 1_798_000_000  # Zulip's time of the `!stop`, whole seconds
+SPAWNED = '{"type":"session_meta","payload":{"source":{"subagent":"thread_spawn"}}}'
+SAID = '{"type":"response_item","payload":{"type":"message","content":"<turn_aborted> at 9:41"}}'
 
-    def timing(self, name, seconds, **limits):
-        self.timings.append((name, limits))
+
+def rollout(*aborted: float) -> str:
+    """A sub-agent's rollout: its first line, a message with the word, and a `turn_aborted` event
+    stamped each of `aborted` seconds after the `!stop`, by the VM's clock."""
+    events = [
+        json.dumps({"timestamp": datetime.fromtimestamp(STOP + at, UTC).isoformat(),
+                    "type": "event_msg", "payload": {"type": "turn_aborted"}})
+        for at in aborted
+    ]  # fmt: skip
+    return "\n".join([SPAWNED, *events[:1], SAID, *events[1:]])
 
 
 class Rollouts:
-    """The sub-agent's rollout as each read finds it (the last one again), and `ps`."""
+    """The sub-agent's rollout as each read finds it (the last one again), begun so many seconds
+    after the `!stop` by the VM's clock, or the read's error; and `ps`."""
 
-    def __init__(self, reads: list[str], listing: list[str]) -> None:
+    def __init__(self, *reads: tuple[float, str] | Exception, listing: str = "") -> None:
         self.reads, self.listing, self.calls = reads, listing, 0
+        self.timeouts: list[float] = []  # each read's own
 
     def run(self, argv, check=True, timeout=120):
         if argv[:1] == ["ps"]:
-            return SimpleNamespace(ok=True, stdout="\n".join(self.listing))
+            return SimpleNamespace(ok=True, stdout=self.listing)
         assert s17.CODEX_CHILD_ROLLOUT in argv and argv[-1] == "S17E-x", argv
         read = self.reads[min(self.calls, len(self.reads) - 1)]
         self.calls += 1
-        return SimpleNamespace(ok=True, stdout=read)
+        self.timeouts.append(timeout)
+        if isinstance(read, Exception):
+            raise read
+        return SimpleNamespace(ok=True, stdout=f"{STOP + read[0]:.9f}\n{read[1]}")
+
+
+async def stopped(
+    monkeypatch, vm: Rollouts, read_s: float = 10, **bound: float
+) -> report.ScenarioResult:
+    """The parts' two steps around a `!stop`: `aborts_before`, then `turn_aborted`."""
+    monkeypatch.setattr(s17.asyncio, "sleep", _nosleep)
+    monkeypatch.setattr(s17, "READ_S", read_s)
+
+    async def message(mid):
+        return {"id": mid, "timestamp": STOP}
+
+    chat = SimpleNamespace(user=SimpleNamespace(message=message))
+    row = report.ScenarioResult(17, "")
+    before = await s17.aborts_before(vm, "S17E-x")
+    await s17.turn_aborted(chat, vm, row, "S17E-x", stop=5, before=before, who="codex", **bound)
+    return row
 
 
 @pytest.mark.parametrize("survives", [True, False])
-async def test_turn_aborted_waits_for_the_rollout_then_its_abort(monkeypatch, survives):
-    """Parts 4 and 5: the sub-agent's rollout is found, then its `turn_aborted`; whether its
-    command survives is noted, never asserted."""
-    monkeypatch.setattr(s17.asyncio, "sleep", _nosleep)
-    spawned = '{"payload":{"source":{"subagent":"thread_spawn"}}}'
-    reads = ["", spawned, spawned, spawned + '\n{"type":"turn_aborted"}']
+async def test_turn_aborted_waits_for_an_abort_after_the_stop(monkeypatch, survives):
+    """Parts 4 to 6 (#1524): the rollout is found, with the abort Codex copies in at the spawn;
+    then a further one, after the `!stop`, ends the wait. Whether the sub-agent's command survives
+    is noted, never asserted."""
+    copied = rollout(-4)
+    half = copied + '\n{"timestamp":"2026-12-23T04:26:41Z","payload":{"type":"turn_abo'
     line = "  102 python3 -c import time; time.sleep(240) S17E-x"
-    vm, scenario = Rollouts(reads, [line] if survives else []), Scenario()
-    await s17.turn_aborted(vm, scenario, "S17E-x", 0.0, "codex, no turn")
-    assert vm.calls == 4
-    assert scenario.timings == [("codex, no turn: the sub-agent's turn aborted", {"high": 30})]
+    reads = [(-3, ""), (-1, copied), (1, copied), (3, half), (5, rollout(-4, 0.07))]
+    vm = Rollouts(*reads, listing=line if survives else "")
+    row = await stopped(monkeypatch, vm)
+    assert vm.calls == 5 and row.timings_ok
+    assert [t.text() for t in row.timings] == [
+        "codex: the sub-agent's turn aborted 0.1 s (≤ 30 s) ✅"
+    ]
     end = "survives !stop, as documented" if survives else "ended with it"
-    assert scenario.notes == [f"codex, no turn: the sub-agent's command {end}"]
+    assert row.notes == [f"codex: the sub-agent's command {end}"]
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        (-4,),  # the copied one alone: what the check took for the stop's before #1524
+        (-2,),  # the same with the VM's clock 2 s ahead: its place tells it, not its stamp
+        (-4, -9),  # one more, made between the read before the `!stop` and the `!stop`
+    ],
+)
+async def test_an_abort_from_before_the_stop_fails(monkeypatch, later):
+    vm = Rollouts((-1, rollout(later[0])), (31, rollout(*later)), (33, rollout(*later)))
+    with pytest.raises(AssertionError, match=f"33 s after it, its rollout holds {len(later)} "):
+        await stopped(monkeypatch, vm)
+    assert vm.calls == 3  # at 31 s it could still be one in time, the clocks 2 s apart
+
+
+@pytest.mark.parametrize(
+    ("read_at", "aborted_at", "shown", "ok"),
+    [
+        (200, 0.07, 0.1, True),  # a slow read is not a slow abort
+        (3, -1.93, 0.0, True),  # 0.07 s after the `!stop`, the VM's clock 2 s behind Zulip's
+        (70, 51.6, 51.6, False),  # a slow abort is one, whenever it is read
+    ],
+)
+async def test_the_time_is_the_aborts_own(monkeypatch, read_at, aborted_at, shown, ok):
+    vm = Rollouts((-1, rollout(-4)), (read_at, rollout(-4, aborted_at)))
+    row = await stopped(monkeypatch, vm)
+    assert [t.seconds for t in row.timings] == [shown] and row.timings_ok is ok
+
+
+async def test_after_a_bridge_restart_the_bound_is_the_answers(monkeypatch):
+    late = (-1, rollout(-4)), (33, rollout(-4)), (55, rollout(-4, 51.6))
+    row = await stopped(monkeypatch, Rollouts(*late), within=s17.RESTART_ABORT_S)
+    assert [t.seconds for t in row.timings] == [51.6] and row.timings_ok
+    with pytest.raises(AssertionError, match="63 s after it"):
+        missed = Rollouts((-1, rollout(-4)), (61, rollout(-4)), (63, rollout(-4)))
+        await stopped(monkeypatch, missed, within=s17.RESTART_ABORT_S)
+
+
+async def test_reads_that_never_come_back_say_so_not_that_the_abort_was_slow(monkeypatch):
+    slow = RemoteError(["bash"], Result(124, "", "timed out after 300 s"))
+    vm = Rollouts((-1, rollout(-4)), (1, rollout(-4)), slow)
+    with pytest.raises(RigTimeout, match="reads of the sub-agent's rollout were slow"):
+        await stopped(monkeypatch, vm)
+    assert max(vm.timeouts[1:]) <= 10  # what is left of READ_S, never a read's default
+    with pytest.raises(RigTimeout, match="not known if it came"):  # none from late enough
+        await stopped(monkeypatch, Rollouts((-1, rollout(-4)), (1, rollout(-4))), read_s=0.1)
+    refused = RemoteError(["bash"], Result(255, "", "Permission denied (publickey)."))
+    with pytest.raises(RemoteError, match="Permission denied"):
+        await stopped(monkeypatch, Rollouts((-1, rollout(-4)), refused))
+
+
+def test_the_child_rollout_script_prints_the_clock_then_the_rollout(tmp_path, monkeypatch):
+    """The clock first: a line written just after it was read is in the rollout. It isn't
+    `date`'s, whose `%N` a Mac's doesn't know (#1430)."""
+    sessions = tmp_path / ".codex/sessions/2026/12/24"
+    sessions.mkdir(parents=True)
+    text, child = rollout(-4) + "\nS17E-x\n", sessions / "rollout-child.jsonl"
+    child.write_text(text)
+
+    def stand_in(name: str, does: str) -> None:
+        (tmp_path / name).write_text(f"#!/bin/sh\n{does}\n")
+        (tmp_path / name).chmod(0o700)
+
+    stand_in("date", "echo 1766545200.N")
+    stand_in("python3", f'"{sys.executable}" "$@"; echo late >>"{child}"')
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    script = s17.CODEX_CHILD_ROLLOUT.replace("/home/agent", str(tmp_path))
+
+    def run(argv, check=True, timeout=120):
+        argv = ["bash", "-c", script, "bash", argv[-1]]
+        return subprocess.run(argv, capture_output=True, text=True, check=True)  # noqa: S603
+
+    vm, began = SimpleNamespace(run=run), time.time()
+    clock, found = s17.child_rollout(vm, "S17E-x")
+    assert abs(clock - began) < 60 and found == text + "late\n"
+    assert s17.aborts(found) == [STOP - 4]
+    assert s17.child_rollout(vm, "S17E-y")[1] == ""
+    stand_in("python3", "exit 127")
+    with pytest.raises(subprocess.CalledProcessError, match="status 127"):  # never no clock
+        s17.child_rollout(vm, "S17E-x")
 
 
 def test_the_loaded_counts_are_read_from_the_line():

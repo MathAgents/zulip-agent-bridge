@@ -718,7 +718,7 @@ expect = "42"
 name = "Lean 4 and Mathlib"
 area = "Formal proof"
 call = "cd ~/lean/workspace && lake env lean File.lean"
-summary = "Lean with Mathlib v4.34.1, built once and shared read-only; new projects with lean-project DIR"
+summary = "Lean with Mathlib v4.36.0, built once and shared read-only; new projects with lean-project DIR"
 version = '''
 lean --version | sed -n 's/^Lean (version \([^,]*\),.*/\1/p'
 '''
@@ -732,7 +732,7 @@ timeout = 900
 name = "comparator"
 area = "Formal proof"
 call = "comparator-run config.json"
-summary = "Checks that a Lean solution proves exactly the challenge's statement; run it in a Lean v4.34.1 project"
+summary = "Checks that a Lean solution proves exactly the challenge's statement; run it in a Lean v4.36.0 project"
 version = "cut -c1-7 /usr/local/lib/comparator/COMMIT"
 check = '''
 cp -r /usr/local/share/workshop/smoke/comparator/. . && comparator-run config.json >/dev/null 2>&1 && echo accepted

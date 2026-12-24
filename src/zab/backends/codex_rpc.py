@@ -9,7 +9,7 @@ import os
 import random
 import socket as socketlib
 import struct
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,17 @@ METHODS = frozenset(
         "turn/interrupt",
     }
 )
+#: Requests `CodexRpc.call` never sends again after "Server overloaded" (-32001, §8.2). A
+#: `thread/resume` follows the check that no other client holds the thread (§5.5, `_resume`),
+#: which a retry, after its pause, would outlive (#1592).
+SENT_ONCE = frozenset({"thread/resume"})
+#: What a request that is sent again needs to still hold (`CodexRpc.call`, #1626): awaited with
+#: the overloaded answer after each pause, it raises when the request mustn't go out any more.
+#: It covers the pause. The send after it can still wait for the send lock or a full socket, as
+#: any first send does after its caller's check.
+Recheck = Callable[["RpcError"], Awaitable[None]]
+#: The first pause before a retry, doubled at each further one, ±20 %.
+RETRY_PAUSE_S = 1.0
 #: How long a request waits for its answer (`CodexRpc.call`), unless it is kept.
 CALL_TIMEOUT_S = 120.0
 OPT_OUT = [
@@ -86,6 +97,10 @@ def app_server_instance(pid: int | None) -> str | None:
 
 
 class RpcError(Exception):
+    """An error the app-server answered. `method`: the request's, once `CodexRpc.call` raises it."""
+
+    method: str | None = None
+
     def __init__(self, error: dict[str, Any]) -> None:
         super().__init__(error.get("message", "Codex RPC error"))
         self.code = error.get("code")
@@ -183,11 +198,17 @@ class CodexRpc:
                 await self.process.stdin.drain()
 
     async def call(
-        self, method: str, params: dict[str, Any], *, keep: bool = False
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        keep: bool = False,
+        recheck: Recheck | None = None,
     ) -> dict[str, Any]:
         """The result of one request, within `CALL_TIMEOUT_S`. `keep`: however long it takes,
         until the answer or the disconnect, which fails every waiter (`_read`): for a request
-        whose answer must not be lost (a side question's fork, codex round 4 on #739)."""
+        whose answer must not be lost (a side question's fork, codex round 4 on #739).
+        `recheck`: before each retry, whose pause what the caller checked may not outlive."""
         if method not in METHODS:
             raise ValueError(f"unsupported app-server method: {method}")
         for attempt in range(5):
@@ -199,11 +220,19 @@ class CodexRpc:
                 deadline = None if keep else CALL_TIMEOUT_S
                 return await waiting(asyncio.wait_for(waiter, deadline))
             except RpcError as exc:
-                if exc.code != -32001 or attempt == 4:
+                exc.method = method
+                if exc.code != -32001 or attempt == 4 or method in SENT_ONCE:
                     raise
-                await waiting(asyncio.sleep((2**attempt) * random.uniform(0.8, 1.2)))  # noqa: S311
+                pause = RETRY_PAUSE_S * 2**attempt * random.uniform(0.8, 1.2)  # noqa: S311
+                await waiting(asyncio.sleep(pause))
+                if recheck is not None:
+                    await recheck(exc)
             finally:
                 self.pending.pop(rid, None)
+                if waiter.done() and not waiter.cancelled():
+                    # read, where `send` failed and nobody awaits what `_read`'s end set: else
+                    # the journal has "Future exception was never retrieved" (#1646)
+                    waiter.exception()
         raise AssertionError("unreachable")
 
     async def _read(self) -> None:

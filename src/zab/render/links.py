@@ -341,14 +341,15 @@ async def rewrite_links(
     snapshot = None
     if ctx.snapshot is not None and chosen:
         # Only now, with a file to link, is the turn's snapshot made and pushed (SPEC §10.7);
-        # an answer that links nothing leaves no trace on GitHub. No HEAD needed (a first
-        # snapshot links too). One query per message; a failure only means no snapshot links.
+        # an answer that links nothing leaves no trace on GitHub. It is asked with the paths
+        # this message links, canonical, uploads included, and holds only what they link
+        # (#1596). No HEAD needed (a first snapshot links too). One query per message; a
+        # failure only means no snapshot links.
+        linked = sorted(set(chosen.values()))
         try:
-            snapshot = await ctx.snapshot()
+            snapshot = await ctx.snapshot(linked)
             if snapshot is not None:
-                in_snapshot = await resolver.snapshot_paths(
-                    ws, snapshot.sha, sorted(set(chosen.values()))
-                )
+                in_snapshot = await resolver.snapshot_paths(ws, snapshot.sha, linked)
         except Exception as exc:
             log.warning("snapshot lookup failed: %s", type(exc).__name__)
     for cand, real in chosen.items():

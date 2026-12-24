@@ -104,6 +104,7 @@ E2E2 = Workshop(
     "zab-dev-organizers-2", "zab-dev-alerts-2", "zab-dev-participants-2",
 )  # fmt: skip
 WORKSHOPS = (E2E, E2E2)
+
 #: The global admin bot (`[global]`), its short name and its channel.
 GLOBAL_BOT, GLOBAL_SHORT = "Workshop admin · test", "zab-dev-admin-test"
 ADMINS_CHANNEL = "zab-dev-admins"
@@ -146,10 +147,18 @@ SCENARIOS: dict[int, tuple[str, str, int]] = {
     27: ("A27", "!set-workshop and !show-workshop", 7),  # #1043
     28: ("A28", "!upgrade-files on a test files host", 6),  # #993
     29: ("A29", "!set-server files_host_url", 6),  # #1142
+    30: ("A30", "!rollout if-idle, under the admission gate", 1),  # #996
+    34: ("A34", "A setting changed on a VM, in !status and a rollout's plan", 1),  # #1163
+    36: ("A36", "A kept VM named by its instance: --rekey, its Elastic IP released", 1),  # #917
+    37: ("A37", "!rollout and !trust-fix every-workshop", 1),  # #1031 (A31-A33, A35: designs)
     110: ("A10b", "!upgrade-server", 6),
 }
 #: The go criteria (ADMIN §8.2): A1 to A7, A10 and A12 to A15.
 GO = (1, 2, 3, 4, 5, 6, 7, 10, 12, 13, 14, 15)
+#: The scenarios that need scenario VMs (A4's two, or their own), whole or in their main parts: no
+#: run has one while a test files host is up (`limit`, #1444). A1, A2 and A10 have parts that use
+#: A4's VMs and skip without them, so they run in a selection without VMs too.
+NEEDS_VMS = (4, 6, 7, 8, 9, 11, 14, 17, 18, 20, 21, 23, 24, 25, 26, 30, 34, 36, 37)
 LABELS = {label.lower(): n for n, (label, _, _) in SCENARIOS.items()}
 
 
@@ -162,7 +171,7 @@ def select(spec: str) -> list[int]:
             continue
         lo, _, hi = part.partition("-")
         if lo not in LABELS or (hi and hi not in LABELS):
-            raise ValueError(f"no scenario {part!r}: A1-A29, A10b, go or all")
+            raise ValueError(f"no scenario {part!r}: A1-A30, A34, A36, A37, A10b, go or all")
         first, last = LABELS[lo], LABELS[hi or lo]
         numbers = {n for n in SCENARIOS if first <= n <= last and n < 100} | {first, last}
         chosen |= numbers

@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+from types import SimpleNamespace
 
 import new_workshop as nw
 import pytest
@@ -35,6 +36,7 @@ class FakeAdmin:
                           "is_bot": False, "is_active": True},
         }  # fmt: skip
         self.own_bots: list[dict] = []
+        self.unlisted: set[int] = set()  # left out of the bulk `GET /users` (#1449)
         self.streams_seen: list[dict] = []
         self.created: list[tuple] = []
         self.channels: list[dict] = []
@@ -49,7 +51,13 @@ class FakeAdmin:
         return self.people[uid]
 
     def users(self):
-        return list(self.people.values())
+        return [u for uid, u in self.people.items() if uid not in self.unlisted]
+
+    def user_by_email(self, email):
+        for user in self.people.values():
+            if user.get("email") == email:
+                return user
+        raise nw.ZulipAdminError("BAD_REQUEST", 400, "No such user")
 
     def bots(self):
         return self.own_bots
@@ -224,6 +232,19 @@ def test_the_dry_run_shows_the_entry_the_people_and_the_prerequisites(server, ca
     assert (launch, imp) == ("run_instances", "import_key_pair")
     tags = {t["Key"]: t["Value"] for t in params["TagSpecifications"][0]["Tags"]}
     assert tags == {"zab-scope": "mathagents", "zab-role": "test", "workshop": "mit-2027"}
+    # the request launch.py makes: the group on an interface that asks for AWS's address (#917;
+    # the review of #1327, N6), never top-level `SecurityGroupIds`
+    import launch as fleet_launch
+
+    opts = SimpleNamespace(ami="ami-1", instance_type="m7a.2xlarge", security_group_id="sg-1",
+                           tag=["workshop=w"], key_name=None)  # fmt: skip
+    row = {"slug": "alice", "email": "a@example.org"}
+    made = fleet_launch.instance_params(row, opts)["NetworkInterfaces"]
+    assert "SecurityGroupIds" not in params and len(params["NetworkInterfaces"]) == len(made) == 1
+    assert set(params["NetworkInterfaces"][0]) == set(made[0])
+    assert {k: v for k, v in params["NetworkInterfaces"][0].items() if k != "Groups"} == {
+        k: v for k, v in made[0].items() if k != "Groups"
+    }
     assert server["config"].read_text() == before and not (server["ws"] / "mit-2027").exists()
     assert server["admin"].created == [] and server["admin"].channels == []
 
@@ -281,6 +302,46 @@ def test_people_a_taken_bot_name_and_taken_channels_are_named(server, capsys):
         "MISSING: a user named Workshop admin · mit-2027 exists, not the provisioner's bot" in out
     )
     assert "MISSING: a channel #mit-2027-organizers exists already" in out
+
+
+@pytest.mark.parametrize("name", ["Workshop admin · mit-2027", "Another bot"])
+def test_a_user_with_the_new_bots_address_is_refused_before_anything_is_made(server, capsys, name):
+    """#1449 item 5: the bulk listing leaves out another owner's bot of the name; or the holder
+    of the address has another name. Zulip would refuse the new bot at the apply, after the
+    participants' channel was made. The plan and the apply refuse it, and make nothing."""
+    admin = server["admin"]
+    address = "mit-2027-admin-bot@example.zulipchat.com"
+    admin.people[777] = {"user_id": 777, "full_name": name, "is_bot": True, "email": address}
+    admin.unlisted = {777}
+    for more in (["--dry-run"], []):
+        assert nw.main(argv(server, "--channel", "Halloween", *more)) == 1
+        assert (
+            f"MISSING: a user has the new bot's address, {address}, already (a renamed or "
+            "deactivated bot keeps its address): choose another workshop name"
+        ) in capsys.readouterr().out
+    assert not admin.created and not admin.channels
+
+
+def test_a_failed_read_of_the_new_bots_address_makes_nothing(server, capsys):
+    """Only `BAD_REQUEST` says that nobody has the address (#1449)."""
+    admin = server["admin"]
+
+    def fails(email):
+        raise nw.ZulipAdminError("HTTP_ERROR", 502)
+
+    admin.user_by_email = fails
+    assert nw.main(argv(server)) == 1
+    assert "502" in capsys.readouterr().err
+    assert not admin.created and not admin.channels
+
+
+def test_the_address_checked_is_the_one_the_new_bot_gets(server):
+    """`_taken_address` and `create_bot` agree on the short name (#1449)."""
+    admin, asked = server["admin"], []
+    find = admin.user_by_email
+    admin.user_by_email = lambda email: asked.append(email) or find(email)
+    assert nw.main(argv(server)) == 0
+    assert asked == [admin.people[BOT]["email"]]
 
 
 def test_an_earlier_workshops_directory_is_refused(server, capsys):

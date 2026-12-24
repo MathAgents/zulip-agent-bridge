@@ -35,8 +35,10 @@ never lingers there.
 Then the writes: the key, `root:zab-admin` 0640, with `O_EXCL`, never over a file; the new
 admin.toml beside the old one, and a hard link to the old one; the record of the change, a line
 of `changes.jsonl` in the helper's own state directory (root's: the bot can neither change nor
-remove it); then two renames, the link to `admin.toml.bak` and the new file to `admin.toml`. A
-failure before the renames removes the key and the new files, and writes no record. So a
+remove it); then two renames, the link to `admin.toml.bak` and the new file to `admin.toml`. The
+new file keeps the old one's line ends, LF or CRLF, and the record's digests are of the two
+files' bytes, so its `before_sha256` is admin.toml.bak's; a file that mixes them is refused
+(#1156). A failure before the renames removes the key and the new files, and writes no record. So a
 refused request changes no file, a request naming an existing workshop included. A failed
 rename leaves admin.toml as it was and removes the key and the new files too; only the record
 stays, which the outcome says. Once the new
@@ -466,8 +468,23 @@ def _field(zuliprc: str, name: str) -> str:
     return next(line[len(name) + 1 :] for line in zuliprc.splitlines() if line.startswith(name))
 
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _text(data: bytes) -> tuple[str, str]:
+    """admin.toml's text with LF line ends, which the checks and the rewrite read, and the line
+    end the new file is written with: CRLF for a file whose every line ends so, as an editor
+    can save it, else LF (#1156). A file that mixes them, or has a CR alone, is refused."""
+    text = data.decode("utf-8")
+    if "\r" not in text:
+        return text, "\n"
+    if text.count("\r") == text.count("\r\n") == text.count("\n"):
+        return text.replace("\r\n", "\n"), "\r\n"
+    raise Refused(
+        "admin.toml mixes CRLF and LF line ends, or has a CR alone: a deployer saves it with one"
+        " kind throughout (ADMIN §2.10)"
+    )
 
 
 def _write_new(directory: str, name: str, data: bytes, mode: int, gid: int = 0) -> None:
@@ -507,15 +524,17 @@ def apply(
 ) -> tuple[str, str]:
     """Add the entry, or make the change (module doc): the new admin.toml's SHA-256, and a
     warning ("" for none) when something failed after the change was made."""
-    with open(paths.config, encoding="utf-8") as f:  # root's own file: the loader reads it so
-        old = f.read()
+    with open(paths.config, "rb") as f:  # root's own file; its bytes, as admin.toml.bak keeps them
+        data = f.read()
+    old, end = _text(data)
     if isinstance(request, Change):  # #1043: no key; old → new, a `gifts_step` in full
         changes = {k: {"old": request.was[k], "new": v} for k, v in request.values.items()}
         fields = {"event": "set-workshop", "plan": request.plan, "workshop": request.name,
                   "changes": changes}  # fmt: skip
         if not request.name:  # #1142: admin.toml's own keys
             fields = {"event": "set-server", "plan": request.plan, "changes": changes}
-        return _install(paths, old, changed_text(old, request, paths), fields, now)
+        text = changed_text(old, request, paths)
+        return _install(paths, data, text.replace("\n", end).encode("utf-8"), fields, now)
     text = new_text(old, request, paths)
     name = request.name
     key = f"{name}.zuliprc"
@@ -532,24 +551,26 @@ def apply(
         "organizers": request.entry.get("organizers", []),
         "bot": request.entry["bot"].get("user_id"),
     }
-    return _install(paths, old, text, fields, now, f"{paths.keys}/{key}")
+    new = text.replace("\n", end).encode("utf-8")
+    return _install(paths, data, new, fields, now, f"{paths.keys}/{key}")
 
 
 def _install(
-    paths: Paths, old: str, text: str, fields: dict[str, Any], now: float | None, key: str = ""
+    paths: Paths, old: bytes, new: bytes, fields: dict[str, Any], now: float | None, key: str = ""
 ) -> tuple[str, str]:
-    """`text` as admin.toml, the old file kept as admin.toml.bak, and the record (module doc);
-    `key`, the new bot's key written already, goes too if it fails."""
+    """`new` as admin.toml, the old file kept as admin.toml.bak, and the record (module doc);
+    `key`, the new bot's key written already, goes too if it fails. `old` is the bytes read,
+    which admin.toml.bak keeps: the record's digests are of the two files' bytes (#1156)."""
     config_dir, config_name = os.path.split(paths.config)
-    new, bak = paths.config + ".new", paths.config + ".bak.new"
-    staged = (key, new, bak) if key else (new, bak)
+    staging, bak = paths.config + ".new", paths.config + ".bak.new"
+    staged = (key, staging, bak) if key else (staging, bak)
     try:  # everything that can fail, before the record and the two renames
-        for leftover in (new, bak):
+        for leftover in (staging, bak):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(leftover)
-        _write_new(config_dir, config_name + ".new", text.encode("utf-8"), 0o644)
+        _write_new(config_dir, config_name + ".new", new, 0o644)
         os.link(paths.config, bak)  # the old file, kept as admin.toml.bak
-        _record(paths, fields, old, text, now)
+        _record(paths, fields, old, new, now)
     except OSError as exc:
         for leftover in staged:
             with contextlib.suppress(OSError):
@@ -559,7 +580,7 @@ def _install(
     # leaves admin.toml as it was, so what was staged goes and a retry works (Codex round 3).
     try:
         os.replace(bak, paths.config + ".bak")
-        os.replace(new, paths.config)
+        os.replace(staging, paths.config)
     except OSError as exc:  # admin.toml is as it was; the record says otherwise: said
         for leftover in staged:
             with contextlib.suppress(OSError):
@@ -570,11 +591,13 @@ def _install(
         for directory in (config_dir, paths.keys) if key else (config_dir,):
             _sync(directory)
     except OSError as exc:
-        return _sha256(text), f"the directories' fsync failed: {exc.strerror}"
-    return _sha256(text), ""
+        return _sha256(new), f"the directories' fsync failed: {exc.strerror}"
+    return _sha256(new), ""
 
 
-def _record(paths: Paths, fields: dict[str, Any], old: str, text: str, now: float | None) -> None:
+def _record(
+    paths: Paths, fields: dict[str, Any], old: bytes, new: bytes, now: float | None
+) -> None:
     """A line of `changes.jsonl`, root's (module doc): the change, by its digests. Whole or not
     at all (Codex round 2 on #421): a short write is continued, and a failure cuts the file back
     to its length before, so no torn line is left for the next one to follow. One helper runs at
@@ -583,7 +606,7 @@ def _record(paths: Paths, fields: dict[str, Any], old: str, text: str, now: floa
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         **fields,
         "before_sha256": _sha256(old),
-        "after_sha256": _sha256(text),
+        "after_sha256": _sha256(new),
     }
     line = json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n"
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC

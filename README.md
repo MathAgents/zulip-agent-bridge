@@ -123,7 +123,7 @@ Every step of the admin bot is a script that a deployer can also run by hand, th
 
 **What a workshop needs:**
 
-- **an AWS account** for the fleet, the admin server and the files host, with the vCPU and Elastic IP quotas for one VM per participant ([BOOTSTRAP §6.4](docs/BOOTSTRAP.md#64-quotas-in-each-region));
+- **an AWS account** for the fleet, the admin server and the files host, with the vCPU quota for one VM per participant ([BOOTSTRAP §6.4](docs/BOOTSTRAP.md#64-quotas-in-each-region));
 - **a Zulip organization** that you own, with one `zab-provisioner` account, a Moderator, which owns the participants' bots;
 - **a GitHub organization** for the participants' repositories, and a token for it;
 - **a domain,** for the console (`admin.<your domain>`) and the files host (`files.<your domain>`);

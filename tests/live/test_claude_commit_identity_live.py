@@ -60,14 +60,16 @@ async def test_a_commit_has_the_agent_as_its_only_author(tmp_path):
             binary=os.getenv("ZAB_CLAUDE_BINARY", "claude"),
             accounts={"test": str(ACCOUNT)},
             default_account="test",
-            defaults=SessionSettings(model="haiku", approval="bypassPermissions"),
+            defaults=SessionSettings(model="haiku"),
         ),
     )
     await backend.start()
     try:
         who = GitIdentity("Claude · test", "claude-test-bot@example.zulipchat.com")
+        # the mode in the spec, as the core gives it: the backend adds none (#1704)
+        mode = SessionSettings(approval="bypassPermissions")
         info = await backend.create_session(
-            SessionSpec(cwd=str(repo), name="identity", git_identity=who)
+            SessionSpec(cwd=str(repo), name="identity", git_identity=who, settings=mode)
         )
         await backend.start_turn(info.native_id, UserInput(text=PROMPT, client_id="i1"))
         async with asyncio.timeout(300):

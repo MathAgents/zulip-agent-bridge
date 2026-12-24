@@ -57,3 +57,13 @@ def test_the_six_hour_refusal_is_the_scripts():
     code = grow_disk.run(rows, Ec2(), slug="zab-test-a", size=204, dry_run=True, log=out.append,
                          scope={"workshop": "zab-admin-e2e"}, now=lambda: now)  # fmt: skip
     assert code == 1 and grow.SIX_HOURS in out[0], out
+
+
+def test_the_df_read_pins_as_the_scripts_do():
+    """The review of #1322 (N2) and of the teardown PR's asks: the admin rig's own SSH to a VM,
+    as `admin_common.ssh_options`, never records a key of the VM's choice (`UpdateHostKeys=no`),
+    and pins a VM named by its instance under it, `CheckHostIP=no`."""
+    assert (
+        "-o UpdateHostKeys=no" in grow.DF_ON_VM and "-o StrictHostKeyChecking=yes" in grow.DF_ON_VM
+    )
+    assert 'alias=(-o "HostKeyAlias=$3" -o CheckHostIP=no)' in grow.DF_ON_VM

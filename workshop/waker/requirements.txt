@@ -4,3 +4,6 @@ boto3>=1.35,<2
 # floor, so that installing this file again upgrades an older certifi: 2026.10.23 has no emSign
 # ECC Root CA - G3 (#671). Move it with uv.lock's (tests/workshop/test_trust_stores.py).
 certifi>=2026.10.23
+# push_waker.py checks a bot's zuliprc with it (#1489), at a first install's dry run before the
+# wheel, which brings it, is there. The floor is pyproject.toml's.
+httpx>=0.27

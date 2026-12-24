@@ -6,14 +6,18 @@ import asyncio
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from dataclasses import replace
 
 import pytest
 
-from backends.claude_backend_helpers import FAKE, FIXTURES, calls, drain, make_backend
+from backends.claude_backend_helpers import FAKE, calls, drain, make_backend
+from claude_recordings import recording
 from zab.backends import claude as cb
+from zab.backends import claude_shells as cs
 from zab.core.types import (
     BackendStatus,
     BackendUnavailable,
@@ -31,6 +35,7 @@ from zab.core.types import (
     UsageUpdated,
     UserInput,
 )
+from zab.testing import fake_claude as fc
 
 pytestmark = [
     pytest.mark.integration,
@@ -55,7 +60,7 @@ async def test_capabilities_and_identity(home):
     backend = make_backend(home)
     assert backend.name == "claude" and backend.kind == "claude"
     caps = backend.capabilities
-    assert not caps.steer and not caps.approvals and not caps.live_attach and not caps.rename
+    assert not caps.steer and not caps.live_attach and not caps.rename
 
 
 async def test_two_turns_session_id_then_resume(home):
@@ -114,7 +119,7 @@ async def test_two_turns_session_id_then_resume(home):
 
 
 async def test_second_turn_while_running_is_refused(home, monkeypatch):
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")
     backend = make_backend(home)
     await backend.start()
@@ -130,7 +135,7 @@ async def test_second_turn_while_running_is_refused(home, monkeypatch):
 
 
 async def test_interrupt_gives_interrupted_status(home, monkeypatch):
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")
     backend = make_backend(home)
     await backend.start()
@@ -154,7 +159,7 @@ async def test_interrupt_gives_interrupted_status(home, monkeypatch):
     assert isinstance(events[-1], UsageUpdated)
     # the session is idle again: a new turn can start
     monkeypatch.delenv("ZAB_FAKE_CLAUDE_HANG")
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("simple")))
     await backend.start_turn(sid, UserInput(text="go", client_id="c2"))
     events = await drain(backend)
     assert events[-1].status is TurnStatus.COMPLETED
@@ -163,7 +168,7 @@ async def test_interrupt_gives_interrupted_status(home, monkeypatch):
 async def test_graceful_interrupt_like_the_real_cli(home, monkeypatch):
     """The fake's graceful mode reproduces the CLI's SIGINT output (DECISIONS §9.6): the turn
     still ends as INTERRUPTED, with no final text and no error."""
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "graceful")
     backend = make_backend(home)
     await backend.start()
@@ -182,7 +187,7 @@ async def test_graceful_interrupt_like_the_real_cli(home, monkeypatch):
 
 
 async def test_failed_turn_and_error_exit(home, monkeypatch):
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "error.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("error")))
     backend = make_backend(home)
     await backend.start()
     await backend._events.get()
@@ -241,6 +246,12 @@ async def test_list_sessions_newest_first(home):
     assert listed[0].preview == "Prompt number 1." and listed[0].settings.account == "test"
     assert listed[0].resume_hint.endswith(f"claude --resume {ids[1]}")
     assert await backend.list_sessions(str(home["work"]), limit=1) == listed[:1]
+    # a second copy of a transcript, as two accounts can have, takes no other session's place
+    copy = home["account"] / "projects" / "-copy" / f"{ids[1]}.jsonl"
+    copy.parent.mkdir()
+    os.link(newest, copy)
+    both = await backend.list_sessions(str(home["work"]), limit=2)
+    assert [s.native_id for s in both] == [ids[1], ids[0]]
     assert await backend.list_sessions("/elsewhere") == []
     everything = await backend.list_sessions(None)
     assert {s.native_id for s in everything} == set(ids)
@@ -320,15 +331,13 @@ async def test_doctor(home, monkeypatch):
     assert len(checks) == 1 and not checks[0].ok
 
 
-async def test_steer_respond_settings_and_close(home):
+async def test_steer_settings_and_close(home):
     backend = make_backend(home)
     await backend.start()
     await backend._events.get()
     info = await backend.create_session(SessionSpec(cwd=str(home["work"]), name="t"))
     with pytest.raises(SteerRejected):
         await backend.steer(info.native_id, "turn", UserInput(text="x", client_id="c"))
-    with pytest.raises(RuntimeError):
-        await backend.respond("r", cb.ApprovalDecision.ACCEPT)
     # the core sends the session's whole state back (core/session.py `!model`/`!effort`):
     # `replace(stored, model=value)`, with None for `!model ""` (SessionSettings: None = default)
     stored = SessionSettings(model="haiku", approval="bypassPermissions", account="test")
@@ -353,7 +362,7 @@ async def test_steer_respond_settings_and_close(home):
 
 
 async def test_close_terminates_running_turns(home, monkeypatch):
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")
     backend = make_backend(home)
     await backend.start()
@@ -372,7 +381,7 @@ async def test_close_terminates_running_turns(home, monkeypatch):
 
 async def test_plan_is_carried_across_turns(home, monkeypatch):
     """issue #36: plan state belongs to the session, not the turn."""
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     backend = make_backend(home)
     await backend.start()
     await backend._events.get()
@@ -382,7 +391,7 @@ async def test_plan_is_carried_across_turns(home, monkeypatch):
     plans = [e for e in events if type(e).__name__ == "PlanUpdated"]
     assert plans and len(plans[-1].steps) == 3
     assert len(backend._sessions[sid].plan) == 3
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("simple")))
     await backend.start_turn(sid, UserInput(text="two", client_id="c2"))
     await drain(backend, extra=1)
     assert len(backend._sessions[sid].plan) == 3  # a turn without plan tools keeps it
@@ -393,7 +402,7 @@ async def test_a_resumed_session_with_a_stopped_background_task_delivers_its_ans
 ):
     """issue #36 (Wed Oct 7): the turn's one `TurnCompleted` carries the answer, not the empty
     result Claude Code reports first for the previous process's background task."""
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "background_resume.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("background_resume")))
     backend = make_backend(home)
     await backend.start()
     await backend._events.get()
@@ -402,7 +411,7 @@ async def test_a_resumed_session_with_a_stopped_background_task_delivers_its_ans
     events = await drain(backend, extra=1)
     done = [e for e in events if isinstance(e, TurnCompleted)]
     assert len(done) == 1 and done[0].status is TurnStatus.COMPLETED
-    assert done[0].final_text and done[0].final_text.startswith("I started a background shell")
+    assert done[0].final_text and done[0].final_text.startswith("I started the background command")
     assert backend._sessions[sid].last_completed.final_text == done[0].final_text
     await backend.close()
 
@@ -528,7 +537,7 @@ async def test_doctor_detail_has_no_raw_stderr(home, monkeypatch, tmp_path):
 
 async def test_close_right_after_start_turn_does_not_hang(home, monkeypatch):
     """Shutdown while the turn's process is still starting (codex round 1 on PR #24)."""
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")
     backend = make_backend(home)
     await backend.start()
@@ -573,12 +582,64 @@ async def test_close_during_transcript_check_never_launches(home, monkeypatch):
         await backend.start_turn(info.native_id, UserInput(text="again", client_id="c2"))
 
 
-async def test_close_while_prompt_write_is_blocked(home, tmp_path):
+LINUX = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "close",
+        pytest.param("cancel", marks=LINUX),
+        pytest.param("over", marks=LINUX),
+        pytest.param("killed", marks=LINUX),
+    ],
+)
+async def test_close_while_prompt_write_is_blocked(home, tmp_path, monkeypatch, how):
     """codex round 4 on PR #24: a child that does not read stdin yet, plus a prompt larger than
-    the pipe buffer, keeps start() in drain(); a shutdown must still signal the process."""
+    the pipe buffer, keeps start() in drain(); a shutdown must still signal the process. #1340
+    (Codex at 7d50cf6f on #1315): what the CLI started in a session of its own before it read
+    its prompt is ended too, on Linux, also when the turn is cancelled in drain() (`cancel`, as
+    the event loop's teardown cancels it), which used to SIGKILL the group before any scan had
+    recorded it. The CLI here dies of the SIGINT (Python's KeyboardInterrupt), so its cleanup
+    never ran. `killed` (Codex round 2 on #1367): a SIGKILL from elsewhere during drain(), once
+    the periodic scan, which runs from the spawn, has recorded the child. The child inherits
+    the CLI's stdin, so that the write blocks on after the CLI's death unless it is dropped then
+    (Codex round 3). `cancel` (#1389, in place of #1367's held descriptor): the group is frozen
+    at the cancel and what wasn't written dropped at once, then SIGKILLed after the stop's read,
+    with no SIGINT or SIGTERM, so that the stand-in, which would read on from a SIGINT, reads
+    nothing more: neither the whole of a cancelled turn's prompt nor a part and its end (Codex
+    at ad18866d on #1367). `over` (Codex at f33fd386): the same with a prompt 32 KiB over the
+    pipe's capacity, read at run time (Codex at a3a6b030), whose rest is under the transport's
+    default high-water mark, so that drain() would return with it still to write."""
+    # the others' child is seen by the stop's scans alone
+    monkeypatch.setattr(cb, "SCAN_EVERY_S", 0.1 if how == "killed" else 60.0)
+    linux = sys.platform.startswith("linux")
+    child = tmp_path / "child"
+    spawn = (  # without /proc nothing is recorded, so nothing would end it; it holds stdin open
+        "c = subprocess.Popen(['sleep', '30'], start_new_session=True,"
+        " stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"open({str(child)!r}, 'w').write(str(c.pid))\n"
+        if linux
+        else ""
+    )
+    got = tmp_path / "got"  # what the stand-in read on SIGINT: bytes, and 1 if it met the end
     script = tmp_path / "slowreader"
     script.write_text(
-        "#!/usr/bin/env python3\nimport sys, time\ntime.sleep(30)\nsys.stdin.read()\n"
+        "#!/usr/bin/env python3\nimport os, select, signal, subprocess, sys, time\n"
+        "def read_on(*_):  # on SIGINT, read what stdin gives, noted as it comes, then die of it\n"
+        f"    n, fd, path = 0, sys.stdin.fileno(), {str(got)!r}\n"
+        "    open(path, 'w').write('0 0')\n"
+        "    while select.select([fd], [], [], 0.3)[0]:\n"
+        "        chunk = os.read(fd, 1 << 16)\n"
+        "        n += len(chunk)\n"
+        "        open(path, 'w').write('%d %d' % (n, not chunk))\n"
+        "        if not chunk:\n"
+        "            break\n"
+        "    signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+        "    os.kill(os.getpid(), signal.SIGINT)\n"
+        "signal.signal(signal.SIGINT, read_on)\n"
+        f"{spawn}"  # its pid, which the test waits for, once the handler is in place
+        "time.sleep(30)\nsys.stdin.read()\n"
     )
     script.chmod(0o755)
     config = cb.ClaudeConfig(
@@ -588,29 +649,86 @@ async def test_close_while_prompt_write_is_blocked(home, tmp_path):
     await backend.start()
     await backend._events.get()
     info = await backend.create_session(SessionSpec(cwd=str(home["work"]), name="t"))
-    await backend.start_turn(info.native_id, UserInput(text="x" * (4 * 1024 * 1024), client_id="c"))
+    size = pipe_capacity() + 32 * 1024 if how == "over" else 4 * 1024 * 1024
+    await backend.start_turn(info.native_id, UserInput(text="x" * size, client_id="c"))
     session = backend._sessions[info.native_id]
     for _ in range(100):  # the process exists while the prompt write is still blocked
         if session.turn is not None:
             break
         await asyncio.sleep(0.05)
     assert session.turn is not None and session.turn.pgid is not None
-    pgid = session.turn.pgid
+    turn, pgid = session.turn, session.turn.pgid
     # TurnStarted, with the pgid, is already out although the child printed nothing (§7.8.1)
     first = await asyncio.wait_for(backend._events.get(), 5)
     assert isinstance(first, TurnStarted) and first.pgid == pgid
-    t0 = asyncio.get_running_loop().time()
-    await asyncio.wait_for(backend.close(), 15)
-    assert asyncio.get_running_loop().time() - t0 < 10  # not the child's 30 s sleep
-    events = [e async for e in backend.events()]
-    done = [e for e in events if isinstance(e, TurnCompleted)]
-    assert len(done) == 1 and done[0].status is TurnStatus.INTERRUPTED
-    with pytest.raises(ProcessLookupError):
-        os.killpg(pgid, 0)
+    started: dict[int, str | None] = {}
+    sent: list[signal.Signals] = []
+    signal_group = turn._signal_group
+    turn._signal_group = lambda sig: sent.append(sig) or signal_group(sig)
+    try:
+        if linux:  # started before the prompt is read
+            started = await asyncio.to_thread(child_of, child)
+        t0 = asyncio.get_running_loop().time()
+        if how == "killed":
+            async with asyncio.timeout(5):  # while the prompt's write is still blocked
+                while not session.turn.shells.sessions:  # noqa: ASYNC110
+                    await asyncio.sleep(0.02)
+            os.kill(pgid, signal.SIGKILL)  # the CLI alone, as the OOM killer would
+        if how in ("cancel", "over", "killed"):
+            assert session.task is not None
+            if how != "killed":
+                transport = turn.proc.stdin.transport
+                session.task.cancel()
+                async with asyncio.timeout(5):
+                    while not turn._frozen:  # noqa: ASYNC110 - the cancel's own step
+                        await asyncio.sleep(0)
+                assert transport.is_closing()  # dropped then, not once the CLI has gone
+            await asyncio.wait({session.task}, timeout=15)
+            assert session.task.done()
+        await asyncio.wait_for(backend.close(), 15)
+        assert asyncio.get_running_loop().time() - t0 < 10  # not the child's 30 s sleep
+        if how == "close":
+            events = [e async for e in backend.events()]
+            done = [e for e in events if isinstance(e, TurnCompleted)]
+            assert len(done) == 1 and done[0].status is TurnStatus.INTERRUPTED
+        with pytest.raises(ProcessLookupError):
+            os.killpg(pgid, 0)
+        assert not any(cs._stat(cs.PROC, pid) for pid in started)  # #1340
+        if how in ("cancel", "over"):  # frozen, then SIGKILLed (#1389)
+            assert sent == [signal.SIGSTOP, signal.SIGKILL]
+            assert not got.exists()  # the stand-in never ran its handler: it read nothing more
+    finally:
+        for pid, start in started.items():  # through a pidfd, and only while it is the child
+            now = cs._stat(cs.PROC, pid)
+            if start is not None and now is not None and now.start == start:
+                cs.signal_if_same(cs.PROC, pid, now.sid, start, signal.SIGKILL)
+
+
+def pipe_capacity() -> int:
+    """A new pipe's capacity, as the CLI's stdin has it: 64 KiB with 4 KiB pages, the kernel's
+    16 pages (Codex at a3a6b030 on #1367)."""
+    import fcntl
+
+    r, w = os.pipe()
+    try:
+        return fcntl.fcntl(w, fcntl.F_GETPIPE_SZ)
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+def child_of(path) -> dict[int, str | None]:
+    """The pid a test's stand-in CLI wrote, with its start time, once it is written."""
+    for _ in range(200):
+        if path.exists() and path.read_text().strip():
+            pid = int(path.read_text())
+            return {pid: cs.start_time(pid)}
+        time.sleep(0.05)
+    raise AssertionError("the child never started")
 
 
 async def test_interrupt_right_after_start_turn(home, monkeypatch):
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")
     backend = make_backend(home)
     await backend.start()
@@ -624,7 +742,7 @@ async def test_interrupt_right_after_start_turn(home, monkeypatch):
 
 
 async def test_follow_up_turn_can_start_on_completion(home, monkeypatch):
-    """TurnCompleted arrives only once the session can take the next turn (§7.4 step 6)."""
+    """TurnCompleted arrives only once the session can take the next turn (§7.4 step 5)."""
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_LINGER", "1.0")  # stdout stays open after the result
     backend = make_backend(home)
     await backend.start()
@@ -719,7 +837,7 @@ async def test_workspace_with_underscore_and_space_resumes(tmp_path, monkeypatch
     account.mkdir()
     work = tmp_path / "my_repo with space"
     work.mkdir()
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("simple")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_LOG", str(tmp_path / "calls.jsonl"))
     monkeypatch.delenv("ZAB_FAKE_CLAUDE_HANG", raising=False)
     config = cb.ClaudeConfig(binary=str(FAKE), accounts={"t": str(account)}, default_account="t")
@@ -773,7 +891,7 @@ async def test_workspace_with_underscore_and_space_resumes(tmp_path, monkeypatch
 
 async def test_open_session_keeps_a_running_turn(home, monkeypatch):
     """issue #36 item 5: `!status` during a turn must not forget the turn or clear context."""
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("tool_use")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")
     backend = make_backend(home)
     await backend.start()
@@ -867,7 +985,7 @@ async def test_api_key_notice_reaches_the_topic(home, tmp_path, monkeypatch):
     """PM review on PR #49: the API-key guard stays a warning but must be visible in the topic,
     i.e. arrive as a Notice through `events()`, not only as a log line. The six fixtures carry
     `apiKeySource: "none"`, so a copy of `simple` with a key source is replayed."""
-    lines = (FIXTURES / "simple.jsonl").read_text().splitlines()
+    lines = recording("simple").read_text().splitlines()
     keyed = []
     for line in lines:
         rec = json.loads(line)
@@ -888,7 +1006,7 @@ async def test_api_key_notice_reaches_the_topic(home, tmp_path, monkeypatch):
     assert len(notices) == 1 and notices[0].level == "warning"
     assert "ANTHROPIC_API_KEY" in notices[0].message and events[-1].status is TurnStatus.COMPLETED
     # the unmodified fixture (apiKeySource "none") produces no such notice
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("simple")))
     await backend.start_turn(sid, UserInput(text="again", client_id="c2"))
     events = await drain(backend)
     assert not any(isinstance(e, Notice) and "API key" in e.message for e in events)
@@ -924,7 +1042,7 @@ async def test_open_session_reports_the_last_completed_turn_with_its_id(home, mo
     assert info.last_turn.status is TurnStatus.INTERRUPTED
     # a failed turn is reported as failed, with its error
     monkeypatch.delenv("ZAB_FAKE_CLAUDE_HANG")
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "error.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("error")))
     third = await backend.start_turn(sid, UserInput(text="three", client_id="c3"))
     await drain(backend, extra=1)
     info = await backend.open_session(sid, spec)
@@ -1317,8 +1435,8 @@ async def test_a_turn_carries_zab_session_from_the_spec(home, monkeypatch):
 # ----------------------------------- the opt-in raw-stream log (PM on issue #36, Wed 14:45)
 
 
-async def run_logged_turn(home, monkeypatch, tmp_path, mode: str | None):
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "tool_use.jsonl"))
+async def run_logged_turn(home, monkeypatch, tmp_path, mode: str | None, fixture=None):
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(fixture or recording("tool_use")))
     if mode is None:
         monkeypatch.delenv(cb.RAW_LOG_ENV, raising=False)
     else:
@@ -1361,6 +1479,32 @@ async def test_the_raw_log_with_content_and_off(home, monkeypatch, tmp_path):
     assert not raw.exists()  # off by default
     assert cb.raw_log_mode({}) is None and cb.raw_log_mode({cb.RAW_LOG_ENV: "0"}) is None
     assert cb.raw_log_mode({cb.RAW_LOG_ENV: "yes"}) == "meta"
+
+
+async def test_the_raw_log_keeps_no_error_text_with_content(home, monkeypatch, tmp_path):
+    """#1439: `content` writes no line of an API-error message, a failed result or stderr,
+    whose text a sign-in failure can fill with an account's e-mail or a login URL's code, which
+    redaction leaves; their shapes stay, and every other line is written whole."""
+    decoy = "zab-decoy-1439@example.org https://login.example.org/cb?code=D1439RAWLOG"
+    records = [json.loads(line) for line in recording("error").read_text().splitlines()]
+    init = next(i for i, r in enumerate(records) if (r.get("data") or {}).get("subtype") == "init")
+    at = records[init]["t"]
+    tail = fc.error_records(at, f"Not logged in · {decoy}", error="authentication_failed")
+    stderr = {"kind": "stderr", "t": at, "line": f"Please run /login: {decoy}"}
+    fixture = tmp_path / "sign-in.jsonl"
+    fixture.write_text("".join(json.dumps(r) + "\n" for r in [*records[: init + 1], stderr, *tail]))
+    _turn, raw = await run_logged_turn(home, monkeypatch, tmp_path, "content", fixture)
+    text = next(raw.iterdir()).read_text()
+    assert "D1439RAWLOG" not in text and "zab-decoy-1439" not in text
+    lines = [json.loads(line) for line in text.splitlines()]
+    assert any('"subtype":"init"' in r.get("line", "").replace(" ", "") for r in lines)
+    errors = [r for r in lines if r.get("error")]
+    assert [r["type"] for r in errors] == ["assistant", "result"]
+    shapes = [
+        {k: v for k, v in r.items() if k != "t"} for r in lines if r.get("stream") == "stderr"
+    ]
+    assert shapes == [{"stream": "stderr", "bytes": len(stderr["line"].encode())}]
+    assert not any("line" in r for r in errors)
 
 
 def test_a_raw_log_that_cannot_be_written_never_fails_the_turn(tmp_path, caplog):

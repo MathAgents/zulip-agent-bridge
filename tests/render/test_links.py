@@ -724,13 +724,15 @@ SNAP = PublishedSnapshot(sha="c" * 40, url="https://files.mathagents.org/alice/"
 
 
 def provider(snapshot):
-    """The core's lazy provider (SPEC §10.7), counting how often it is awaited."""
+    """The core's lazy provider (SPEC §10.7), counting how often it is awaited, and keeping
+    the paths each call asked for (#1596)."""
 
-    async def provide():
+    async def provide(linked):
         provide.calls += 1
+        provide.asked.append(list(linked))
         return snapshot
 
-    provide.calls = 0
+    provide.calls, provide.asked = 0, []
     return provide
 
 
@@ -869,14 +871,26 @@ async def test_the_snapshot_is_asked_for_only_when_a_file_would_be_linked():
     some = provider(SNAP)
     out = await _rewrite_snap("`notes.md` and `proof/Solution.lean`", provide=some)
     assert f"[notes.md]({SNAP.url}/notes.md)" in out and some.calls == 1
+    # #1596: asked with the canonical paths the message links, each once, sorted
+    assert some.asked == [["/repo/notes.md", "/repo/proof/Solution.lean"]]
     # a provider without a snapshot (a failed push, no GitHub origin): the usual fallbacks
     none = provider(None)
     out = await _rewrite_snap("`notes.md`", provide=none, uploader=FakeUploader())
     assert out == "[notes.md](/user_uploads/1/abc/notes.md.txt)" and none.calls == 1
 
 
+async def test_the_snapshot_is_asked_for_every_path_the_answer_links_uploads_included():
+    """#1596: the snapshot holds what the answer links, so the provider gets every resolved
+    path, an image that goes to Zulip and a directory included, each once whatever its
+    spelling; a reference that resolves to nothing is not asked for."""
+    asked = provider(SNAP)
+    text = "`plots/plot.png`, `report/`, `./notes.md`, [n](notes.md), `missing.lean`"
+    await _rewrite_snap(text, provide=asked, uploader=FakeUploader())
+    assert asked.asked == [["/repo/notes.md", "/repo/plots/plot.png", "/repo/report"]]
+
+
 async def test_a_provider_that_raises_degrades_to_no_snapshot_links():
-    async def broken():
+    async def broken(linked):
         raise RuntimeError("push hung")
 
     out = await _rewrite_snap("`notes.md`", provide=broken, uploader=FakeUploader())

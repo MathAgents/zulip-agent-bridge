@@ -328,12 +328,20 @@ async def test_the_part_reports_each_topics_gaps():
     assert all(t.ok for t in scenario.timings) and scenario.effective == "passed"
     assert scenario.notes[0].startswith("claude curve: waited 275 s, 6 notes, 6 checks (0 ")
     assert scenario.notes[0].endswith("; status edits at +61, +400 s")
-    # a silent check: the timing misses its bound, so the row fails
-    vm.transcripts[markers[1]] = lines_for(markers[1], (0, "a"), (45, None), (90, "b"))
+    # a slow check, its note after it: the timing misses its bound, a target, shown and never
+    # a failure (#1389)
+    vm.transcripts[markers[1]] = lines_for(markers[1], (0, "a"), (100, "b"))
     scenario = report.ScenarioResult(17, "x")
     await s17n.test_claude_notes_while_a_subagent_works(Chat(), vm, scenario, nonce)
     assert [t.ok for t in scenario.timings] == [True, False, True]
-    assert scenario.effective == "failed" and "1 right after another" in scenario.notes[1]
+    assert [t.target for t in scenario.timings] == [True] * 3 and "⚠️" in scenario.timings[1].text()
+    assert scenario.effective == "passed" and "(0 right after another" in scenario.notes[1]
+    # a silent check, short of half the checks: shown with ⚠️ on its line, never a failure
+    vm.transcripts[markers[1]] = lines_for(markers[1], (0, "a"), (45, None), (90, "b"))
+    scenario = report.ScenarioResult(17, "x")
+    await s17n.test_claude_notes_while_a_subagent_works(Chat(), vm, scenario, nonce)
+    assert scenario.effective == "passed" and scenario.notes[1].startswith("claude squares: ⚠️ ")
+    assert "(1 right after another" in scenario.notes[1] and "⚠️" not in scenario.notes[0]
 
 
 async def test_the_part_fails_for_each_topic_it_could_not_measure(monkeypatch):
@@ -385,7 +393,7 @@ async def test_a_rig_failure_never_erases_a_failure_seen_in_another_topic(monkey
     nonce = "100000-abf"
     markers = [f"S17N{i}-{nonce}" for i in range(3)]
     vm = Vm({
-        markers[0]: lines_for(markers[0], (0, "a"), (45, None), (90, "b")),  # a 148 s gap
+        markers[0]: lines_for(markers[0], (0, "a"), (100, "b")),  # a 138 s gap, no silent check
         markers[1]: [record("assistant", 5, say("I'll do it myself."))],
     })  # fmt: skip
     scenario = report.ScenarioResult(17, "x")
@@ -397,25 +405,26 @@ async def test_a_rig_failure_never_erases_a_failure_seen_in_another_topic(monkey
     message = str(failed.value)
     assert "claude squares: Claude started no background sub-agent" in message
     assert f"claude class-number: {rig}" in message and "older version" in message
-    assert [(t.seconds, t.ok) for t in scenario.timings] == [(148.0, False)]
-    # a gap over its bound alone, beside a rig failure, fails too
+    assert [(t.seconds, t.ok) for t in scenario.timings] == [(138.0, False)]
+    # a gap over its bound alone, a target, beside a rig failure: the part runs again (#1389)
     vm.transcripts[markers[1]] = steady(markers[1])
-    with pytest.raises(pytest.fail.Exception, match="class-number: a rig failure"):
+    with pytest.raises(RigFailure):
         await s17n.test_claude_notes_while_a_subagent_works(
             Chat(fail={"class": rig}), vm, report.ScenarioResult(17, "x"), nonce
         )
 
 
-async def test_in_a_release_candidates_run_the_bound_is_a_target(monkeypatch):
-    """#922 (N1, the maintainer's decision): hard by default; `run.py --require rc` sets
-    `ZAB_E2E_RC=1`, and the gap is then shown, never a failure. What measured nothing still
-    fails, and a rig failure beside a missed target runs the part again."""
+async def test_the_bound_is_a_target_in_every_run(monkeypatch):
+    """#1389, in place of #922's N1 (hard but in a release candidate's run): the gap is shown,
+    never a failure, since the model's cadence varies with the run's load (Dec 7 and 9: 42 to 44
+    s alone, up to 85 s beside other scenarios). What measured nothing still fails, and a rig
+    failure beside a missed target runs the part again."""
     monkeypatch.setattr(s17.asyncio, "sleep", _nosleep)
-    monkeypatch.setenv(s17n.RC_ENV, "1")
     nonce = "100000-ac0"
     markers = [f"S17N{i}-{nonce}" for i in range(3)]
     vm = Vm({m: steady(m) for m in markers})
-    vm.transcripts[markers[0]] = lines_for(markers[0], (0, "a"), (45, None), (90, "b"))
+    # a slow check, then its note
+    vm.transcripts[markers[0]] = lines_for(markers[0], (0, "a"), (100, "b"))
     scenario = report.ScenarioResult(17, "x")
     await s17n.test_claude_notes_while_a_subagent_works(Chat(), vm, scenario, nonce)
     assert [t.target for t in scenario.timings] == [True] * 3
@@ -430,6 +439,87 @@ async def test_in_a_release_candidates_run_the_bound_is_a_target(monkeypatch):
         await s17n.test_claude_notes_while_a_subagent_works(
             Chat(), vm, report.ScenarioResult(17, "x"), nonce
         )
+
+
+async def test_a_topic_with_no_note_at_all_still_fails(monkeypatch):
+    """Codex round 1 on #1438: with the gap a target, a topic in which Claude wrote no note
+    while its sub-agent ran, one gap from the launch to the notification, still fails the part:
+    silence, not pace."""
+    monkeypatch.setattr(s17.asyncio, "sleep", _nosleep)
+    nonce = "100000-ac2"
+    markers = [f"S17N{i}-{nonce}" for i in range(3)]
+    vm = Vm({m: steady(m) for m in markers})
+    vm.transcripts[markers[2]] = lines_for(markers[2])  # the launch, then the notification
+    scenario = report.ScenarioResult(17, "x")
+    with pytest.raises(pytest.fail.Exception) as failed:
+        await s17n.test_claude_notes_while_a_subagent_works(Chat(), vm, scenario, nonce)
+    assert str(failed.value) == "claude class-number: no note in 275 s of waiting"
+    assert [t.seconds for t in scenario.timings][2] == 275.0
+
+
+def dec9(marker: str) -> list[str]:
+    """Dec 9's class-number topic (#1389; #1367's comment 7539779094): 4 notes, 6 checks, one of
+    them right after another, the gaps 42, 41, 85, 42 and 41 s (the review of #1438's replay)."""
+    checks = [(5, "n"), (46, "n"), (89, None), (131, "n"), (173, "n"), (216, None)]
+    head = [record("user", 0, text=f"go `{marker}`"), record("assistant", 5, AGENT)]
+    body = [line for at, note in checks for line in check(at, note)]
+    return [*head, *body, record("user", 256, text=NOTIFIED)]
+
+
+async def test_dec_9s_topic_passes_with_its_warnings(monkeypatch):
+    """#1389, the review of #1438's B1: the runs this change is for, one silent check in six and
+    an 85 s gap, pass the part, both shown with ⚠️: the model's pace, not the bridge's work."""
+    monkeypatch.setattr(s17.asyncio, "sleep", _nosleep)
+    nonce = "100000-ac3"
+    markers = [f"S17N{i}-{nonce}" for i in range(3)]
+    vm = Vm({m: steady(m) for m in markers})
+    vm.transcripts[markers[2]] = dec9(markers[2])
+    scenario = report.ScenarioResult(17, "x")
+    await s17n.test_claude_notes_while_a_subagent_works(Chat(), vm, scenario, nonce)
+    assert scenario.effective == "passed"
+    assert scenario.notes[2].startswith(
+        "claude class-number: ⚠️ waited 251 s, 4 notes, 6 checks (1 right after another with no"
+        " note between); gaps between notes 42, 41, 85, 42, 41 s"
+    )
+    assert scenario.timings[2].text().endswith("85.0 s (≤ 65 s, target) ⚠️")
+
+
+@pytest.mark.parametrize(
+    ("shape", "said"),
+    [
+        ("no note", "no note in 275 s of waiting"),
+        ("no check", "no check in 275 s of waiting"),
+        ("most silent", "3 of 5 checks right after another in 275 s of waiting"),
+        ("half silent", None),
+    ],
+)
+async def test_a_topic_fails_only_with_the_instructions_plainly_not_in_effect(
+    monkeypatch, shape, said
+):
+    """#1389, the review of #1438's B1: a topic fails for no note, no check (Codex at f4b97dbe),
+    or more than half of its checks silent; half of them silent is still the model's pace."""
+    monkeypatch.setattr(s17.asyncio, "sleep", _nosleep)
+    nonce = "100000-ac4"
+    markers = [f"S17N{i}-{nonce}" for i in range(3)]
+    vm = Vm({m: steady(m) for m in markers})
+    checks = {
+        "no note": [],
+        "no check": [],
+        "most silent": [(10, "a"), (55, None), (100, None), (145, None), (190, "b")],
+        "half silent": [(10, "a"), (55, None), (100, None), (145, "b")],
+    }[shape]
+    lines = lines_for(markers[2], *checks)
+    if shape == "no check":  # one note, at the launch, then nothing until the notification
+        lines.insert(2, record("assistant", 8, say("Started it; I'll check its log.")))
+    vm.transcripts[markers[2]] = lines
+    scenario = report.ScenarioResult(17, "x")
+    if said is None:
+        await s17n.test_claude_notes_while_a_subagent_works(Chat(), vm, scenario, nonce)
+        assert scenario.effective == "passed" and "⚠️" in scenario.notes[2]
+        return
+    with pytest.raises(pytest.fail.Exception) as failed:
+        await s17n.test_claude_notes_while_a_subagent_works(Chat(), vm, scenario, nonce)
+    assert str(failed.value) == f"claude class-number: {said}"
 
 
 async def test_an_unread_edit_history_fails_no_topic():

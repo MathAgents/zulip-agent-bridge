@@ -20,12 +20,18 @@ looked-up slug, spare, keyword or range-checked integer.
   any other line break (CR, U+2028, …) inside the first line is outside every word's alphabet
   and rejects the message. A later line that starts with `!` rejects it too: one command per
   message.
-- **Strict.** Words are separated by single spaces. An unknown verb, keyword or other word, a
-  repeated or contradictory keyword, or a slug not in the roster rejects the whole message
-  (`Rejected`, a one-line reason that never echoes unsafe text). Nothing runs. A slug that
-  this roster lacks gives `NotInRoster`, so that the bot can point to the right workshop's bot.
+- **Spaces.** Words are separated by spaces, and a run of them is one (#1533), as Zulip shows
+  it. Any other white space after the `!`, outside a quoted value and `!roster import`'s
+  upload link (both cut out before the words), such as a tab or a no-break space from a paste,
+  rejects the message (`ONLY_SPACES`) and never separates words, so no white space the
+  rendered message hides can make another command, row or value than the sender sees.
+- **Strict.** An unknown verb, keyword or other word, a repeated or contradictory keyword, or
+  a slug not in the roster rejects the whole message (`Rejected`, a one-line reason that never
+  echoes unsafe text). Nothing runs. A slug that this roster lacks gives `NotInRoster`, so that
+  the bot can point to the right workshop's bot.
 - **Explicit selections.** A fleet-wide action needs `all`; `spares` and `zab-spare-N` only
-  where the verb allows them (§2.3). `!retire` takes named rows only, never `all` (#559).
+  where the verb allows them (§2.3). `!retire` takes named rows only, never `all` (#559), and
+  so do `!roster remove` and `!roster restore` (#1428).
 - **Code is not a command** (#546). A first line that starts with a backtick is `NotCommand`,
   whatever is inside. `code_wrapped` only tells the bot whether a whole message is one command
   formatted as code, so that it can answer with a hint: it returns a bool, never the text
@@ -50,7 +56,19 @@ _PLAN_RE = re.compile(r"P-([1-9][0-9]{0,8})", re.ASCII)
 _HASH6_RE = re.compile(r"[0-9a-f]{6}", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)  # !upgrade-server sha256= (#569)
 _NUMBER_RE = re.compile(r"0|[1-9][0-9]{0,3}", re.ASCII)
-_SHOWABLE = re.compile(r"!?[A-Za-z0-9._=:-]{1,40}", re.ASCII)  # `:`: a time (#570)
+#: The shapes in which a fixed argument that doesn't parse is quoted (#1158), each only where
+#: its argument is expected (#1218: `!plan 2345G` quoted a disk size's shape): a date, with a
+#: time (`:` and `T`, #570; review of #817, N4), a version, a plan ID, a disk size. No key,
+#: token or code has one of them: never bare digits (a one-time code, a card number), nor
+#: groups of them; any other word is named by what was expected alone.
+_SHAPED = {
+    "until": re.compile(
+        r"[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt][0-9]{0,2}(?::[0-9]{0,2})?)?", re.ASCII
+    ),
+    "version": re.compile(r"v[0-9]{1,3}(?:\.[0-9]{0,4}){0,3}(?:rc[0-9]{0,3})?", re.ASCII),
+    "plan": re.compile(r"[Pp]-[0-9]{0,9}", re.ASCII),
+    "size": re.compile(r"[0-9]{1,4}[GgTt][Bb]?", re.ASCII),
+}
 _REGION_RE = re.compile(r"[a-z]{2}(?:-[a-z]+)++-[0-9]{1,2}", re.ASCII)  # zab.admin.config's
 _NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", re.ASCII)  # a workshop's, ditto
 _ID_RE = re.compile(r"[1-9][0-9]{0,18}", re.ASCII)
@@ -71,6 +89,12 @@ END_HOUR = 15
 #: Zulip's compose box links an attachment as `[name](/user_uploads/<realm>/…/<name>)`.
 _UPLOAD_LINK = re.compile(r"\]\((/user_uploads/[^\s)]*)\)")
 _UPLOAD_MARKDOWN = re.compile(r" ?\[[^\]\n]*\]\(/user_uploads/[^\s)]*\)")  # the whole link
+_ROSTER_IMPORT = re.compile("roster +import ")  # a line that may hold the link after its words
+#: The refusal of white space other than spaces between a command's words (#1533).
+ONLY_SPACES = (
+    "separate the words with ordinary spaces: the command has a tab, a no-break space or "
+    "other white space"
+)
 #: `!new-workshop … channel="<name>"` (#627): the participants' channel, by its Zulip name, the
 #: one value that may hold spaces and capitals, and so the one in quotes. Zulip's names have at
 #: most 60 characters (`Stream.MAX_NAME_LENGTH`). Letters, marks and digits of any script, and
@@ -134,7 +158,9 @@ class VerbSpec:
     server: bool = False  # needs no workshop: also on the `[global]` bot
     dm: bool = False  # also works in a direct message to the bot
     only_global: bool = False  # on the `[global]` bot alone (§2.9's `!new-workshop`)
-    named: bool = False  # SEL names its rows: `all` is refused (`!retire`, #559)
+    #: SEL names its rows, never `all` (`!retire`, #559; `!roster remove`, `restore`, #1428):
+    #: what a refusal calls them, as in "name the rows that end"; "" where `all` is taken
+    named: str = ""
     optional: tuple[str, ...] = ()  # an `only_global` verb's settings that may be left out
 
 
@@ -152,9 +178,18 @@ SPECS: dict[str, VerbSpec] = {
     "roster import": VerbSpec("change", "!roster import, with the CSV attached"),
     # the roster from the workshop's channel (#627): its subscribers, linked by Zulip ID
     "roster sync": VerbSpec("change", "!roster sync"),
-    "roster remove": VerbSpec("change", "!roster remove slug", ("slug",)),
-    "roster restore": VerbSpec("change", "!roster restore slug", ("slug",)),
+    # #1534: a row for someone the sync leaves out, named by their row in another workshop
+    "roster add": VerbSpec("change", "!roster add other-slug", ("other-slug",)),
+    # #1428: one plan for the rows it names, as `!retire`'s; never `all`, `spares` or a spare
+    "roster remove": VerbSpec(
+        "change", "!roster remove slug...", selection=True, named="the rows to exclude"
+    ),
+    "roster restore": VerbSpec(
+        "change", "!roster restore slug...", selection=True, named="the rows to bring back"
+    ),
     "roster rename": VerbSpec("change", "!roster rename slug new-slug", ("slug", "new-slug")),
+    # #1522: the row's VM, its volumes and address tagged as the row's; the roster stays as it is
+    "roster retag": VerbSpec("change", "!roster retag slug", ("slug",)),
     "provision zulip": VerbSpec(
         "change", "!provision zulip [hold] SEL", selection=True, keywords=("hold",)
     ),
@@ -179,16 +214,16 @@ SPECS: dict[str, VerbSpec] = {
     # without `lean-shared` or `idle-stop=`, their defaults (#704; `actions.IDLE_STOP_DEFAULT`):
     # the shared Mathlib where a VM's isn't shared yet; idle stop at 60 minutes where the waker
     # is on and no timer is on, unless it was turned off on purpose: never what `idle-stop=60`
-    # does, which overrides both (review of #705)
+    # does, which overrides both (review of #705). `if-idle` (#996): only the idle VMs
     "rollout": VerbSpec(
         "change",
         "!rollout VERSION SEL [steer=on|off] [lean-shared] [idle-stop=N] [restart-codex] "
-        "[multi-party=on|off] [raw-log=off|meta] [unmentioned=last|all] "
+        "[if-idle] [multi-party=on|off] [raw-log=off|meta] [unmentioned=last|all] "
         "[claude-effort=LEVEL] (defaults: the shared Mathlib; idle stop at 60 where the waker "
         "is on and none is on; unmentioned=last, claude-effort=medium)",
         ("version",),
         selection=True,
-        keywords=("lean-shared", "restart-codex"),
+        keywords=("lean-shared", "restart-codex", "if-idle"),
         # steer=on|off: --claude-steer / --no-claude-steer; steering is on by default (#318)
         # unmentioned= and claude-effort= (#1098): push_config's --unmentioned, default last,
         # and --claude-effort, default medium; each of the five a rollout leaves out keeps its
@@ -228,7 +263,7 @@ SPECS: dict[str, VerbSpec] = {
         "!retire slug… [export] [unsynced]",
         selection=True,
         keywords=("export", "unsynced"),
-        named=True,
+        named="the rows that end",
     ),
     # §2.9: a workshop made on the server's bot; its first three settings are required, and
     # `channel=`, its participants' channel, adopted or made, is optional (#627)
@@ -313,6 +348,7 @@ _EXPECTED = {
     "ws-name": "a new workshop's name: a-z, 0-9 and '-', at most 47 characters",
     "workshop": "a workshop's name",
     "new-slug": "a new slug: a-z, 0-9 and inner '-', at most 32 characters, not a keyword",
+    "other-slug": 'the slug on an "o" line of !roster sync: a person it left out',
     "until": "a date like 2026-11-30, or 2026-11-30T15:00 (UTC), or none",
 }
 
@@ -428,8 +464,9 @@ class Command:
     raw_log: str | None = None  # !rollout raw-log=off|meta
     unmentioned: str | None = None  # !rollout unmentioned=all|last (#1098)
     claude_effort: str | None = None  # !rollout claude-effort=LEVEL (#1098): CLAUDE_EFFORTS
-    slug: str | None = None  # !roster show [slug], remove, restore, rename; !adopt-spare
+    slug: str | None = None  # !roster show [slug], rename, retag; !adopt-spare, !grow-disk
     new_slug: str | None = None  # !roster rename slug new-slug (#627)
+    other_slug: str | None = None  # !roster add other-slug: a row in another workshop (#1534)
     spare: str | None = None  # !adopt-spare
     size: int | None = None  # !grow-disk: the root volume's new size, in GB (1 to MAX_DISK_GB)
     until: str | None = None  # !keep-until: `keep_until_value`'s form, or "none"
@@ -534,10 +571,12 @@ def _render(kind: str, value: object) -> list[str]:
     return list(value) if isinstance(value, tuple) else [str(value)]
 
 
-def _show(word: str) -> str:
-    if _SHOWABLE.fullmatch(word):
-        return f"`{word}`"
-    return "a word with characters outside a-z, 0-9, '-', '.', ':' and '='"
+def _got(word: str, name: str) -> str:
+    """`, got `<word>`` for the fixed argument `name` in its own shape, one no key has
+    (`_SHAPED`), else "": a key pasted where a version or a plan ID goes is never posted again
+    (#1158), nor a code in another argument's shape (#1218)."""
+    shape = _SHAPED.get(name)
+    return f", got `{word}`" if shape is not None and shape.fullmatch(word) else ""
 
 
 def _missing_slug(word: str, reason: str) -> _Reject:
@@ -675,6 +714,9 @@ def _head(kind: str, word: str, ctx: Context, roster: Roster) -> object:
         "workshop": lambda: word if _NAME_RE.fullmatch(word) else None,  # admin.toml's, #1043
         # `!roster rename`'s (#627): its shape here; roster_sync.py checks it is free
         "new-slug": lambda: word if _new_slug(word) else None,
+        # `!roster add`'s (#1534): another workshop's, so its shape alone, never `NotInRoster`,
+        # whose pointer would send the organizer to that workshop's bot
+        "other-slug": lambda: word if _new_slug(word) else None,
         "until": lambda: "none" if word == "none" else keep_until_value(word),
     }
     return lookup[kind]()
@@ -700,13 +742,13 @@ def _arguments(
         else:
             value = _head(name, args[0], ctx, roster)
             if value is None:
-                reason = f"expected {_EXPECTED[name]}, got {_show(args[0])}: {spec.usage}"
+                reason = f"expected {_EXPECTED[name]}{_got(args[0], name)}: {spec.usage}"
                 raise _missing_slug(args[0], reason) if name == "slug" else _Reject(reason)
             fields[_field(name)], args = value, args[1:]
     seen: set[str] = set()
     for word in args:
         if word in seen:
-            raise _Reject(f"{_show(word)} is given twice")
+            raise _Reject(f"{_known(word, spec, roster)} is given twice")
         seen.add(word)
         key, equals, value = word.partition("=")
         if equals and key in spec.settings:
@@ -741,11 +783,11 @@ def _selection(spec: VerbSpec, seen: set[str], roster: Roster) -> Selection:
     slugs = tuple(slug for slug in roster.slugs if slug in seen)
     spare_names = tuple(name for name in roster.spares if name in seen)
     if every and spec.named:  # a kept VM must never go with `all` (ORGANIZERS §5.2)
-        raise _Reject(f"name the rows that end, never `all` ({spec.usage})")
+        raise _Reject(f"name {spec.named}, never `all` ({spec.usage})")
     if (every and slugs) or (every_spare and spare_names):
         raise _Reject("`all` and `spares` already select every row: don't also name them")
     if not (every or every_spare or slugs or spare_names):
-        how = "the rows that end" if spec.named else "slugs, or write `all`"
+        how = spec.named or "slugs, or write `all`"
         raise _Reject(f"no selection: name {how} ({spec.usage})")
     if every and not roster.slugs:  # the scripts would read no --only as everyone
         raise _Reject("this workshop's roster has no participants yet: nothing to select")
@@ -762,18 +804,39 @@ _FORWARD_ONLY = (
 )
 
 
+def _known(word: str, spec: VerbSpec, roster: Roster) -> str:
+    """How a refusal names `word` (#1158): quoted when the grammar or the roster knows it (a
+    keyword, a row, a spare, a `key=` without its value); otherwise not at all, since a free
+    word could be a key pasted by mistake, which the bot's reply would post again."""
+    key, equals, _ = word.partition("=")
+    if equals and key in _SETTINGS:
+        return f"`{key}=`"
+    if word in _SETTINGS:  # a setting's own name, without its `=`: the grammar's word
+        return f"`{word}`"
+    if word in RESERVED or word in spec.keywords or SPARE_RE.fullmatch(word):
+        return f"`{word}`"
+    if word in roster.slugs or word in roster.spares:
+        return f"`{word}`"
+    return "one word"
+
+
 def _unexpected(word: str, spec: VerbSpec) -> _Reject:
+    """A word in a free position that the verb doesn't take: its kind and the verb's usage,
+    never the word unless the grammar knows it (`_known`, #1158). A slug-shaped word in a slug's
+    place is `NotInRoster`, whose pointer names it only where another roster has that row."""
     verb = spec.usage.split()[0]
     if verb == "!upgrade-server" and word == "downgrade":
         return _Reject(_FORWARD_ONLY)
-    if SPARE_RE.fullmatch(word):
-        why = f"{_show(word)} is not an available spare" if spec.spares else "no spares here"
-    elif word in RESERVED or word.partition("=")[0] in _SETTINGS:
-        why = f"{_show(word)} is not an option of {verb}"
+    if SPARE_RE.fullmatch(word):  # its shape, zab-spare-N, can't be a key: shown
+        why = f"`{word}` is not an available spare" if spec.spares else "no spares here"
+    elif word in RESERVED or word.partition("=")[0] in _SETTINGS:  # a keyword, or `key=`
+        why = f"{_known(word, spec, Roster())} is not an option of {verb}"
     elif SLUG_RE.fullmatch(word) and spec.selection:
-        return _missing_slug(word, f"no row {_show(word)} in this workshop's roster")
+        return _missing_slug(
+            word, f"one slug names no row of this workshop's roster ({spec.usage})"
+        )
     else:
-        why = f"{_show(word)} is not an argument of {verb}"
+        why = f"one word is not an argument of {verb}"
     return _Reject(f"{why} ({spec.usage})")
 
 
@@ -788,7 +851,7 @@ def _upload(content: str) -> str:
 
 
 def _command(body: str, content: str, ctx: Context, dm: bool) -> Command:
-    if body.startswith("roster import "):  # the compose box may put the CSV's link here
+    if _ROSTER_IMPORT.match(body):  # the compose box may put the CSV's link here
         body = _UPLOAD_MARKDOWN.sub("", body).rstrip(" ")
     quoted = _CHANNEL_QUOTED.findall(body) if body.startswith("new-workshop ") else []
     if len(quoted) > 1:
@@ -809,8 +872,9 @@ def _command(body: str, content: str, ctx: Context, dm: bool) -> Command:
     words = body.split(" ")
     if not words[0]:
         raise _Reject("the command follows `!` directly, as in `!help`")
-    if "" in words:
-        raise _Reject("separate the words with single spaces")
+    words = [word for word in words if word]  # a run of spaces is one (#1533)
+    if any(c.isspace() for word in words for c in word):  # outside the quoted values
+        raise _Reject(ONLY_SPACES)
     verb, args = words[0], words[1:]
     if verb in _GROUPS:
         subs = [key for key in SPECS if key.startswith(verb + " ")]
@@ -820,7 +884,8 @@ def _command(body: str, content: str, ctx: Context, dm: bool) -> Command:
     elif verb in LATER:
         raise _Reject(f"`!{verb}` is not offered through the bots yet; a deployer runs it by hand")
     elif verb not in SPECS:
-        raise _Reject(f"unknown command {_show('!' + verb)}: try !help")
+        # never the word: a passphrase can look like a command (#1158); the sender has it
+        raise _Reject("unknown command: try !help")
     spec = SPECS[verb]
     if dm and not spec.dm:
         raise _Reject("only !help and !console work in a direct message; use the channel")
@@ -909,13 +974,17 @@ _CODE_SPAN = re.compile(r"(`+)([^`\n]+)\1")
 _CODE_FENCE = re.compile(r"(`{3,}) *(?:text(?: +only)? *)?", re.IGNORECASE)
 #: The verbs `code_wrapped` knows: the first word of each key of SPECS (not LATER's).
 _VERBS = frozenset(key.split()[0] for key in SPECS)
+#: The verb `code_wrapped` reads after the `!`: up to the first white space of any kind, a tab
+#: or a no-break space as well as a space (#1543), so that a command whose plain resend `parse`
+#: refuses for that white space (`ONLY_SPACES`, #1533) gets the hint too.
+_CODE_VERB = re.compile(r"!(\S*)")
 
 
 def code_wrapped(content: str) -> bool:
     """Whether `content` is, whole, one command formatted as code (#546): one inline code span,
     or one fenced block (`_CODE_FENCE`) of one line, with only blank space around it, whose
-    text starts with `!` and a verb of SPECS. The bot answers such a message with a hint, and
-    nothing else.
+    text starts with `!` and a verb of SPECS, up to the first white space (`_CODE_VERB`). The bot
+    answers such a message with a hint, and nothing else.
 
     Only this bool leaves the function, never the text inside the code: `parse`, the one way to
     a `Command`, reads the message as it was sent, whose first line then starts with a
@@ -932,8 +1001,8 @@ def code_wrapped(content: str) -> bool:
         if fence is None or len(lines) < 3 or lines[-1] != fence[1] or len(body) != 1:
             return False
         inner = body[0]
-    inner = inner.strip()
-    return inner.startswith("!") and inner[1:].split(" ", 1)[0] in _VERBS
+    verb = _CODE_VERB.match(inner.strip())
+    return verb is not None and verb[1] in _VERBS
 
 
 def parse(content: str, ctx: Context, *, dm: bool = False) -> Command | Rejected | NotCommand:

@@ -8,17 +8,25 @@ from pathlib import Path
 import pytest
 
 from e2e import run
-from e2e.harness import config, report, startup
+from e2e.harness import config, limit, report, startup
 from e2e.harness.vm import CONNECT_TIMEOUT_S, Result
 
 
 class FakeEc2:
-    def __init__(self, state: str = "stopped") -> None:
+    def __init__(
+        self, state: str = "stopped", others: tuple[dict, ...] = (), own: dict | None = None
+    ) -> None:
         self.state_now, self.calls = state, []
+        self.own = own or tagged("i-test", workshop="zab-test", participant="zab-test")
+        self.others = others  # the other test instances up (#1444)
+
+    def test_instances(self, states):
+        assert set(states) == {"pending", "running", "stopping", "shutting-down"}
+        return [{"InstanceId": "i-test", "Tags": []}, *self.others]
 
     def find(self, tags):
         self.calls.append(("find", tags))
-        return {"InstanceId": "i-test"}
+        return self.own
 
     def state(self, iid):
         return self.state_now
@@ -147,6 +155,20 @@ def make(ec2, cmds, vm=None, slept=None):
 STEADY = [startup.STEADY_GAP_S] * (startup.STEADY_PROBES - 1)
 
 
+AFTER = dt.datetime(2027, 1, 4, tzinfo=dt.UTC)
+
+
+@pytest.fixture(autouse=True)
+def after(monkeypatch):
+    """The lasting rule, from Jan 4, 2027; `both` sets the last second of the other (#1711)."""
+    monkeypatch.setattr(limit, "utcnow", lambda: AFTER)
+
+
+@pytest.fixture
+def both(after, monkeypatch):
+    monkeypatch.setattr(limit, "utcnow", lambda: AFTER - dt.timedelta(seconds=1))
+
+
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     home = tmp_path / "home"
@@ -170,8 +192,18 @@ def runs(rig) -> list[Path]:
 
 
 def summary_of(rig) -> str:
+    """The summary as the run prints it: `summary.md` is that, its addresses hidden (#1430)."""
     (out,) = runs(rig)
-    return (out / "summary.md").read_text()
+    return report.Report.read(out / "report.json").markdown()
+
+
+def apart(monkeypatch, where: Path) -> config.RigConfig:
+    """The rig as the next `run.main` loads it, with a report directory of its own, `where`:
+    for a test that reads a later run's report: both runs' directories would stand beside each
+    other, and `summary_of` reads one. `runs` and `summary_of` take what this returns as they
+    take the rig, and find no report in `where` if the run wrote none."""
+    monkeypatch.setenv("ZAB_E2E_REPORT_DIR", str(where))
+    return config.load()
 
 
 def test_a_run_starts_builds_deploys_tests_reports_and_stops(rig):
@@ -201,6 +233,10 @@ def test_a_run_starts_builds_deploys_tests_reports_and_stops(rig):
     assert out.name.endswith("-01234567")
     assert summary_of(rig).startswith("## End-to-end: PASS")
     assert report.Report.read(out / "report.json").vm["instance"] == "i-test"
+    # summary.md goes on a pull request: the VM's address isn't in it (#1430)
+    posted = (out / "summary.md").read_text()
+    assert "198.51.100.4" in summary_of(rig) and "198.51.100.4" not in posted
+    assert posted == report.postable(summary_of(rig)) and "ip <address>, region " in posted
     # pytest's whole output, beside the report (#517), and nothing left outside it
     assert (out / "pytest.log").read_text() == "…\n1 passed in 9.00s\n"
     assert sorted(p.name for p in rig.report_dir.iterdir()) == [out.name]
@@ -232,22 +268,50 @@ def test_no_deploy_reports_the_installed_build_and_merges_the_same(rig, tmp_path
     assert run.main(["--scenarios", "99"], make=lambda cfg: None) == 2
 
 
-def test_no_deploy_refuses_another_or_an_unknown_build(rig, tmp_path, capsys):
+def test_no_deploy_refuses_another_or_an_unknown_build(rig, tmp_path, capsys, monkeypatch):
     ec2, cmds = FakeEc2("running"), Commands()
     other = FakeVm(f"{'f' * 40} other.whl\n")
     argv = ["--no-deploy", "--scenarios", "1", "--commit", "HEAD"]
     assert run.main(argv, make=make(ec2, cmds, other)) == 1
     assert "the VM has ffffffffffff, not 0123456789ab" in summary_of(rig)
-    for path in runs(rig):
-        (path / "summary.md").unlink()
-        (path / "report.json").unlink()
-        path.rmdir()
     earlier = report.Report(commit=SHA, wheel="zab.whl", results=[report.ScenarioResult(3, "W")])
     earlier.write(tmp_path / "earlier.json")
     argv = ["--no-deploy", "--scenarios", "1", "--merge-into", str(tmp_path / "earlier.json")]
+    second = apart(monkeypatch, tmp_path / "second")
     assert run.main(argv, make=make(ec2, cmds, FakeVm())) == 1  # unknown: a run problem
-    assert "the installed build is unknown" in summary_of(rig)
+    assert "the installed build is unknown" in summary_of(second)
     assert "not merged" in capsys.readouterr().err
+
+
+def test_a_report_of_a_newer_harness_is_not_merged_into(rig, tmp_path, capsys):
+    """#1594: `--merge-into` a report with a key this harness doesn't know: not merged, which
+    stderr says, and this run's report written, alone."""
+    earlier = tmp_path / "earlier.json"
+    report.Report(commit=SHA, wheel="zab.whl", results=[report.ScenarioResult(3, "W")]).write(
+        earlier
+    )
+    earlier.write_text(earlier.read_text().replace('"label"', '"colour": "blue", "label"'))
+    argv = ["--no-deploy", "--keep-running", "--scenarios", "1", "--merge-into", str(earlier)]
+    vm = FakeVm(f"{SHA} zab.whl\n")
+    assert run.main(argv, make=make(FakeEc2("running"), Commands(outcome="failed"), vm)) == 1
+    (out,) = runs(rig)
+    assert [r.number for r in report.Report.read(out / "report.json").results] == [1]
+    err = capsys.readouterr().err
+    assert f"not merged into {earlier}: {earlier} was written by a newer harness" in err
+
+
+def test_a_report_that_cant_be_read_is_not_merged_into(rig, tmp_path, capsys):
+    """Reviewer on #1611: `--merge-into` a report whose read fails with another error than a
+    ValueError, here a row without its name (a TypeError; a file gone by the end of the run is
+    an OSError): not merged either, and this run's report written, alone, where none was."""
+    earlier = tmp_path / "earlier.json"
+    earlier.write_text('{"results": [{"number": 3}]}')
+    argv = ["--no-deploy", "--keep-running", "--scenarios", "1", "--merge-into", str(earlier)]
+    vm = FakeVm(f"{SHA} zab.whl\n")
+    assert run.main(argv, make=make(FakeEc2("running"), Commands(outcome="failed"), vm)) == 1
+    (out,) = runs(rig)
+    assert [r.number for r in report.Report.read(out / "report.json").results] == [1]
+    assert f"not merged into {earlier}: " in capsys.readouterr().err
 
 
 def test_configured_relative_paths_become_absolute(tmp_path, monkeypatch):
@@ -274,18 +338,6 @@ def test_pytest_gets_the_runs_absolute_paths(rig, tmp_path, monkeypatch):
     assert pytest_env["ZAB_E2E_ROSTER"] == str(elsewhere / "r.csv")
     assert pytest_env["ZAB_E2E_KNOWN_HOSTS"] == str(rig.known_hosts)
     assert all(Path(pytest_env[v]).is_absolute() for v in pytest_env if v.endswith("_ZULIPRC"))
-
-
-@pytest.mark.parametrize(("require", "rc"), [("rc", "1"), ("1", None), ("", None)])
-def test_a_release_candidates_run_tells_the_scenarios(rig, monkeypatch, require, rc):
-    """#922 (N1, the maintainer's decision): `--require rc` gives pytest `ZAB_E2E_RC=1`, which
-    makes part 7's gap a target; any other run leaves the bound hard."""
-    monkeypatch.setenv("ZAB_E2E_RC", "1")  # left in the shell: no run but an rc's passes it on
-    ec2, cmds = FakeEc2("running"), Commands()
-    argv = ["--scenarios", "1", *(["--require", require] if require else [])]
-    run.main(argv, make=make(ec2, cmds))
-    pytest_env = next(e for a, e in zip(cmds.argvs, cmds.envs, strict=True) if "pytest" in a)
-    assert pytest_env.get("ZAB_E2E_RC") == rc
 
 
 def test_a_skipped_scenario_is_no_result_and_exits_3(rig):
@@ -387,6 +439,184 @@ def test_one_run_per_vm_and_a_bad_merge_path(rig, tmp_path):
     assert run.main(missing, make=lambda cfg: None) == 2
 
 
+def test_none_starts_beside_another_run_of_either_rig(rig, capsys):
+    """#1444, #1430: `rig.lock`, which an admin run holds too, and a run on another test VM: a
+    scenario stops and starts its VM, so the two would miss each other's (Codex round 2)."""
+    held = []
+
+    class Watching(Commands):
+        def __call__(self, argv, **kw):
+            if "rev-parse" not in argv:  # the commit's lookup, before the lock
+                held.append(run._flock("rig.lock", run.fcntl.LOCK_SH))
+            return super().__call__(argv, **kw)
+
+    with run.rig_locks("admin"):
+        ec2 = FakeEc2()
+        assert run.main(["--scenarios", "1"], make=make(ec2, Commands())) == 2
+        assert "refused: another run, of either rig, is going" in capsys.readouterr().err
+        assert ec2.calls == [("find", {"participant": "zab-test"})]
+    assert run.main(["--scenarios", "1"], make=make(FakeEc2(), Watching())) == 0
+    assert len(held) == 5 and set(held) == {None}  # to the end of the run
+    with run.rig_locks("admin"):  # then let go of
+        pass
+
+
+def tagged(iid: str, **tags: str) -> dict:
+    pairs = [{"Key": k.replace("_", "-"), "Value": v} for k, v in tags.items()]
+    return {"InstanceId": iid, "PublicIpAddress": "198.51.100.77", "Tags": pairs}
+
+
+SERVER = tagged("i-srv", zab_admin="e2e", Name="zab-test-admin")
+WAKER = tagged("i-waker", Name="zab-test-waker")
+HOST = tagged("i-f", Name="zab-test-files-cold")
+
+
+@pytest.mark.parametrize(
+    "others, said",
+    [
+        ((), ""),
+        ((WAKER,), ""),  # scenario 11's: two in all
+        ((tagged("i-x"),), "1 other test instance up"),
+        ((WAKER, tagged("i-x")), "1 other test instance, 1 test waker up"),
+        ((SERVER,), "1 admin rig server up"),
+        (
+            (SERVER, *(tagged(f"i-{n}", workshop=f"zab-admin-{n}") for n in ("e2e", "e2e2"))),
+            "1 admin rig server, 2 admin scenario VMs up",
+        ),
+        ((HOST,), ""),  # scenario 9's, against the test files host: two in all
+        ((HOST, WAKER), "1 test files host, 1 test waker up"),
+        ((tagged("i-b", role="ami-build", workshop="zab-test"),), "1 image build instance up"),
+    ],
+)  # fmt: skip
+def test_a_run_refuses_a_crowded_rig_before_it_starts_the_vm(rig, capsys, others, said):
+    """#1444: beside the test VM one other test instance at most, and none of the admin rig's
+    or an image build; named by kind and count, never by ID or address."""
+    ec2, cmds = FakeEc2(others=others), Commands()
+    code = run.main(["--scenarios", "1"], make=make(ec2, cmds))
+    err = capsys.readouterr().err
+    if not said:
+        assert code == 0 and "refused" not in err
+        return
+    assert code == 2 and f"e2e: refused: {said} beside the test VM: 2 test instances" in err
+    assert "i-" not in err and "198.51" not in err
+    assert [c[0] for c in ec2.calls] == ["find"] and not rig.report_dir.exists()
+
+
+VMS = tuple(tagged(f"i-{n}", workshop=f"zab-admin-{n}") for n in ("e2e", "e2e2"))
+OTHER_VM = tagged("i-t2", participant="zab-test2")
+BUILD = tagged("i-b", role="ami-build")
+
+
+@pytest.mark.parametrize("others, admin_host, said", [
+    ((), False, ""),
+    ((SERVER,), False, ""),
+    ((SERVER, *VMS), False, ""),
+    ((SERVER, *VMS, WAKER), False, ""),  # five in all
+    ((SERVER, *VMS, HOST), False, ""),  # this side's host: no admin run has it
+    ((SERVER, HOST, WAKER), True, ""),  # the admin run's
+    # an admin run would take it for this run's, while a scenario has this run's stopped
+    ((OTHER_VM,), False, "1 participant test VM up beside the test VM: one test VM at most"),
+    ((SERVER, HOST, WAKER), False, "1 test files host, 1 test waker up beside the test VM: 2 test "
+                                   "instances at most on the participant side"),
+    ((SERVER, *VMS, HOST), True, "1 admin rig server, 2 admin scenario VMs, 1 test files host up "
+                                 "beside the test VM: 3 test instances at most on the admin side"),
+    ((SERVER, *VMS, WAKER, HOST), True, "1 admin rig server, 2 admin scenario VMs, 1 test files "
+                                        "host, 1 test waker up beside the test VM: 5 test"),
+    ((SERVER, OTHER_VM), False, "1 participant test VM up beside the test VM: one test VM at most"),
+    ((BUILD,), False, "1 image build instance up beside the test VM: it runs beside no image"),
+    ((tagged("i-x"), SERVER), False, "1 other test instance up beside the test VM: it runs beside"),
+])  # fmt: skip
+def test_a_run_beside_the_admin_rig_through_jan_3(rig, capsys, both, others, admin_host, said):
+    """#1711: the case table's participant column, the admin run's locks held."""
+    ec2 = FakeEc2(others=others)
+    with run.rig_locks("admin", files_host=admin_host):
+        code = run.main(["--scenarios", "1"], make=make(ec2, Commands()))
+    err = capsys.readouterr().err
+    assert code == (2 if said else 0) and (
+        f"e2e: refused: {said}" in err if said else "refused" not in err
+    )
+    assert "i-" not in err and "198.51" not in err
+    assert (("start", "i-test") in ec2.calls) is not bool(said)
+
+
+@pytest.mark.parametrize("tags, what", [
+    ({"workshop": "zab-admin-e2e"}, "1 admin scenario VM"),
+    ({"zab_admin": "e2e", "Name": "zab-test-admin"}, "1 other test instance"),
+    ({"Name": "zab-test-waker"}, "1 test waker"),
+    ({"Name": "zab-test-files-cold"}, "1 test files host"),
+    ({"role": "ami-build"}, "1 image build instance"),
+])  # fmt: skip
+def test_the_runs_own_vm_is_a_participant_test_vm(rig, capsys, both, monkeypatch, tags, what):
+    """Codex round 2 on #1715: `ZAB_E2E_SCOPE` and `ZAB_E2E_SLUG` can select an instance of an
+    admin run, or of another kind, that carries a `participant` tag. The run would start it, and
+    stop it at its end: refused before any lock, an admin run going or not."""
+    monkeypatch.setenv("ZAB_E2E_SCOPE", "zab-role=test,workshop=zab-admin-e2e")
+    monkeypatch.setenv("ZAB_E2E_SLUG", "zab-test-a")
+    ec2 = FakeEc2("running", own=tagged("i-a", participant="zab-test-a", **tags))
+    assert run.main(["--scenarios", "1"], make=make(ec2, Commands())) == 2
+    assert not run.lock_dir().exists()
+    with run.rig_locks("admin"):
+        assert run.main(["--scenarios", "1"], make=make(ec2, Commands())) == 2
+    err = capsys.readouterr().err
+    said = f"e2e: refused: ZAB_E2E_SCOPE and ZAB_E2E_SLUG select {what}, not a participant test VM"
+    assert err.count(said) == 2 and "i-a" not in err and "198.51" not in err
+    assert ec2.calls == [("find", {"participant": "zab-test-a"})] * 2
+
+
+def test_scenario_9s_host_is_one_runs(rig, capsys, both, monkeypatch):
+    """#1711: a run whose links go to the test files host has it for its whole run, and is refused
+    while an admin run has it, up or not."""
+    monkeypatch.setenv("ZAB_E2E_FILES_URL", "https://203-0-113-5.sslip.io")
+    taken = []
+
+    class Watching(Commands):
+        def __call__(self, argv, **kw):
+            if "rev-parse" not in argv:
+                taken.append(run.files_host_taken())
+            return super().__call__(argv, **kw)
+
+    with run.rig_locks("admin", files_host=True):
+        assert run.main(["--scenarios", "9"], make=make(FakeEc2(), Commands())) == 2
+    assert "refused: another run has the test files host" in capsys.readouterr().err
+    with run.rig_locks("admin"):
+        run.main(["--scenarios", "9"], make=make(FakeEc2(others=(SERVER, *VMS, HOST)), Watching()))
+    assert taken and set(taken) == {True} and not run.files_host_taken()
+
+
+def test_a_second_participant_run_is_refused_whatever_its_vm(rig, capsys, both):
+    with run.rig_locks("participant"):
+        assert run.main(["--scenarios", "1"], make=make(FakeEc2(), Commands())) == 2
+    assert "refused: another run of the participant rig is going" in capsys.readouterr().err
+
+
+def test_a_listing_that_fails_refuses_the_run(rig, capsys):
+    ec2 = FakeEc2()
+    ec2.test_instances = lambda states: 1 / 0
+    assert run.main(["--scenarios", "1"], make=make(ec2, Commands())) == 2
+    assert "could not be listed: ZeroDivisionError" in capsys.readouterr().err
+    assert ("start", "i-test") not in ec2.calls
+
+
+def test_two_runs_in_one_second_keep_their_own_reports(rig, monkeypatch):
+    """#1446: the directory is named to the second: the second run gets its own beside it."""
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 12, 1, 2, 3, tzinfo=tz)
+
+    monkeypatch.setattr(run.dt, "datetime", Clock)
+    for outcome, code in (("passed", 0), ("failed", 1), ("skipped", 3)):
+        ec2 = FakeEc2("running")
+        assert run.main(["--scenarios", "1"], make=make(ec2, Commands(outcome=outcome))) == code
+    found = sorted(runs(rig), key=lambda p: p.name)
+    first = "20261212T010203Z-01234567"
+    assert [p.name for p in found] == [first, f"{first}-2", f"{first}-3"]
+    verdicts = [report.Report.read(p / "report.json").verdict for p in found]
+    assert verdicts == ["PASS", "FAIL", "NO-RESULT"]
+    assert all((p / "pytest.log").is_file() for p in found)
+
+
 def test_a_second_interrupt_still_kills_the_program(tmp_path):
     """Reviewer on #283: a second interrupt during the grace window skipped the SIGKILL and
     left the program (pytest) orphaned. Interrupts are ignored while it winds down."""
@@ -436,10 +666,104 @@ def test_the_roster_must_point_at_the_tagged_vm(rig):
     rig.roster.write_text("slug,ip\nzab-test,203.0.113.99\n")
     cmds, vm = Commands(), FakeVm()
     assert run.main(["--scenarios", "all"], make=make(FakeEc2("running"), cmds, vm)) == 1
-    assert "the roster says 203.0.113.99, the test VM is 198.51.100.4" in summary_of(rig)
+    assert "the roster says 203.0.113.99, the test VM is i-test at 198.51.100.4" in summary_of(rig)
     # nothing deployed, and no clean-up (idle stop off, scenario 11 being selected) sent to the
     # address the guard refused (codex on #283)
     assert not any("push_config.py" in " ".join(a) for a in cmds.argvs) and not vm.cleaned
+
+
+def test_a_roster_naming_the_vm_by_its_instance_deploys_with_its_lookup(rig, monkeypatch, tmp_path):
+    """#917: a row with an `instance` must name the tagged VM, whatever its former `ip`, and
+    push_config reads the VM's address from EC2 with the rig's region and scope. A build from
+    before connects to the row's `ip`, which must then be the VM's (Codex round 3 on #1322):
+    another VM may answer there with a key still pinned, and the same owner record."""
+    rig.roster.write_text("slug,ip,instance\nzab-test,203.0.113.99,i-other\n")
+    cmds = Commands()
+    assert run.main(["--scenarios", "1"], make=make(FakeEc2("running"), cmds, FakeVm())) == 1
+    assert "the roster says i-other, the test VM is i-test at 198.51.100.4" in summary_of(rig)
+    rig.roster.write_text("slug,ip,instance\nzab-test,203.0.113.99,i-test\n")
+    second = apart(monkeypatch, tmp_path / "second")
+    assert run.main(["--scenarios", "1"], make=make(FakeEc2("running"), cmds, FakeVm())) == 1
+    assert "but the build connects to its `ip`, 203.0.113.99" in summary_of(second)
+    assert not any("push_config.py" in " ".join(a) for a in cmds.argvs)
+    # Codex round 6: at the VM's address, an older build deploys there, without the flags it
+    # doesn't take (v0.2.20's push_config.py would stop at them)
+    rig.roster.write_text("slug,ip,instance\nzab-test,198.51.100.4,i-test\n")
+    assert run.main(["--scenarios", "1"], make=make(FakeEc2("running"), cmds, FakeVm())) == 0
+    (push,) = [a for a in cmds.argvs if "push_config.py" in " ".join(a)]
+    assert "--region" not in push and "--scope-tag" not in push
+    cmds.argvs.clear()
+    rig.roster.write_text("slug,ip,instance\nzab-test,203.0.113.99,i-test\n")
+    monkeypatch.setattr(config, "reads_instances", lambda admin: admin is not None)
+    assert run.main(["--scenarios", "1"], make=make(FakeEc2("running"), cmds, FakeVm())) == 0
+    (push,) = [a for a in cmds.argvs if "push_config.py" in " ".join(a)]
+    flags, at = rig.lookup_flags(config.CHECKOUT / "workshop" / "admin"), push.index("--region")
+    assert push[at : at + len(flags)] == flags == ["--region", rig.region, "--scope-tag",
+                                                    "zab-role=test", "--scope-tag",
+                                                    "workshop=zab-test"]  # fmt: skip
+
+
+class MovedEc2(FakeEc2):
+    """A VM without an Elastic IP: at another address once the scenarios stopped and started it."""
+
+    def __init__(self, cmds: Commands) -> None:
+        super().__init__("running")
+        self.cmds = cmds
+
+    def public_ip(self, iid):
+        return "203.0.113.50" if any("pytest" in a for a in self.cmds.argvs) else IP
+
+
+@pytest.mark.parametrize(
+    ("row", "since_917", "pushed"),
+    [
+        (f"{IP},i-test", False, False),  # an older build connects to the row's `ip`
+        (f"{IP},i-test", True, True),  # a build since finds the VM by its instance
+        (f"{IP},", True, False),  # but not a row that names none
+    ],
+)
+def test_the_cleanup_never_pushes_to_an_address_the_vm_has_lost(
+    rig, monkeypatch, row, since_917, pushed
+):
+    """#1411, item 9: scenario 11 stopped and started a VM without an Elastic IP. The clean-up's
+    `--idle-stop 0` isn't run where it would reach the roster's old address, another VM's by now
+    maybe; the report says why. The clean-up's other steps, and the stop, are made."""
+    rig.roster.write_text(f"slug,ip,instance\nzab-test,{row}\n")
+    monkeypatch.setattr(config, "reads_instances", lambda admin: since_917)
+    cmds, vm = Commands(), FakeVm()
+    ec2 = MovedEc2(cmds)
+    assert run.main(["--scenarios", "11"], make=make(ec2, cmds, vm)) == 1  # no result for 11
+    offs = [a for a in cmds.argvs if a[-2:] == ["--idle-stop", "0"]]
+    assert len(offs) == pushed
+    why = (
+        f"cleanup: idle stop off: RuntimeError: push_config --idle-stop 0 not run: it connects to "
+        f"the roster's `ip`, {IP}, and the VM is at 203.0.113.50 now; idle stop is still "
+        "installed on the VM, unless scenario 11 took it off: take it off with a present build's "
+        "`push_config.py --idle-stop 0`, the roster's row naming the VM's `instance`"
+    )
+    assert (why in summary_of(rig)) != pushed
+    assert vm.cleaned == ["unblock", "CONT 4242"] and ec2.calls[-1] == ("stop", "i-test")
+
+
+def test_the_lookup_flags_go_by_the_build_alone(rig, tmp_path):
+    """Codex round 7 on #1322: a build that reads instances needs `--region` and `--scope-tag`
+    as soon as any row of the roster names its VM by its instance, the rig's own row named by
+    its address or not; a build from before takes neither."""
+    rig.roster.write_text("slug,ip\nzab-test,198.51.100.4\n")
+    flags = rig.lookup_flags(config.CHECKOUT / "workshop" / "admin")
+    assert flags[:2] == ["--region", rig.region] and "--scope-tag" in flags
+    assert rig.lookup_flags(tmp_path) == []
+
+
+def test_a_build_reads_instances_from_917s_connections_on(tmp_path):
+    common = tmp_path / "workshop" / "admin" / "admin_common.py"
+    common.parent.mkdir(parents=True)
+    common.write_text("def host_of(row):\n    return row['ip']\n")
+    assert not run.reads_instances(tmp_path) and not run.reads_instances(None)
+    common.write_text("x = 1\n\n\ndef add_lookup(parser):\n    pass\n")
+    assert run.reads_instances(tmp_path)
+    repo = Path(run.__file__).resolve().parents[2]  # this checkout: #917's connections
+    assert run.reads_instances(repo)
 
 
 def test_no_deploy_names_the_report_after_the_installed_build(rig):

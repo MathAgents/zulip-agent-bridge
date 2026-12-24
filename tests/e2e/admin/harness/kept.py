@@ -13,8 +13,9 @@ server is a fixed script with its inputs as arguments (`FRESH`, `STAGE`; CONTRIB
 3).
 
 The pure helpers are tested offline (`test_harness_kept.py`): `row_of` reads the scripts'
-tables, `stage_tar` packs a stage as O4 sends it, `refused_stage` makes one that also holds
-another workshop's slug, `restore_bots` makes a previous run's bots active again, the test
+tables, `waker_run` reads what a `!waker` plan shows of push_waker.py's dry run (C3),
+`stage_tar` packs a stage as O4 sends it, `refused_stage` makes one that also holds another
+workshop's slug, `restore_bots` makes a previous run's bots active again, the test
 provisioner's (`zab-tester`), without ever changing a bot's owner (#758), and
 `restore_sandbox` moves a sandbox zab-tester can't see out of its way, before
 `zulip_provision.py` looks for them. Waits are `settle.until`'s.
@@ -111,7 +112,7 @@ sudo -u zab-admin env -i PATH=/usr/bin:/bin HOME=/var/lib/zab-admin LANG=C.UTF-8
 def laptop_dir(rig: AdminRig) -> Iterator[Path]:
     """The laptop's directory: it holds the bots' zuliprcs, so it lives in the rig's directory
     (0700, where §7 keeps the rig's keys), never in /tmp, and goes when A18 ends, whatever
-    ended it. One that a killed run left there is removed first (one run at a time: run.lock)."""
+    ended it. One that a killed run left there is removed first (one admin run: admin.lock)."""
     for stale in rig.dir.glob(f"{LAPTOP_PREFIX}*"):
         shutil.rmtree(stale, ignore_errors=True)
     path = Path(tempfile.mkdtemp(prefix=LAPTOP_PREFIX, dir=rig.dir))  # 0700
@@ -165,10 +166,11 @@ class Laptop:
         """The server's public key, as O4 brings it back (`zab-admin-fleet.pub`)."""
         return self.dir / "zab-admin-fleet.pub"
 
-    def script(self, rel: str, *args: str, timeout: float = 300) -> Result:
+    def script(self, rel: str, *args: str, timeout: float = 300, root: Path = CHECKOUT) -> Result:
         """`workshop/<rel>` of this checkout with `args`, in the development machine's environment
-        (its AWS credentials, for launch.py), without `ZAB_SSH_IDENTITY`: each is given its key."""
-        argv = [sys.executable, str(CHECKOUT / "workshop" / rel), *args]
+        (its AWS credentials, for launch.py), without `ZAB_SSH_IDENTITY`: each is given its key.
+        `root`: another commit's files instead (A36's `rekey.workshop_of`)."""
+        argv = [sys.executable, str(root / "workshop" / rel), *args]
         env = {k: v for k, v in os.environ.items() if k != "ZAB_SSH_IDENTITY"}
         return self.run(argv, env, timeout)
 
@@ -213,26 +215,45 @@ class Laptop:
                            "--zuliprc", str(zuliprc), "--out-dir", str(self.out),
                            "--only", SLUG, *flags)  # fmt: skip
 
-    def launch(self, *, ami: str, group: str, ssh_from: list[str]) -> Result:
+    def launch(
+        self, *, ami: str, group: str, ssh_from: list[str], root: Path = CHECKOUT,
+        roster: Path | None = None,
+    ) -> Result:  # fmt: skip
         """launch.py as on Oct 9: the rig's key pair (the development machine's key), the second
         workshop's scope with `zab-role=test` (test infrastructure only), and no `--admin-key`: no
         server key. With `--ssh-from` for each address the group should admit (the server's, the
         development machine's), so that launch.py refuses a group that admits any other source,
-        IPv6, group or prefix list included, before it launches."""
+        IPv6, group or prefix list included, before it launches. `root`: another commit's
+        launch.py (A36: the last release's before #917, then the commit under test's, for this
+        checkout may hold changes not committed); `roster`: another roster than the laptop's
+        (A36: a copy of the server's)."""
         if not ssh_from:
             raise ValueError("launch.py is always given the group's expected SSH sources")
         scope = [arg for key, value in E2E2.tags.items() for arg in ("--tag", f"{key}={value}")]
         sources = [arg for cidr in ssh_from for arg in ("--ssh-from", cidr)]
         return self.script(
-            "aws/launch.py", "--roster", str(self.roster), "--ami", ami,
+            "aws/launch.py", "--roster", str(roster or self.roster), "--ami", ami,
             "--security-group-id", group, "--region", self.rig.region,
             "--instance-type", PARTICIPANT_TYPE, "--key-name", self.rig.key_pair, "--only", SLUG,
             "--spares-file", str(self.dir / "spares.json"), *scope, *sources, timeout=2400,
+            root=root,
         )  # fmt: skip
+
+    @property
+    def lookup(self) -> list[str]:
+        """Where a script reads the address of a VM named by its instance (#917): the second
+        workshop's region and scope, as the server's bot passes them."""
+        tags = E2E2.tags.items()
+        return [
+            "--region",
+            self.rig.region,
+            *(a for k, v in tags for a in ("--scope-tag", f"{k}={v}")),
+        ]
 
     def scan(self) -> Result:
         return self.script("admin/scan_hosts.py", "--roster", str(self.roster),
-                           "--known-hosts", str(self.known_hosts), "--only", SLUG)  # fmt: skip
+                           "--known-hosts", str(self.known_hosts), "--only", SLUG,
+                           *self.lookup)  # fmt: skip
 
     def stage(self, to: Path) -> Result:
         """O4's step 1: the kept rows (`--keep`), their bots' keys and known_hosts, into the
@@ -242,10 +263,13 @@ class Laptop:
                            "--to", str(to))  # fmt: skip
 
     def stand_in_checkout(self, log: Callable[[str], None] = say) -> Result:
-        """`STANDIN` on the row's VM (the roster's `ip`), as `ubuntu`, with the break-glass key
-        and the host key scan_hosts.py pinned: how the laptop reaches the kept VMs (§8.4). Its
-        connect failures go to `log` (the scenario's notes: `conftest.note_ssh`)."""
-        vm = Vm(self.row()["ip"], key=self.rig.ssh_key, known_hosts=self.known_hosts, log=log)
+        """`STANDIN` on the row's VM (the roster's `ip`, its address since its launch just
+        before), as `ubuntu`, with the break-glass key and the host key scan_hosts.py pinned,
+        under the row's `instance` when it has one (#917): how the laptop reaches the kept VMs
+        (§8.4). Its connect failures go to `log` (the scenario's notes: `conftest.note_ssh`)."""
+        row = self.row()
+        vm = Vm(row["ip"], key=self.rig.ssh_key, known_hosts=self.known_hosts, log=log,
+                alias=(row.get("instance") or "").strip())  # fmt: skip
         env = {k: v for k, v in os.environ.items() if k != "ZAB_SSH_IDENTITY"}
         return vm.call(["bash", "-c", STANDIN, "bash", SLUG], 120,  # retried as `Vm.run` (#517)
                        lambda argv, seconds: self.run(argv, env, seconds))  # fmt: skip
@@ -257,7 +281,7 @@ class Laptop:
         return self.script(
             "admin/join_server.py", "--roster", str(self.roster), "--keep", str(self.keep),
             "--identity", str(self.rig.ssh_key), "--server-key", str(self.server_key),
-            "--known-hosts", str(self.known_hosts), *flags,
+            "--known-hosts", str(self.known_hosts), *self.lookup, *flags,
         )  # fmt: skip
 
     def move(self, zuliprc: Path, to: Path, name: str, uid: int, *, apply: bool) -> Result:
@@ -298,6 +322,77 @@ def row_of(done: Result, first: str) -> dict[str, str]:
     if len(rows) != 1:
         raise AssertionError(f"{len(rows)} rows of {SLUG}: {tail(done)}")
     return rows[0]
+
+
+#: push_waker.py --config-dir's line for each VM a run opts in or out (`vm_lines`, #1088): its
+#: instances, its bots, and how many Zulip user IDs and e-mail addresses its allowlist holds.
+WAKER_VM = re.compile(
+    r"^(?P<slug>[^\s:]+): (?P<instances>[^,\s]+(?:, [^,\s]+)*), (?P<bots>\d+) bots; "
+    r"allowlist (?P<ids>\d+) Zulip user ID\(s\), (?P<emails>\d+) e-mail\(s\)$",
+    re.M,
+)
+#: Its line on the workshop's waker after the run (`totals`): its VMs and its bots.
+WAKER_TOTALS = re.compile(
+    r"^(?P<workshop>\S+)'s waker after it: (?P<vms>\d+) VMs, (?P<bots>\d+) bots$", re.M
+)
+#: A `name = …` line of the waker's config as written (`render_shared`): the workshop's entry,
+#: which only `--show-entry` prints, and the bots never pass it (#1088).
+WAKER_ENTRY = re.compile(r"^name = .*$", re.M)
+#: An e-mail address, as an allowlist holds one: what the roster accepts (`aws_common._EMAIL_RE`,
+#: unanchored). A mention (`requested by @_**Zab Tester|11**`, a plan's requester) is none.
+EMAIL = re.compile(r"[^@\s\"'<>,;]+@[^@\s\"'<>,;]+\.[^@\s\"'<>,;]+")
+
+
+@dataclass(frozen=True)
+class WakerVm:
+    """A VM's line in a waker run's output (`WAKER_VM`)."""
+
+    line: str
+    instances: tuple[str, ...]
+    bots: int
+    user_ids: int
+    emails: int
+
+
+@dataclass(frozen=True)
+class WakerRun:
+    """What a `!waker` plan shows of push_waker.py's dry run (#1088): each VM's line by slug,
+    each distinct totals line as (workshop, VMs, bots), the config's `name = …` lines, and how
+    many e-mail addresses the text holds, never which."""
+
+    vms: dict[str, WakerVm]
+    totals: frozenset[tuple[str, int, int]]
+    entry: tuple[str, ...]
+    addresses: int
+
+
+def waker_run(text: str) -> WakerRun:
+    """push_waker.py --config-dir's lines in `text`, a plan with its attachment (`chat.whole`),
+    which repeats the dry run: a line read twice counts once, and two different lines of one
+    slug are an AssertionError, which quotes them with any address masked (`unaddressed`). A
+    caller counts `addresses(text)` before it calls this: pytest shows a failing frame's
+    arguments, `text` here among them, and an assert's operands."""
+    vms: dict[str, WakerVm] = {}
+    for m in WAKER_VM.finditer(text):
+        ids, emails = int(m["ids"]), int(m["emails"])
+        vm = WakerVm(m[0], tuple(m["instances"].split(", ")), int(m["bots"]), ids, emails)
+        if vms.setdefault(m["slug"], vm) != vm:
+            both = f"{m['slug']}: {vms[m['slug']].line!r}, {m[0]!r}"
+            raise AssertionError(f"two lines of {unaddressed(both)}")
+    totals = frozenset(
+        (m["workshop"], int(m["vms"]), int(m["bots"])) for m in WAKER_TOTALS.finditer(text)
+    )
+    return WakerRun(vms, totals, tuple(WAKER_ENTRY.findall(text)), addresses(text))
+
+
+def addresses(text: str) -> int:
+    """How many e-mail addresses `text` holds, never which (`EMAIL`)."""
+    return len(EMAIL.findall(text))
+
+
+def unaddressed(text: str) -> str:
+    """`text` with each e-mail address replaced, for a failure message (`EMAIL`)."""
+    return EMAIL.sub("<address>", text)
 
 
 def stage_tar(stage: Path) -> str:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 
 import pytest
@@ -26,6 +27,7 @@ from core.test_jobwatch import (
 )
 from core.test_session import actor, send  # noqa: F401 - the fixture
 from zab import jobs as zjobs
+from zab.backends.claude import user_line
 from zab.core import jobreport as jr
 from zab.core import types as t
 from zab.core.jobwatch import EndBatch, JobEnd
@@ -106,6 +108,42 @@ def test_a_command_line_is_one_redacted_line(tmp_path):
     made.argv = ["curl", "-H", "Authorization: Bearer sk-ant-api03-" + "a" * 40, "x" * 300]
     line = jr.job_line(end(made))
     assert "sk-ant-api03" not in line and "[redacted" in line and line.count("…") == 1
+
+
+def test_a_command_that_isnt_utf8_leaves_a_pending_row_that_reads(tmp_path, store):  # noqa: F811
+    """Review of #1617: Python gives an argument's byte 0xff as a lone surrogate, which SQLite
+    doesn't bind: the report prompt put its session in error, and its pending row, which zab
+    wrote, was then taken for a damaged one."""
+    session(store)
+    made = job(tmp_path, A)
+    made.argv = ["python3", "\udcff.txt"]
+    jr.ReportHook(store, [Bridge()]).record(batch(store, end(made)), 900)
+    (row,) = store.pending_deliveries("claude-alice")
+    assert "python3 '\\udcff.txt'" in row["text"]
+
+
+def test_an_older_releases_report_that_isnt_utf8_is_read_escaped(tmp_path, store):  # noqa: F811
+    """#1628, item 5: up to 0.2.26 a report's prompt kept the lone surrogate of a command line's
+    byte that isn't UTF-8. Its pending row, which failed the session's delivery, is delivered,
+    held and gone; its prompt kept as a note, which failed each turn at Claude's stdin, joins a
+    turn, and goes with it. Neither is rewritten in the store by a read."""
+    session(store)
+    old, now = "ran `'\udcff.txt'`", r"ran `'\udcff.txt'`"
+    key = "pending_delivery:claude-alice:900"
+    row = dict(message_id=900, sender_id=ALICE, sender="Alice", text=old, session_id=SESSION,
+               message=None, report=True)  # fmt: skip
+    store.set(key, row)
+    store.set(jr.notes_key(SESSION), [old, 5, "plain"])  # one that is no text is left out
+    raw = [tuple(r) for r in store.db.execute("SELECT * FROM kv ORDER BY key")]
+    (read,) = store.pending_deliveries("claude-alice")
+    assert read == row | {"text": now} == store.get(key)
+    store.hold(SESSION, 900, read["sender"], read["text"])  # SQLite binds it
+    notes = jr.take_notes(store, SESSION)
+    assert notes == [now, "plain"]
+    assert json.loads(user_line(notes[0], "u"))["message"]["content"] == now
+    assert [tuple(r) for r in store.db.execute("SELECT * FROM kv ORDER BY key")] == raw
+    jr.turn_started(store, SESSION, [1], notes)
+    assert not store.has(jr.notes_key(SESSION))
 
 
 def test_a_token_across_the_cut_is_redacted_before_it(tmp_path):
@@ -504,7 +542,7 @@ async def test_a_report_prompt_steered_into_a_turn_is_no_report_turn(actor):  # 
     """Review round 1 on #942, N2: §7.14 caps report *turns*; a prompt steered into a running
     turn starts none, and isn't counted."""
     a, fake, backend = actor
-    backend.capabilities = t.Capabilities(steer=True, approvals=True, live_attach=True, rename=True)
+    backend.capabilities = t.Capabilities(steer=True, live_attach=True, rename=True)
     await send(a, fake, "a person's turn")
     a.store.set(jr.count_key("s"), 1)  # set after the person's message, which lifted it
     mid = await a.poster.client.send(1, "topic", "🔧 end post")
@@ -548,7 +586,7 @@ async def test_a_rejected_start_keeps_the_notes(actor):  # noqa: F811
 
 async def test_a_steer_carries_no_notes(actor):  # noqa: F811
     a, fake, backend = actor
-    backend.capabilities = t.Capabilities(steer=True, approvals=True, live_attach=True, rename=True)
+    backend.capabilities = t.Capabilities(steer=True, live_attach=True, rename=True)
     await send(a, fake, "first")
     a.store.set(jr.notes_key("s"), ["a note"])
     await send(a, fake, "a steer")
@@ -616,16 +654,24 @@ async def test_no_report_turn_past_the_cap_while_the_last_is_starting(actor, tmp
     assert decided == ["wait"] and a.store.get(jr.count_key("s")) == jr.CAP
 
 
+def report_row(mid, session_id=SESSION):
+    return dict(message_id=mid, sender_id=20, sender="Tester", text="the report prompt",
+                session_id=session_id, message=None, report=True)  # fmt: skip
+
+
 def test_a_prompt_on_its_way_to_the_actor_is_a_turn_to_come(tmp_path, store):  # noqa: F811
     """A prompt recorded as a pending delivery, not yet held by the actor, counts too; a report
-    id left over by a steer (neither held nor pending) doesn't."""
+    id left over by a steer (neither held nor pending) doesn't, nor does a pending row damaged by
+    hand, which no actor gets: it held every later report back (Codex round 3 on #1617)."""
     session(store)
     hook = jr.ReportHook(store, [Bridge()])
     store.set(jr.count_key(SESSION), jr.CAP - 1)
     store.set(jr.reports_key(SESSION), [801, 802])
     b = batch(store, end(job(tmp_path, A)))
     assert hook.decide(b) == "report"  # 801 and 802: steered long ago
-    store.set("pending_delivery:claude-alice:802", {"message_id": 802})
+    store.set("pending_delivery:claude-alice:802", report_row(802) | {"sender": None})
+    assert hook.decide(b) == "report"
+    store.set("pending_delivery:claude-alice:802", report_row(802))
     assert hook.decide(b) == "wait"
 
 
@@ -638,7 +684,7 @@ def test_each_report_prompt_to_come_counts_as_a_turn(tmp_path, store, monkeypatc
     hook = jr.ReportHook(store, [Bridge()])
     store.set(jr.count_key(SESSION), 1)
     store.set(jr.reports_key(SESSION), [801, 802])
-    store.set("pending_delivery:claude-alice:801", {"message_id": 801})
+    store.set("pending_delivery:claude-alice:801", report_row(801))
     b = batch(store, end(job(tmp_path, A)))
     assert hook.coming(b) == 1 and hook.decide(b) == "report"  # 1 + 1 < 3
     store.hold(SESSION, 802, "Tester", "a held report prompt")
@@ -662,24 +708,33 @@ async def test_a_turn_of_a_report_prompt_and_a_persons_message_isnt_a_report_tur
     assert a.store.get(jr.count_key("s"), 0) == 0  # not a report turn: not counted
 
 
-@pytest.mark.parametrize("state", ["readonly", "detached"])
-async def test_a_report_prompt_a_session_cant_take_waits_as_a_note(actor, tmp_path, state):  # noqa: F811
+@pytest.mark.parametrize(
+    ("state", "damaged"), [("readonly", False), ("detached", False), ("detached", True)]
+)
+async def test_a_report_prompt_a_session_cant_take_waits_as_a_note(
+    actor,  # noqa: F811
+    tmp_path,
+    state,
+    damaged,
+):
     """Review of #942, N1: a read-only or detached session drops a delivery; a report prompt's
     pending delivery goes with it, and the prompt waits as a note, so that it isn't counted as
-    a report turn to come (nor delivered again by a restart). A second copy adds nothing."""
+    a report turn to come (nor delivered again by a restart). A second copy adds nothing. So
+    with the row `damaged` by hand while its prompt is on its way to the actor (#1427)."""
     a, _fake, backend = actor
     a.state(state=state)
     mid = await a.poster.client.send(1, "topic", "🔧 end post")
     a.store.set(jr.reports_key("s"), [mid])
-    a.store.set(f"pending_delivery:b:{mid}", {"message_id": mid, "report": True})
+    row = report_row(mid, "s") | ({"sender": None} if damaged else {})
+    a.store.set(f"pending_delivery:b:{mid}", row)
     hook = jr.ReportHook(a.store, [])
     b = EndBatch("b", dict(a.row), [end(job(tmp_path, A))])
-    assert hook.coming(b) == 1
+    assert hook.coming(b) == (0 if damaged else 1)
     for _copy in range(2):
         a.put(Delivery(mid, 20, "Tester", "the report prompt", report=True))
         await settle(a)
     assert backend.start_turn.await_count == 0
-    assert a.store.get(f"pending_delivery:b:{mid}") is None and hook.coming(b) == 0
+    assert not a.store.has(f"pending_delivery:b:{mid}") and hook.coming(b) == 0
     assert jr.take_notes(a.store, "s") == ["the report prompt"]
     assert not jr.is_report(a.store, "s", mid)
 
@@ -766,24 +821,36 @@ async def test_a_post_found_for_its_jobs_on_two_tries_reports_each_once(
     assert jr.take_notes(a.store, SESSION) == []
 
 
+@pytest.mark.parametrize("damaged", [False, True])
 async def test_a_later_part_leaves_the_first_parts_pending_prompt_as_it_was(
     tmp_path,
     store,  # noqa: F811
     caplog,
     monkeypatch,
+    damaged,
 ):
     """Codex 6721684520 on #970, with the session's actor not loaded yet (`split`): the first
     part's prompt waits as its pending delivery, which the later part's no longer overwrites,
     and the later part's waits as a note, which the journal tells of, without the prompt
-    (review round 2 on #970, N5 and N6). Under a cap of 3, as above."""
+    (review round 2 on #970, N5 and N6). So with the first part's row `damaged` by hand in
+    between, which reads as absent and is kept (#1427). Under a cap of 3, as above."""
     monkeypatch.setattr(jr, "CAP", 3)
     caplog.set_level(logging.INFO, logger="zab.jobs")
     session(store)
     bridge = Bridge()
-    first, second = await split(tmp_path, store, bridge)
+    key = f"pending_delivery:{BOT}:901"
+
+    async def damage():
+        if damaged:
+            store.set(key, store.get(key) | {"sender": None})
+
+    first, second = await split(tmp_path, store, bridge, damage)
     assert len(bridge.poster.sent) == 1 and store.rows("job_posts") == []
     assert {r["end_message_id"] for r in store.rows("jobs")} == {901}
-    assert store.get(f"pending_delivery:{BOT}:901")["text"] == jr.prompt([end(second)])
+    assert (store.get(key) is None) == damaged
+    (row,) = store.rows("kv", key=key)
+    assert json.loads(row["value"])["text"] == jr.prompt([end(second)])
+    assert store.get(jr.reports_key(SESSION)) == [901]
     assert jr.take_notes(store, SESSION) == [jr.prompt([end(first)])]
     logged = [r.getMessage() for r in caplog.records if getattr(r, "event", "") == "job_report"]
     assert logged == [

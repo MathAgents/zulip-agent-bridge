@@ -43,7 +43,28 @@
         "last_verdict": "2026-10-14T16:58:00Z stay up: zab active 3 min ago"
       },
       "doctor_failures": [],
-      "last_error": "preflight claude -p: not logged in"
+      "last_error": "preflight claude -p: not logged in",
+      "settings": {
+        "running": {
+          "steer": "on",
+          "multi-party": "on",
+          "raw-log": "off",
+          "unmentioned": "last",
+          "claude-effort": "medium"
+        },
+        "ready_at": "2026-10-14T15:00:00Z",
+        "chosen": {
+          "unmentioned": "all"
+        },
+        "file": {
+          "steer": "on",
+          "multi-party": "on",
+          "raw-log": "meta",
+          "unmentioned": "last",
+          "claude-effort": "medium"
+        }
+      },
+      "tokens_last_hour": null
     },
     {
       "slug": "bob",
@@ -85,12 +106,14 @@
         "last_verdict": null
       },
       "doctor_failures": [],
-      "last_error": null
+      "last_error": null,
+      "settings": null,
+      "tokens_last_hour": null
     },
     {
       "slug": "carol",
       "host": "203.0.113.7",
-      "instance": "i-carol",
+      "instance": "i-0c0c0c0c",
       "bridge": "stopped",
       "sentinel": null,
       "zab_version": null,
@@ -108,12 +131,14 @@
       "strained": [],
       "idle_stop": null,
       "doctor_failures": [],
-      "last_error": null
+      "last_error": null,
+      "settings": null,
+      "tokens_last_hour": null
     },
     {
       "slug": "dave",
       "host": "203.0.113.8",
-      "instance": "i-dave",
+      "instance": "i-0d0d0d0d",
       "bridge": "active, doctor FAIL",
       "sentinel": null,
       "zab_version": "0.2.3",
@@ -150,7 +175,9 @@
         "claude account main: not signed in: send !login",
         "zulip:claude: 401"
       ],
-      "last_error": "codex:login: not signed in: send !login to this bot"
+      "last_error": "codex:login: not signed in: send !login to this bot",
+      "settings": null,
+      "tokens_last_hour": null
     }
   ],
   "summary": {

@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING
 
 from zab import jobs as zjobs
 from zab.core.presentation import AGENT_NAMES, code
+from zab.core.store import escaped
 from zab.render.redact import redact_secrets
 
 if TYPE_CHECKING:
@@ -67,8 +68,9 @@ REQUEST = (
     "they asked. Start nothing new unless they asked for it."
 )
 NOTES_OPEN, NOTES_CLOSE = "[zab: background jobs]", "[end of background jobs]"
-#: C0 controls (newline and tab included), DEL, C1 controls and the Unicode line separators
-CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+#: C0 controls (newline and tab included), DEL, C1 controls, the Unicode line separators, and
+#: the lone surrogates that Python makes of an argument's bytes that aren't UTF-8 (#1427)
+CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 
 
 def notes_key(session_id: str) -> str:
@@ -90,10 +92,11 @@ def utc(t: float, form: str = "%H:%M") -> str:
 
 def one_line(command: str) -> str:
     """A command line as a prompt line gives it: secrets redacted (§11.6), and again once on
-    one line, which can make a key's context whole, as the approvals' code spans do; every
+    one line, which can make a key's context whole; every
     control character, newlines included, written as an escape (`\\n`, `\\x1b`), so that an
     argument can't end the line and forge `[end of background jobs]` or a request in the user's
-    voice (review round 1 on #942)."""
+    voice (review round 1 on #942). So is a byte that isn't UTF-8 (`\\udcff`), which SQLite
+    doesn't bind: the report prompt put its session in error (review of #1617)."""
     text = redact_secrets(command)
     text = CONTROLS.sub(lambda m: repr(m.group())[1:-1], text)
     return redact_secrets(text)
@@ -248,9 +251,10 @@ class ReportHook:
 
     def delivered(self, bot: str, message_id: int) -> bool:
         """Whether the end post's message went to a session already, as a report prompt: still
-        pending, or received by the actor (the inbound receipt that drops a second copy, which
-        stays after its turn starts, unlike `reports_key`)."""
-        if self.store.get(f"pending_delivery:{bot}:{message_id}") is not None:
+        pending, a row that doesn't read too, which a second prompt would replace (#1427), or
+        received by the actor (the inbound receipt that drops a second copy, which stays after
+        its turn starts, unlike `reports_key`)."""
+        if self.store.has(f"pending_delivery:{bot}:{message_id}"):
             return True
         receipts = self.store.rows("inbound", bot=bot, message_id=message_id)
         return any(r["disposition"] == "delivered" for r in receipts)
@@ -305,7 +309,7 @@ def not_taken(store: Store, bot: str, session_id: str, delivery: Delivery) -> No
     copy whose pending delivery is gone already was handled: nothing is added twice."""
     pending = f"pending_delivery:{bot}:{delivery.message_id}"
     with store.transaction():
-        if store.get(pending) is None:
+        if not store.has(pending):  # one that doesn't read is there: its prompt is `delivery`
             return
         store.delete(pending)
         store.set(notes_key(session_id), [*take_notes(store, session_id), delivery.text])
@@ -315,9 +319,10 @@ def not_taken(store: Store, bot: str, session_id: str, delivery: Delivery) -> No
 
 
 def take_notes(store: Store, session_id: str) -> list[str]:
-    """The notes that wait for the session's next turn for a person, left in place."""
-    notes = store.get(notes_key(session_id), [])
-    return [n for n in notes if isinstance(n, str)] if isinstance(notes, list) else []
+    """The notes that wait for the session's next turn for a person, left in place. One that
+    0.2.26 or earlier kept with a lone surrogate is read `escaped`: Claude's stdin doesn't take
+    it, so it failed each turn of the session (#1628, item 5)."""
+    return [escaped(n) for n in store.get(notes_key(session_id), []) if isinstance(n, str)]
 
 
 def is_report(store: Store, session_id: str, message_id: int) -> bool:

@@ -14,6 +14,9 @@ import base64
 import contextlib
 import copy
 import csv
+import fcntl
+import functools
+import io
 import ipaddress
 import json
 import os
@@ -25,7 +28,7 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 #: The tags that scope every lookup, creation and teardown to a workshop (README.md, "The VMs"):
@@ -97,6 +100,7 @@ ROSTER_COLUMNS = [
     "repo",
     "host",
     "ip",
+    "instance",
     "region",
     "host_keys",
     "zulip_user_id",
@@ -125,7 +129,7 @@ _SPARE_RE = re.compile(r"^zab-spare-[0-9]{1,3}$")
 # ------------------------------------------------------------------------------------ roster
 
 
-def read_roster(path: str) -> list[dict[str, str]]:
+def read_roster(path: str, *, instances: bool = True, ips: bool = True) -> list[dict[str, str]]:
     """Every row of the roster (workshop/admin/README.md §4), every column kept (unknown ones too),
     stripped.
 
@@ -133,12 +137,27 @@ def read_roster(path: str) -> list[dict[str, str]]:
     `write_roster` can give the file back whole; `participants()` is the view the launch works
     on, and only those rows are validated. A roster from before the slug column (GitHub logins
     only) still works: the slug is the login in lower case, written back on the next save.
+    `instances=False` leaves the `instance` and `ip` cells unchecked: `roster_import.py`'s upload,
+    whose script columns the import ignores. `ips=False` takes two rows at one `ip`
+    (`check_duplicates`), for a reader that this fault must not stop: `launch.py`, which clears
+    the stale one; a write at a run's end, whose work it would lose; and a read of another
+    workshop's roster for its slugs and people (#1406).
     """
     # utf-8-sig: a byte-order mark (Excel, Numbers) would otherwise become part of the first
     # column's name, every row would lose its `github` value and the roster would look empty.
     with open(path, newline="", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
+        return parse_roster(f.read(), instances=instances, ips=ips)
+
+
+def parse_roster(text: str, *, instances: bool = True, ips: bool = True) -> list[dict[str, str]]:
+    """`read_roster`'s rows of a roster's whole text, as its file reads (`newline=""`, without a
+    byte-order mark); ValueError where `read_roster` refuses (#1404: teardown.py parses the
+    bytes it read, and again only when they changed), a CSV that doesn't parse included, which
+    every caller takes as a roster that doesn't read (Codex round 4 on #1453)."""
+    try:
+        rows = list(csv.DictReader(io.StringIO(text, newline="")))
+    except csv.Error as exc:  # a field over the size limit, say
+        raise ValueError(f"not a CSV file it can read: {exc}") from exc
     out: list[dict[str, str]] = []
     for row in rows:
         # header names are normalised (`GitHub` → `github`): a capitalised header would hide
@@ -151,14 +170,27 @@ def read_roster(path: str) -> list[dict[str, str]]:
         elif clean["slug"]:
             clean["slug_given"] = "1"  # not a column: launch.py's legacy-tag lookup reads it
         if clean["slug"]:
-            validate_row(clean)
+            validate_row(clean, instance=instances)
         out.append(clean)
-    check_duplicates(out)
+    check_duplicates(out, instances=instances, ips=instances and ips)
     return out
 
 
-def check_duplicates(rows: list[dict[str, str]]) -> None:
-    """Refuse a roster in which two rows share a slug or an e-mail (case-insensitive).
+#: What two rows with one `ip` usually are, and the fix (#604), as `admin_common.STALE_IP` says it.
+STALE_IP = (
+    ". One of them kept an address released with its VM, which EC2 has given to the other's: "
+    "launch.py --only <the row whose VM has it> (the bot's !launch) clears the stale one; if both "
+    "rows keep it, a deployer corrects the roster"
+)
+
+
+def check_duplicates(
+    rows: list[dict[str, str]], *, instances: bool = True, ips: bool = True
+) -> None:
+    """Refuse a roster in which two rows share a slug, an e-mail (case-insensitive) or an
+    instance (#917: one VM, one row; `named_vms` keeps one row per instance, as
+    `admin_common.check_duplicates` refuses it too; Codex round 8 on #1322), or an `ip` that one
+    of them is named by, having no `instance` (#1406; as `admin_common.check_duplicates`).
 
     The launch is keyed by the slug: with a duplicate the second row silently adopted the first
     row's VM, so two participants would have shared one machine (ORGANIZERS §7.2's hand-over would
@@ -166,7 +198,9 @@ def check_duplicates(rows: list[dict[str, str]]) -> None:
     to two VMs in `zulip_provision.py` (workshop/admin/README.md §1). The `github` column is
     `provision_repos.py`'s (issue #36, Mon Oct 5) and plays no part in a launch.
     """
-    for column in ("slug", "email"):
+    # an upload's `instance`, which roster_import.py ignores (`read_roster(instances=False)`),
+    # is no reason to refuse it (Codex round 9 on #1322)
+    for column in ("slug", "email", *(("instance",) * instances)):
         seen: dict[str, str] = {}
         for row in participants(rows):
             value = row.get(column, "")
@@ -178,6 +212,13 @@ def check_duplicates(rows: list[dict[str, str]]) -> None:
             if key in seen:
                 raise ValueError(f"duplicate {column} {value!r}")
             seen[key] = value
+    held: dict[str, tuple[str, bool]] = {}  # address -> its first row, and if by its instance
+    for row in rows if ips else ():  # one without a name too, as `admin_common`'s (#1406)
+        slug, ip, named = slug_of(row) or "?", row.get("ip", ""), bool(instance_of(row))
+        if ip in held and not (named and held[ip][1]):
+            raise ValueError(f"duplicate ip {ip!r}: rows {held[ip][0]} and {slug}{STALE_IP}")
+        if ip:
+            held.setdefault(ip, (slug, named))
 
 
 def slug_of(row: dict[str, str]) -> str:
@@ -210,10 +251,31 @@ def roster_changes(
     return out
 
 
+@contextlib.contextmanager
+def roster_locked(path: str) -> Iterator[None]:
+    """Hold the roster's lock: an exclusive `flock` on its folder, so that nothing is left in it.
+    Every script that writes one holds it from its last read of the file, or its last check that
+    the file is the one it read, to its replace (#1406): of two at once, the second waits, then
+    reads what the first wrote. Held for file work alone, never over a call to EC2, Zulip or a VM;
+    and never taken twice, as a second take in one process would wait for the first for ever: no
+    `with` of it holds another, nor a call to `merge_roster_changes`."""
+    # the folder as the kernel finds it for the file itself: never `abspath`, which drops a `..`
+    # after a symbolic link, and would name another (Codex round 1 on #1735)
+    fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # which releases it, as the process's end does
+
+
 def merge_roster_changes(
     path: str,
     changes: Mapping[str, Mapping[str, str]],
     expect: Mapping[str, Mapping[str, str]] | None = None,
+    guard: Mapping[str, Mapping[str, str]] | None = None,
+    refused: list[str] | None = None,
+    unique: Sequence[str] = (),
 ) -> list[str]:
     """Apply `changes` to the roster file as it is now: re-read it just before writing, set only
     the changed columns of the rows whose slug is still there, and write it back.
@@ -224,19 +286,48 @@ def merge_roster_changes(
     own columns). `launch.py` writes after a launch of 20 to 40 minutes (PM, Mon 22:30).
     `expect` makes a change conditional: `slug -> {column: value}` sets that column only while
     the file still holds that value there. A stale `ip` cleared (#604) is cleared so, and a new
-    address written meanwhile, a spare's handed over, say, stays (Codex on #606).
+    address written meanwhile, a spare's handed over, say, stays (Codex on #606). `guard` makes
+    a row's changes conditional as a whole: `slug -> {column: value}` applies none of them
+    unless the file still holds every one of those values, and appends the slug to `refused`
+    (`scan_hosts.py --rekey`: a row handed another VM meanwhile, Codex round 3 on #1322). So
+    does a row whose new value in a `unique` column another row of the file holds by then (an
+    `instance` given to another row by hand meanwhile, Codex round 4).
     Returns the slugs no longer in the roster (renamed or deleted meanwhile), whose changes are
     dropped. Nothing is written when there is nothing to apply. Raises ValueError when the
-    roster no longer reads (`read_roster`), and then writes nothing."""
+    roster no longer reads (`read_roster`), and then writes nothing. The read and the write are
+    under the roster's lock (`roster_locked`)."""
     if not changes:
         return []
-    current = read_roster(path)
+    with roster_locked(path):
+        return _merged(path, changes, expect, guard, refused, unique)
+
+
+def _merged(
+    path: str,
+    changes: Mapping[str, Mapping[str, str]],
+    expect: Mapping[str, Mapping[str, str]] | None,
+    guard: Mapping[str, Mapping[str, str]] | None,
+    refused: list[str] | None,
+    unique: Sequence[str],
+) -> list[str]:
+    """`merge_roster_changes`, under the lock."""
+    current = read_roster(path, ips=False)  # another's fault is no reason to lose this run's work
     present = {slug_of(r): r for r in current if slug_of(r)}
     gone = sorted(s for s in changes if s not in present)
     applied = False
     for slug, values in changes.items():
         row = present.get(slug)
         if row is None:
+            continue
+        held = (guard or {}).get(slug, {})
+        taken = [
+            c for c in unique
+            if values.get(c) and any(r is not row and (r.get(c) or "").strip() == values[c]
+                                     for r in current)
+        ]  # fmt: skip
+        if taken or any((row.get(c) or "").strip() != v for c, v in held.items()):
+            if refused is not None:
+                refused.append(slug)
             continue
         wanted = (expect or {}).get(slug, {})
         values = {c: v for c, v in values.items() if c not in wanted or row.get(c) == wanted[c]}
@@ -255,14 +346,18 @@ def save_roster_changes(
     *,
     script: str,
     expect: Mapping[str, Mapping[str, str]] | None = None,
+    guard: Mapping[str, Mapping[str, str]] | None = None,
+    refused: list[str] | None = None,
+    unique: Sequence[str] = (),
 ) -> bool:
     """Write back this run's changes to `before`'s columns (`merge_roster_changes`, with its
-    `expect`), reporting on stderr. False when the roster no longer reads or cannot be written
-    (someone saved a broken row meanwhile, say): nothing is written, and this run's changes are
-    printed, so that nothing is lost before the rerun (PM nit on #166)."""
+    `expect`, `guard`, `refused` and `unique`), reporting on stderr. False when the roster no longer
+    reads or cannot be written (someone saved a broken row meanwhile, say): nothing is written,
+    and this run's changes are printed, so that nothing is lost before the rerun (PM nit on
+    #166)."""
     changes = roster_changes(rows, before)
     try:
-        gone = merge_roster_changes(path, changes, expect)
+        gone = merge_roster_changes(path, changes, expect, guard, refused, unique)
     except (OSError, ValueError) as exc:
         print(
             f"roster NOT written: {exc}. Fix {path} and rerun {script}. This run's changes:",
@@ -282,15 +377,34 @@ def participants(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     return [row for row in rows if slug_of(row)]
 
 
-def stale_ip_rows(rows: list[dict[str, str]], name: str, ip: str) -> list[dict[str, str]]:
+def stale_ip_rows(
+    rows: list[dict[str, str]], name: str, ip: str, *, every: bool = False
+) -> list[dict[str, str]]:
     """The roster rows other than `name`'s whose `ip` is `ip`, an address EC2 has just shown on
     `name`'s VM: theirs is stale. EC2 can give an Elastic IP released with one VM (a teardown)
     to the next one allocated, in this workshop too; a row that kept it would share it with the
     new VM's in the roster, which every admin script then refuses (`check_duplicates`), and
-    would reach that VM as its own (#604)."""
+    would reach that VM as its own (#604). Only a row without an `instance` (#917): one with an
+    instance is reached by it alone, and its `ip` is the address its VM had; unless `every`,
+    when `name`'s row is named by `ip`, an Elastic IP, which no other row may keep at all
+    (`check_duplicates`; Codex round 3 on #1327)."""
     if not ip:
         return []
-    return [r for r in participants(rows) if slug_of(r) != name and r.get("ip", "") == ip]
+    return [
+        r for r in participants(rows)
+        if slug_of(r) != name and r.get("ip", "") == ip and (every or not instance_of(r))
+    ]  # fmt: skip
+
+
+def fingerprint_holder(rows: list[dict[str, str]], slug: str, printed: str) -> str:
+    """The first roster row other than `slug`'s whose `host_keys` share a fingerprint with
+    `printed`, a spare's in `spares.json`, or "": a VM's fingerprints are its own, so that row
+    was handed the spare (ORGANIZERS §7.2), whatever address either records."""
+    ours = set(printed.split())
+    for row in rows:
+        if slug_of(row) != slug and ours & set((row.get("host_keys") or "").split()):
+            return slug_of(row)
+    return ""
 
 
 def roster_fieldnames(path: str, rows: list[dict[str, str]]) -> list[str]:
@@ -342,7 +456,11 @@ def write_roster(path: str, rows: list[dict[str, str]]) -> None:
         raise
 
 
-def validate_row(row: dict[str, str]) -> None:
+#: An EC2 instance ID, as the roster's `instance` must hold (#917): `i-` and 8 or 17 hex digits.
+INSTANCE_RE = re.compile(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})", re.ASCII)
+
+
+def validate_row(row: dict[str, str], *, instance: bool = True) -> None:
     """Slugs, e-mails and repository names are restricted so they are safe in tags, names and
     shell.
 
@@ -363,6 +481,14 @@ def validate_row(row: dict[str, str]) -> None:
         raise ValueError(f"invalid e-mail {row['email']!r} for {slug}")
     if row.get("repo") and not _REPO_RE.match(row["repo"].split("/")[-1]):
         raise ValueError(f"invalid repository name {row['repo']!r} for {slug}")
+    # a mistyped instance would leave the row unreachable, and the run judging the roster as
+    # one that names no VM by its instance: refused whole, in every script (Codex round 8 on
+    # #1322)
+    iid = (row.get("instance") or "").strip() if instance else ""
+    if iid and not INSTANCE_RE.fullmatch(iid):
+        raise ValueError(
+            f"invalid instance {iid!r} for {slug}: an EC2 instance ID, i- and 8 or 17 hex digits"
+        )
 
 
 def repo_name(repo: str) -> str:
@@ -410,13 +536,17 @@ def is_spare_name(name: str) -> bool:
 #:   Not mirrored in `build.sh`: the image carries no swap file. Its `/etc/fstab` line is added
 #:   only when no `/swapfile` line is there, separated by a space or a tab: an image may carry
 #:   one, written by hand perhaps, and the file needs only one (#799).
-#: - Claude Code's auto-updater off through the managed settings file, which the participant's
-#:   own settings cannot override and which the CLI reads under `zab.service` too (verified on
-#:   2.1.285: `claude doctor` reports "Auto-updates: disabled (set by env: DISABLE_AUTOUPDATER)").
+#: - Claude Code's updates off through the managed settings file, which the participant's own
+#:   settings cannot override and which the CLI reads under `zab.service` too: its background
+#:   check (`DISABLE_AUTOUPDATER`), and `claude update` and `claude install` (`DISABLE_UPDATES`,
+#:   #1413; verified on 2.1.311: both refuse, and `claude doctor` reports "Auto-updates: disabled
+#:   (set by env: DISABLE_UPDATES)"). A rollout brings the CLI to a release's pin all the same.
 #:   The same file sets `CLAUDE_CODE_CERT_STORE=system` (#882): the requests that take Claude
-#:   Code's own CA list trust the system store alone, not also its bundled roots; a plain `fetch`
-#:   still gets those (build.sh, step 6). Every other key of the file is kept; a file that isn't a
-#:   JSON object is left as it is (the snippet fails before it writes).
+#:   Code's own CA list trust the system store alone, not also its bundled roots, unless it is
+#:   empty. On 2.1.283 a plain `fetch` got those, by a reading of its bundle; for 2.1.311,
+#:   DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07; build.sh, step 6). Every
+#:   other key of the file is kept; a file that isn't a JSON object is left as it is (the snippet
+#:   fails before it writes).
 #: - Codex's update check off (`check_for_update_on_startup`, in the 0.157.1 config schema),
 #:   written at the top of the file so that it stays a root key even when the file ends inside a
 #:   table such as `[projects."…"]` (codex round 1 on PR #53); the MCP table goes at the end.
@@ -436,6 +566,7 @@ import json, os, sys
 path = sys.argv[1]
 data = json.load(open(path)) if os.path.exists(path) else {}
 data.setdefault("env", {})["DISABLE_AUTOUPDATER"] = "1"
+data["env"]["DISABLE_UPDATES"] = "1"  # no update but a rollout's (#1413)
 data["env"]["CLAUDE_CODE_CERT_STORE"] = "system"  # Claude Code's own CA list (#882)
 data["disableClaudeAiConnectors"] = True  # claude.ai connectors off (issue #36, DECISIONS)
 with open(path, "w") as f:
@@ -696,13 +827,18 @@ def render_user_data(row: dict[str, str], admin_keys: list[str] | tuple[str, ...
 
 def ssh_config_snippet(row: dict[str, str]) -> str:
     """An `~/.ssh/config` block for the organizer: `ubuntu`, with the organizer's own key
-    (participants get no SSH; issue #36)."""
+    (participants get no SSH; issue #36). A VM without an Elastic IP (#917) gets another address
+    at each start, which the block can't follow: its key is pinned under its instance
+    (`HostKeyAlias`), as the admin scripts pin it, and its `HostName` is the address it has
+    now, to update after a stop and start."""
     note = (
         "  # spare: hand over with `sudo -u agent ssh-import-id gh:<login>` on request"
         if is_spare(row)
         else ""
     )
-    return f"Host ws-{slug_of(row)}{note}\n    HostName {row['ip']}\n    User ubuntu\n"
+    iid = instance_of(row) or str(row.get("instance_id") or "")
+    alias = f"    HostKeyAlias {iid}\n" if iid else ""
+    return f"Host ws-{slug_of(row)}{note}\n    HostName {row['ip']}\n{alias}    User ubuntu\n"
 
 
 # ---------------------------------------------------------------------------- host keys
@@ -783,6 +919,34 @@ def validate_security_group(sg: dict[str, Any], ssh_from: Iterable[str] = ()) ->
 #: made explicit so that its worst case, 600 s, is pinned where the bot's timeout is tested.
 TERMINATED_WAITER = {"Delay": 15, "MaxAttempts": 40}
 
+#: The pauses between a run's looks for its AWS credentials (`find_credentials`), in seconds.
+CREDENTIAL_WAITS_S = (1.0, 2.0, 4.0)
+
+
+@functools.cache  # once a run: with none to be found, only the run's first client waits
+def find_credentials() -> None:
+    """Wait until boto3's default session has credentials, for three looks at most, before the
+    client to be made takes its own, the fourth (#1430).
+
+    On the admin server they are its instance role's, which botocore reads from the instance's
+    metadata service in one attempt of 1 s, and a client made without them never has any: a row
+    of a rollout failed so on the test rig (`Unable to locate credentials`). botocore's own
+    setting for more attempts doesn't cover a late answer: once the read of the session token
+    has timed out, it asks on without one, which that server's service refuses
+    (`HttpTokens=required`, docs/BOOTSTRAP.md §3.4). A look here is a whole one, token and all.
+
+    What botocore raises (a profile that isn't there, an expired sign-in) is raised at once, as
+    by `boto3.client`. On a machine without credentials the looks take up to 15 s, and then each
+    call fails as before. Nothing is printed: a plan may be hashed on its dry run's output."""
+    import boto3
+
+    if boto3.DEFAULT_SESSION is None:
+        boto3.setup_default_session()
+    for wait in CREDENTIAL_WAITS_S:
+        if boto3.DEFAULT_SESSION.get_credentials() is not None:
+            return
+        time.sleep(wait)
+
 
 class Ec2:
     """The few EC2 calls the scripts make. Tests substitute a fake with the same methods."""
@@ -799,6 +963,7 @@ class Ec2:
 
             # a copy: botocore's client writes into `retries` (its `mode`), which Config keeps
             options["config"] = Config(**copy.deepcopy(dict(config)))
+        find_credentials()
         self._ec2 = boto3.client("ec2", region_name=region, **options)
         self.region = region
 
@@ -811,9 +976,13 @@ class Ec2:
         *,
         deadline: float | None = None,
         clock: Callable[[], float] = time.monotonic,
+        ids: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Instances in `states` that carry every one of `tags`: one filter per tag (EC2 ANDs
         filters), checked again on the answer so that no scope tag is ever dropped (#263).
+        `ids`: of these, those instances alone, by an `instance-id` filter, which leaves out an
+        ID EC2 no longer lists where `InstanceIds` would refuse the call (#1404: teardown.py's
+        read again, at most `IDS_PER_READ` a call there).
 
         `deadline` (on `clock`): ask for no page once it has passed, and raise TimeoutError
         instead, since a part of the scope would read as VMs gone (`power.settle`, #334). The
@@ -822,6 +991,8 @@ class Ec2:
             raise ValueError("refusing an untagged lookup: it would match every instance")
         filters = [{"Name": f"tag:{k}", "Values": [v]} for k, v in tags.items()]
         filters.append({"Name": "instance-state-name", "Values": list(states)})
+        if ids is not None:
+            filters.append({"Name": "instance-id", "Values": list(ids)})
         pages = self._ec2.get_paginator("describe_instances").paginate(Filters=filters)
         found: list[dict[str, Any]] = []
         for page in pages:
@@ -831,11 +1002,18 @@ class Ec2:
                 raise TimeoutError("the lookup's pages ran past the wait's deadline")
         return found
 
-    def find_addresses(self, tags: dict[str, str]) -> list[dict[str, Any]]:
-        """Elastic IPs that carry every one of `tags`, as `find_instances`."""
+    def find_addresses(
+        self, tags: dict[str, str], *, ids: Sequence[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Elastic IPs that carry every one of `tags`, as `find_instances`. `ids`: of these,
+        those allocation IDs alone, by an `allocation-id` filter, as `find_instances`' `ids`: an
+        address EC2 no longer lists is missing from the answer (teardown.py's read of one address
+        just before its release, #1484, item 3)."""
         if not tags:
             raise ValueError("refusing an untagged lookup: it would match every address")
         filters = [{"Name": f"tag:{k}", "Values": [v]} for k, v in tags.items()]
+        if ids is not None:
+            filters.append({"Name": "allocation-id", "Values": list(ids)})
         found = self._ec2.describe_addresses(Filters=filters)["Addresses"]
         return [a for a in found if has_tags(a, tags)]
 
@@ -903,6 +1081,12 @@ class Ec2:
         filters = [{"Name": "volume-id", "Values": list(volume_ids)}]
         pages = self._ec2.get_paginator("describe_volumes").paginate(Filters=filters)
         return [v for page in pages for v in page["Volumes"]]
+
+    def addresses_on(self, instance_id: str) -> list[dict[str, Any]]:
+        """The Elastic IPs on this instance, whatever their tags: a caller that would act on one
+        checks its scope tags, as of `volumes`' answer (`adopt_spare.py --retag`, #1522)."""
+        filters = [{"Name": "instance-id", "Values": [instance_id]}]
+        return self._ec2.describe_addresses(Filters=filters)["Addresses"]
 
     def volume_modifications(self, volume_id: str) -> list[dict[str, Any]]:
         """The volume's latest modification, the one EC2 keeps, or none: by a filter, since
@@ -1075,6 +1259,21 @@ def scope_label(scope: Scope) -> str:
     return ",".join(f"{k}={v}" for k, v in sorted(tags.items()))
 
 
+def read_spares(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """`spares.json` for a script that writes it back: {} when there is none yet, and ValueError,
+    naming the file, when it doesn't read, so that it is never written over (#1406)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{os.fspath(path)} doesn't read ({exc})") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{os.fspath(path)} is not a JSON object")
+    return data
+
+
 def write_spares(path: str | os.PathLike[str], data: Mapping[str, Any]) -> None:
     """`spares.json` (`launch.SPARES_FILE`), written atomically, mode 0600, as `launch.py`,
     `adopt_spare.py` and `teardown.py` write it: a file beside it, then a rename."""
@@ -1136,12 +1335,235 @@ def error_code(exc: BaseException) -> str:
     return code if isinstance(code, str) else ""
 
 
+def instance_of(row: Mapping[str, str]) -> str:
+    """The roster's `instance` (#917): the ID of the row's VM, by which every script finds it.
+    "" for a row without a VM, or with one launched before #917, found at its Elastic IP, the
+    row's `ip`, until `instance` is filled in (`Vms`)."""
+    return (row.get("instance") or "").strip()
+
+
+class Vms:
+    """A lookup's instances, among which a row's or a spare's VM is found (#917): by its
+    instance ID when it has one, and then never by an address, which AWS gives to another VM
+    once its own has stopped; else, for a VM launched before #917, at its Elastic IP (the row's
+    `ip`, a spare's in `spares.json`), as before."""
+
+    def __init__(self, found: Iterable[Mapping[str, Any]]) -> None:
+        found = list(found)
+        self.by_id = {str(i.get("InstanceId")): i for i in found}
+        self.by_ip = {ip: i for i in found for ip in instance_ips(i)}
+
+    def of(self, instance: str, ip: str) -> Mapping[str, Any] | None:
+        if instance:
+            return self.by_id.get(instance)
+        return self.by_ip.get(ip) if ip else None
+
+
+def tag_named(inst: Mapping[str, Any]) -> str:
+    """The instance's `participant` tag as whoever set it by hand meant it: in lower case, without
+    the spaces around it."""
+    return tags_of(dict(inst)).get("participant", "").strip().lower()
+
+
+def host_tag(row: Mapping[str, str]) -> str:
+    """The tag that the row's `host` (`ws-<tag>`) records, as `tag_named` reads an instance's: a
+    blank after `ws-` is the tag's own (Codex 8009144616 on #1720). "" for none."""
+    return (row.get("host") or "").strip().lower().removeprefix("ws-").strip()
+
+
+def recorded_tag(row: Mapping[str, str]) -> str:
+    """The `participant` tag that the row's `host` (`ws-<tag>`) records, as written, where that
+    isn't its slug in any case, or "" (#1760): the login of a VM launched before slugs, which may
+    be another row's slug, whose the VM then reads as by its tag. Compared exactly, as EC2 and
+    `owner_problem` compare a tag: bob's login `Alice` isn't the slug `alice`, whose VM no check
+    takes for his. A spare's name is none: which row has it, the `instance` says (ORGANIZERS
+    §7.2)."""
+    host = row.get("host") or ""
+    if host_tag(row) == slug_of(dict(row)) or is_spare_name(host_tag(row)):
+        return ""
+    return host.removeprefix("ws-") if host.startswith("ws-") else ""
+
+
+def either_rows(rows: list[dict[str, str]]) -> dict[str, str]:
+    """Two rows that one tag may mean, one's slug and the login that the other's `host` records
+    (#1760): each of the two → why it is given no VM, which would read as the other's, nor its
+    `host` written anew, which alone may say whose a VM is (Codex rounds 1 and 2 on #1765)."""
+    slugs, out = {slug_of(row) for row in participants(rows)}, dict[str, str]()
+    for row in participants(rows):
+        if (tag := recorded_tag(row)) and tag in slugs:
+            out[tag] = out[slug_of(row)] = (
+                f"{slug_of(row)}'s host records participant={tag}, and {tag} is another row's "
+                "slug: a VM tagged so may be either's: neither row is given a VM, a deployer "
+                'checks both (workshop/admin/README.md §4, "One VM, one row")'
+            )
+    return out
+
+
+def tag_key(tag: str, slug: str) -> str:
+    """The key of `named_vms` for the tag that `slug`'s `host` records, its own even where another
+    row records the same one, which `read_roster` takes (Codex round 1 on #1765)."""
+    return f"tag:{tag} {slug}"
+
+
+def claims(vms: Vms, named: Mapping[str, str]) -> dict[str, list[str]]:
+    """Each instance that a roster row names → the slugs of every row that names it (#917).
+    `named` maps how each row names its VM, its instance (`i-…`) or else its Elastic IP, and the
+    tag that its `host` records (`tag_key`, #1760), to the row; an address and a tag are resolved
+    among `vms`. A spare whose VM is one of these was handed over by hand; a row's VM that
+    another row names too, by its instance, its address or its tag, is either's, and neither is
+    acted on (Codex rounds 3 and 4 on #1311)."""
+    out: dict[str, list[str]] = {}
+    for key, slug in named.items():
+        if key.startswith("i-"):
+            found = [key]
+        elif key.startswith("tag:"):
+            found = [
+                iid for iid, i in vms.by_id.items()
+                if tag_key(tags_of(dict(i)).get("participant", ""), slug) == key
+            ]  # fmt: skip
+        else:
+            found = [str(i.get("InstanceId")) for i in [vms.of("", key)] if i is not None]
+        for iid in found:
+            if slug not in out.setdefault(iid, []):
+                out[iid].append(slug)
+    return out
+
+
+class Naming:
+    """Every roster row that names a VM, and how (#917; workshop/admin/README.md §4, "One VM, one
+    row"): by its `instance`, or, for a row without one, at its `ip`, where EC2 shows that
+    address on the VM now; and by the tag that its `host` records (`recorded_tag`, #1760). One
+    pass over the rows, keyed by each, every row kept, two at one `ip`
+    (`read_roster(ips=False)`) both (#1404)."""
+
+    def __init__(self, rows: list[dict[str, str]]) -> None:
+        self.by_id: dict[str, list[tuple[int, str, str]]] = {}
+        self.by_ip: dict[str, list[tuple[int, str, str]]] = {}
+        self.by_tag: dict[str, list[tuple[int, str, str]]] = {}
+        #: each row's own VM, by its `instance`, or else its `ip` (`teardown.py`'s `check …`)
+        self.own = {
+            slug_of(row): instance_of(row) or (row.get("ip") or "").strip()
+            for row in participants(rows)
+        }
+        for n, row in enumerate(participants(rows)):
+            iid, ip = instance_of(row), (row.get("ip") or "").strip()
+            if iid:
+                self.by_id.setdefault(iid, []).append((n, slug_of(row), f"its instance {iid}"))
+            elif ip:
+                self.by_ip.setdefault(ip, []).append((n, slug_of(row), f"its ip {ip}"))
+            if tag := recorded_tag(row):
+                how = f"its host {row['host']}"
+                self.by_tag.setdefault(tag, []).append((n, slug_of(row), how))
+
+    def of(self, inst: Mapping[str, Any]) -> list[tuple[str, str]]:
+        """The rows that name `inst`, (slug, how), in the roster's order."""
+        found = list(self.by_id.get(str(inst.get("InstanceId")), []))
+        for ip in instance_ips(inst):
+            found += self.by_ip.get(ip, [])
+        rows = {n for n, _, _ in found}  # a row that names it by a VM cell is said by that alone
+        tag = tags_of(dict(inst)).get("participant", "")
+        found += [by for by in self.by_tag.get(tag, []) if by[0] not in rows]
+        return [(slug, how) for _, slug, how in sorted(found)]
+
+    def outside(self, inst: Mapping[str, Any], selected: Sequence[str]) -> str:
+        """With `--only` (`selected`), the rows that name `inst`, as `alice (its instance i-…);
+        bob (its ip …)`, when one of them is outside it; else ""."""
+        rows = self.of(inst)
+        if not selected or all(slug in selected for slug, _ in rows):
+            return ""
+        return "; ".join(f"{slug} ({how})" for slug, how in rows)
+
+    def fix(self, inst: Mapping[str, Any]) -> str:
+        """Which row to fix of those that name `inst`, as a refusal says it (#1404; Codex rounds
+        1 and 2 on #1424): when its `participant` tag names one of them, the others, each with its
+        usual fault, a stale `ip` or a wrong `instance`; one row alone, never cleared, since it
+        may be the VM's own (a spare handed over by hand, said of a spare's tag alone: #1404);
+        where a row's `host` alone names it, none, since the tag may be either's (#1760); else
+        the usual case, a row named by its address, whose `ip` is stale."""
+        tag, rows = tags_of(dict(inst)).get("participant", ""), self.of(inst)
+        where = '(workshop/admin/README.md §4, "One VM, one row")'
+        if len(rows) == 1:
+            then = (
+                "; a spare handed over by hand (ORGANIZERS §7.2) is that row's, and goes with it "
+                "by hand; otherwise correct that row" if is_spare_name(tag)
+                else "; correct that row if it names it by mistake"
+            )  # fmt: skip
+            return (
+                f"{rows[0][0]}'s row alone names it, tagged participant={tag}: check whose VM it "
+                f"is{then} {where}"
+            )
+        if by := next((slug for slug, how in rows if how.startswith("its host ")), ""):
+            return (
+                f"it is tagged participant={tag}, which {by}'s `host` records: a deployer checks "
+                f"whose VM it is, then corrects the wrong row {where}"
+            )
+        if not any(slug == tag for slug, _ in rows):
+            return (
+                f"check which row is right (it is tagged participant={tag}): the one named by "
+                f"its address is usually stale: clear its `ip` {where}"
+            )
+        faults = [
+            f"{slug}'s `ip` is usually stale (clear it)" if how.startswith("its ip ")
+            else f"{slug}'s `instance` names it by mistake (correct it)"
+            for slug, how in rows if slug != tag
+        ]  # fmt: skip
+        return (
+            f"it is tagged participant={tag}, so the other row is likely wrong: "
+            f"{'; '.join(faults)}; check, then fix it {where}"
+        )
+
+
+def named_vms(rows: Iterable[Mapping[str, str]]) -> dict[str, str]:
+    """How each roster row names its VM, its instance, else its Elastic IP, and the tag that its
+    `host` records (`tag_key`, #1760) → its slug (`claims`'s `named`)."""
+    out = {}
+    for row in rows:
+        if slug := slug_of(dict(row)):
+            if key := instance_of(row) or (row.get("ip") or "").strip():
+                out[key] = slug
+            if tag := recorded_tag(row):
+                out[tag_key(tag, slug)] = slug
+    return out
+
+
+def owner_problem(
+    name: str, inst: Mapping[str, Any], *, host: str = "", spare: bool = False
+) -> str:
+    """Why `inst`, found as the VM of row or spare `name`, is not its by its `participant` tag,
+    or "". A spare's must carry its own tag. A row's may carry the row's slug, the tag recorded
+    in its `host` (a VM tagged before slugs), or a spare's (a hand-over by hand, ORGANIZERS
+    §7.2); another participant's tag means the roster names the wrong VM."""
+    tag = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}.get("participant", "")
+    if tag == name or (not spare and (is_spare_name(tag) or host == f"ws-{tag}")):
+        return ""
+    return f"tagged participant={tag}, not {name}"
+
+
+def public_address(inst: Mapping[str, Any] | None) -> str:
+    """The address an instance answers at now, "" when it has none: one not running has none,
+    unless it holds an Elastic IP; an address AWS assigns changes at every start (#917)."""
+    return str((inst or {}).get("PublicIpAddress") or "")
+
+
+def reachable_at(inst: Mapping[str, Any] | None, recorded: str = "") -> str:
+    """Where to try the instance now: `recorded`, the roster's or `spares.json`'s address of a
+    VM launched before #917, its key pinned there, while EC2 still lists it among the
+    instance's, on whichever interface (Codex rounds 2 and 3 on #1311); else its public address
+    (`public_address`), one AWS assigned it at its latest start."""
+    if not inst:
+        return ""
+    return recorded if recorded and recorded in instance_ips(inst) else public_address(inst)
+
+
 def instance_ips(inst: Mapping[str, Any]) -> set[str]:
     """The public addresses of an instance: its Elastic IP stays listed while it is stopped (as
     `workshop/admin/status.py` reads them)."""
     ips = {inst.get("PublicIpAddress") or ""}
     for nic in inst.get("NetworkInterfaces") or []:
         ips.add((nic.get("Association") or {}).get("PublicIp") or "")
+        # one on a secondary private address is listed there alone (Codex round 5 on #1311)
+        for private in nic.get("PrivateIpAddresses") or []:
+            ips.add((private.get("Association") or {}).get("PublicIp") or "")
     return ips - {""}
 
 

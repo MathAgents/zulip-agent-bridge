@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -63,6 +64,7 @@ class BackendConfig:
     connect: str = "daemon"
     socket: str = ""
     codex_home: str = ""
+    # Read by nothing since #1520: a config that has it, as the example had, still loads
     answer_external_approvals: bool = False
     defaults: dict[str, str] = field(default_factory=dict)
     accounts: dict[str, str] = field(default_factory=dict)
@@ -78,6 +80,9 @@ class BackendConfig:
     # `steer = false` (Drew, Oct 15, issue #310). Codex always steers and ignores the key
     steer: bool = True
     git_identity: str = "auto"
+    # Claude: the task tools in bridge turns, for the status message's plan (off, issue #1065);
+    # last, so that no field before it changes position (Codex round 2 on #1268)
+    task_tools: bool = False
 
 
 @dataclass
@@ -359,6 +364,36 @@ def load_config(path: str | Path | None = None) -> Config:
                 fail(f"projects.backend_defaults.{name}", "unknown backend")
             settings(value, f"projects.backend_defaults.{name}")
     return Config(source, bridge, bots, backends, projects, render, lean, jobs)
+
+
+def codex_asks(config: Config) -> list[str]:
+    """Each setting that would have Codex ask before it runs commands, which zab no longer offers
+    (SPEC §7.6, #1520), as the key and its value, for the journal and `zab doctor`. The bridge
+    starts all the same: a session that takes one is refused in its topic, never run without
+    asking."""
+    found = []
+    for name, backend in config.backends.items():
+        if backend.kind != "codex":
+            continue
+        places = [(f"backends.{name}.defaults", backend.defaults)]
+        places += [
+            (f"projects.backend_defaults.{name}", project.backend_defaults[name])
+            for project in config.projects
+            if name in project.backend_defaults
+        ]
+        found += [
+            f"{key}.approval = {json.dumps(values['approval'])}"
+            for key, values in places
+            if values.get("approval", "never") != "never"
+        ]
+    return found
+
+
+#: What the journal and `zab doctor` say of `codex_asks`' settings.
+CODEX_ASKS = (
+    "zab no longer lets Codex ask before it runs commands, so new Codex sessions that take one of "
+    'these are refused: %s; write approval = "never", or take the setting out'
+)
 
 
 def merge_settings(*layers: dict[str, str]) -> SessionSettings:

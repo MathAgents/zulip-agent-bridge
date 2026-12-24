@@ -60,7 +60,7 @@ You need these, in this order: each is a prerequisite of a step below. The files
 3. **An AWS account** for the server and every workshop's fleet, with a profile of its owner on the laptop (`P`, §1). Read its quotas now (§6.4): an increase can take days.
 4. **A domain** whose DNS you control, for the server's name (`HOST`, §4) and the files host's (`<FILE_SERVER_URL>`).
 5. **The workshop image,** built once in that account with [`workshop/ami/README.md`](../workshop/ami/README.md), before §6.1, which copies it into each region. The build takes about 70 minutes, and its smoke test some more. It can run while you do §1–§5.
-6. **The files host,** set up with [`workshop/files/README.md`](../workshop/files/README.md) after §2.1, whose key and agent its SSH steps use, with §0's `HOMEIP`, and before §7, whose `admin.toml` names its address as `refserve_url`, an `https://` URL that the loader requires. It serves one GitHub organization, `<GITHUB_ORG>`: its `ZAB_FILES_ORG`, which its §3 writes, and the organization of its token and of its selftest's scratch repository. Every workshop whose `refserve_url` is this host has that organization as its `github_org`; a workshop of another organization needs a files host of its own.
+6. **The files host,** set up with [`workshop/files/README.md`](../workshop/files/README.md) after §2.1, whose key and agent its SSH steps use, with §0's `HOMEIP`, and before §7, whose `admin.toml` names its address as `refserve_url`, an `https://` URL that the loader requires. It serves one GitHub organization, `<GITHUB_ORG>`: its `ZAB_FILES_ORG`, which its §3 writes, and the organization of its token and of its selftest's scratch repository. Its bootstrap needs `gh`, signed in on the laptop, to be able to make a private repository in `<GITHUB_ORG>` and be admin on it, which an owner of the organization is: the scratch repository's block makes it, turns off its Actions, and checks that first (#1181). Otherwise, an owner makes that repository as the block does, and grants the account Admin on it. The block takes a repository that is there already only as it makes it, so a mistyped name never changes a participant's. Every workshop whose `refserve_url` is this host has that organization as its `github_org`; a workshop of another organization needs a files host of its own.
 7. **The admin server:** this runbook, §0 to §12.
 
 After it, the first workshop's organizers take over with [`docs/ORGANIZERS.md`](ORGANIZERS.md). Every later workshop starts with `!new-workshop` ([`docs/NEW-WORKSHOP.md`](NEW-WORKSHOP.md)).
@@ -449,17 +449,19 @@ Host <the server's name, $HOST>
   ForwardX11 no
   ClearAllForwardings yes
   StrictHostKeyChecking yes
+  GlobalKnownHostsFile /dev/null
 ```
 
 Check what ssh will actually use:
 
 ```sh
-ssh -G "$HOST" | grep -i -E '^(hostname|user|identityfile|identityagent|forwardagent|forwardx11|stricthostkeychecking) '
+ssh -G "$HOST" | grep -i -E '^(hostname|user|identityfile|identityagent|forwardagent|forwardx11|stricthostkeychecking|globalknownhostsfile|userknownhostsfile|knownhostscommand) '
 # user ubuntu, hostname <the Elastic IP>, forwardx11 no, stricthostkeychecking true,
-# identityagent SSH_AUTH_SOCK, identityfile ~/.ssh/zab-deployer, forwardagent no (one line each)
+# identityagent SSH_AUTH_SOCK, identityfile ~/.ssh/zab-deployer, globalknownhostsfile /dev/null,
+# userknownhostsfile /…/.ssh/known_hosts /…/.ssh/known_hosts2, forwardagent no (one line each)
 ```
 
-Any other `forwardagent`, `identityagent` or `stricthostkeychecking` means a block above this one wins: move this entry up. A second `identityfile` line comes from such a block too (`IdentityFile` adds up).
+Any other `forwardagent`, `identityagent` or `stricthostkeychecking` means a block above this one wins: move this entry up. A second `identityfile` line comes from such a block too (`IdentityFile` adds up). `GlobalKnownHostsFile /dev/null` leaves out the machine's own list, `/etc/ssh/ssh_known_hosts`, from which ssh would take a host key too; an entry made before that line was here lacks it: add it. With the line there, another `globalknownhostsfile` means a block above wins, as for the first three. Another `userknownhostsfile`, or a `knownhostscommand` line, comes from another block, yours or the machine's (`/etc/ssh/ssh_config`), above or below: ssh then trusts the keys which that one gives for the server.
 
 **A server launched with another key pair** refuses the dedicated key: its first connection is §3.8's. Otherwise, refresh the SSH rule (§3.1), and connect once, with `-o StrictHostKeyChecking=ask` (the command line comes before the file, so ssh asks this one time, on a line of its own). Accept the key only if the `ED25519` fingerprint ssh shows is the one the console printed:
 
@@ -821,9 +823,9 @@ A name of an earlier server's: §13.1, "A new server, after a bootstrapped one".
 
 ### 6.4 Quotas in each region
 
-Not part of the bootstrap, but an increase takes days. Each running `m7a.2xlarge` counts 8 vCPUs (ORGANIZERS §1.1 item 6), and every VM holds an Elastic IP, running or stopped ([`workshop/aws/README.md`](../workshop/aws/README.md), "The VMs"). Count, per region, every workshop's VMs and spares, and the VMs kept for a month after their workshop (ORGANIZERS §5.7), which overlap the next workshop's:
+Not part of the bootstrap, but an increase takes days. Each running `m7a.2xlarge` counts 8 vCPUs (ORGANIZERS §1.1 item 6). A VM launched since #917 holds no Elastic IP, only an address AWS assigns while it runs; one launched before holds an Elastic IP, running or stopped ([`workshop/aws/README.md`](../workshop/aws/README.md), "The VMs"). Count, per region, every workshop's VMs and spares, and the VMs kept after their workshop (for a month, or for 2026–27 to May 31, 2027: ORGANIZERS §5), which overlap the next workshop's:
 - **vCPUs:** 8 per VM that may run at once;
-- **Elastic IPs:** one per VM.
+- **Elastic IPs:** one per VM launched before #917, which keeps its address until it ends; none for a fleet launched since.
 
 Read the region's two quotas, and request an increase (*Service Quotas* in the console) where they don't cover the count:
 
@@ -840,14 +842,14 @@ For a later workshop in a region the server doesn't serve yet. `!new-workshop` r
 
 **Who.** The account owner, with `$P`, for steps 1 and 3; a deployer for steps 2 and 4, on the laptop and over SSH (refresh the SSH rule first, §3.1); a global admin for step 5, in `#zab-admins`.
 
-**When.** While no plan is pending or applying on any of the server's bots: each workshop's `!plans` answers `No plan is pending on this bot.`, and no progress message is waiting for its result. Step 4 restarts the bot, which cuts an apply short.
+**When.** Any time. Step 4 restarts the bot, which cuts short a plan applying or approved on any of the server's bots, so its last block first holds every workshop's approvals until the restart, and waits until nothing is under way, 15 minutes at most, a plan's result and backup included, with the check `deploy.sh` runs (`--hold`, ADMIN §2.4 step 6, *A restart by hand*).
 
 **The release the server runs,** whose loader and renderer the steps use, from its worktree (§9). Set `R` too, in the same shell:
 
 ```sh
 R=<the new region>
 V=$(ssh "$HOST" readlink /opt/zab-admin/current); V=${V##*/}; echo "$V"   # vX.Y.Z
-git -C ~/zab tag -v "$V" 2>&1 | grep Good                                # Good "git" signature for …
+G=$(git -C ~/zab verify-tag "$V" 2>&1 >/dev/null) && [ "$(git -C ~/zab for-each-ref --format='%(tag)' "refs/tags/$V")" = "$V" ] && printf '%s\n' "$G" | grep '^Good "git" signature for '   # Good "git" signature for …; nothing: stop
 [ -d ~/zab-"$V" ] || git -C ~/zab worktree add --detach ~/zab-"$V" "$V"
 ```
 
@@ -984,20 +986,26 @@ git -C ~/zab tag -v "$V" 2>&1 | grep Good                                # Good 
 4. **`admin.toml` on the server,** by a deployer, as root's 0644 file, after the server's own loader has checked it. Stage it first, and compare it with the server's: the one difference is the regions line. Anything more is an entry `!new-workshop` added since step 2: remove the staged file (`ssh "$HOST" rm -r "$T"`), and redo step 2.
 
    ```sh
-   T=$(ssh "$HOST" mktemp -d) && scp ~/zab-admin/etc/admin.toml "$HOST:$T/" && echo "$T"
+   T=$(ssh "$HOST" mktemp -d) && scp ~/zab-admin/etc/admin.toml ~/zab-admin/etc/admin.toml.server "$HOST:$T/" && echo "$T"
    ssh "$HOST" "diff -u /etc/zab-admin/admin.toml $T/admin.toml"   # only the regions line
    ```
 
-   Then check it with the server's loader, install it, and restart the bot. The bot reads `admin.toml` only when it starts; the starter and the collector restart themselves when the file changes, and the console reads it again at each request (ADMIN §1.2), so the bot is the one unit to restart. The command asks for nothing, but `-t` lets `sudo` ask for a password where one is set:
+   Then check it with the server's loader, wait for the plans in flight (ADMIN §2.4 step 6), check that the server's file is still the one you copied in step 2 (`cmp`, after `sudo -v` has asked for your password, so that nothing waits between the two: a `!new-workshop`, `!set-workshop` or `!set-server` applied since, while the check waited too, would be lost, #1156), install it, and restart the bot. The bot reads `admin.toml` only when it starts; the starter and the collector restart themselves when the file changes, and the console reads it again at each request (ADMIN §1.2), so the bot is the one unit to restart. The command asks for nothing, but `-t` lets `sudo` ask for a password where one is set:
 
    ```sh
    ssh -t "$HOST" "/opt/zab-admin/current/.venv/bin/python -E -s -m zab.admin.config --config $T/admin.toml check &&
+     sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --hold --wait 900 >/dev/null &&
+     sudo -v && cmp /etc/zab-admin/admin.toml $T/admin.toml.server &&
      sudo install -o root -g root -m 0644 $T/admin.toml /etc/zab-admin/admin.toml && rm -r $T &&
      sudo systemctl restart zab-admin-bot.service &&
      sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -m zab.admin bot --check"
    ```
 
-   It ends `bot check: OK (<n> bots)`, the global bot and one per workshop. Your copy, `~/zab-admin/etc/admin.toml`, is now the server's, so the next deploy shows no `admin.toml` difference.
+   It prints `The bots hold every workshop's approvals until their restart, and nothing else is under way: restart them now (#1298).`, then `No plan is in flight on the bots.` or the plans pending, which don't hold it, and ends `bot check: OK (<n> bots)`, the global bot and one per workshop. A pending plan's line there is the deploy's (`… it is STALE …`): this restart keeps the release, so it stays pending, and its approval rechecks it as any does. Your copy, `~/zab-admin/etc/admin.toml`, is now the server's, so the next deploy shows no `admin.toml` difference. Otherwise:
+   - **`Not quiet after the wait: the hold is withdrawn, and nothing changed.`**: a plan was still applying, approved, ending or being planned after 15 minutes of `Approvals held; waiting for …` lines, or a request or a `!status` was under way, and nothing was installed. (After `The request can't be withdrawn (…)`, the line says `the hold lasts until its time`: the bots then refuse approvals until then, ADMIN §2.4 step 6.) Run this block again once it has ended.
+   - **`unrecognized arguments: --hold`**: the running release's check has no hold (a release before #1298), and nothing was changed. Run the block with its check in that release's form, two checks 20 s apart, which ADMIN §2.4 step 6, *A restart by hand*, gives.
+   - **`cmp` prints `… differ: byte <n>, line <n>`:** the server's `admin.toml` changed since step 2, and nothing was installed. Remove the staging directory, `ssh "$HOST" rm -r "$T"`, and redo step 2, then this step.
+   - **The chain stops after the install,** at the restart or at `bot --check`: the server has the new `admin.toml`, and its bot may be down. Read why, and go back, as §13.4 step 3's *Otherwise* does for `release_repo`, with the new region out of the `regions` line in place of its line.
 5. **The check,** by a global admin in `#zab-admins`: a `!new-workshop` plan for the new region, never approved. Any name no workshop has, any workshop of the server as `like=`, your own user ID as the organizer:
 
    ```
@@ -1119,7 +1127,7 @@ uv run python -m zab.admin.config --config ~/zab-admin/etc/admin.toml zuliprcs
 - resource owner: the workshops' GitHub organization, `github_org` in §7.2;
 - **All repositories**;
 - repository permissions **Administration: Read and write** and **Contents: Read and write** (Metadata read-only comes with them);
-- an expiration after the last month any VM of the workshops it serves is kept (ORGANIZERS §5.7).
+- an expiration after the last day any VM of the workshops it serves is kept: for 2026–27, after May 31, 2027 (ORGANIZERS §5).
 
 Make it on github.com, as an owner of that organization: *Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token*, with the settings above. If the organization requires approval of fine-grained tokens, approve it under the organization's *Settings → Personal access tokens → Pending requests*. Administration write can delete any repository of the organization (ADMIN §5).
 
@@ -1219,7 +1227,7 @@ Its last five lines are two headers, each with the commands to paste under it, i
 
 **If the clone has the tag already,** the review says `No tag command: … already has a tag vX.Y.Z` instead. `git -C ~/zab tag -v "$V"` says whose it is:
 - **`Good "git" signature with ED25519 key SHA256:gTGOWot/…`, then `No principal matched.`, with SECURITY.md's fingerprint:** the public repository's tag, which you fetched, signed by the maintainer's key, which your `allowed_signers` doesn't list. Sign your own on the same commit, below.
-- **`Good "git" signature for <email>`, a line of your `allowed_signers`:** yours, from an earlier run, or the maintainer's, with SECURITY.md's address, if you added SECURITY.md's line. Go on to the check after the signing.
+- **`Good "git" signature for <email>`, a line of your `allowed_signers`, and the `tag` line after `type commit` naming `$V`:** yours, from an earlier run, or the maintainer's, with SECURITY.md's address, if you added SECURITY.md's line. Go on to the check after the signing.
 - **`Good "git" signature with ED25519 key SHA256:…`, then `No principal matched.`, with another fingerprint:** a valid signature by a key outside your `allowed_signers`: another signer's. It starts `Good` too, but names no `<email>`, and `tag -v` exits 1, as `deploy.sh`'s check refuses it. `deploy.sh` accepts another signer's tag only if that key is a line of your `allowed_signers` (§2.2). Add their line only if you take their review of the release as yours (ADMIN §1.6). Otherwise sign your own on the same commit, as for the public repository's tag.
 - **`error: no signature found`:** a tag with no signature, which `deploy.sh` refuses (`not signed with an SSH key`): not the public repository's, whose tags are signed. A failed `tag -s` can leave one. When the agent doesn't hold the key, ssh-keygen falls back to the key file that §2.3's `user.signingkey` names, and asks for its passphrase. If that fails too, as with no agent and no terminal, git 2.43 prints the error (`error: Enter passphrase: Load key "…": incorrect passphrase supplied to decrypt private key?`), exits 0, and makes the tag anyway, unsigned. Delete it, `git -C ~/zab tag -d "$V"`, load the key into the agent (§2.1), and sign again.
 
@@ -1328,15 +1336,17 @@ Then, on the server, through `sudo`:
 - the packages (`python3 git caddy openssh-client age nftables curl`), and your `etc/` files installed under `/etc/zab-admin/`;
 - the same checks again, with the server's own copies of `allowed_signers` and `admin.toml`;
 - `uv` 0.13.7, pinned by SHA-256; then the users, the directories and the IMDS rule;
-- the build at `/opt/zab-admin/releases/vX.Y.Z`, by `zab-build`, then `selfcheck: OK`, `waker selfcheck: OK, <n> modules` and `archive_check: selfcheck ok`;
+- the build at `/opt/zab-admin/releases/vX.Y.Z`, by `zab-build`, then `selfcheck: OK`, `waker selfcheck: OK, <n> modules` and `archive_check: selfcheck ok`. Where this command built it once already (a run that stopped after its build, below), it says `Using the finished install of vX.Y.Z, <commit>, as it is: a release once built is never built again (#1464).` in place of the build, then the same three checks;
 - the secrets and the fleet key, with one line per workshop of `admin.toml`, here one: `zab-admin-<WS>: imported, tagged workshop=<WS>, zab-scope=<SCOPE>`;
 - `/opt/zab-admin/current is vX.Y.Z.`, then the units' restart.
 
 **Success** is that last line, no `deploy.sh:` line after it, and exit status 0 (`echo $?`).
 
-**If it stops:**
-- **Before `current is vX.Y.Z`** (a missing secret, a refused key pair import, a failed self-check), nothing is current: fix the cause and run the same command again. Every step is idempotent.
-- **After it,** the release is installed and recorded, and `deploy.sh` names the units that failed and the `sudo systemctl restart …` to run once the cause is fixed. A second `--bootstrap` is then refused (`already bootstrapped`).
+**If it stops** on an error:
+- **Before `current is vX.Y.Z`** (a missing secret, a refused key pair import, a failed self-check), nothing is current: fix the cause and run the same command again. Every step is idempotent. A release whose build had finished is kept, and the command again uses it as it is.
+- **After it,** the release is installed and current, and a second `--bootstrap` is refused (`… already runs vX.Y.Z: deploy without --bootstrap`). `deploy.sh` names what failed and, for what is left of the deploy (its record, its units' install, or the units that did not start), the lines to run on the server once the cause is fixed: run those (ADMIN §2.4 step 6).
+
+**If it was cut** (a Ctrl-C, a closed terminal, a dropped connection) **or killed** (`kill -9`, a power loss), before `current is vX.Y.Z` or after it, neither case above applies: a run cut so may not have ended every step it started (#1422). After a single Ctrl-C whose last lines say what to run on the server, run those as they say (ADMIN §2.4 step 6). Otherwise (no such lines, or lines a second Ctrl-C cut), ask what `current` names, under the deploy lock, and go on as §13.4's bullet for a `deploy.sh` killed outright says (*A `deploy.sh` that doesn't end after a Ctrl-C*): no `current` at all is a first bootstrap cut before its switch, and this release one cut after it.
 
 **Then place the fleet wheel,** which `!rollout` needs. It is built on the laptop with the pinned build backend:
 
@@ -1344,7 +1354,11 @@ Then, on the server, through `sudo`:
 ~/zab-"$V"/workshop/adminserver/deploy.sh --host "$HOST" --etc ~/zab-admin/etc --wheel "$V"
 ```
 
-Run it on its own as well. Once the wheel is built, it prints its SHA-256 and asks `Type vX.Y.Z to place it on <host> for !rollout:`: type the release's name. It ends with `Placed zulip_agent_bridge-X.Y.Z-py3-none-any.whl for !rollout.`
+Run it on its own as well. Once the wheel is built, it prints its SHA-256 and asks `Type vX.Y.Z to place it on <host> for !rollout:`: type the release's name. It ends with `Placed zulip_agent_bridge-X.Y.Z-py3-none-any.whl for !rollout: SHA-256 <hex>.`
+
+**If `!rollout` or `!adopt-spare` ever refuses a wheel that is there** (`!status` says so of `!adopt-spare` ahead), because `deploy.sh`'s record doesn't name it (`… can't be checked: …, doesn't name it`) or its bytes aren't those recorded (`… is damaged (…)`), the line ends with one command, `cd ~/zab-vX.Y.Z && ssh -t "$HOST" … --wheel vX.Y.Z` (#1462). It ends the record's last line, onto which a release before 0.2.27 would write (a full disk can have cut it short; otherwise this adds a blank line, which every reader skips), moves the server's copy aside, into `/var/lib/zab-admin/releases/`, then runs that release's `--wheel`, as above. `--wheel` alone changes nothing there: `deploy.sh` never replaces a wheel it finds, nor records it.
+- Run it on your machine, as you run `--wheel`, once no `!rollout` or `!adopt-spare` applies, with `$HOST` set and that release's worktree there: `git -C ~/zab worktree add --detach ~/zab-vX.Y.Z vX.Y.Z` makes a missing one. Without the worktree, or where the record can't be written (a full disk), it stops before it moves anything. While a deploy holds the server's lock, it waits for that deploy's end without a word.
+- If it doesn't end in `Placed …`, send the `!rollout` or `!adopt-spare` again and do what its line says now: this command again, or, for `no wheel for vX.Y.Z on this server: deploy.sh --wheel first`, that release's `--wheel` alone, as above.
 
 **Then seal `~/zab-admin/secrets`** with §14: from here it is needed only to replace a secret (§16), and no machine keeps it in plaintext.
 
@@ -1415,7 +1429,10 @@ No bot may post `⚠ subscribed here, but not recognized by this bot: …` in a 
 - **§6.1 (a region's group or image):** remove a wrong one in its region, `aws ec2 delete-security-group --group-id …`, or `aws ec2 deregister-image --image-id …` and then `aws ec2 delete-snapshot` for its snapshot, and make it again.
 - **§9 (a wrong tag, before you pushed, or one of the public repository's, which you never push):** `git -C ~/zab tag -d "$V"`, and sign again. After a push, don't move it: anyone may have fetched it. Make the next release instead.
 - **§11, before `current`:** fix the cause and run the same command again (§11).
-- **§11, after `current`:** the release is installed. Fix what `deploy.sh` names, then restart the units it lists.
+- **§11, after `current`:** the release is installed and current. After an error, fix what `deploy.sh` names, then run the lines it printed for what is left (§11's *If it stops*). After a cut or a kill, §11's *If it was cut* says what to read first.
+- **A `deploy.sh` upgrade or downgrade, from your machine:**
+  - **It stopped on an error:** where it printed lines to run on the server, fix the cause it names, then run those (ADMIN §2.4 step 6). Where it printed none and `current` had not moved (no `… current is vX.Y.Z.`), the server runs what it ran: fix the cause and run the same command again. Where the deploy itself had ended and only the wheel's own run failed (`vX.Y.Z is deployed on <host>; its wheel, …, may not be placed, …`), the command under its last `paste:` is one for your machine, not for the server: it places the wheel, or says that it is there.
+  - **It was cut** (a Ctrl-C, a dropped connection) **or killed** (`kill -9`, a power loss, or the way out of the hang of #1388): where a single Ctrl-C or dropped connection let it print its lines whole, run those. Otherwise ask what `current` names, under the deploy lock, before anything else, and go on as §13.4's bullet *A `deploy.sh` that doesn't end after a Ctrl-C* says for each answer, the wheel's own run (`--wheel`) among them.
 - **An in-band upgrade (`!upgrade-server`) that failed:** before the switch, nothing changed, and its plan's result says why; request it again once fixed. After the switch, the release is current, and the result names what `deploy.sh` left undone: fix it over SSH, as for §11. If the bots don't come back in the new release, or the bot restarted while the apply ran, §13.4's *After an applied upgrade* gives the commands.
 - **A new server, after a bootstrapped one:** the old server's key pairs stay, one per workshop, `zab-admin-<name>` in its region. The new bootstrap refuses them (§6.3). Once the old server is gone, delete them first: `aws ec2 delete-key-pair --profile "$P" --region <its region> --key-name zab-admin-<name>`, for each workshop of the new `admin.toml`, as the harness does (`aws_rig.drop_key_pairs`).
 - **A key pasted where it shouldn't be:** regenerate it at once, and install the new one on the server: §16, whose step 1 regenerates each kind of key, and whose step 5 deletes a GitHub token.
@@ -1441,7 +1458,8 @@ These hold before, during and after the bootstrap. They keep the deployment's ke
 
 **Which case.**
 - **Compromised,** or suspected. Signs (ORGANIZERS §8.3): a plan or result that nobody requested, an audit footer whose number goes back, warnings about subscribers nobody added. Run steps 1 to 6 at once, in order, then step 7. Never over SSH: a sudo password typed on the server would be handed over too. A compromised server is never used again.
-- **Lost:** gone, or unreachable, and not suspected. The VMs and the participants' agents keep running, but the waker went with the server: a VM that idle stop powers off stays off until you start it (`power.py`, [`workshop/aws/README.md`](../workshop/aws/README.md)). Run steps 4 and 5, then step 7.
+- **Lost:** gone, or unreachable, and not suspected. The VMs and the participants' agents keep running, but the waker went with the server: a VM that idle stop powers off stays off until you start it (`power.py`, [`workshop/aws/README.md`](../workshop/aws/README.md)). Run steps 4 and 5, then step 7. First read the old instance in EC2, with §3.7's `$I`: `aws ec2 describe-instances --profile "$P" --region "$RS" --instance-ids "$I" --query 'Reservations[0].Instances[0].State.Name' --output text`. With `$I` `None`, §3.7 found no live instance of the server: it is gone, and there is nothing to read. An error, such as `ExpiredToken`, is no answer: renew the session, and read again. If it says `running` or `pending`, run step 1 before anything else: while it runs, its bots answer beside the new ones, its waker starts VMs, and an organizer's `!adopt-spare` or `!start spares` acts on the spares while step 5 lists and protects them. Step 5's protection and step 7's removal of `spares.json` are needed after a lost server too: on the new server `!teardown spares` would end a spare handed over by hand, which the restored roster doesn't name: protection and step 7's removal of `spares.json` prevent it. Nothing is stopped after a lost server.
+- **One deployer** runs this section, so that the organizers get one list of slugs and tags (step 7). The others do nothing on these workshops, by hand or otherwise, until step 7 is done.
 
 1. **Stop it through AWS,** with §3.7's `$I`. Its bots, waker and console stop with it:
 
@@ -1484,31 +1502,119 @@ These hold before, during and after the bootstrap. They keep the deployment's ke
    W=$(mktemp -d) && age -d -i ~/.ssh/zab-deployer "$B" | tar -xzf - -C "$W" "ws/$WS"
    ```
 
+   A row launched since #917 names its VM by its `instance`, whose address `join_server.py` reads from EC2: hence boto3, the fleet account's profile, the workshop's region and a `--scope-tag` for each of its scope tags (`admin.toml`'s `[global] tags`, and `workshop=`). With `R` that workshop's region, as in step 4, and `SCOPE=<the fleet's scope>`:
+
    ```sh
-   cd ~/zab-main && uv run python workshop/admin/join_server.py --roster "$W/ws/$WS/roster.csv" \
-     --known-hosts "$W/ws/$WS/out/known_hosts" --identity ~/.ssh/zab-deployer \
-     --server-key ~/zab-admin/fleet-key.pub --remove --dry-run
+   cd ~/zab-main && AWS_PROFILE=$P uv run --with boto3 python workshop/admin/join_server.py \
+     --roster "$W/ws/$WS/roster.csv" --known-hosts "$W/ws/$WS/out/known_hosts" \
+     --region "$R" --scope-tag "workshop=$WS" --scope-tag "zab-scope=$SCOPE" \
+     --identity ~/.ssh/zab-deployer --server-key ~/zab-admin/fleet-key.pub --remove --dry-run
    ```
 
-   The dry run says `would remove 1` on each row; then run it without `--dry-run`, which says `ok: removed 1` and ends `N of N ok`. A stopped VM fails to connect: start it by hand (`power.py`), and run again. The spares, which no row lists, keep the key: tear them down by hand, `teardown.py --only zab-spare-N` with the workshop's scope tags and region. After a lost server, `rm -r "$W"` now: it holds personal data and bot keys. After a compromise, step 6 uses it first.
+   The dry run says `would remove 1` on each row; then run it without `--dry-run`, which says `ok: removed 1` and ends `N of N ok`. A stopped VM fails to connect, `FAILED: alice's VM i-… is stopped: it has an address only while it runs`: start it by hand (`power.py`), and run again. A row whose VM is gone, replaced since the backup say, fails with `FAILED: alice's VM i-… is not a live VM of the workshop's scope`: the listing below finds its VM now.
+
+   **§13.3 ends no VM.** A spare may be a participant's VM: a hand-over by hand keeps the spare's tag, and is named only in a deployer's copy of the roster (ORGANIZERS §7.2), which no backup holds. No command decides what becomes of the VMs that the listing below calls `UNPLACED`, the old spares among them: a deployer decides each by hand, and this guide gives no steps for it. ORGANIZERS §7.2 has a spare handed over by hand ended only once its row's work is synced, and any old spare may be one. Until a VM is decided, it stays as this step leaves it: protected, as every VM of the workshop's scope is, and, after a compromise, stopped if it may still have the old key. Such a VM counts as decided only once the old key is off it, or it has been ended.
+
+   **Protect every VM of the scope,** in both cases, right after main's run, the dry run first; add a `--tag` for each other tag of `[global] tags`:
+
+   ```sh
+   cd ~/zab-main && AWS_PROFILE=$P uv run --with boto3 python workshop/aws/protect.py \
+     --region "$R" --tag "workshop=$WS" --tag "zab-scope=$SCOPE" --dry-run
+   ```
+
+   Without an `--only`, `protect.py` selects every VM with a `participant` tag and lists anything else as `skip`; turning protection on reads no roster. The dry run says, for each VM, `alice i-… (running): would set termination protection on`, or, for one that EC2 shows protected already, `alice i-… (running): would set termination protection on again (EC2's reads can lag, #378)`, and ends `dry run: nothing changed`. Then run the same without `--dry-run`: it says `… set termination protection on`, or `… on again (EC2's reads can lag, #378)`, then `reading it back until EC2 shows it, for 300 s at most` and, per VM, `alice i-…: termination protection on: set; EC2 shows it now`. Every teardown, the bot's included, then lists each VM `keep`, and no bot command lifts a spare's protection (`!protect` takes no spare).
+
+   **List what the backup doesn't name,** read-only: every live VM of the workshop's scope, each with what the copy of the backup says of it, by the scripts' own rules (`aws_common`). Add a `Name=tag:K,Values=V` filter for each other tag of `[global] tags`:
+
+   ```sh
+   cd ~/zab-main && aws ec2 describe-instances --profile "$P" --region "$R" --output json \
+     --filters "Name=tag:workshop,Values=$WS" "Name=tag:zab-scope,Values=$SCOPE" Name=tag-key,Values=participant \
+       Name=instance-state-name,Values=pending,running,stopping,stopped |
+     python3 -I -c 'import json, sys; sys.path.insert(0, "workshop/aws")
+   from aws_common import Naming, has_participant, is_spare_name, owner_problem, participants, read_roster, slug_of, tags_of
+   rows = read_roster(sys.argv[1], ips=False); naming = Naming(rows)
+   host = {slug_of(r): r.get("host", "") for r in participants(rows)}
+   vms = [i for r in json.load(sys.stdin)["Reservations"] for i in r["Instances"] if has_participant(i)]
+   live = {s for i in vms for s, _ in naming.of(i) if not owner_problem(s, i, host=host[s])}
+   for i in vms:
+       tag, named = tags_of(i)["participant"], naming.of(i)
+       if len(named) > 1:
+           what = "UNPLACED: named by the rows " + " and ".join(s for s, _ in named)
+       elif named:
+           slug, how = named[0]
+           if owner_problem(slug, i, host=host[slug]) or (how.startswith("its ip") and is_spare_name(tag)):
+               what = f"UNPLACED: the row {slug} names it by {how[4:]}, but it is tagged {tag}"
+           else:
+               what = f"row {slug} (by {how.split()[1]})"
+       elif is_spare_name(tag):
+           what = "UNPLACED: a spare no row names"
+       elif tag not in host:
+           what = f"UNPLACED: no row {tag}"
+       elif tag in live:
+           what = f"UNPLACED: a second VM tagged {tag}"
+       else:
+           what = f"UNPLACED: the row {tag} names no live VM"
+       print(i["InstanceId"], i["State"]["Name"], i.get("LaunchTime", "?"), tag, what)' "$W/ws/$WS/roster.csv"
+   ```
+
+   One line per VM: its instance, state, last start and `participant` tag, then what it is. The last start is EC2's `LaunchTime`, which every start of a stopped VM renews: it says when the VM last started, not when it was made, so a VM made before the backup and started since, as main's run has you start a stopped one, shows that start. The admin server, or anything else without a `participant` tag, is never listed (`has_participant`).
+   - `row alice (by instance)`, or `(by ip)` for a row launched before #917: one row names the VM, its owner check passes (`aws_common.owner_problem`), and a VM named by its address isn't a spare. Its VM lost the key if alice's line in main's run says `ok`.
+   - `UNPLACED: <why>`: every other VM, which this section doesn't settle:
+     - `a spare no row names`: a spare as the backup has it, one launched since, or one handed over by hand;
+     - `the row alice names no live VM`: alice's VM, adopted, launched or replaced since the backup;
+     - `no row alice`: the VM of a row the backup lacks;
+     - `a second VM tagged alice`: a stray, or one the server's role made before step 2;
+     - `the row alice names it by ip …, but it is tagged bob`, or a spare's tag: an address alice's row kept when its own VM went, now another VM's (#604);
+     - `named by the rows alice and bob`: two rows name one VM, and `join_server.py` refuses both (ORGANIZERS §7.2, "One VM, one row").
+
+   **After a compromise, stop what may still have the old key:** each running VM of an `UNPLACED` line (a `pending` one: run the listing again once it says `running`), and each row whose line in main's run isn't `ok` after its retry, but one that names no live VM: `… is not a live VM of the workshop's scope`, `no VM of the workshop's scope has its address … in EC2`, or `skip: no VM in the roster` (its VM, if it has one, is an `UNPLACED` line). An `UNPLACED` VM is stopped by the instance the listing printed: the block reads it again in EC2, within the scope, and stops it only if that read gives it back as a participant's VM or a spare, by the listing's own rule (`has_participant`). It refuses a malformed ID, or none, an ID of another scope, and a VM whose `participant` tag is missing or blank or that has a `zab-admin` tag; and where EC2's read fails, for an unknown ID (`InvalidInstanceID.NotFound`) or an expired session (`ExpiredToken`), it says so under EC2's own error: copy the ID again, or renew the session, and run it again. Nothing is stopped then. Add a filter for each other tag of `[global] tags`:
+
+   ```sh
+   VM=i-…   # the instance of one UNPLACED line that runs
+   if ! [[ $VM =~ ^i-[0123456789abcdef]{8,17}$ ]]; then echo "stop: '$VM' is no instance ID: nothing stopped"
+   elif ! VM_READ=$(aws ec2 describe-instances --profile "$P" --region "$R" --instance-ids "$VM" \
+          --filters "Name=tag:workshop,Values=$WS" "Name=tag:zab-scope,Values=$SCOPE" Name=tag-key,Values=participant \
+          --output json); then echo "stop: EC2's read failed, above: nothing stopped"
+   elif ! (cd ~/zab-main && python3 -I -c 'import json, sys; sys.path.insert(0, "workshop/aws")
+   from aws_common import has_participant
+   read = [i for r in json.load(sys.stdin)["Reservations"] for i in r["Instances"]]
+   sys.exit([i["InstanceId"] for i in read if has_participant(i)] != sys.argv[1:])' "$VM" <<< "$VM_READ"); then echo "stop: '$VM' is no VM of the workshop's scope: nothing stopped"
+   else aws ec2 stop-instances --profile "$P" --region "$R" --instance-ids "$VM" --query 'StoppingInstances[0].CurrentState.Name' --output text; fi
+   ```
+
+   It says `stopping`, or a refusal that ends `nothing stopped`: `stop: '…' is no instance ID`, `stop: EC2's read failed, above`, or `stop: '…' is no VM of the workshop's scope`, the last also where `~/zab-main` is missing or the import from it fails, with that error above it. `power.py --stop --only zab-spare-N` can't take its place: it refuses a spare that `spares.json` lacks, and can't name a VM that no row names. A row that isn't `ok` is stopped by its slug, with the backup's roster; add a `--tag` for each other tag of `[global] tags`:
+
+   ```sh
+   cd ~/zab-main && AWS_PROFILE=$P uv run --with boto3 python workshop/aws/power.py --roster "$W/ws/$WS/roster.csv" \
+     --region "$R" --tag "workshop=$WS" --tag "zab-scope=$SCOPE" --stop --only alice   # each slug whose line wasn't ok
+   ```
+
+   It says `alice i-… (running): stop requested`, then `stop 1, unchanged 0, failed 0`. After a lost server nothing is stopped: the key isn't compromised, and those VMs keep running, with their agents, though the new server doesn't manage the `UNPLACED` ones: each waits for a deployer to decide it by hand.
+
+   Note the tags of the `UNPLACED` lines, which step 7 gives to the organizers; and, after a compromise, the workshop and slug of each row whose line in main's run is left other than `ok` or one that names no live VM (above): if there is one, step 7 stops before the new bots start, and its wait is for those rows. Then `rm -r "$W"`: it holds personal data and bot keys, and nothing after reads it.
 
    **What the key reached,** after a compromise. It logs in as `ubuntu`, which has sudo, so the server could read anything on the VMs it reached, the participants' agent sign-ins included: where that matters, the participants sign their agents out and in again, or revoke those sessions in their accounts. The server's role could also act as root on every VM of its scope, through the VM's user data. Removing the key undoes neither: where it matters, replace the VMs once their work is on GitHub.
-6. **The participant bots' keys,** which the server held: regenerate them now, from the laptop, with step 3's new provisioner key, so that the copies it held stop working. Per workshop, with the flags the bot uses, a dry run first:
+6. **The participant bots' keys, and every other key of a bot `zab-provisioner` owns,** which the server held or could read: until step 3, its provisioner key could read the current key of every one of them (`GET /bots`), every participant bot of every workshop, the bots of a row added since the backup among them, and any bot that key made. Give them all a new key now, from the laptop, with step 3's new provisioner key, the admin bots aside: `regenerate_bots.py` leaves each bot whose e-mail is in `$S/secrets/global.zuliprc` or a `$S/secrets/bots/*.zuliprc`, the admin bots' keys step 3 saved, and regenerates every other bot that `GET /bots` lists, keeping none of the new keys. It reads no roster, no name decides which bot gets a new key, and it runs once for the server, not per workshop. The dry run first:
 
    ```sh
-   ORG=<its github_org>
-   HOLD=--hold     # while its sandboxes are held (ORGANIZERS §3.3); HOLD= once they are released
-   entry() { python3 -I -c 'import sys, tomllib; w = {e["name"]: e for e in tomllib.load(open(sys.argv[1], "rb"))["workshop"]}[sys.argv[2]]; print(w.get(sys.argv[3], ""))' ~/zab-admin/etc/admin.toml "$WS" "$1"; }
-   URL=$(entry refserve_url); GIFTS=$(entry gifts_step)   # as the bot passes them (ADMIN §2.1)
-   cd ~/zab-main && uv run python workshop/admin/zulip_provision.py --roster "$W/ws/$WS/roster.csv" \
-     --zuliprc "$S/secrets/provisioner.zuliprc" --out-dir "$W/ws/$WS/out" \
-     --repo-owner "$ORG" --refserve-url "$URL" ${GIFTS:+--gifts-step "$GIFTS"} \
-     --no-rebind $HOLD --regenerate-keys --dry-run
+   cd ~/zab-main && uv run python workshop/admin/regenerate_bots.py \
+     --zuliprc "$S/secrets/provisioner.zuliprc" --admin-secrets "$S/secrets" --dry-run
    ```
 
-   A full run sets each sandbox's description again, and posts "Start here" where there is none: `--refserve-url` and `--gifts-step` keep them the workshop's.
+   It says `as zab-provisioner (<its user ID>)`, then a line for each bot, `left: admin bot <name> <<e-mail>> (<file>)` for each admin bot of step 3 and `would regenerate: <name> <<e-mail>>` for every other, then the lines to read, and last `would regenerate N of N bots; left A admin bots`. The lines to read:
+   - `WARNING: … is named like an admin bot, but no zuliprc under … holds its e-mail`: an admin bot that step 3 missed, if it is one. Regenerate its key as step 3 does, save it in `$S/secrets/bots/`, and run the dry run again: the run would give it a key that nobody saved.
+   - `WARNING: … is left as the admin bot of …, but isn't named like one`: the dry run and the run then exit 1, and the pass hasn't ended, since a provisioning run finds a row's bots by name and could take an admin bot under a participant bot's name for that participant's. Either a file of `$S/secrets/` holds another bot's e-mail, and the run would leave that bot the key the server could read: put that admin bot's own zuliprc there, as step 3 saves it. Or it is an admin bot under another name: give it back its name, `Workshop admin` or `Workshop admin · <its workshop>`, in step 3's session, *Personal settings → Bots*. Then run the dry run again.
+   - `look at: …`: a bot unlike those zab makes, for the reasons the line gives: not a generic bot, a type neither listing gives, or a name after no slug and no admin bot. It may still be zab's, renamed, or listed without its type: find out whose it is. The run regenerates it like any other. Deactivate one that is nobody's only after the run, in step 3's session, *Personal settings → Bots*: deactivated before, the run would skip it, since `GET /bots` lists active bots alone, and a reactivation would bring back the key the server could read (ADMIN §3.3).
+   - `note: …'s bot <…> is not among the provisioner's active bots`: that admin bot isn't `zab-provisioner`'s, or is deactivated: one made by another account is that account's to regenerate (ADMIN §1.7).
+   - `FAILED: <name> <<e-mail>>: <why>`: a bot whose user ID neither `GET /users` nor `GET /users/{its e-mail}` gives: the run would fail on it too.
 
-   Then the same without `--dry-run`: each row reads `codex: key regenerated, claude: key regenerated`. Without `--hold`, a held workshop would be released, its participants subscribed and greeted. `--no-rebind` keeps each row's recorded Zulip ID. The VMs' bridges then hold dead keys, and the participants' agents don't answer, until step 7 rolls the new ones out. Then `rm -r "$W"`, and seal the bundle again (§14's block, `D="$S"`).
+   Then the same without `--dry-run`: each line `would regenerate` reads `regenerated: <name> <<e-mail>>`, and the last `regenerated N of N bots; left A admin bots`. A `FAILED: <name> <<e-mail>>: <why>` line leaves that bot's key unknown, new or not, and the run then ends `; F FAILED: run it again` and exits 1: run it again, which gives every bot a new key once more, and loses nothing, since it kept no key. A bot it fails on again may still have the key the server could read: give it a new key by hand, signed in as `zab-provisioner`, *Personal settings → Bots*, its *Regenerate API key*, downloading nothing. The pass has ended once a run without `--dry-run` exits 0, or once a run has printed its last line, `regenerated … bots; left A admin bots; F FAILED: run it again`, and no `WARNING: … The pass exits 1 until then`, and each bot of its `FAILED:` lines has had a new key by hand since.
+
+   **What it costs.** The VMs' bridges now hold dead keys, and the participants' agents don't answer, until step 7 rolls new ones out: on the new server, each workshop's bot writes the rows' keys to `out/` with `!provision zulip all` (§17's step 7, without its pass over every bot). A row it refuses is skipped, and gets none there: its agents stay silent until a deployer rebinds it (ADMIN §2.5) and rolls out.
+
+   **What it doesn't undo.** It changes no subscription: a user whom the old provisioner key subscribed to a sandbox, which `zab-provisioner` may add subscribers to, stays subscribed (#1489).
+
+   Then seal the bundle again (§14's block, `D="$S"`).
 7. **A replacement server.** It is a bootstrap into an account that holds the old server's resources, and it has not been run end to end: read each step it names before you run it. Where it differs from a first bootstrap:
    - **The old instance, its address and its group:** §13.1's first block removes them, once you have looked at a compromised one.
    - **§3,** without §3.2: the role and its instance profile exist, and §3.3 finds your key pair. **§4** changes the A record to the new Elastic IP. **§3.6** changes the `HostName` of your `~/.ssh/config` entry: a second entry would lose to the first.
@@ -1517,8 +1623,19 @@ These hold before, during and after the bootstrap. They keep the deployment's ke
    - **§7:** your copy of `admin.toml`, which the backups don't hold. It lacks any workshop `!new-workshop` added, and any line `!set-workshop` or `!set-server` changed, since you last fetched the server's (§15, step 6): add each from the plan that made it, which showed the entry (§7.3) or the line old and new (ADMIN §2.10, §2.11).
    - **§8** with the bundle's secrets (§14, "Open it"), step 3's new ones after a compromise. **§9** for the release.
    - **§10:** render as there, into `NEWP=~/zab-admin/policies.new`, and read it with §10's listing, on `"$NEWP"/zab-admin-*.json`. Then apply it with §6.5's step 3 (the apply block, its read-back and the removal of the copies), not §10's `create-policy` loop: the policies `zab-admin-N` exist, and `create-policy` refuses their names. Then `rm -rf ~/zab-admin/policies && mv "$NEWP" ~/zab-admin/policies`.
-   - **§11 and §12,** then the restore of the latest backup (the adminserver README, "Backups and recovery"). Its last step gives the VMs the new server's fleet key over your break-glass key: `describe-key-pairs --include-public-key` prints it, as in step 4, into a file other than the old key's. Then `!waker on` again for the VMs that had it, since the backups don't hold the waker's opt-ins.
-   - **After a compromise,** the restored `out/` holds the participant bots' keys of before step 6, which no longer work: §17's step 7, on the new server, regenerates them again and rolls them out.
+   - **§11 and §12,** then the restore of the latest backup (the adminserver README, "Backups and recovery"). From §11 to the restore's first `systemctl` line, which stops them, the new server's bots run with no roster and no record: send them no command until the restore has ended. Between its `sudo tar -xzpf` and its `sudo systemctl enable --now`, on the server, remove each workshop's restored `spares.json`, the path whole, with `WS` set there to each workshop's name in turn:
+
+     ```sh
+     sudo rm /var/lib/zab-admin/ws/"$WS"/out/spares.json
+     ```
+
+     `No such file or directory` is fine for a workshop that never had spares. §13.3 takes each workshop's `roster` and `out_dir` to be `ws/<name>/roster.csv` and `ws/<name>/out`, as `!new-workshop` makes them; for another, use its own paths throughout. With no `spares.json`, the new server offers, starts, adopts and ends no spare from before: `fleet.read_spares`, `power.py` and `teardown.py --spares-file` read a missing file as none. Never `cd` into `ws/`, or glob under it, in your own shell, `sudo`'s arguments included: it is `zab-admin`'s, 0700, so your shell can't read it, and a `*` there reaches `sudo` unexpanded.
+
+     **After a compromise, the new bots start only if step 5 left no row, in any workshop of this server, whose line in main's run is other than `ok` or one that names no live VM.** Then no row of the restored roster reaches a VM that may still have the old key. Otherwise it would: `!start`, `!rollout` and `!trust-fix`, which start a stopped VM, `!waker on` and `!retire` all find a row's VM by its `instance` or `ip`, `all` included, whatever its protection or the waker, and §17's step 7 starts and rolls out to `all`. So otherwise stop here, before the restore's `sudo systemctl enable --now`. §11's bootstrap enabled and started both units, with no roster row yet and so no VM to act on; the restore's first `systemctl` line, `sudo systemctl disable --now zab-waker.service zab-admin-bot.service`, stopped and disabled both: `systemctl is-enabled zab-admin-bot.service zab-waker.service` says `disabled` twice. A reboot then starts neither; every deploy enables and starts both again (`deploy.sh`'s `restart`), so deploy nothing to this server while it waits. The bots, the restore's last step and the rest of step 7 wait until no row of the restored roster reaches a VM that may still have the old key, and a deployer has decided by hand each VM that step 5 stopped, for which this guide gives no steps (step 5). The participants' agents have no working keys until then; the bots then start with the restore's own `sudo systemctl enable --now zab-admin-bot.service zab-waker.service`, which also has them start at each boot again. After a lost server no VM was stopped, and the bots start with that line at once.
+
+     The restore's last step gives the VMs the new server's fleet key over your break-glass key: `describe-key-pairs --include-public-key` prints it, as in step 4, into a file other than the old key's; it runs `join_server.py` with the backup's `roster.csv` and `out/known_hosts`, decrypted again as step 5 does. Then `!waker on` again for the VMs that had it, since the backups don't hold the waker's opt-ins.
+   - **The organizers,** once the bots answer: in each workshop's organizers channel, post the tags of the listing's `UNPLACED` lines. For as long as an `UNPLACED` line stands, its VM not yet decided by a deployer by hand (step 5), nobody sends `!launch` for those, `!launch all` included, nor `!retire` with `unsynced`, nor `spares=` anywhere in that workshop: a launch may write a VM that still has the old key into its row, where any start, `all`'s included, would then run it; a `!retire` with `unsynced` ends whatever VM carries the row's tag; and a `spares=` may record an old spare again. A late joiner gets a VM of their own, a `!launch` of their row. Every VM of the scope is protected now: a `!teardown` of a row needs a `!protect off` of it first; `!retire` and the month end lift it themselves. Each of them selects by the `participant` tag, so none reaches a VM handed over by hand, which keeps its spare's tag: ORGANIZERS §7.2 says how that one ends.
+   - **After a compromise,** once the new bots start (above), the restored `out/` holds the participant bots' keys of before step 6, which no longer work: on the new server, run §17's step 7 without its pass over every bot, which step 6 made: `!start all`, then in each workshop `!provision zulip all` (`!provision zulip hold all` while held), then `!waker on all` and the rollout, then its check of the keys.
 
 ### 13.4 The in-band upgrade: the deploy key, `release_repo`, and when `deploy.sh` is still the way
 
@@ -1547,10 +1664,16 @@ Either way, set it in this shell for the steps below, with the release the serve
 ```sh
 RR=<the repository's address>   # https://github.com/<OWNER>/<REPO>.git, or git@github.com:<OWNER>/<REPO>.git
 RUNNING=<release>               # vX.Y.Z, the release the server runs
+G=$(git -C ~/zab verify-tag "$RUNNING" 2>&1 >/dev/null) && [ "$(git -C ~/zab for-each-ref --format='%(tag)' "refs/tags/$RUNNING")" = "$RUNNING" ] && printf '%s\n' "$G" | grep '^Good "git" signature for '   # Good "git" signature for …; nothing: stop
+```
+
+Where it prints nothing, stop: `git -C ~/zab tag -v "$RUNNING"` says why (§9). Where that says `error: tag 'vX.Y.Z' not found.`, run `git -C ~/zab fetch -q origin --tags`, then the check again. Then the release's worktree, from that checked tag, which the steps below run from:
+
+```sh
 [ -d ~/zab-"$RUNNING" ] || git -C ~/zab worktree add --detach ~/zab-"$RUNNING" "$RUNNING"
 ```
 
-**Set it up once, after a `deploy.sh` deploy of a release with it,** while no plan is pending or applying on any of the server's bots: each workshop's `!plans` answers `No plan is pending on this bot.`, and no progress message is waiting for its result. Step 3 restarts the bot, which cuts an apply short. From another network, refresh the SSH rule first; it prints §3.1's lines:
+**Set it up once, after a `deploy.sh` deploy of a release with it.** Step 3 restarts the bot, which cuts short a plan applying or approved on any of the server's bots, so its last block first holds every workshop's approvals until the restart, and waits until nothing is under way, 15 minutes at most (`--hold`, ADMIN §2.4 step 6, *A restart by hand*). From another network, refresh the SSH rule first; it prints §3.1's lines:
 
 ```sh
 ~/zab-"$RUNNING"/workshop/adminserver/ssh-rule.sh
@@ -1586,29 +1709,34 @@ RUNNING=<release>               # vX.Y.Z, the release the server runs
    cd ~/zab-"$RUNNING" && uv run python -m zab.admin.config --config ~/zab-admin/etc/admin.toml check && echo ok
    ```
 
-   Stage it, and compare it with the server's. The diff shows the same one `+` line:
+   Stage it, with the server's file as you copied it, and compare it with the server's. The diff shows the same one `+` line:
 
    ```sh
-   T=$(ssh "$HOST" mktemp -d) && scp ~/zab-admin/etc/admin.toml "$HOST:$T/" && echo "$T"
+   T=$(ssh "$HOST" mktemp -d) && scp ~/zab-admin/etc/admin.toml ~/zab-admin/etc/admin.toml.server "$HOST:$T/" && echo "$T"
    ssh "$HOST" "diff -u /etc/zab-admin/admin.toml $T/admin.toml"   # only the release_repo line
    ```
 
-   Then check it with the server's loader, install it, and restart the bot, which reads `admin.toml` only when it starts:
+   Then check it with the server's loader, wait for the plans in flight, check that the server's file is still the one you copied (`cmp`, after `sudo -v` has asked for your password, so that nothing waits between the two: a `!new-workshop`, `!set-workshop` or `!set-server` applied since your copy would be lost, #1156), install it, and restart the bot, which reads `admin.toml` only when it starts:
 
    ```sh
    ssh -t "$HOST" "/opt/zab-admin/current/.venv/bin/python -E -s -m zab.admin.config --config $T/admin.toml check &&
+     sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --hold --wait 900 >/dev/null &&
+     sudo -v && cmp /etc/zab-admin/admin.toml $T/admin.toml.server &&
      sudo install -o root -g root -m 0644 $T/admin.toml /etc/zab-admin/admin.toml && rm -r $T &&
      sudo systemctl restart zab-admin-bot.service &&
      sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -m zab.admin bot --check"
    ```
 
-   It ends `bot check: OK (<n> bots)`. Your copy is now the server's. Then, and only then:
+   It prints `The bots hold every workshop's approvals until their restart, …`, then `No plan is in flight on the bots.` or the plans pending, and ends `bot check: OK (<n> bots)`. A pending plan's line there is the deploy's (`… it is STALE …`): this restart keeps the release, so it stays pending, and its approval rechecks it as any does. Your copy is now the server's. Then, and only then:
 
    ```sh
    rm ~/zab-admin/etc/admin.toml.server
    ```
 
    Otherwise:
+   - **`Not quiet after the wait: the hold is withdrawn, and nothing changed.`**: a plan was still applying, approved, ending or being planned after 15 minutes of `Approvals held; waiting for …` lines, or a request or a `!status` was under way, and nothing was installed. (After `The request can't be withdrawn (…)`, the line says `the hold lasts until its time`: the bots then refuse approvals until then, ADMIN §2.4 step 6.) Run this block again once it has ended.
+   - **`unrecognized arguments: --hold`**: the running release's check has no hold (a release before #1298), and nothing was changed. Run the block with its check in that release's form, two checks 20 s apart, which ADMIN §2.4 step 6, *A restart by hand*, gives.
+   - **`cmp` prints `… differ: byte <n>, line <n>`:** the server's `admin.toml` changed after your `scp`, and nothing was installed. Remove the staging directory, `ssh "$HOST" rm -r "$T"`, and start this step again from its first block.
    - **The server's check prints a loader error** (`admin.toml: …`): nothing was installed, and
      the bot runs as before. Fix the line in your copy, run the local check above again, then
      the staging block and this block.
@@ -1619,10 +1747,18 @@ RUNNING=<release>               # vX.Y.Z, the release the server runs
      ssh "$HOST" 'systemctl status zab-admin-bot.service --no-pager | head -5; sudo journalctl -u zab-admin-bot.service -n 30 --no-pager'
      ```
 
-     Then the way back: delete the `release_repo` line from your copy, and run the staging block
-     and this block again; the staging block's diff then shows only `-release_repo = …`, and this
-     block ends `bot check: OK (<n> bots)` on the file as it was. That leaves the in-band upgrade
-     off, and `deploy.sh` the way. Then `rm ~/zab-admin/etc/admin.toml.server`.
+     Then the way back. Copy the server's file again, the one just installed, so that the `cmp`
+     compares with it, and delete the `release_repo` line from your copy:
+
+     ```sh
+     scp "$HOST:/etc/zab-admin/admin.toml" ~/zab-admin/etc/admin.toml.server
+     cp ~/zab-admin/etc/admin.toml.server ~/zab-admin/etc/admin.toml
+     ${EDITOR:-nano} ~/zab-admin/etc/admin.toml   # delete the release_repo line
+     ```
+
+     Then run the staging block and this block again; the staging block's diff then shows only
+     `-release_repo = …`, and this block ends `bot check: OK (<n> bots)` on the file as it was.
+     That leaves the in-band upgrade off, and `deploy.sh` the way. Then `rm ~/zab-admin/etc/admin.toml.server`.
 4. **The check, at once:** the running release's tag in `release_repo`, read on the server as the plan helper reads it.
    - **With a repository of your own,** push the tag there first. It prints `* [new tag] vX.Y.Z -> vX.Y.Z`, or `Everything up-to-date`:
 
@@ -1684,7 +1820,7 @@ git -C ~/zab show "$C:pyproject.toml" | grep '^version'   # version = "X.Y.Z", $
 
 Then go on to step 3.
 
-**The public repository's maintainer** runs it with `--publish` (#991). That run also exports the release from the private repository the public one is exported from, commits and signs its public tag, and pushes both tags: first the public `main` and the tag together (`git push --atomic`), then the private tag. It refuses before any push when something is wrong: the export, a tag that doesn't verify, a public `main` that moved, the identity, `gh`'s `workflow` scope, or a public clone that is the private repository or reaches its origin over SSH. It ends with the line of step 4, `!upgrade-server vX.Y.Z sha256=<SHA-256>`: steps 1 and 2 are done, and the published tag is there. A release whose running release has no `--publish` is signed by hand after the review, then published by its own driver, from `~/zab-"$V"`, with `--since "$RUNNING"`.
+**The public repository's maintainer** runs it with `--publish` (#991). That run also exports the release from the private repository the public one is exported from, commits and signs its public tag, and pushes both tags: first the public `main` and the tag together (`git push --atomic`), then the private tag. It refuses before any push when something is wrong: the export, a tag that doesn't verify, a public `main` that moved, the identity, `gh`'s `workflow` scope, or a public clone that is the private repository or reaches its origin over SSH (when a `url.<base>.insteadOf` of your git configuration rewrites the repository's HTTPS address to SSH too, so that setting the clone's origin to it changes nothing, the refusal names that rule, #1040; with several such rules each run names the one git applies then, so change them until `git ls-remote --get-url <repository>` prints the HTTPS address). Before the export, it takes the dedicated key out of the agents it reaches, this terminal's and its own, with `ssh-add -d`, and checks with `ssh-add -l` that neither lists it, or stops: the export runs the release's offline suite as you, and keeping `SSH_AUTH_SOCK` out of its environment doesn't keep it from the agent's socket. The public tag then asks for the key's passphrase again, into the driver's own agent, which ends with the run. A stop in between leaves the key out (but a locked agent, which lists no key, keeps it through `ssh-add -d`, and has it again once unlocked), and a rerun whose private tag verifies asks for the key only for the public tag (#1040; a driver from before it keeps the key in the agent throughout). It also refuses before the review, unless the release's export is done already, when the Python 3.12 that uv gives the export's offline suite can't make a venv with pip, as Ubuntu 24.04's own can't without `python3-venv`: `sudo apt install python3-venv` (#1179; a driver from before it doesn't check). It also refuses a public clone whose origin fetches from or pushes to anything but the public repository that the release's own `pyproject.toml` names (`[project.urls] Repository`): `git push` sends the release to every push address, so there must be one. The fetch address must be the repository's HTTPS address, since the export fetches the clone with no SSH agent; that one push address may be it too, or, on github.com, its SSH form. Neither may hold a credential. The refusal prints `(another address: not shown)` for any other (#1177; a driver from before it doesn't check). It ends with the line of step 4, `!upgrade-server vX.Y.Z sha256=<SHA-256>`: steps 1 and 2 are done, and the published tag is there. A release whose running release has no `--publish` is signed by hand after the review, then published by its own driver, from `~/zab-"$V"`, with `--since "$RUNNING"`.
 
 1. **Review it with the running release's `deploy.sh`,** since the running release. The server's plan reviews it so, and compares the SHA-256:
 
@@ -1748,14 +1884,14 @@ Then go on to step 3.
      No `!plans` round first (ADMIN §2.4 step 6, #989): the plan's notes name the plans in flight on every bot when it was made, and while any plan applies or is approved, a month-end run included, the approval is answered `busy: P-<n> is applying on <its bot>. …` and not recorded; send it again once that plan's result is posted, before this plan expires. A plan **Pending now** stays pending, but is stale once the bots run the new release: its organizers request it again.
    - The result says `the apply helper: vX.Y.Z is installed and current, with its fleet wheel (SHA-256 <hex>), and its units restarted, but the bots', which restart themselves into it`.
    - The bots then restart into it, and `!version` answers `zab vX.Y.Z+<commit> · …`.
-5. **To compare the server's fleet wheel with your own build** (optional, over SSH): type the version when asked. It ends `zulip_agent_bridge-X.Y.Z-py3-none-any.whl is already there: SHA-256 <hex>.`, the result's SHA-256, or stops with `… is there with other content`:
+5. **To compare the server's fleet wheel with your own build** (optional, over SSH): type the version when asked. It ends `zulip_agent_bridge-X.Y.Z-py3-none-any.whl is already there: SHA-256 <hex>.`, the result's SHA-256, or stops with `… is there with other content`, having changed nothing: the server's wheel is not your build. Where `!rollout vX.Y.Z all`'s plan then refuses the wheel, do what that line says (§11). Otherwise roll that version out to no VM until you know why the two differ:
 
    ```sh
    ~/zab-"$V"/workshop/adminserver/deploy.sh --host "$HOST" --etc ~/zab-admin/etc --out ~/zab-admin --wheel "$V"
    ```
 
 **When `deploy.sh` is still the way.** The plan or the apply refuses each of these, all but the `/usr` case before anything changes. Each `deploy.sh` line here and below reaches the server over SSH: refresh the SSH rule first (the setup's first block).
-- **A release the in-band path can't install:** a release without it, whose `deploy.sh` has no `--in-band` (the apply's first run, `--build-wheel`, fails, and nothing is installed). The same for a downgrade to one, which also needs `release_repo` out of `admin.toml` first, since its loader refuses the key: step 3's blocks, with the line deleted, and each diff showing only `-release_repo = …`. A downgrade to a release before 0.2.24 needs `files_host_url` out first, for the same reason: `!set-server files_host_url=none` in `#zab-admins`, approved (ADMIN §2.11). So does a downgrade to a release whose loader takes the key in its SSH form alone, with `release_repo` in the HTTPS form: its deploy would stop at its self-check (`release_repo: expected …`), before the switch. Delete the line, or change it to the SSH form after steps 1 and 2, with the same blocks. Then deploy it from your machine, with its own `deploy.sh` (§9's worktree); add `--downgrade` before `"$V"` for an older one. It shows the review since the running release, asks `Type vX.Y.Z to deploy it to <host>, which runs vX.Y.Z:`, and ends with the units' restart:
+- **A release the in-band path can't install:** a release without it, whose `deploy.sh` has no `--in-band` (the apply's first run, `--build-wheel`, fails, and nothing is installed). The same for a downgrade to one, which also needs `release_repo` out of `admin.toml` first, since its loader refuses the key: step 3's blocks, with the line deleted, and each diff showing only `-release_repo = …`. A downgrade to a release before 0.2.24 needs `files_host_url` out first, for the same reason: `!set-server files_host_url=none` in `#zab-admins`, approved (ADMIN §2.11). So does a downgrade to a release whose loader takes the key in its SSH form alone, with `release_repo` in the HTTPS form: its deploy would stop at its self-check (`release_repo: expected …`), before the switch. Delete the line, or change it to the SSH form after steps 1 and 2, with the same blocks. Then deploy it from your machine, with its own `deploy.sh` (§9's worktree); add `--downgrade` before `"$V"` for an older one, and for one before 0.2.27, make the read of *A release `deploy.sh` won't build again* first (#1464). It shows the review since the running release, asks `Type vX.Y.Z to deploy it to <host>, which runs vX.Y.Z:`, and ends with the units' restart:
 
   ```sh
   ~/zab-"$V"/workshop/adminserver/deploy.sh --host "$HOST" --etc ~/zab-admin/etc --out ~/zab-admin "$V"
@@ -1765,12 +1901,76 @@ Then go on to step 3.
 - **GitHub's SSH host key rotated** (the SSH form): the pinned keys (`workshop/adminserver/github-known-hosts`) come from the running release, so the fetch is refused until a release with the new keys is deployed with `deploy.sh`.
 - **A tag moved in `release_repo` to another commit:** a released tag never moves, so the server keeps the copy it took and refuses the moved one, every time. Ask its signer why. Once that is understood, either release under another version, or remove the server's copy: `ssh -t "$HOST" sudo git -C /var/lib/zab-admin-upgrade/repo.git tag -d vX.Y.Z`, which prints `Deleted tag 'vX.Y.Z' (was <hex>)`.
 
-**The plans in flight, at a `deploy.sh` upgrade or downgrade** (ADMIN §2.4 step 6, #989). No `!plans` round first, but for a release without the check (the last bullet): the deploy checks itself, once the release is built and before anything is installed. Its output lists them under `The plans in flight on the bots:`, one line each, such as `P-41, applying on zab-test's bot (!rollout) for 3 min`, or says `No plan is in flight on the bots.`
+**The plans in flight, at a `deploy.sh` upgrade or downgrade** (ADMIN §2.4 step 6, #989). No `!plans` round first: the deploy checks itself, once the release is built and before anything is installed (for a release without the check, you run the running release's check yourself: the last bullet). Its output lists them under `The plans in flight on the bots:`, one line each, such as `P-41, applying on zab-test's bot (!rollout) for 3 min`, or says `No plan is in flight on the bots.`
 - **A plan applying or approved,** a month-end run included: the deploy waits for it, up to 15 minutes (`--plan-wait MINUTES`, from 0 to 120), printing `Waiting for P-<n>, …` once a minute, and goes on once none is left. If one still is, it ends `deploy.sh: a plan is applying or approved, or state.db can't be read (above): nothing was deployed. …`: the server runs what it ran; run the same command again once that plan's result is posted.
 - **A plan pending or being planned:** named, and the deploy goes on. The restart interrupts a plan being planned; a pending plan stays pending, but its approval afterwards finds it stale. Each is requested again.
 - **A plan that is stuck** (its result never comes, and its workshop's approvals keep being answered `busy:`): add `--interrupt-plans "<why>"` before `"$V"`, letters, digits, spaces and `._,:;()#+=/@-` only. The deploy names the plans and goes on, and its record in `/opt/zab-admin/deploys.jsonl`, copied into the audit log, keeps the reason and the plans it cut: `unknown` when the check couldn't read them (`The plans check failed (above): going on, …`).
 - **A Ctrl-C during the wait** takes effect only when the wait ends, at most `--plan-wait`'s minutes: the deploy then stops there, with nothing installed.
-- **A release without the check, a downgrade's target among them** (0.2.20 and older): it runs its own server half, which has none, so the `!plans` round of before still comes first. Send `!plans` to each workshop's bot and the server's, and wait for the result of any apply under way (a progress message with no result yet). What `deploy.sh` says depends on whose it is. This release's, or a later one's, says so before its prompt, `Note: vX.Y.Z has no check of the plans in flight (#989): …`, and refuses `--plan-wait` and `--interrupt-plans` for it. The target's own, as the rollback in *After an applied upgrade* and the downgrade in *When `deploy.sh` is still the way* run it, says nothing, and refuses the two options as `unknown option`.
+- **A `deploy.sh` that doesn't end after a Ctrl-C** (#1388): rarely, bash 5.2 (Ubuntu 24.04's) hangs when the Ctrl-C lands in the few instructions where it starts waiting for a command it just started, a bug of bash's that 5.3 fixes. No prompt comes back, and another Ctrl-C does nothing. The `bash … deploy.sh` that hangs uses a whole CPU; with its exit trap set, only SIGKILL ends it, and closing the terminal leaves it running. It is on your machine, or on the server, where its arguments begin with `--server`: from a terminal, the server half runs under `ssh -t`, so a Ctrl-C while it runs reaches it there. From another terminal, `ps -A -o pid,pcpu,etime,args | grep '[d]eploy\.sh'` (Linux and macOS alike), and for the server `ssh -t "$HOST" "ps -A -o pid,pcpu,etime,args | grep '[d]eploy\.sh'"`, list it, its `%CPU` climbing toward 100 from one listing to the next; `kill -9 <that PID>`, or `ssh -t "$HOST" sudo kill -9 <that PID>`. Its clean-up doesn't run then. On your machine, its temporary directory stays, and with `--with-wheel` no note says the wheel wasn't placed. At a bootstrap it holds a copy of the files of `--secrets`, in plaintext (a directory `mktemp -d` made, under `$TMPDIR` or `/tmp`): finding and removing it is not written yet (#1483). On the server, it is a server half killed outright: the bots' hold, where it had asked for one, lasts until its time (ADMIN §2.4 step 6), and a check meanwhile says `The bots hold every workshop's approvals for another check's restart, until <HH:MM:SS>Z: …`: run it again after that time. Before running the command again, ask what `current` names, which `!version` may not say yet, under the deploy lock, which waits for a rename the killed run had begun: `ssh -t "$HOST" sudo flock /run/zab-admin-deploy.lock readlink /opt/zab-admin/current`.
+  - **The release before:** run the command again. A release of 0.2.27 or later takes the release as it is where the killed run had finished it (`Using the finished install of …`). Where the kill came inside its build, it refuses the release on the server, after the prompt (`… has no marker: …`), and removes nothing: stop there, and change nothing under `/opt/zab-admin` by hand. That version can't be deployed on this server until #1483; any other version can. An older release removes its tree and builds it again in place. That is safe here, since the only process of the cut run that can still run from it is its plans check, which imports nothing after its start (#1464). A downgrade to such a release comes after the read of *A release `deploy.sh` won't build again*, as its first run did.
+  - **Nothing** (no `current` at all): a first bootstrap cut before its switch, which left `current` unmade.
+    - For a release of 0.2.27 or later, run §11's command again. Where the kill came inside the build, it refuses the release and removes nothing: stop there, and bootstrap another release.
+    - For an older release, whose build removes the release and builds it again in place, first `ssh "$HOST" pgrep -u zab-admin -a` must print nothing. Before a first bootstrap's switch no unit runs as `zab-admin`, so a line there is a child of the cut run: run the check again once it has ended.
+    - That is not §11's *If it stops* before `current is …`, which runs the same command again: a run that stopped on an error has ended, and every step it started with it, where a run killed or cut by a signal may not have (#1422; #1458's review, round 4).
+  - **The release you deployed, where the `bash` you ended was the server's and its arguments, in the `ps` line, held `--wheel`:** that was the wheel's own run, which `--with-wheel` makes once the deploy's has ended, so the release is deployed. Place the wheel with the command the run printed for it (`… paste:`), or, where it printed none, ``~/zab-"$V"/workshop/adminserver/deploy.sh --host "$HOST" --etc ~/zab-admin/etc --out ~/zab-admin --wheel "$V"``, with your command's `--repo` if it had one, which places the wheel and records it (`Placed …`), or says `… is already there` where the killed run had placed it. A release of 0.2.27 or later records the wheel before it places it, so a wheel it placed has its record. An earlier release's run killed between its rename and its record left the wheel without one: `… is already there` doesn't add it, and `!rollout` refuses the wheel, with the command that places and records it (§11).
+  - **The release you deployed, otherwise:** the deploy may have been cut anywhere after its switch, in its record, its units' install or their restarts, one by one, which neither `current` nor `!version` tells apart, and the command again would stop at `… already runs …`.
+    - **Stop there, and change nothing.** Don't go back to the release before while a unit may still run from it: a release before 0.2.27 removes its own tree and builds it again in place, under those units (#1464).
+    - Nothing is exposed as it stands. Both releases were built whole and taken back by root before the switch, and nothing rebuilds either one.
+    - What runs meanwhile:
+      - Each unit runs the release it ran until its restart: the earlier one, where the cut came before its turn.
+      - The bot's scripts start through `current`, so they are the deployed release's.
+      - A unit that restarts on its own takes the deployed release, under the unit file installed: the earlier release's, where the cut came before the units' install.
+      - The bot holds every approval only while the killed run's hold still stands, until that hold ends at its time. A run with `--interrupt-plans` takes none, nor does a deploy of a release before 0.2.27, nor one whose check met a bot before 0.2.27; and a run withdraws its hold once it has restarted the bot. Without a hold, the bot takes approvals as before, from the release it runs.
+    - How it ends:
+      - The next deploy from your machine restarts every unit onto its release. Make it before a workshop day.
+      - Where the release before is 0.2.27 or later, that deploy can be the release before, now, followed by this release again. A release of 0.2.27 or later uses its finished install as it is and builds nothing; this release, where it is before 0.2.27, builds itself again in place, so its deploy comes after the read of *A release `deploy.sh` won't build again*. The first one's check refuses until the killed run's hold has ended.
+      - The in-band upgrade ends it too, where `deploys.jsonl` names the running release's commit for it (this deploy's record, or an earlier deploy's of the same release). Every unit then restarts, the bot by itself once it has posted the result. Where `deploys.jsonl` doesn't, the in-band upgrade refuses (`… not the release the server runs`).
+    - Where the cut came before this deploy's record, nothing here adds it: the next deploy's record names this release as the one it ran from, and this deploy's own record, with its `--interrupt-plans` reason and the plans it cut where it had them, stays missing from the audit log. The bot's next start still records each plan its restart cut as `interrupted`, as at any restart.
+    - With `--with-wheel`, place the wheel as the branch above says.
+    - Meanwhile, look without changing anything: the units' states, `ssh "$HOST" systemctl list-units --all --no-pager "'zab-*'"`.
+  - **A first bootstrap cut after its switch** (`--bootstrap` again stops at `… already runs …: deploy without --bootstrap`): stop there. Don't take `current` away, and don't run §11 again over this release: it would restart the bot with no check where one runs, and install your `etc/` copies and secrets over the server's, which a `!set-server`, a `!new-workshop` or a secret replaced since may have changed. Nor start or restart a unit by hand, but with lines this run printed (§11's *If it was cut*).
+    - Nothing is exposed as it stands: the release was built whole and taken back by root before the switch, and nothing rebuilds it. No earlier release ran on this server.
+    - What runs meanwhile: the IMDS rule, started before the build; Caddy, as its package started it, until its turn; and the units this run's restart had reached, in its order (Caddy where `admin.toml` has a console host, the starter's and the archive check's sockets, the four path units, the bot, the collector, the console, the waker), from this release and under its unit files, which a bootstrap installs before its build. The unit it was at when cut may be enabled and not started, and one that failed to start may be among them. Before the bot's turn, no bot runs, so nothing writes a request to those sockets and path units, and no command is taken. From its turn on, the bot may run, and where it does, it takes commands and approvals with no hold, as after any bootstrap.
+    - How it ends (until one of these can run, the server stays so):
+      - the next deploy from your machine of a release later than this one, without `--bootstrap`: `~/zab-"$V"/workshop/adminserver/deploy.sh --host "$HOST" --etc ~/zab-admin/etc --out ~/zab-admin "$V"`, with `V` that release, from its own worktree (§9). It builds that release at its own path. Its check asks the bot to hold where one runs, as at any upgrade, and passes at once where none does (`No bot holds state.db …`). It records that release as from this one, and restarts every unit onto it, starting those that never ran;
+      - or #1483's finish, where this release's own `deploy.sh` has one: no release has one yet.
+    - Where the cut came before the record, nothing here adds it: the next deploy's record names this release as the one it ran from, and this bootstrap's own record stays missing from the audit log.
+    - On your machine, seal `~/zab-admin/secrets` now, with §14's block and `D=~/zab-admin`, not after the wheel as §11 does: the server has held the secrets since before its switch, the next deploy takes none (`--secrets` goes with `--bootstrap` alone), and §14's *Open it* gives them back for anything that does. §11's *Then seal* is then done.
+    - Meanwhile, look without changing anything: `current` under the deploy lock, as above, and the units' states, `ssh "$HOST" systemctl list-units --all --no-pager "'zab-*'"`, the pattern quoted for the server's shell too (#1422; #1458's review, B1, and rounds 3 and 4; #1462).
+    - **A bootstrap that finished and lost only its last lines** (a dropped connection at its end, say): where you have no lines of this run's to run, as when the connection dropped, and ran none by hand, read every unit of zab its restart starts, whether it runs and whether it is enabled, and the IMDS rule, the first command under the deploy lock, which waits for any child of the cut run that still holds it:
+
+      ```sh
+      ssh -t "$HOST" sudo flock /run/zab-admin-deploy.lock systemctl is-active zab-admin-imds.service zab-admin-starter.socket zab-archive-check.socket zab-admin-config.path zab-admin-upgrade-plan.path zab-admin-upgrade.path zab-admin-restart.path zab-admin-bot.service zab-admin-collector.service zab-console.service zab-waker.service
+      ssh "$HOST" systemctl is-enabled zab-admin-imds.service zab-admin-starter.socket zab-archive-check.socket zab-admin-config.path zab-admin-upgrade-plan.path zab-admin-upgrade.path zab-admin-restart.path zab-admin-bot.service zab-admin-collector.service zab-console.service zab-waker.service
+      ssh -t "$HOST" "sudo nft list table inet zab_imds >/dev/null && echo imds rule"
+      ```
+
+      It finished only where all of these hold: `current` names this release (above); the first command prints eleven lines, each `active`; the second, eleven, each `enabled`; and the third, `imds rule`. At a first bootstrap nothing but its restart enables the ten units after the IMDS rule, so the waker's `enabled` says that the restart reached the waker, its last unit, after the record and the units' install; and every unit of zab runs, enabled, with the IMDS rule loaded, the run's own last check: the bootstrap finished, Caddy aside. Caddy is left to §12, whose first line and `curl` tell whether it serves the console. Go on with §11 from *Then place the fleet wheel*. Anything else means stop there, as above: a line other than `active` or `enabled` (`inactive`, `failed`, `activating`, `disabled`, …), fewer lines, no `imds rule`, or `current` naming anything but this release. `active` alone would not do: the bot's unit starts the archive check's socket, and the waker's the starter's (`Wants=`), even where this run failed to enable that socket, and §12 checks only that they run. A bot that fails at its start, which systemd starts again every 5 seconds, can read `active` for a moment, as after a bootstrap that ended: §12's checks then find it.
+- **A release without the check, a downgrade's target among them** (0.2.20 and older): it runs its own server half, which has none. So run the running release's check yourself, just before the deploy. Such a target is before 0.2.27 too: make the read of *A release `deploy.sh` won't build again* first. It waits until no plan applies or is approved, on any bot, 15 minutes at most, as a deploy's does, then 20 s, and checks again; each prints `No plan is in flight on the bots.`, names the plans pending or being planned, or, with the bot down, `No bot holds state.db …`; `Still applying or approved after the wait: P-<n>.` means wait for that plan's result, then run it again:
+
+  ```sh
+  ssh -t "$HOST" "sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --wait 900 >/dev/null && sleep 20 &&
+    sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --wait 0 >/dev/null"
+  ```
+
+  Nothing holds the plans from there: one approved before the target's server half restarts the bots, during its build too (a few minutes), is interrupted if it still applies, or is approved, when they stop, and its next start says so (``⏹ P-<n> was interrupted by a restart of the bots: …``). That is unavoidable for such a target, whose server half has no check of its own. From a running release of 0.2.20 or older, which has none either, the command stops at once with `No module named zab.admin.inflight`: neither side has a check, and the deploy restarts the bots whatever they apply. What `deploy.sh` says depends on whose it is. This release's, or a later one's, says so before its prompt, `Note: vX.Y.Z has no check of the plans in flight (#989): …`, and refuses `--plan-wait` and `--interrupt-plans` for it. The target's own, as the rollback in *After an applied upgrade* and the downgrade in *When `deploy.sh` is still the way* run it, says nothing, and refuses the two options as `unknown option`.
+
+**A release `deploy.sh` won't build again** (#1464). A release built on the server once is used as it is, never built again: a unit, a root helper or a cut run's child may still import from it, by its real path, after `current` has moved. So `deploy.sh` refuses these: the first from your machine before its review and prompt (and in the upgrade's plan, before an approval), the others on the server, as its build begins, after the prompt:
+- **The same version at another commit:** `vX.Y.Z is built on <host> from <commit>, not <commit>: …`. Deploy it from a clone whose tag names the server's commit, the one the refusal gives: `~/zab`'s, where the server took the release from there; a clone of the public repository, checked as step 2 of *Onto the public repository's commits* checks one, where it took the release in-band from there. The release stays at that commit on this server: taking the other commit in its place needs its removal, which nothing here does (#1483).
+- **A release no marker vouches for** (`… has no marker: a build cut before its end, or a tree an older deploy.sh built, …`): a deploy killed inside its build, or a tree an older `deploy.sh` built, which a unit may still run from. **A marker that doesn't read as one** (`… does not read as …`), **a release that isn't root's whole** (`… is not root's alone, …`), **or a marker whose tree is gone** (`… names a release that isn't here: …`). Stop there, and change nothing under `/opt/zab-admin` by hand. A unit, a root helper or a cut run's child may run from that tree, and a tree removed and built again at its path is #1464's hazard. Nothing is exposed meanwhile. That version can't be deployed on this server until #1483; another version can.
+
+**A downgrade to a release before 0.2.27**, whose own `deploy.sh` removes its release and builds it again in place, comes only where nothing can run from that release. Just before you answer its prompt, read:
+
+```sh
+ssh "$HOST" 'stat -c %Z /opt/zab-admin/current; systemctl show --timestamp=unix -p Id,ActiveState,ExecMainStartTimestamp zab-admin-bot.service zab-admin-collector.service zab-console.service zab-waker.service zab-admin-starter.service zab-admin-config.service zab-admin-upgrade-plan.service zab-admin-upgrade.service'
+```
+
+Go on only where all three of these hold:
+- each of the last three units says `ActiveState=inactive` or `ActiveState=failed`;
+- each of the first five that says anything else started after the first line's time: its `ExecMainStartTimestamp=@<seconds>` is larger;
+- no command you or another organizer started on the server through `/opt/zab-admin/current` before that time still runs.
+
+Otherwise, answer the prompt with anything else, and nothing is deployed. Then wait for the helper to end, or finish the deploy that moved `current`: by the lines it printed, or, after a kill, as *How it ends* says in the bullet *A `deploy.sh` that doesn't end after a Ctrl-C* (above). Between the read and the deploy, nothing can start from that release unless another deploy makes it current: run no other deploy then.
 
 **After an applied upgrade:**
 - **The bots don't come back:** `!version` has no answer minutes after the result. The release is current, but its bot doesn't run:
@@ -1779,28 +1979,80 @@ Then go on to step 3.
   ssh "$HOST" systemctl status zab-admin-bot.service --no-pager | head -5   # failed, or activating again and again
   ```
 
-  Go back to the earlier release, with its own `deploy.sh`, from your machine. If the earlier release has no in-band upgrade, or takes only the SSH form while `release_repo` is in the HTTPS form, change `admin.toml` first (above). So too if it is older than 0.2.24 and `admin.toml` has `files_host_url`: with the bots down, `!set-server` can't remove it, so step 3's blocks do, with the line deleted, each diff showing only `-files_host_url = …`. This is the only way back: `!upgrade-server` only goes forward, and refuses `downgrade`. The command shows the review back to the earlier release, asks `Type vX.Y.Z to deploy it to <host>, which runs vX.Y.Z:`, and ends with the units' restart:
+  Go back to the earlier release, with its own `deploy.sh`, from your machine. If the earlier release has no in-band upgrade, or takes only the SSH form while `release_repo` is in the HTTPS form, change `admin.toml` first (above). So too if it is older than 0.2.24 and `admin.toml` has `files_host_url`: with the bots down, `!set-server` can't remove it, so step 3's blocks do, with the line deleted, each diff showing only `-files_host_url = …`. This is the only way back: `!upgrade-server` only goes forward, and refuses `downgrade`. The command depends on where the server took the earlier release from. First read the commit the server built it from, and whether `~/zab`'s tag names it:
 
   ```sh
   V=<the earlier release>          # vX.Y.Z, the one the server ran before
-  [ -d ~/zab-"$V" ] || git -C ~/zab worktree add --detach ~/zab-"$V" "$V"
-  ~/zab-"$V"/workshop/adminserver/deploy.sh --host "$HOST" --etc ~/zab-admin/etc --out ~/zab-admin --downgrade "$V"
+  C=$(ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | tr '\r' '\n' | grep -xE '[{][^][{}]*[}]' |
+    grep -E '"event":"(bootstrap|upgrade)"' | grep -F "\"version\":\"$V\"" | tail -n 1 |
+    sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' | grep -xE '[0-9a-f]{40}([0-9a-f]{24})?')
+  if [ -z "$C" ]; then echo "no record of $V"; elif [ "$(git -C ~/zab rev-parse --verify --quiet "refs/tags/$V^{commit}")" = "$C" ]; then echo "~/zab's $V: $C"; else echo "not ~/zab's $V: $C"; fi
   ```
-- **The bot restarted while the apply ran** (a crash, or a `systemctl restart`): the plan's result never comes, since a restarted bot resumes no plan. The bot, started before `current` moved, may run the old release while `current` names the new one; `--in-band` doesn't restart it. Wait for the apply to end, read its outcome, and restart the bot:
+
+  `C` is the commit of the last whole record of a bootstrap or an upgrade to `$V` in the server's `deploys.jsonl`. On every line `deploy.sh` writes, a cut one included, it is read as `deploy.sh` and the server read it: a carriage return ends a line as a newline does, a line that isn't one whole record, such as one an append cut short, is skipped, and the whole record before it counts. A line no `deploy.sh` writes, one edited by hand, can read otherwise: a record with a blank after its closing `}` is skipped, so the record before it counts, and one that ends `,}` is taken, where the server's readers take the other. Either way `C` is a commit a record names for `$V`, and for a release of 0.2.27 or later every bootstrap or upgrade record of `$V` names the same one while its marker stands (#1464). The last line prints one of three lines:
+  - **`~/zab's vX.Y.Z: <commit>`.** The server built `$V` from `~/zab`'s commit. Deploy it from `~/zab`'s worktree of `$V`, whose `deploy.sh` runs on your machine before it checks anything. So check `~/zab`'s tag by hand first, as §6.5 does. The line prints `Good "git" signature for <signer> with ED25519 key SHA256:…`, from `git verify-tag`'s verdict alone, never from the tag's own text:
+
+    ```sh
+    G=$(git -C ~/zab verify-tag "$V" 2>&1 >/dev/null) && [ "$(git -C ~/zab for-each-ref --format='%(tag)' "refs/tags/$V")" = "$V" ] && printf '%s\n' "$G" | grep '^Good "git" signature for '   # Good "git" signature for …; nothing: stop
+    ```
+
+    Where it prints nothing, stop, and deploy nothing: no key of your `allowed_signers` signed `~/zab`'s tag `$V`, and `git -C ~/zab tag -v "$V"` says whose it is (§9); or its `tag` line, in `git -C ~/zab tag -v "$V"`, names another release: a ref renamed, signed but not `$V` (SECURITY.md). Otherwise:
+
+    ```sh
+    [ -d ~/zab-"$V" ] || git -C ~/zab worktree add --detach ~/zab-"$V" "$V"
+    [ "$(git -C ~/zab-"$V" rev-parse HEAD)" = "$(git -C ~/zab rev-parse "$V^{commit}")" ] && ~/zab-"$V"/workshop/adminserver/deploy.sh --host "$HOST" --etc ~/zab-admin/etc --out ~/zab-admin --downgrade "$V"
+    ```
+
+    The last line runs `deploy.sh` only from a worktree at the tag's commit. Where it prints nothing, `~/zab-"$V"` is at another commit, such as a worktree made before the tag was replaced: `git -C ~/zab worktree remove ~/zab-"$V"` (it refuses one with changes), then the block again.
+
+  - **`not ~/zab's vX.Y.Z: <commit>`.** The server built `$V` from another commit: the public repository's, where it took `$V` in-band from there, or by *Onto the public repository's commits*. A release of 0.2.27 or later refuses `~/zab`'s commit before its prompt (`vX.Y.Z is built on <host> from <commit>, not <commit>: …`, #1464). An earlier one builds it, and the in-band upgrade then refuses (`… not the release the server runs`). So deploy the published commit with `~/zab`'s own `deploy.sh` of `$V`, and a bare clone of the public repository as the repository it deploys from (`--repo`). Nothing in that clone is checked out or run. `deploy.sh` reads its tags by their full names and checks them as it checks every tag: signed by a key of your `allowed_signers`, and, for a release of 0.2.27 or later, at the commit the server built. `~/zab`'s tag, whose `deploy.sh` runs before any of that, is checked by hand first, as in the first case:
+
+    ```sh
+    G=$(git -C ~/zab verify-tag "$V" 2>&1 >/dev/null) && [ "$(git -C ~/zab for-each-ref --format='%(tag)' "refs/tags/$V")" = "$V" ] && printf '%s\n' "$G" | grep '^Good "git" signature for '   # Good "git" signature for …; nothing: stop
+    ```
+
+    Where it prints nothing, stop, and deploy nothing, unless `git -C ~/zab tag -v "$V"` says `error: tag 'vX.Y.Z' not found.`: `~/zab` has no tag `$V` yet, so run `git -C ~/zab fetch -q origin --tags`, then the check again. Where it says `No principal matched.`, your `allowed_signers` holds no key that signed it, as the first refusal below says. Where its `tag` line, in `git -C ~/zab tag -v "$V"`, names another release, it is a ref renamed, signed but not `$V` (SECURITY.md). Once it prints the Good line:
+
+    ```sh
+    PUBLIC=<the public zab repository's clone URL>   # README.md's install line gives it
+    P=$(mktemp -d "$HOME/zab-rollback-$V.XXXXXX") && git clone -q --bare "$PUBLIC" "$P"
+    [ -d ~/zab-"$V" ] || git -C ~/zab worktree add --detach ~/zab-"$V" "$V"
+    [ "$(git -C ~/zab-"$V" rev-parse HEAD)" = "$(git -C ~/zab rev-parse "$V^{commit}")" ] && ~/zab-"$V"/workshop/adminserver/deploy.sh --repo "$P" --host "$HOST" --etc ~/zab-admin/etc --out ~/zab-admin --downgrade "$V"
+    ```
+
+    Its last line runs `deploy.sh` only from a worktree at the tag's commit, as in the first case. Where something stops before the review:
+    - `vX.Y.Z: not signed by a key in …`, naming `$V` or the running release: your `allowed_signers` holds no key that signed that published tag. Where the server's holds one, your copy is stale: §15 step 6's block compares the two. Then the block's last line again.
+    - `vX.Y.Z: no such tag (a branch is never deployed)`, naming the running release: the clone lacks the running release's tag, the review's base. Take it from `~/zab`, as step 2 of *Onto the public repository's commits* does, then the block's last line again: `R=$(ssh "$HOST" readlink /opt/zab-admin/current) && R=${R##*/} && git -C "$P" -c maintenance.auto=false fetch -q --no-tags ~/zab "+refs/tags/$R:refs/tags/$R"`.
+    - Any other refusal that names `$V` (`… no such tag …`, `… not signed with an SSH key`, `… is built on <host> from …`, among others): the published `$V` is not the server's, which came from neither clone (below).
+  - **`no record of vX.Y.Z`.** The connection failed, or no whole record of `$V` is in the file. Run the block again once `ssh "$HOST" true` succeeds. If it still prints this line:
+    - for a release of 0.2.27 or later, its marker names the commit: run `C=$(ssh "$HOST" cat /opt/zab-admin/built/"$V") && C=${C%% *}`, then the block's last line again;
+    - for an earlier release, which has no marker, as *From neither clone* says.
+
+  **From neither clone.**
+  - A release of 0.2.27 or later takes `$V` only at `$C`. Deploy it from the clone whose tag `$V` names `$C`. Who deployed it is the `"deployer"` of the record that `ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | tr '\r' '\n' | grep -xE '[{][^][{}]*[}]' | grep -E '"event":"(bootstrap|upgrade)"' | grep -F "\"commit\":\"$C\"" | tail -n 1` prints. Or go back to another earlier release, with these lines and that release as `V`.
+  - An earlier release takes any signed commit. Deploy it as either case does. From `~/zab`'s commit, on a server whose `release_repo` is the public repository, the in-band upgrade then refuses until *Onto the public repository's commits* has been done again.
+
+  **What either case's `deploy.sh` prints.**
+  - It is `~/zab`'s `deploy.sh` of `$V`. In the second case, that is the published one byte for byte: the export removes files and changes none. So it prints no `Note: this deploy.sh is not vX.Y.Z's …`.
+  - It shows the review back to the earlier release, then asks `Type vX.Y.Z to deploy it to <host>, which runs vX.Y.Z:`. For a release before 0.2.27, make the read of *A release `deploy.sh` won't build again* just before you answer.
+  - On the server, a release of 0.2.27 or later says `Using the finished install of vX.Y.Z, <commit>, as it is: a release once built is never built again (#1464).` An earlier one says `Removing the earlier, unused install of vX.Y.Z.`, then builds it again at the commit deployed. Each ends with the units' restart.
+  - A release of 0.2.24 to 0.2.26 reads the settings on record by its own rule (before #1559): there a value that a later release's plan called **Not passed on** is the workshop's, and a rollout of `all` that gave every row the default clears one. So on such a server send `!status all` to each workshop's bot, and read `**A spare gets**`, before an `!adopt-spare`.
+- **The bot restarted while the apply ran** (a crash, or a `systemctl restart`): the plan's result never comes, since a restarted bot resumes no plan. The bot, started before `current` moved, may run the old release while `current` names the new one; `--in-band` doesn't restart it. Wait for the apply to end, read its outcome, and restart the bot. The bot may still run the release before the upgrade. If that release is from before #1298 (the upgrade that brings it), the block's check finds no hold and checks once, with no pause for a plan that just ended to post its result and make its backup. For that upgrade, run the block with ADMIN's older form (§2.4 step 6, *A restart by hand*) in place of its first line:
 
   ```sh
   ssh "$HOST" systemctl is-active zab-admin-upgrade.service              # inactive or failed: it has ended (activating: wait)
   ssh "$HOST" cat /var/lib/zab-admin-upgrade/results/P-<n>.apply.json    # its "message", and "current"
   ssh "$HOST" readlink /opt/zab-admin/current                            # /opt/zab-admin/releases/vX.Y.Z
-  ssh -t "$HOST" sudo systemctl restart zab-admin-bot.service
+  ssh -t "$HOST" "sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --hold --wait 900 >/dev/null &&
+    sudo systemctl restart zab-admin-bot.service"
   ```
 
-  `!version` then answers from `current`'s release.
+  The restart first holds every workshop's approvals, and waits until nothing is under way, a plan's result and backup included (`--hold`, ADMIN §2.4 step 6, *A restart by hand*). `!version` then answers from `current`'s release.
 
 **Onto the public repository's commits** (#958). A server whose running release was deployed from another repository's commit than `release_repo`'s, such as the clone the release was first tagged in, can't take an in-band upgrade: the plan refuses the running release's tag where `release_repo` has one at another commit than `deploys.jsonl`'s (`… is <commit> in release_repo, but <commit> in /opt/zab-admin/deploys.jsonl`), and its fetch where it has none (`the fetch of … failed`). Its next release is deployed by hand, from the published release's commit. The public repository has no tag of the running release, or one at another commit, so the review's base comes from the clone it was deployed from, `~/zab`, into a clone of the public repository made for this deploy and never pushed from. With `RUNNING`, `V` and `C` as for *Each release*, above. `C` is the release's commit in `~/zab`, its full 40-hex id, which step 2 fetches by: `git -C ~/zab rev-parse "$V^{commit}"` prints it once the release is tagged there. A short hash stops step 2's fetch (`couldn't find remote ref`), and a tag's name step 3's comparison:
 
 1. **Review it in `~/zab`,** with the running release's `deploy.sh`, as step 1 of *Each release*. Note its `SHA-256 <hex>; release tree <hex>` line.
-2. **The deploy clone,** once `V` is published, with the running release's tag and `C` fetched in from `~/zab`. The clone has no setting of its own, so the signatures are checked against your `allowed_signers` (§2.3) by name. Each of the last two lines prints one line, `Good "git" signature for <signer> with ED25519 key SHA256:…`: the published `V`'s, then the running release's tag's. A line that prints nothing is a signature no key of your `allowed_signers` made: stop.
+2. **The deploy clone,** once `V` is published, with the running release's tag and `C` fetched in from `~/zab`. The clone has no setting of its own, so the signatures are checked against your `allowed_signers` (§2.3) by name. Each of the last two lines prints one line, `Good "git" signature for <signer> with ED25519 key SHA256:…`: the published `V`'s, then the running release's tag's. Each line prints it from `git verify-tag`'s verdict alone, where that passes and the tag object's own `tag` field is the release's name, never from the tag's own text. A line that prints nothing is a tag that no key of your `allowed_signers` signed (unsigned, or another key's), or a ref renamed, signed but not that release (SECURITY.md): stop.
 
    ```sh
    PUBLIC=<the public zab repository's clone URL>   # README.md's install line gives it
@@ -1808,8 +2060,8 @@ Then go on to step 3.
    git -C ~/zab-deploy-"$V" remote remove origin
    git -C ~/zab-deploy-"$V" -c maintenance.auto=false fetch -q --no-tags ~/zab "+refs/tags/$RUNNING:refs/tags/$RUNNING" "+$C:refs/private/C"
    S="$HOME/zab-admin/etc/allowed_signers"
-   git -C ~/zab-deploy-"$V" -c gpg.ssh.allowedSignersFile="$S" tag -v "$V" 2>&1 | grep 'Good "git" signature for '
-   git -C ~/zab-deploy-"$V" -c gpg.ssh.allowedSignersFile="$S" tag -v "$RUNNING" 2>&1 | grep 'Good "git" signature for '
+   G=$(git -C ~/zab-deploy-"$V" -c gpg.ssh.allowedSignersFile="$S" verify-tag "$V" 2>&1 >/dev/null) && [ "$(git -C ~/zab-deploy-"$V" for-each-ref --format='%(tag)' "refs/tags/$V")" = "$V" ] && printf '%s\n' "$G" | grep '^Good "git" signature for '
+   G=$(git -C ~/zab-deploy-"$V" -c gpg.ssh.allowedSignersFile="$S" verify-tag "$RUNNING" 2>&1 >/dev/null) && [ "$(git -C ~/zab-deploy-"$V" for-each-ref --format='%(tag)' "refs/tags/$RUNNING")" = "$RUNNING" ] && printf '%s\n' "$G" | grep '^Good "git" signature for '
    ```
 
    The clone has no remote, so nothing can be pushed from it, and `~/zab`'s history reaches only it: the bundle `deploy.sh` sends the server holds the published tag and the public history alone. The fetch starts no git maintenance (`-c maintenance.auto=false`, as `deploy.sh`'s own fetch on the server): from git 2.54 on, that maintenance would go on writing in the clone in the background while you check it and deploy from it: a commit-graph of the history it fetched, and a repack when neither of the two packs holds twice as many objects as the other.
@@ -1830,7 +2082,7 @@ Then go on to step 3.
    ```
 
    Before its prompt it prints `It is the diff you reviewed (--expect-diff-sha256)` and the same `SHA-256 <hex>; release tree <hex>` line as step 1. The reviewed diff is of the release paths' files alone, never of commits, so the same SHA-256 from the running release's commit to the published one shows that the published release paths are the ones you reviewed, byte for byte. It says nothing of the fleet wheel's other inputs, which step 3 checked. Any other diff stops it before the prompt, with nothing deployed: `this deploy's diff has SHA-256 <hex>, not <hex>, the one you reviewed`. Without step 2's base tag it stops with `<RUNNING>: no such tag`. Type the version when asked. It ends as §11's deploy does.
-5. **The record:** `ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | grep "\"event\":\"upgrade\",\"version\":\"$V\"" | tail -n 1`, the deploy's own record (the file's last line is the fleet wheel's, which `--with-wheel` writes after it, with no `base`), names `V` and the published commit, the one `git -C ~/zab-deploy-"$V" rev-parse "$V^{commit}"` prints. From here on the release runs from the public repository's commits, and *Each release* applies, in-band.
+5. **The record:** `ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | tr '\r' '\n' | grep -xE '[{][^][{}]*[}]' | grep "\"event\":\"upgrade\",\"version\":\"$V\"" | tail -n 1`, the deploy's own record (the file's last line is the fleet wheel's, which `--with-wheel` writes after it, with no `base`), names `V` and the published commit, the one `git -C ~/zab-deploy-"$V" rev-parse "$V^{commit}"` prints. From here on the release runs from the public repository's commits, and *Each release* applies, in-band.
 
 ## 14. Secrets between uses
 
@@ -1926,8 +2178,9 @@ For your second machine (a laptop beside a desktop), or one that replaces a lost
 
    ```sh
    V=$(ssh "$HOST" readlink /opt/zab-admin/current | sed 's|.*/||')
-   C=$(ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | grep -E '"event":"(bootstrap|upgrade)"' |
-     grep -F "\"version\":\"$V\"" | tail -n 1 | sed 's/.*"commit":"\([0-9a-f]*\)".*/\1/')
+   C=$(ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | tr '\r' '\n' | grep -xE '[{][^][{}]*[}]' |
+     grep -E '"event":"(bootstrap|upgrade)"' | grep -F "\"version\":\"$V\"" | tail -n 1 |
+     sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' | grep -xE '[0-9a-f]{40}([0-9a-f]{24})?')
    [ -n "$C" ] && [ "$(git -C ~/zab rev-parse "$V^{commit}")" = "$C" ] && echo same commit
    ```
 
@@ -1940,14 +2193,20 @@ From here, everything of this runbook and of the deploys runs from either machin
 
 For one secret of `/etc/zab-admin/secrets/`: the GitHub token, before it expires or after a leak; the provisioner's key; an admin bot's key, `global.zuliprc` or `bots/<name>.zuliprc`, after a leak. `deploy.sh` installs secrets only at `--bootstrap`, so this is done by hand, as root, with the owner and mode `install_secrets` gives them: `root:zab-admin`, `0640`. Not here: a participant bot's key, under `ws/<name>/out/` (§17, step 7), and the fleet's SSH key, which never leaves the server.
 
-**When.** While no plan is pending or applying on any of the server's bots: each workshop's `!plans` answers `No plan is pending on this bot.`, and no progress message is waiting for its result. Step 3 restarts the bot, which cuts an apply short.
+**When.** Any time. Step 2 installs the new secret, then restarts the bot, which cuts short a plan applying or approved on any of the server's bots; so it first holds every workshop's approvals, and waits until nothing is under way, 15 minutes at most, a plan's result and backup included (`--hold`, ADMIN §2.4 step 6, *A restart by hand*). The install and the restart are one command, so that the hold ends with its own restart: a second check refuses while a hold lasts (#1325's Codex). Step 2's check is the quiet moment a replaced secret needs on a server running 0.2.26 or older, whichever secret it is, the GitHub token included: there the bot drops the old value at its first reload of the secrets after the install, its loop's (it looks every few seconds), an apply's next progress edit's or an apply's end's, whichever comes first, so a step that read the old value while the new one was installed would be scrubbed against the new one alone, in its progress edits and its result. A later release keeps every value it has read until the bot's restart (ADMIN §2.7, #1300); the block keeps the check whatever the release, so that one form serves every server. For the provisioner's key or an admin bot's key, whose old key stops at step 1, an apply under way loses its key there: a provisioning step fails, and an admin bot can't post its result. So for either, run the check below just before step 1 too, and go on to step 1 once it has ended well (exit status 0, and no `Still applying …` or `not quiet: …` line). It holds nothing, since no restart follows it: #1055's two checks, 20 s apart (ADMIN §2.4 step 6, *A restart by hand*); each check then says `No plan is in flight on the bots.`, names only plans pending, or, with the bot down (a key already broken, say), `No bot holds state.db …`. Its last check also stops at a plan still being planned, saying `not quiet: P-<n> still being planned: run this again once posted` (#1298): its dry run may read the secret (a `!provision zulip`'s reads the provisioner's key), so run it again once that plan is posted. Step 2 holds, and waits for such a plan too. A plan approved between that check and step 1 still loses the key. From another network, refresh the SSH rule (§3.1) before the first SSH command, this check's or step 2's.
+
+```sh
+ssh -t "$HOST" "sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --wait 900 >/dev/null && sleep 20 &&
+  ids=\$(sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --wait 0) &&
+  { test -z \"\$ids\" || { echo \"not quiet: \$ids still being planned: run this again once posted\"; false; }; }"
+```
 
 **Which units read the secrets** (`workshop/adminserver/zab-*.service`):
 - `zab-admin-bot.service` reads each admin bot's key at its start, for its own Zulip client, so a bot whose key changed answers nothing until it restarts. It hands the provisioner's key to the scripts by its path, and the runner reads the GitHub token afresh for each step that names it, so those take effect at the next run. It also registers every secret with its scrubber;
 - `zab-admin-collector.service` reads them only to scrub, and again whenever a file changes;
 - the starter, the console and the waker can't read `secrets/` at all (`InaccessiblePaths`), and the config helper reaches only `secrets/bots/`, to write a new workshop's key.
 
-So step 3 restarts the bot alone: it is needed for an admin bot's key, and does no harm for the others, whose new value it then registers at once.
+So step 2 restarts the bot alone: it is needed for an admin bot's key, and does no harm for the others, whose new value it then registers at once.
 
 1. **The new secret, on the laptop,** in the bundle opened to `$S` (§14's "Open it"):
    - **the GitHub token:** a new one with §8.1's settings, saved with §8.1's line, here into `$S`. Run it on its own:
@@ -1958,7 +2217,7 @@ So step 3 restarts the bot alone: it is needed for an admin bot's key, and does 
 
      Then §8.1's three checks, on `"$S/secrets/github-token"`: 94 bytes, `github_pat_`. The old token works until you delete it (step 5), so renewing it takes nothing down;
    - **the provisioner's key:** signed in as `zab-provisioner`, *Personal settings → Account & privacy → API key → Manage your API key → Generate new API key*, then *Download zuliprc*. The old key stops at once, so a provisioning step fails until step 2;
-   - **an admin bot's key:** signed in as `zab-provisioner`, which owns the admin bots (§5.3), *Personal settings → Bots*, the bot's *Regenerate API key*, then *Download zuliprc*. The old key stops at once, and that bot answers nothing until step 3.
+   - **an admin bot's key:** signed in as `zab-provisioner`, which owns the admin bots (§5.3), *Personal settings → Bots*, the bot's *Regenerate API key*, then *Download zuliprc*. The old key stops at once, and that bot answers nothing until step 2's restart.
 
    Put a downloaded zuliprc at its path in `$S`, `F` below:
 
@@ -1966,27 +2225,45 @@ So step 3 restarts the bot alone: it is needed for an admin bot's key, and does 
    F=<its path under secrets/: github-token, provisioner.zuliprc, global.zuliprc or bots/NAME.zuliprc>
    D=<the downloaded zuliprc>; install -m 0600 "$D" "$S/secrets/$F" && rm "$D"   # not for the token
    ```
-2. **Install it on the server,** over a temporary directory of its own, then remove that directory. Refresh the SSH rule first (§3.1). The first line stages the file only if the server has one at that path, so a typing error stages nothing, and the install then finds nothing to install:
+2. **Install it on the server, and restart the bot,** over a temporary directory of its own, then remove that directory. Refresh the SSH rule first (§3.1). The first line stages the file only if the server has one at that path, so a typing error stages nothing, and the install then finds nothing to install. The install writes a new file beside the old one, named after the staging directory so that two replacements never share it, which then takes its place in one rename, so that a step that reads the token afresh never finds it missing or half written. The second line runs the check first (*When.*, above), which holds the approvals until its restart, the line's last command, and refuses a plan being planned since, whose dry run may read the secret (#1325's Codex; `--none-planned`): `Not quiet after the wait: …`, or `not quiet: P-<n> still being planned: the hold is withdrawn; …`, means that nothing was installed, the hold is withdrawn, and `$T` is still staged: run that line again later (#1337):
 
    ```sh
    T= && ssh "$HOST" sudo test -f "/etc/zab-admin/secrets/$F" && T=$(ssh "$HOST" mktemp -d) && scp "$S/secrets/$F" "$HOST:$T/new" && echo "staged in $T"
-   ssh -t "$HOST" "sudo install -o root -g zab-admin -m 0640 $T/new /etc/zab-admin/secrets/$F && rm -r $T &&
-     sudo stat -c '%U:%G %a %n' /etc/zab-admin/secrets/$F"
+   ssh -t "$HOST" "sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --hold --none-planned --wait 900 >/dev/null &&
+     sudo install -o root -g zab-admin -m 0640 $T/new /etc/zab-admin/secrets/$F.${T##*/} &&
+     sudo mv -f /etc/zab-admin/secrets/$F.${T##*/} /etc/zab-admin/secrets/$F && rm -r $T &&
+     sudo stat -c '%U:%G %a %n' /etc/zab-admin/secrets/$F &&
+     sudo systemctl restart zab-admin-bot.service"
+   # The bots hold every workshop's approvals until their restart, … (#1298).
+   # No plan is in flight on the bots.  (or the plans pending)
    # root:zab-admin 640 /etc/zab-admin/secrets/<F>
    ```
-3. **Restart the bot, and run its checks:**
+
+   A pending plan's line there is the deploy's (`… it is STALE …`): this restart keeps the release, so it stays pending, and its approval rechecks it as any does. (A bot whose key step 1 replaced can't post its result until this restart, so wait for the check, not for the result.) Where the second line stops after its check, at the `install`, the `mv`, the `rm` or the `stat`, the hold lasts until its time: ADMIN §2.4 step 6 (*A restart by hand*, your own block's hold) says how to see whether the new secret is in place, and what to run. Where it stops at the restart itself (`systemctl` says the job failed, which the unit's `Type=simple` makes rare: a start limit, a canceled job; a bot that starts and then fails shows at step 3), the secret is in place. Read the unit's state first, `ssh "$HOST" systemctl show -p ActiveState -p ActiveEnterTimestamp zab-admin-bot.service`:
+   - **`ActiveState=active`, since a time before the line's restart** (its last command, which ran just before `systemctl` said the job failed): the job was canceled before its stop, and the bot that ran then still runs, holding that line's grant if it granted one. That bot may be one that systemd started again during the line's check, after a crash: it holds the grant all the same. Nothing is to be fixed: run the check and the restart at once, the line below, whose restart takes the new secret. Where the bot holds that grant, the check refuses until the time it names (`The bots hold every workshop's approvals for another check's restart, until <HH:MM:SS>Z: …`): run the line again after that time. A bot that granted none (one that can't take `hold.capable`, which `bot --check` names) left nothing to wait for, and the line's check doesn't refuse for it.
+   - **Any other state** (`failed`, `inactive`, `activating` while systemd starts it again, or `active` since that restart): systemd's stop of the bot ended the hold, unless that stop ran past its timeout and killed the bot: then the check refuses until the time it names. Find why the restart failed (`ssh -t "$HOST" sudo journalctl -u zab-admin-bot.service -n 50`), fix it, then run the check and the restart at once, the line below, and wait only where its check refuses, for the time it names.
+
+   The check and the restart alone, as ADMIN §2.4 step 6 gives them (*A restart by hand*), never the second line again, whose secret is in place:
 
    ```sh
-   ssh -t "$HOST" "sudo systemctl restart zab-admin-bot.service &&
-     sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -m zab.admin bot --check"
+   ssh -t "$HOST" "sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -B -m zab.admin.inflight --hold --wait 900 >/dev/null && sudo systemctl restart zab-admin-bot.service"
+   ```
+
+   While `$T` is still there (the line stopped before its `rm`), never run the first line again: it would stage the secret anew under a new `T`, and leave the old staging, the new secret in plaintext, behind (#1422). Once the line's `rm` has run, a new secret that is itself wrong (step 3's `bot --check`, or the journal, names it) is fixed by its file put into `$S` again (a Zulip key's by *Download zuliprc* alone, with no new key: step 3), then both lines of this step again: no staging is left to leave behind (#1458's review, B2).
+3. **Run the bot's checks:**
+
+   ```sh
+   ssh -t "$HOST" "sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -m zab.admin bot --check"
    # bot check: OK (<n> bots), the global bot and one per workshop
    ```
 
-   `bot --check` reads each admin bot's key with `GET /users/me`, and checks every secret's owner and mode. It doesn't use the provisioner's key or the token: step 4 does.
+   `bot --check` reads each admin bot's key with `GET /users/me`, and checks every secret's owner and mode. It doesn't use the provisioner's key or the token: step 4 does. Where it names the new secret's file, for its owner or its mode or as `unreadable`, fix it as step 2's last paragraph says.
+   Two lines say nothing about the new secret: `bot check: <name> bot: GET /users/me failed (ConnectError)` and `bot check: <name> bot: GET /users/me failed (ConnectTimeout)` (`<name>` is the bot's workshop, or `global`). The connection to Zulip was never made, so the request was never sent, and the bot's zuliprc is unverified, not cleared: wait, then run `bot --check` again. Other names in parentheses (a `ReadTimeout`, a `ValueError`) can come once the request was sent, or from an answer to it.
+   For any other line about `GET /users/me`, or about whose key it is (`bot check: <name> bot: its key is not a bot's`, `bot check: <name> bot: its key is user <N>, not <M>`), **generate no new key.** Check again after a minute. If the line comes back, download that same bot's zuliprc once more (*Download zuliprc* alone, which changes nothing), put it at its path with step 1's last block, and run step 2. If it comes back again, or the bot isn't in `zab-provisioner`'s list, stop, and open an issue with the line. The bots make the same checks as they start: until these pass, no admin bot starts, in any workshop. `bot check: <name> bot: its name can't be mentioned in commands` is the exception: the key works, and the bot's name in Zulip has a `*` or a `|`. Change it there, signed in as `zab-provisioner` (*Personal settings → Bots*), then check again.
 4. **Check that the secret works,** through a bot, with a plan you then reject (its `!reject` line, in its approval message):
    - **an admin bot's key:** `!version` in its channel answers;
    - **the provisioner's key:** `!provision zulip alice`, for a row of a workshop, here `alice` (`!provision zulip hold alice` while the workshop is held): the plan's dry run reads Zulip with that key;
-   - **the GitHub token:** `!provision repos invites-only alice`, for a row whose repository is provisioned and whose participant has a GitHub login: the plan's dry run reads GitHub with the token. When it has nothing to change, there is no plan to reject: the answer is ``☑ **P-n** · `!provision repos alice invites-only`: nothing to change, as its dry run says; no plan to approve``, with that dry run under it, which shows that the token works just the same (ORGANIZERS §2.2).
+   - **the GitHub token:** first `!version` to the server's bot, whose line `GitHub token: expires <date> UTC, in <n> days` now names the new token's expiry, as GitHub says it (#1238); then `!provision repos invites-only alice`, for a row whose repository is provisioned and whose participant has a GitHub login: the plan's dry run reads GitHub with the token. When it has nothing to change, there is no plan to reject: the answer is ``☑ **P-n** · `!provision repos alice invites-only`: nothing to change, as its dry run says; no plan to approve``, with that dry run under it, which shows that the token works just the same (ORGANIZERS §2.2).
 5. **Seal the bundle again, and retire the old secret.** Seal it with §14's block and `D="$S"`: it replaces the bundle only once the new one opens with your key and lists the same files, and only then removes the plaintext. Once it has printed `sealed`, `rmdir "$S"`, and copy the new `secrets.tar.age` to your other machine (§15). A replaced GitHub token still works until you delete it: on github.com, as its owner, *Settings → Developer settings → Personal access tokens → Fine-grained tokens*, the old token, *Delete*. A Zulip key stopped at step 1.
 
 ## 17. A lost or suspected key
@@ -2043,30 +2320,36 @@ The dedicated key (§2.1) opens everything a deployer holds: SSH to the server a
 
       ```sh
       B=<the latest backup-….tar.gz.age, from its DM>; WS=<a workshop>
+      P=<the fleet account's profile>; R=<the workshop's region>; SCOPE=<the fleet's scope>
       W=$(mktemp -d) && age -d -i ~/.ssh/zab-deployer.old -i ~/.ssh/zab-deployer "$B" |
         tar -xzf - -C "$W" "ws/$WS/roster.csv" "ws/$WS/out/known_hosts"
       ```
    2. **Add the new key, over the old one,** in an agent of its own that holds the old key alone and ends with the command (it asks for the passphrase). The dry run says `would add` on each row; then run the same without `--dry-run`, which says `ok: added`:
 
       ```sh
-      cd ~/zab-main && ssh-agent bash -c 'ssh-add "$1" && exec uv run python workshop/admin/join_server.py \
-        --roster "$2/ws/$3/roster.csv" --known-hosts "$2/ws/$3/out/known_hosts" --identity "$1" \
-        --server-key ~/.ssh/zab-deployer.pub --dry-run' _ ~/.ssh/zab-deployer.old "$W" "$WS"
+      cd ~/zab-main && AWS_PROFILE=$P ssh-agent bash -c 'ssh-add "$1" && exec uv run --with boto3 \
+        python workshop/admin/join_server.py --roster "$2/ws/$3/roster.csv" \
+        --known-hosts "$2/ws/$3/out/known_hosts" --identity "$1" --server-key ~/.ssh/zab-deployer.pub \
+        --region "$4" --scope-tag "workshop=$3" --scope-tag "zab-scope=$5" --dry-run' \
+        _ ~/.ssh/zab-deployer.old "$W" "$WS" "$R" "$SCOPE"
       ```
+
+      A row launched since #917 names its VM by its `instance`, whose address `join_server.py` reads from EC2: hence boto3, the profile, `--region` and the scope tags, in both steps. With more scope tags in `admin.toml`'s `[global] tags`, add a `--scope-tag` for each.
    3. **Remove the old key, over the new one,** in §2.1's terminal, whose agent holds the new key. The dry run must say `would remove 1` on every row; then the same without `--dry-run`, `ok: removed 1`:
 
       ```sh
-      cd ~/zab-main && uv run python workshop/admin/join_server.py --roster "$W/ws/$WS/roster.csv" \
-        --known-hosts "$W/ws/$WS/out/known_hosts" --identity ~/.ssh/zab-deployer \
-        --server-key ~/.ssh/zab-deployer.old.pub --remove --dry-run
+      cd ~/zab-main && AWS_PROFILE=$P uv run --with boto3 python workshop/admin/join_server.py \
+        --roster "$W/ws/$WS/roster.csv" --known-hosts "$W/ws/$WS/out/known_hosts" \
+        --region "$R" --scope-tag "workshop=$WS" --scope-tag "zab-scope=$SCOPE" \
+        --identity ~/.ssh/zab-deployer --server-key ~/.ssh/zab-deployer.old.pub --remove --dry-run
       ```
    4. **Remove the roster,** which is personal data: `rm -r "$W"`.
 
    Each run ends `N of N ok`. A stopped VM fails to connect: start it and run again. Until its run, a VM still admits the old key.
 
    **The spares,** each workshop's `zab-spare-N`, have the old key too: `launch.py --admin-key` gives it to every VM it launches, spares included, and `!adopt-spare` changes nothing of `ubuntu`'s keys, so a spare adopted later would bring the old key into the roster. `join_server.py` serves roster rows only, and the spares are recorded apart, in `spares.json`, with no row and no pinned key in `known_hosts`. So replace them instead, through each workshop's bot, now that step 4 has put the new key in `break-glass/`:
-   1. `!teardown spares`: a destructive plan, which takes a global admin's approval, or two organizers', with the phrase `teardown <n>`. Its plan lists every spare it terminates; note how many. A workshop with no spare answers that nothing is selected: skip this.
-   2. `!launch all spares=2`, with as many spares as the teardown listed in place of `2`. Its plan says `would run_instances …` for each spare, launched from `admin_keys`, now the new key, and `exists: … not launching` for each row's VM. The `WARNING --admin-key applies at first boot only` under it names those rows' VMs, which this step's `join_server.py` runs covered.
+   1. `!teardown spares`, unless a deployer gave a row a spare by hand: until the server's copy of the roster is current, it would end that participant's VM, so end the other spares by name instead (ORGANIZERS §4.1, "A VM is broken"). `join_server.py` reaches only the VMs that the backup's roster names: any other VM launched with the old key, that one or the broken one it replaced, keeps it, and whoever has a copy of the old key can still log in there. A deployer takes it off by hand, for which this guide gives no steps, and step 8 doesn't delete the old key while a VM still has it. The row given a spare by hand also stays out of step 7's `!start`, `!waker on` and `!rollout`, each sent for the other rows by name, even when step 7's `check_keys.py` lists that row: until the server's copy is current, it names the broken VM, which would get its new keys. Step 7 ends the keys on the VM in use, so that participant's bots are silent until the row then gets its own `!waker on`, where the waker is on, and `!rollout` (#1488). The teardown is a destructive plan, which takes a global admin's approval, or two organizers', with the phrase `teardown <n>`. Its plan lists every spare it terminates; note how many. A workshop with no spare answers that nothing is selected: skip this.
+   2. `!launch all spares=2`, with as many spares as the teardown listed in place of `2`. If a deployer gave a row a spare by hand, skip this: `spares=N` names `zab-spare-1` to `zab-spare-N`, and that VM may be one of them. Its plan says `would run_instances …` for each spare, launched from `admin_keys`, now the new key, and `exists: … not launching` for each row's VM. The `WARNING --admin-key applies at first boot only` under it names those rows' VMs, which this step's `join_server.py` runs covered.
 6. **The provisioner's key, before any other key.** `GET /bots` gives the provisioner the current API key of every bot it owns: every participant bot, and, through §5.3 and `!new-workshop`, every admin bot. So anyone with the old key and a copy of the bundle, which holds `provisioner.zuliprc`, reads each key regenerated before the provisioner's own changes. Open the bundle with the **old** key, which sealed it, and list the server's secrets:
 
    ```sh
@@ -2075,25 +2358,27 @@ The dedicated key (§2.1) opens everything a deployer holds: SSH to the server a
    ```
 
    Then §16's steps 1–4 for `provisioner.zuliprc` alone, into `$S`. From its step 1 on, the old provisioner key reads nothing.
-7. **The participant bots' keys:** every past backup stays readable to the old key, with the participant bot keys it holds (ADMIN §1.7). Through each workshop's bot first, `!start all`: the rollout below needs each VM running, and a VM started now is up by then, which shortens the time its bridges hold dead keys. Then regenerate the keys, per workshop, on the server (`ssh -t "$HOST"`, then the block), while no plan is pending or applying, with the bot's own flags and the new provisioner key:
+7. **The participant bots' keys, and every other key of a bot `zab-provisioner` owns:** every past backup stays readable to the old key, with the participant bot keys it holds (ADMIN §1.7), and until step 6 the bundle's provisioner key could read the current key of every bot `zab-provisioner` owns (`GET /bots`). Through each workshop's bot first, `!start all`: the rollout below needs each VM running, and a VM started now is up by then, which shortens the time its bridges hold dead keys. (A row that a deployer gave a spare by hand stays out of this step's `!start`, `!waker on` and `!rollout`, as step 5 says of its spares: name the other rows.) Then, on the server (`ssh -t "$HOST"`, then the block), while no plan is pending or applying, give every bot but the admin bots a new key with the new provisioner key, once for the server, as §13.3's step 6 does, the admin bots known by the server's own secrets, which hold every one, `!new-workshop`'s included; its dry run first, read as there, then the same without `--dry-run`:
 
    ```sh
-   cd /
-   WS=<a workshop>; ORG=<its github_org>
-   HOLD=--hold     # while its sandboxes are held (ORGANIZERS §3.3); HOLD= once they are released
-   entry() { /opt/zab-admin/current/.venv/bin/python -I -c 'import sys, tomllib; w = {e["name"]: e for e in tomllib.load(open(sys.argv[1], "rb"))["workshop"]}[sys.argv[2]]; print(w.get(sys.argv[3], ""))' /etc/zab-admin/admin.toml "$WS" "$1"; }
-   URL=$(entry refserve_url); GIFTS=$(entry gifts_step)   # as the bot passes them (ADMIN §2.1)
-   sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -E -s -B -u \
-     /opt/zab-admin/current/workshop/admin/zulip_provision.py --roster "/var/lib/zab-admin/ws/$WS/roster.csv" \
-     --zuliprc /etc/zab-admin/secrets/provisioner.zuliprc --out-dir "/var/lib/zab-admin/ws/$WS/out" \
-     --repo-owner "$ORG" --refserve-url "$URL" ${GIFTS:+--gifts-step "$GIFTS"} \
-     --no-rebind $HOLD --regenerate-keys
+   cd / && sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -E -s -B -u \
+     /opt/zab-admin/current/workshop/admin/regenerate_bots.py \
+     --zuliprc /etc/zab-admin/secrets/provisioner.zuliprc --admin-secrets /etc/zab-admin/secrets --dry-run
    ```
 
-   Without `--hold`, a held workshop would be released: its participants subscribed and greeted ("Start here"). Each row reads `codex: key regenerated, claude: key regenerated`. Then, through the workshop's bot: `!waker on all` where the waker is on, which copies the new keys to it, and a `!rollout` of the release it runs to `all`, which puts them on the VMs. Until the rollout, each VM's bridges hold the old keys, which no longer work: roll out at once.
+   Once it has ended as §13.3's step 6 says, and never before, since it kills the keys written before it: in each workshop with a row in service, through its bot, `!provision zulip all`, or `!provision zulip hold all` while its sandboxes are held (ORGANIZERS §3.3); without `hold`, a held workshop would be released, its participants subscribed and greeted ("Start here"). It regenerates nothing. `all` leaves out the rows a `!retire` ended and those excluded, whose keys stay dead; for each other row it doesn't refuse, it reuses the row's bots and writes their current keys, the pass's, read with `GET /bots`, to `out/`, with `--no-rebind`, as the bot always passes it, and makes a bot the row lacks, with a new key. It finds a row's bots by their names, as any provisioning run does, and a bot's owner can change its name and its e-mail (the verification log, 2026-12-12), so nothing in the pass or the plans detects a bot that the old provisioner key changed, or made, to pass for a row's, an admin bot aside, known by its file: such a bot could be taken for that row's. Only its user ID says which bot it is (#1489). A row it refuses, such as one whose binding changed, it skips: the plan names such rows first, `refused, and skipped by the apply too (1): carol`, each with its reason under `notes`, and its apply does the other rows, never those, then ends `❌`, `exited 1`, for them. Only a note of another kind (a bot that Zulip gives no user ID or key for; without `hold`, a row without an e-mail), or a refusal of every row, makes the dry run fail and the bot refuse the plan whole: then request it again, `hold` kept where it applies, with the rows without such a note named in place of `all`. After the apply, each bot its result shows `reused` or `created` has its key in `out/`, and no other bot of the workshop has one from it: a row it refused waits for a rebind by hand, its agents silent until then: ADMIN §2.5's steps give it its keys, its `!waker on` and its rollout; any other row with a note waits until the note's cause is gone, then takes the same three plans for itself alone: `!provision zulip`, `!waker on` where the waker is on, and `!rollout`, since a rollout gives new keys only to a row's waker that is on already; after an apply that ends with no table, send the plan again. Then, through the workshop's bot: `!waker on all` where the waker is on, which copies the new keys to it, and a `!rollout` of the release it runs to `all`, which puts them on the VMs, a refused row's dead keys with them. A row with a VM but no keys in `out/`, for one a row refused before it was ever provisioned, makes the dry run of each fail: request each again with the other rows named, as above. Until the rollout, each VM's bridges hold the old keys, which no longer work: roll out at once.
+
+   **Then check that no row was forgotten,** in any workshop of `admin.toml`, on the server; it changes nothing:
+
+   ```sh
+   cd / && sudo -H -u zab-admin /opt/zab-admin/current/.venv/bin/python -E -s -B -u \
+     /opt/zab-admin/current/workshop/admin/check_keys.py
+   ```
+
+   It asks Zulip once for the current key of every bot `zab-provisioner` owns, and compares with it each row's copies in `out/`, at the waker and on its VM. Done, its last line reads `N of N rows hold only current keys`. Before that, a table names each row with another copy, `DEAD` for a key Zulip has replaced, and under `send` the plans that write it again. `not seen` is a VM that couldn't be read, and a line under the table says why: `!start` the row of a stopped one, clear any other cause, and check again. It reads the VM's files, not its bridge: a rollout writes them before it installs the release, so a row whose rollout then failed can be `current` while its bridge still holds the old keys. Send each failed rollout again, whatever this check says of its row. A line for each workshop, `<workshop>: the waker is on for K of N rows with a VM; off for …`, names the rows whose waker is off: send `!waker on` for those that had it. The table holds rows whose copies aren't all current, not refusals: a row that `!provision zulip` refused and that has no VM, no waker entry and no key in `out/` is neither in it nor counted. Follow each refused row from that command's own output.
 8. **The other secrets:** §16's steps 1–4 for every other file the server listed in step 6: the GitHub token (a new one; §16's step 5 deletes the old), and every admin bot's key, `global.zuliprc` and each `bots/<name>.zuliprc`, those `!new-workshop` made on the server included, which go into `$S/secrets/bots/` as you replace them. Then §16's step 5 seals `$S` with §14's block, to `~/zab-admin/etc/backup_recipients`, which step 3 made the new recipients. The block opens the new bundle with `~/.ssh/zab-deployer`, now the new key, before it replaces the old bundle or removes anything: its `sealed` is the check that the new key opens it. Copy the new bundle to your other machine, and delete every older copy you know of.
 
-   **Then delete the suspected private key,** on both machines. Nothing needs it any more; step 9 needs only its public half:
+   **Then delete the suspected private key,** on both machines, but not while a VM that `join_server.py` didn't reach still has the old key (step 5), which may be the only way in to take it off. Otherwise nothing needs it any more; step 9 needs only its public half:
 
    ```sh
    rm ~/.ssh/zab-deployer.old
@@ -2121,23 +2406,25 @@ The dedicated key (§2.1) opens everything a deployer holds: SSH to the server a
 
      ```sh
      RUNNING=$(ssh "$HOST" readlink /opt/zab-admin/current); RUNNING=${RUNNING##*/}
-     RC=$(ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | grep -E '"event":"(bootstrap|upgrade)"' |
-       grep -F "\"version\":\"$RUNNING\"" | tail -n 1 | sed 's/.*"commit":"\([0-9a-f]*\)".*/\1/')
+     RC=$(ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | tr '\r' '\n' | grep -xE '[{][^][{}]*[}]' |
+       grep -E '"event":"(bootstrap|upgrade)"' | grep -F "\"version\":\"$RUNNING\"" | tail -n 1 |
+       sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' | grep -xE '[0-9a-f]{40}([0-9a-f]{24})?')
      git -C ~/zab cat-file -t "$RC" && echo "$RUNNING $RC"
      git -C ~/zab tag -d "$RUNNING" && git -C ~/zab tag -s "$RUNNING" -m "zab $RUNNING" "$RC"
      git -C ~/zab tag -v "$RUNNING"                 # Good "git" signature for <email> with ED25519 key …
      ```
 
      Never push that tag over `origin`'s. `cat-file` fails if this clone lacks the commit: `git -C ~/zab fetch origin` first. Then run this step's two blocks as written, whose review checks this tag against the server's record again. From then on, until `origin`'s tag is put right, every `git -C ~/zab fetch origin --tags` in this clone prints `[rejected] … (would clobber existing tag)` for it, keeps yours, and exits 1, as for the public repository's tag (§9): never chain it with `&&`.
-   - **`--base-signers: could not read <host>'s deploy record`:** the server didn't answer. Check the SSH rule (§3.1), and run the same line again.
+   - **`--base-signers: could not read <host>'s deploy record`:** the server didn't answer. Check the SSH rule (§3.1), and run the same line again. Or its record isn't UTF-8 (a traceback above): see the file on the server (#1460's review, N3).
    - **A downgrade** to a release that only the old key signed is refused from now on, since the release deployed must verify against `allowed_signers` alone. To go back to that code, release it again, as a new version.
 
    **From the public repository,** your tags were never pushed, so you may sign the running release's tag again instead, with the new key, on each machine. The review and the upgrade then need no `--base-signers`. Since step 3, `git -C ~/zab tag -v "$RUNNING"` prints `Good "git" signature with ED25519 key SHA256:…`, then `No principal matched.`: the old key's signature, which your `allowed_signers` no longer lists. Sign only the commit the server runs, as its deploy record names it, never what this clone's tag names unchecked: a leaked old key could have signed that tag on another commit. This block reads the server too, from another network; it prints `same commit` only when this clone's tag names the recorded commit:
 
    ```sh
    RUNNING=$(ssh "$HOST" readlink /opt/zab-admin/current); RUNNING=${RUNNING##*/}
-   RC=$(ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | grep -E '"event":"(bootstrap|upgrade)"' |
-     grep -F "\"version\":\"$RUNNING\"" | tail -n 1 | sed 's/.*"commit":"\([0-9a-f]*\)".*/\1/')
+   RC=$(ssh "$HOST" cat /opt/zab-admin/deploys.jsonl | tr '\r' '\n' | grep -xE '[{][^][{}]*[}]' |
+     grep -E '"event":"(bootstrap|upgrade)"' | grep -F "\"version\":\"$RUNNING\"" | tail -n 1 |
+     sed -n 's/.*"commit":"\([0-9a-f]*\)".*/\1/p' | grep -xE '[0-9a-f]{40}([0-9a-f]{24})?')
    [ -n "$RC" ] && [ "$(git -C ~/zab rev-parse "$RUNNING^{commit}")" = "$RC" ] && echo "same commit $RUNNING $RC"
    git -C ~/zab tag -d "$RUNNING" && git -C ~/zab tag -s "$RUNNING" -m "zab $RUNNING" "$RC"
    git -C ~/zab tag -v "$RUNNING"                 # Good "git" signature for <email> with ED25519 key …

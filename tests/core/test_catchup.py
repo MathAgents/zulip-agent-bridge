@@ -1,9 +1,11 @@
 import asyncio
 import time
+from dataclasses import replace
 
 import pytest
 from test_bridge import bridge as bridge
 from test_bridge import user_message
+from test_store import BAD_CURSORS, edit
 
 from zab.core import types as t
 from zab.core.catchup import EXPIRED, Catchup
@@ -382,3 +384,139 @@ async def test_turn_finished_before_the_backend_pump_runs_is_settled_once(bridge
     assert not [c for c in contents if "via terminal" in c or c.startswith("⚠️")]
     assert len(b.store.rows("turns", session_id=actor.row["id"])) == 1
     assert actor.turn is None and actor.row["state"] == "idle"
+
+
+async def test_a_damaged_pending_row_stops_neither_the_start_nor_a_delivery(
+    bridge, caplog, monkeypatch
+):
+    """#1427: with a `pending_delivery` row damaged by hand, the bot starts, delivers the pending
+    message beside it and the one sent while it was down, and an accepted input's messages leave
+    `held`, though `accept_input` prunes the audience then. The damaged row stays as it was; its
+    line names no value."""
+    b, fake, backend = bridge
+    await user_message(b, fake, "@**Test Bot** begin")
+    row = b.actors["native"].row
+    await b.actors["native"].event(
+        t.TurnCompleted(
+            session_id="native", turn_id="turn1", status=t.TurnStatus.COMPLETED, final_text="done"
+        )
+    )
+    damaged = (await missed(b, fake, "in the damaged row", topic="topic"))["id"]
+    pending = (await missed(b, fake, "in the row beside it", topic="topic"))["id"]
+    for mid in (damaged, pending):  # both were claimed: the catch-up reads neither again
+        b.store.claim(b.bot.name, mid, row["id"])
+    key = f"pending_delivery:{b.bot.name}:"
+    edit(b.store, f"{key}{damaged}", '{"text": "private')
+    b.store.set(
+        f"{key}{pending}",
+        dict(message_id=pending, sender_id=20, sender="Owner", text="in the row beside it",
+             session_id=row["id"], message=None),
+    )  # fmt: skip
+    await missed(b, fake, "sent while down", topic="topic")
+    for actor in b.actors.values():
+        await actor.close()
+    b.actors.clear()  # a new process
+    await restart(b)
+    actor = b.actors["native"]
+    assert len(b.store.held(row["id"])) == 2
+    accept, accepted = actor.accept_input, []
+
+    def pruning(message_ids):
+        actor.peer_boundary = damaged  # as peer context sets it, with a second bot in the topic
+        accept(message_ids)
+        accepted.extend(message_ids)
+
+    monkeypatch.setattr(actor, "accept_input", pruning)
+    actor.put(backend.create_session.return_value)  # the reopen opened the session
+    await settle(b)
+    said = backend.start_turn.await_args.args[1].text
+    assert "in the row beside it" in said and "sent while down" in said
+    assert "in the damaged row" not in said  # what the edit loses
+    assert len(accepted) == 2 and not b.store.held(row["id"])
+    assert b.store.cursor(f"peer_cursor:{row['id']}") == damaged
+    assert b.store.has(f"{key}{damaged}")
+    assert [r.getMessage() for r in caplog.records if r.name == "zab.store"] == [
+        "Stored pending_delivery unreadable (JSONDecodeError): read as absent"
+    ]
+    assert "private" not in caplog.text
+
+
+async def test_a_cursor_that_is_no_message_id_drops_no_message(bridge, caplog):
+    """#1427: under each damaged `catchup_cursor` the running bridge still takes each message,
+    where an `Infinity` made it drop every one, unlogged."""
+    b, fake, backend = bridge
+    await user_message(b, fake, "@**Test Bot** begin")
+    for value, kind in BAD_CURSORS:
+        edit(b.store, f"catchup_cursor:{b.bot.name}", value)
+        b.store._refused.clear()  # as in a new process
+        caplog.clear()
+        steered = backend.steer.await_count
+        await user_message(b, fake, "live")
+        await user_message(b, fake, "live again")
+        assert backend.steer.await_count == steered + 2, value
+        assert [r.getMessage() for r in caplog.records if r.name == "zab.store"] == [
+            f"Stored catchup_cursor unreadable ({kind}): read as absent"
+        ]
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("value", ["Infinity", '"x"', "not json"])
+async def test_a_start_with_every_catch_up_row_damaged_answers_what_was_missed(
+    bridge, value, claimed
+):
+    """#1427: no catch-up row that doesn't read stops the start, or makes it a first start, which
+    would skip the messages sent while the bridge was down; the replay writes them anew."""
+    b, fake, backend = bridge
+    if claimed:
+        await user_message(b, fake, "@**Test Bot** begin")
+    for name in ("cursor", "pending", "initial"):
+        edit(b.store, f"catchup_{name}:{b.bot.name}", value)
+    edit(b.store, f"catchup_reconcile:{b.bot.name}", f'{{"before": {value}, "anchors": {{}}}}')
+    message = await missed(b, fake, "@**Test Bot** missed", topic="another topic")
+    assert not Catchup(b).first_start
+    for name in ("pending", "reconcile"):  # the probe above wrote these
+        edit(b.store, f"catchup_{name}:{b.bot.name}", value)
+    await restart(b)
+    assert backend.create_session.await_count == 1 + claimed
+    assert b.store.rows("inbound", bot=b.bot.name, message_id=message["id"])
+    assert b.store.cursor(f"catchup_cursor:{b.bot.name}") >= message["id"]
+
+
+async def test_a_session_whose_rows_have_another_shape_reopens_and_answers(bridge, caplog):
+    """#1628, item 6: JSON of another shape under a session's keys failed the start (such a
+    `completion`) or each of its turns (such a `client_ids`). The session reopens, its cut turn's
+    answer is delivered, from the backend's summary, and the next message starts a turn."""
+    b, fake, backend = bridge
+    await user_message(b, fake, "@**Test Bot** begin")
+    row, turn = b.actors["native"].row, b.actors["native"].turn["id"]
+    damaged = {
+        f"completion:{turn}": '{"status": "completed", "private": 1}',
+        f"turn_settings:{turn}": '["private"]',
+        f"client_ids:{row['id']}": '{"private": 1}',
+        f"job_notes:{row['id']}": "5",
+        f"job_report_ids:{row['id']}": "5",
+        f"job_reports:{row['id']}": '"private"',
+        f"waiting:{row['id']}": '"private"',
+    }
+    for actor in b.actors.values():
+        await actor.close()
+    b.actors.clear()  # a new process
+    for key, value in damaged.items():
+        edit(b.store, key, value)
+    await restart(b)
+    summary = t.TurnSummary(
+        turn_id="turn1", status=t.TurnStatus.COMPLETED, final_text="the cut answer"
+    )
+    b.actors["native"].put(replace(backend.create_session.return_value, last_turn=summary))
+    await settle(b)
+    assert [m["content"] for m in fake.messages.values()].count("the cut answer") == 1
+    assert b.store.rows("turns", id=turn)[0]["state"] == "completed"
+    await user_message(b, fake, "and then")
+    assert backend.start_turn.await_count == 2
+    assert backend.start_turn.await_args.args[1].text.endswith("and then")
+    assert not b.store.held(row["id"]) and b.actors["native"].row["state"] == "running"
+    lines = [r.getMessage() for r in caplog.records if r.name == "zab.store"]
+    assert sorted(lines) == sorted(
+        f"Stored {key.partition(':')[0]} unreadable (ValueError): read as absent" for key in damaged
+    )
+    assert "private" not in caplog.text

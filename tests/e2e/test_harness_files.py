@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
+import sys
+
 import httpx
 import pytest
 
-from e2e.harness import files
+from e2e.harness import files, installed
 
 
 async def test_file_server_links_raw_and_rendering():
@@ -188,3 +192,79 @@ async def test_a_live_links_hop_is_read_without_following_it():
     assert (await files.hop(f"{BASE}/zab-test/live/{TOKEN}/", BASE, transport=gone)).target == ""
     with pytest.raises(ValueError):
         await files.hop(f"https://evil.example/zab-test/live/{TOKEN}/", BASE)
+
+
+# ------------------------------------------------- an answer's narrow link, scenario 9 (#1596)
+
+PAGE, FIG, KEPT = "page-1/index.html", "page-1/fig.png", "kept-1.txt"
+LINK = f"{BASE}/zab-test/{SHA}/{PAGE}"
+
+
+def narrow_host(**broken: bool):
+    """A file server holding a narrow snapshot as #1596 makes it, as the files host answers it
+    (`workshop/files/server.py`: a listing of links, `Not found` for any other path); each
+    `broken` flag makes it answer as a snapshot it shouldn't be."""
+    at = f"/zab-test/{SHA}/"
+    listing = f'<ul><li><a href="{at}page-1/">page-1/</a></li>'
+    if broken.get("lists_kept"):
+        listing += f'<li><a href="{at}{KEPT}">{KEPT}</a></li>'
+    files_ = {
+        PAGE: (200, "text/html; charset=utf-8", "<img src=fig.png>"),
+        FIG: (200, "image/png", "\x89PNG"),
+        "": (200, "text/html; charset=utf-8", listing + "</ul>"),
+    }
+    if broken.get("whole"):
+        files_[KEPT] = (200, "text/plain; charset=utf-8", "KEPT-1")
+    if broken.get("no_folder"):
+        del files_[FIG]
+    if broken.get("page_as_text"):
+        files_[PAGE] = (200, "text/plain; charset=utf-8", "<img src=fig.png>")
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix(at)
+        status, kind, body = files_.get(path, (404, "text/plain; charset=utf-8", "Not found\n"))
+        return httpx.Response(status, text=body, headers={"content-type": kind})
+
+    return httpx.MockTransport(serve)
+
+
+async def test_an_answers_narrow_link_passes_on_a_host_serving_only_what_it_linked():
+    """#1596's part of scenario 9, offline: the checks it makes, against a host answering as
+    the files host answers a narrow snapshot."""
+    await files.opens_only_what_it_linked(
+        LINK, BASE, page=PAGE, beside=FIG, other=KEPT, transport=narrow_host()
+    )
+
+
+@pytest.mark.parametrize(
+    ("broken", "says"),
+    [
+        ("whole", f"{KEPT}, not linked: HTTP 200"),  # a whole snapshot: the file opens
+        ("lists_kept", "lists ['kept-1.txt', 'page-1']"),
+        ("no_folder", f"{FIG}, beside the page: HTTP 404"),  # the page came without its folder
+        ("page_as_text", f"{LINK}: HTTP 200, text/plain"),
+    ],
+)
+async def test_an_answers_narrow_link_fails_on_a_host_serving_more_or_less(broken, says):
+    with pytest.raises(AssertionError, match=re.escape(says)):
+        await files.opens_only_what_it_linked(
+            LINK, BASE, page=PAGE, beside=FIG, other=KEPT, transport=narrow_host(**{broken: True})
+        )
+
+
+async def test_an_answers_narrow_link_is_checked_on_the_rigs_file_server_alone():
+    """Only `ZAB_E2E_FILES_URL`'s host is fetched, and only a link to the page itself."""
+    for link in (f"https://evil.example/zab-test/{SHA}/{PAGE}", f"{BASE}/zab-test/{SHA}/x.html"):
+        with pytest.raises(ValueError, match="not a file-server link"):
+            await files.opens_only_what_it_linked(link, BASE, page=PAGE, beside=FIG, other=KEPT)
+
+
+@pytest.mark.parametrize("probe", [installed.NARROW_SNAPSHOTS, installed.REVOKE_ANSWERS])
+def test_the_probes_of_narrow_snapshots_and_their_revocation_answer_for_this_tree(probe):
+    """The scenario asks the installed zab whether it narrows (`installed.NARROW_SNAPSHOTS`),
+    and whether it revokes answers' links (`installed.REVOKE_ANSWERS`): this tree's answer
+    True."""
+    out = subprocess.run(  # noqa: S603 - a fixed snippet of the harness, as the VM runs it
+        [sys.executable, "-c", probe], capture_output=True, text=True
+    )
+    assert out.stdout.strip() == "True", out.stderr

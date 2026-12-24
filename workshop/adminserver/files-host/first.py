@@ -35,9 +35,10 @@ The failed unit, left loaded for that (no `--collect`), goes then (`reset-failed
 **A lost session,** or Ctrl-C, ends that relay alone: the unit is PID 1's, outside the
 session, and goes on to its end by itself, switched and checked, or rolled back. The block's
 next paste finds it at work, and changes nothing (its step 1); once it has ended, a paste comes
-here again: `runs already`, or the install anew. A kill of the install itself, or a stop of its
-unit, at the switch is a cut, which nothing puts right before the next paste, since the host
-has no timer yet.
+here again: `runs already`, or the install anew. A Ctrl-C's line says to paste again, and no
+more: the launcher can't tell whether the install still runs or has just ended. A kill of the
+install itself, or a stop of its unit, at the switch is a cut, which nothing puts right before
+the next paste, since the host has no timer yet.
 
 **The install** (`--in-unit`) is `update.install`, an in-band update's own:
 - **Checks 1 to 4** (`update.py`'s module doc) are the request's: none here.
@@ -340,8 +341,12 @@ def launch(system: System, release: str, tag_id: str) -> int:
         try:
             follow(system, run, cursor)
         except KeyboardInterrupt:  # Ctrl-C, which reaches systemd-run too, and not the unit
+            # Whether the install still runs is not known here: systemd-run may have returned
+            # for the install's end just before, or for this very Ctrl-C (Codex's reviews of
+            # #1154, P3, and of #1162). The next paste's step 1 asks systemd
             print(f"{SAID} interrupted: the printing of the install's lines, not the install, "
-                  f"which goes on in its unit (sudo journalctl -u {UNIT} -f -o cat)",
+                  "which may be at work still in its unit. Paste again: its step 1 says whether "
+                  f"it is (sudo journalctl -u {UNIT} -o cat says all it wrote)",
                   file=sys.stderr)  # fmt: skip
             return 130
         said.seek(0)

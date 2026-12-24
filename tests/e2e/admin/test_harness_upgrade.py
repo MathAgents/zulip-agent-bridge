@@ -104,14 +104,20 @@ class Runs:
 
 def github(full: str = TEST_REPO, private: str = "true") -> dict[tuple[str, ...], Result]:
     """`gh api repos/<TEST_REPO>`'s answer to `guard`: its full name and whether it is private."""
-    return {("gh", "api", f"repos/{TEST_REPO}", "--jq"): Result(0, f"{full}\t{private}\n", "")}
+    return {(*GH, f"repos/{TEST_REPO}", "--jq"): Result(0, f"{full}\t{private}\n", "")}
+
+
+#: The first words of every `gh api` call (#1430): github.com, whatever host the operator's `gh`
+#: is signed in to; and of the listing of the repository's deploy keys, every page of it.
+GH = ("gh", "api", "--hostname", "github.com")
+KEYS = (*GH, "--paginate", f"repos/{TEST_REPO}/keys?per_page=100")
 
 
 def test_the_push_is_forced_over_https_with_the_gh_sign_in(tmp_path):
     runs = Runs(github())
     upgrade.push(tmp_path, TEST_REPO, TOKEN, "refs/tags/v0.3.1", run=runs)
     asked, argv = runs.seen
-    assert asked[:3] == ["gh", "api", f"repos/{TEST_REPO}"]  # guard, first
+    assert asked[:5] == [*GH, f"repos/{TEST_REPO}"]  # guard, first
     assert argv[:3] == ["git", "-C", str(tmp_path)]
     assert "credential.helper=!gh auth git-credential" in argv and "--force" in argv
     assert argv[-2:] == [f"https://github.com/{TEST_REPO}.git", "refs/tags/v0.3.1"]
@@ -149,7 +155,7 @@ def test_github_must_say_the_repository_is_the_one_named_and_private(tmp_path, f
     with pytest.raises(ValueError, match=why):
         upgrade.deploy_key(server, TEST_REPO, TOKEN, run=runs)
     assert [argv[:2] for argv in runs.seen] == [["gh", "api"]] * 2 and server.scripts == []
-    failed = Runs({("gh", "api", f"repos/{TEST_REPO}", "--jq"): Result(1, "", "Not Found")})
+    failed = Runs({(*GH, f"repos/{TEST_REPO}", "--jq"): Result(1, "", "Not Found")})
     with pytest.raises(RuntimeError, match="Not Found"):
         upgrade.push(tmp_path, TEST_REPO, TOKEN, "refs/tags/v0.3.1", run=failed)
 
@@ -172,7 +178,7 @@ REFS = ("refs/tags/v0.3.0", "refs/tags/v0.3.1")
 
 
 def public_github(full: str = PUBLIC_REPO, private: str = "false") -> dict:
-    return {("gh", "api", f"repos/{PUBLIC_REPO}", "--jq"): Result(0, f"{full}\t{private}\n", "")}
+    return {(*GH, f"repos/{PUBLIC_REPO}", "--jq"): Result(0, f"{full}\t{private}\n", "")}
 
 
 def test_only_checked_exports_of_the_commit_under_test_go_public(tmp_path, monkeypatch):
@@ -193,11 +199,15 @@ def test_only_checked_exports_of_the_commit_under_test_go_public(tmp_path, monke
     ]
     assert rel.asked == [("b" * 40, REFS)] and checked == [rel.exports]
     (asked, pushed) = runs.seen
-    assert asked[:3] == ["gh", "api", f"repos/{PUBLIC_REPO}"]
+    assert asked[:5] == [*GH, f"repos/{PUBLIC_REPO}"]
     assert pushed[-3:] == [upgrade.https_url(PUBLIC_REPO), *REFS] and "--force" in pushed
     for rel_, found, why in (
         (Exported(tmp_path, refusal="is an export of 1234, no test release"), [], "no test rel"),
-        (Exported(tmp_path), ["pppp: README.md:3 links to dropped AGENTS.md"], "not published"),
+        (
+            Exported(tmp_path),
+            ["pppp: README.md:3 has a link that holds AGENTS.md"],
+            "not published",
+        ),
         (Exported(tmp_path), ["pppp: scan: generic-api-key x.md:1"], "nothing pushed"),
     ):
         state["found"], runs = found, Runs(public_github())
@@ -274,8 +284,10 @@ class Server:
 
 @pytest.mark.parametrize("listed", ["", f"{PUBLIC}\n"])
 def test_the_deploy_key_is_made_on_the_server_and_added_read_only_once(listed):
+    """The listing is read whole (`KEYS`): the rig's repository gets a key per server it has had,
+    and one past the first page would be added again, which GitHub refuses (#1430)."""
     server = Server()
-    runs = Runs({**github(), ("gh", "api", f"repos/{TEST_REPO}/keys"): Result(0, listed, "")})
+    runs = Runs({**github(), KEYS: Result(0, listed, "")})
     assert upgrade.deploy_key(server, TEST_REPO, TOKEN, run=runs) == PUBLIC
     ((literal, args, sudo),) = server.scripts
     assert sudo and args == (upgrade.KEY,) and "ssh-keygen -q -t ed25519 -N ''" in literal
@@ -293,7 +305,7 @@ def test_the_token_goes_to_each_call_to_the_repository_alone(tmp_path, monkeypat
     `GH_TOKEN` in that call's environment alone: never in an argument, never in this process's
     own environment."""
     monkeypatch.delenv("GH_TOKEN", raising=False)
-    runs = Runs({**github(), ("gh", "api", f"repos/{TEST_REPO}/keys"): Result(0, "", "")})
+    runs = Runs({**github(), KEYS: Result(0, "", "")})
     upgrade.push(tmp_path, TEST_REPO, TOKEN, "refs/tags/v0.3.1", run=runs)
     upgrade.deploy_key(Server(), TEST_REPO, TOKEN, run=runs)
     assert len(runs.seen) == 5 and runs.tokens == [SECRET] * 5  # guard, push; guard, list, add
@@ -322,14 +334,17 @@ def test_the_variable_is_quoted_only_as_a_path_and_a_directory_refused(tmp_path)
 def test_no_call_without_gh_and_git_and_no_tracing(tmp_path, monkeypatch):
     """#902's review, N1 and N4: with the real runner, a missing `gh` or `git` is said before
     any call (one that can't run raises from subprocess, whose frames hold the environment);
-    and the calls' environment drops what would have `gh` or git trace them."""
+    and the calls' environment drops what would have `gh` or git trace them, `gh`'s older name
+    for it included, or take another host or token (#1430)."""
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(RuntimeError, match="A10b needs gh and git on PATH"):
         upgrade.guard(TEST_REPO, TOKEN)
-    monkeypatch.setenv("GIT_TRACE_CURL", "1")
-    monkeypatch.setenv("GH_DEBUG", "api")
+    never = {"GIT_TRACE_CURL": "1", "GH_DEBUG": "api", "DEBUG": "api", "GH_HOST": "ghe.example",
+             "GITHUB_TOKEN": "operator's", "GH_ENTERPRISE_TOKEN": "e"}  # fmt: skip
+    for name, value in never.items():
+        monkeypatch.setenv(name, value)
     env = upgrade._token_env(TOKEN)
-    assert "GIT_TRACE_CURL" not in env and "GH_DEBUG" not in env and env["GH_TOKEN"] == SECRET
+    assert not never.keys() & env.keys() and env["GH_TOKEN"] == SECRET
     assert SECRET not in repr(env)
 
 

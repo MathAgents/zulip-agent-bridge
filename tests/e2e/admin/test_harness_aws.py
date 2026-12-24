@@ -10,6 +10,7 @@ import re
 import pytest
 
 from e2e.admin.fakes import FakeEc2, FakeError, FakeIam, test_policy
+from e2e.admin.harness import gate as gates
 from e2e.admin.harness import rig as rigs
 from e2e.admin.harness.aws_rig import (
     PROBE_ENI_DESCRIPTION,
@@ -684,6 +685,78 @@ def test_the_gate_lets_the_teardown_end_a_test_workshops_address_and_volume(tmp_
         resource = {key: "r-1", "State": "available", "Tags": tags(**SCOPE)}
         aws.aws.ec2(op, guarded=resource, **params("r-1"))
     assert ec2.writes() == ["release_address", "delete_volume"]
+
+
+#: A test workshop's Elastic IP, on its VM, as EC2 describes it; and another's, untagged.
+HELD = {"PublicIp": "198.51.100.9", "AllocationId": "eipalloc-1", "AssociationId": "eipassoc-1",
+        "InstanceId": "i-mine", "Tags": tags(**SCOPE)}  # fmt: skip
+FOREIGN = {"AllocationId": "eipalloc-2", "AssociationId": "eipassoc-2", "Tags": []}
+FREE = {k: v for k, v in HELD.items() if k not in ("AssociationId", "InstanceId")}
+TESTED = [{"Key": "zab-role", "Value": "test"}]
+
+
+def spec(kind: str) -> dict:
+    return {"TagSpecifications": [{"ResourceType": kind, "Tags": TESTED}]}
+
+
+#: #1411, item 5: (op, the resource checked, the parameters, the refusal). Each passed before.
+SLIPPED = {
+    # a tag specification skipped every check of the resource
+    "another's address off its VM, with a spec": (
+        "disassociate_address", FOREIGN, {"AssociationId": "eipassoc-2", **spec("elastic-ip")},
+        "disassociate_address creates nothing"),
+    "another's address released, with a spec": (
+        "release_address", FOREIGN, {"AllocationId": "eipalloc-2", **spec("elastic-ip")},
+        "release_address creates nothing"),
+    "no resource checked, with a spec": (
+        "terminate_instances", None, {"InstanceIds": ["i-other"], **spec("instance")},
+        "terminate_instances creates nothing"),
+    "an empty list of specs on a change": (
+        "stop_instances", None, {"InstanceIds": ["i-other"], "TagSpecifications": []},
+        "stop_instances creates nothing"),
+    # a creating call that leaves what it creates untagged
+    "a launch with no spec in its list": (
+        "run_instances", None, {"TagSpecifications": []}, "instance created without zab-role"),
+    "a launch that tags its volume alone": (
+        "run_instances", None, spec("volume"), "instance created without zab-role"),
+    # creating calls the rig never makes
+    "an address allocated": (
+        "allocate_address", None, spec("elastic-ip"), "allocate_address creates nothing"),
+    "a key pair imported": (
+        "import_key_pair", None, spec("key-pair"), "import_key_pair creates nothing"),
+    # an address with no association has none to name
+    "no association on either side": (
+        "disassociate_address", FREE, {"AssociationId": None}, "not eipalloc-1's association"),
+    "an empty association on both sides": (
+        "disassociate_address", {**FREE, "AssociationId": ""}, {"AssociationId": ""},
+        "not eipalloc-1's association"),
+    # a release names its address by the allocation ID alone
+    "a release that names another address too": (
+        "release_address", FREE, {"AllocationId": "eipalloc-1", "PublicIp": "203.0.113.7"},
+        "eipalloc-1 by its ID alone"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(SLIPPED))
+def test_the_gate_refuses_what_its_parameters_let_past(tmp_path, case):
+    aws, ec2, _, _ = make(tmp_path)
+    op, guarded, params, refusal = SLIPPED[case]
+    with pytest.raises(NotTestInfrastructure, match=refusal):
+        aws.aws.ec2(op, guarded=guarded, **params)
+    assert ec2.calls == []
+
+
+def test_the_gate_still_sends_the_rigs_own_changes():
+    """Beside `SLIPPED`: the three creating calls as the rig makes them, an address taken off its
+    VM by its association, and one released by its allocation ID (#1411)."""
+    check = gates._check_change
+    for op, kind in gates.CREATED.items():
+        check("ec2", op, spec(kind), None)
+    both = {"TagSpecifications": [*spec("instance")["TagSpecifications"],
+                                  *spec("volume")["TagSpecifications"]]}  # fmt: skip
+    check("ec2", "run_instances", both, None)
+    check("ec2", "disassociate_address", {"AssociationId": "eipassoc-1"}, HELD)
+    check("ec2", "release_address", {"AllocationId": "eipalloc-1"}, FREE)
 
 
 @pytest.mark.parametrize(

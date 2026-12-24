@@ -87,23 +87,30 @@ def running(opt: pathlib.Path) -> str:
 
 def deployed(opt: pathlib.Path, version: str) -> tuple[str, str]:
     """The commit and files_tree deploy.sh's record names for `version`: its last bootstrap or
-    upgrade to it; Failed when none does, or names no files_tree (an install before #993)."""
+    upgrade to it; Failed when none does, or names no files_tree (an install before #993). Each
+    line is read as deploy.sh's `RECORDED_PY` and `zab.admin.upgradehelper.deployed` read it, the
+    plan helper's read of the same record (#1462 item 6): UTF-8 alone, a byte that isn't stopping
+    the read; lines as a text file splits them; a line holding a `[`, or other than one `{`,
+    skipped before any parse, deploy.sh writing none; and one that doesn't parse, a record an
+    append cut short or nested too deep among them, skipped."""
     found: dict[str, Any] = {}
     try:
-        lines = (opt / "deploys.jsonl").read_text(encoding="utf-8").splitlines()
+        with (opt / "deploys.jsonl").open(encoding="utf-8") as f:
+            for line in f:
+                if "[" in line or line.count("{") != 1:
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if (
+                    isinstance(record, dict)
+                    and record.get("version") == version
+                    and record.get("event") in ("bootstrap", "upgrade")
+                ):
+                    found = record
     except OSError as exc:
         raise Failed(f"{opt}/deploys.jsonl: {exc.strerror}") from None
-    for line in lines:
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if (
-            isinstance(record, dict)
-            and record.get("version") == version
-            and record.get("event") in ("bootstrap", "upgrade")
-        ):
-            found = record
     commit, tree = found.get("commit"), found.get("files_tree")
     if not (isinstance(commit, str) and _COMMIT.fullmatch(commit)):
         raise Failed(f"this server's deploy record names no commit for {version}")

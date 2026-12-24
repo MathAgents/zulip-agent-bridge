@@ -35,10 +35,17 @@ The phases, after a preflight that changes nothing but fetches:
   made from it. From the public repository, origin has its maintainer's vN of C, which stays
   as it is: your own is kept in your clone, never pushed (BOOTSTRAP §9).
 With --publish, origin's vN is pushed last, and before it, in the public repository's clone
-(--public, ~/zab-public/repo by default). The preflight refuses a clone that is this repository
-or one of its origin, one whose origin is over SSH, and one with no identity:
+(--public, ~/zab-public/repo by default). The preflight refuses a Python 3.12 for the export's
+suite that makes no venv with pip (#1179), a clone that is this repository or one of its
+origin, one whose origin is over SSH, one that fetches from or pushes to anything but the
+public repository that vN's pyproject.toml names (#1177), and one with no identity:
 - the export: vN's own tools/publish/export.py, from its copy, with no SSH agent in its
-  environment (a fence of the environment alone: it runs as you). Its REFUSED stops the run;
+  environment. That fence is of the environment alone: the export runs the release's offline
+  suite as you, which can open any agent's socket of yours. So first the dedicated key is
+  taken out of the agents the driver reaches, this terminal's and its own (`ssh-add -d`, then
+  checked with `ssh-add -l`), and the public tag asks for its passphrase again, into the
+  driver's own agent (#1040). A stop in between leaves it out. The export's REFUSED stops the
+  run;
 - the public commit and tag: the export's tree, built in a scratch index, committed on the
   public main that the export read, with its `Exported-from: C` trailer, then tagged vN with
   the key SECURITY.md publishes, which must be the dedicated key, and checked by SECURITY.md's
@@ -61,6 +68,7 @@ argument list.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import os
 import re
@@ -74,7 +82,7 @@ import tempfile
 import time
 import tomllib
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -98,6 +106,22 @@ DEFAULTS = {"clone": "~/zab", "admin": "~/zab-admin"}
 TRAILER = "Exported-from"
 #: --publish: what the export's environment never gets, as its suite's (export.py's WITHHELD)
 NO_AGENT = ("SSH_AUTH_SOCK", "SSH_AGENT_PID")
+#: --publish: the Python the export's suite runs on, which export.py's PYTHON holds uv to; what
+#: the suite's environment leaves out (export.py's WITHHELD, and its run_tests's own two), and
+#: its ZAB_ variables; the environment, and nothing else, that the files host's test gives that
+#: Python, as files-host/host.py's System.run and staged.py's venv do, with a HOME of its own;
+#: and what lets Ubuntu 24.04's own 3.12 make a venv with pip, as that test does (#1179). A test
+#: holds them to export.py's.
+SUITE_PYTHON = "3.12"
+SUITE_UNSET = (
+    *NO_AGENT, "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GIT_ASKPASS", "GH_TOKEN", "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN", "AWS_PROFILE", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT",
+)  # fmt: skip
+HOST_ENV = {
+    "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PIP_CONFIG_FILE": os.devnull, "PIP_NO_INPUT": "1",
+}  # fmt: skip
+VENV_FIX = "sudo apt install python3-venv"
 KEY_LIFE = "4h"  # how long the driver's own agent keeps the key
 END_WAIT = 60  # seconds an interrupted command has to run its own clean-up, before it is killed
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)  # each ends the run, clean-ups done
@@ -135,6 +159,88 @@ def url_of(url: str) -> str:
     return (
         f"{head.rpartition('@')[2]}/{rest.lstrip('/')}".lower() if sep and "/" not in head else url
     )
+
+
+def venv_python(venv: Path) -> str:
+    """The interpreter a venv was made from, as its pyvenv.cfg names it, `CPython 3.12.3 in
+    /usr/bin`, or ""."""
+    cfg = venv / "pyvenv.cfg"
+    lines = cfg.read_text(errors="replace").splitlines() if cfg.is_file() else []
+    found = dict(line.split(" = ", 1) for line in lines if " = " in line)
+    impl, version, home = (found.get(k) for k in ("implementation", "version_info", "home"))
+    return f"{impl} {version} in {home}" if impl and version and home else ""
+
+
+#: --publish: each form's port when an address names none (#1177)
+PORTS = {"https": 443, "ssh": 22}
+#: --publish: the forges whose repository names ignore case and a `.git`, and whose HTTPS and
+#: SSH addresses name one repository, git@host:o/r as /o/r. Elsewhere a path keeps its case, its
+#: `.git` and its leading slash (an SSH path without one is the git user's home's), and only its
+#: own form names it
+FORGES = ("github.com",)
+
+
+def address(url: str) -> tuple[str, str, int, str] | None:
+    """(form, host, port, repository) of an address that carries no credential, to compare
+    (#1177): https://host[:port]/path; ssh://git@host[:port]/path or git@host:path, SSH's;
+    or a local path, as itself or file:///path, percent-decoded as git reads it, as strict
+    UTF-8 (("path", "", 0, its path)). The host is lowercased; the repository too, and without
+    its `.git` and its leading slash, on a host of FORGES alone (Codex on #1183: elsewhere,
+    /Org/Repo and /org/repo, /t/r and /t/r.git, or git@host:o/r and git@host:/o/r, can be two
+    repositories). None for anything
+    else, which may hold a credential: a user over HTTPS or a file URL, one but `git` over
+    SSH, a password, a query, a fragment (`?` or `#` in an SSH path too), another scheme; or
+    port 0."""
+
+    def found(form: str, host: str, port: int | None, path: str) -> tuple[str, str, int, str]:
+        repo, host = path.rstrip("/"), host.lower()
+        if host in FORGES:
+            repo = repo.removesuffix(".git").rstrip("/").lstrip("/").lower()
+        return form, host, PORTS[form] if port is None else port, repo
+
+    try:
+        if "://" not in url:
+            head, sep, rest = url.partition(":")
+            if not (sep and "/" not in head):  # a path, not [user@]host:path; absolute alone,
+                # never one git reads from the clone's own directory (Codex on #1183)
+                return ("path", "", 0, url.rstrip("/")) if url.startswith("/") else None
+            user, _, host = head.rpartition("@")
+            if user != "git" or not host or "?" in rest or "#" in rest:  # Codex on #1183
+                return None
+            return found("ssh", host, None, rest)
+        parts = urllib.parse.urlsplit(url)
+        if parts.password is not None or parts.query or parts.fragment:
+            return None
+        if parts.scheme == "file":
+            # as git reads it; bytes that aren't UTF-8 refuse it, never U+FFFD (Codex, #1183)
+            path = urllib.parse.unquote(parts.path, errors="strict").rstrip("/")
+            return ("path", "", 0, path) if not parts.netloc else None
+        user = {"https": None, "ssh": "git"}
+        if parts.scheme not in user or parts.username != user[parts.scheme] or not parts.hostname:
+            return None
+        if parts.port == 0:  # not an address: never the default (Codex on #1183)
+            return None
+        return found(parts.scheme, parts.hostname, parts.port, parts.path)
+    except ValueError:  # urlsplit's, or a port's, of an address it can't read
+        return None
+
+
+def push_address(url: str, expected: str) -> bool:
+    """`url`, a push or fetch address of the public clone, names `expected`, the public
+    repository that the release's own pyproject.toml names (#1177): with no credential
+    (`address`), the same host and repository, in its form at its port, or, on a host of
+    FORGES, in the other form at that form's own port (an HTTPS address's SSH form, as a
+    pushInsteadOf makes it, at 22). A path names it only as itself. Anything else is never
+    printed: it may hold a credential."""
+    got, want = address(url), address(expected)
+    if not (got and want):
+        return False
+    if want[0] == "path" or got[0] == "path":
+        return got == want
+    if got[0] != want[0] and want[1] not in FORGES:
+        return False
+    port = want[2] if got[0] == want[0] else PORTS[got[0]]
+    return got[1:] == (want[1], port, want[3])
 
 
 def read_conf(path: Path, names, *, others_too: bool = False) -> dict[str, str]:
@@ -223,13 +329,27 @@ def listening(path: str) -> bool:
     return True
 
 
+def absent(path: str) -> bool:
+    """No agent can be behind the socket at `path`: it isn't there, or nothing listens on it.
+    Any other error of connect, a full backlog say, leaves that unknown (Codex on #1283)."""
+    with socket.socket(socket.AF_UNIX) as sock:
+        try:
+            sock.connect(path)
+        except (FileNotFoundError, NotADirectoryError, ConnectionRefusedError):
+            return True
+        except OSError:
+            return False
+    return False
+
+
 class Agent:
     """The dedicated key in an ssh agent, and no other key (BOOTSTRAP §2.1). This terminal's
     agent when it holds that key alone; otherwise one of the driver's own, for the commands it
     runs only, which ssh-add asks the passphrase for, and which stops at the driver's exit.
-    Checked before each use: a key whose lifetime lapsed is added again (#772). Commands that
-    reach origin never get the driver's own agent, so that git authenticates to it as it would
-    without the driver (`Upgrade.git`)."""
+    Checked before each use: a key whose lifetime lapsed is added again (#772); with --publish,
+    taken out of both before the export (`remove`, #1040). Commands that reach origin never get
+    the driver's own agent, so that git authenticates to it as it would without the driver
+    (`Upgrade.git`)."""
 
     def __init__(self, up: Upgrade, key: Path) -> None:
         self.up, self.key = up, key
@@ -246,12 +366,16 @@ class Agent:
         listed = [line.split() for line in self.up.call(["ssh-add", "-l"]).stdout.splitlines()]
         return len(listed) == 1 and len(listed[0]) > 1 and listed[0][1] == self.fingerprint
 
-    def ensure(self) -> None:
+    def identify(self) -> None:
+        """The key's fingerprint, of its .pub, which the agents list and the tags verify by."""
         if not self.fingerprint:
             words = self.up.call(["ssh-keygen", "-l", "-f", f"{self.key}.pub"]).stdout.split()
             if len(words) < 2 or not words[1].startswith("SHA256:"):
                 stop(f"ssh-keygen read no fingerprint from {self.key}.pub")
             self.fingerprint = words[1]
+
+    def ensure(self) -> None:
+        self.identify()
         if self.holds_key_alone():
             return
         if not self.proc:
@@ -261,14 +385,50 @@ class Agent:
         if not self.holds_key_alone():
             stop(f"the agent doesn't hold {self.key} ({self.fingerprint}): run this again")
 
+    def remove(self) -> None:
+        """Before the export (#1040): the key out of each agent the driver reaches, this
+        terminal's and its own, by `ssh-add -d` of its .pub, which matches the key whatever
+        it was added as. Then `ssh-add -l` must list keys without its fingerprint, or answer
+        OpenSSH's "The agent has no identities."; anything else stops the run, a listing that
+        failed included (Codex on #1283). A socket that isn't there, or that nothing listens
+        on, holds no key (`absent`). Other keys stay. An agent under another socket than these
+        two isn't seen; nor is a key in a locked agent, which lists none and refuses -d: the
+        line says what the listing showed, no more (the review of #1283, N2)."""
+        self.identify()
+        agents = {"this terminal's agent": os.environ.get("SSH_AUTH_SOCK", "")}
+        agents["the driver's own agent"] = f"{self.dir}/agent" if self.proc else ""
+        names = [name for name, sock in agents.items() if sock and not absent(sock)]
+        for name in names:
+            env = {"SSH_AUTH_SOCK": agents[name]}
+            self.up.call(["ssh-add", "-d", f"{self.key}.pub"], env=env, own_agent=False)
+            done = self.up.call(["ssh-add", "-l"], env=env, own_agent=False)
+            lines = done.stdout.splitlines()
+            if done.returncode == 1 and lines == ["The agent has no identities."]:
+                continue
+            if done.returncode:
+                why = f"didn't list its keys ({done.stderr.strip()[:200] or done.returncode})"
+            elif any(line.split()[1:2] == [self.fingerprint] for line in lines):
+                why = f"still lists the key {self.fingerprint}"
+            else:
+                continue
+            stop(f"{name} {why} after ssh-add -d, and the export runs the release's offline suite"
+                 " as you: nothing is exported. Take the key out of that agent, or end it, then"
+                 " run this again")  # fmt: skip
+        checked = f"not listed by {' or '.join(names)} after ssh-add -d"
+        # no agent of these two runs: another terminal's may still hold it (Codex on #1283)
+        where = checked if names else "in no agent here to check, though another may hold it"
+        self.up.say(f"key: {where}, while the export runs the release's offline suite as you."
+                    " The public tag asks for its passphrase again")  # fmt: skip
+
     def start(self) -> None:
         # Under /tmp, as ssh-agent's own: a socket's path has at most about 100 bytes.
         self.dir = tempfile.mkdtemp(prefix="zab-agent.", dir="/tmp")  # mode 0700
         self.up.note(f"$ ssh-agent -D -a {self.dir}/agent")
-        self.proc = subprocess.Popen(  # noqa: S603 - an argument list; -D: it stays our child
-            ["ssh-agent", "-D", "-a", f"{self.dir}/agent"],  # noqa: S607 - from PATH, as ssh is
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        )  # fmt: skip
+        with self.up.starting():  # kept before a signal stops the run: `close` ends it
+            self.proc = subprocess.Popen(  # noqa: S603 - an argument list; -D: it stays our child
+                ["ssh-agent", "-D", "-a", f"{self.dir}/agent"],  # noqa: S607 - from PATH, as ssh
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            )  # fmt: skip
         for _ in range(200):
             if listening(f"{self.dir}/agent") or self.proc.poll() is not None:
                 break
@@ -314,8 +474,10 @@ class Upgrade:
         # --publish: the public clone, absolute, as the export runs in vN's copy (Codex, #1037)
         self.public = None if public is None else Path(public).expanduser().resolve()
         self.refs: dict[str, str] | None = None  # the public repository's main and vN, once read
+        self.repository = ""  # --publish: the public repository that C's pyproject.toml names
         self.log = None
         self.signal = signal.SIGINT  # the signal that interrupted the run (`interrupted`)
+        self.holding = self.held = False  # a signal held while a process starts (`starting`)
         self.agent = Agent(self, Path(conf["key"]))
         self.cleanups: list[Callable[[], None]] = [self.agent.close]
         self.phases: list[Phase] = []  # once the preflight has found vP (`run`)
@@ -361,6 +523,7 @@ class Upgrade:
         full = {name: value for name, value in full.items() if name not in unset}
         pipe = None if tty else subprocess.PIPE
         interrupted = False
+        proc = None
         with (
             tempfile.TemporaryFile() as out,
             tempfile.TemporaryFile() as err,
@@ -368,15 +531,18 @@ class Upgrade:
         ):
             given.write(input)
             given.seek(0)
-            proc = subprocess.Popen(  # noqa: S603 - an argument list
-                argv, env=full, cwd=cwd, stdin=None if tty else given,
-                stdout=out if pipe else None, stderr=err if pipe else None,
-            )  # fmt: skip
             try:
+                with self.starting():
+                    proc = subprocess.Popen(  # noqa: S603 - an argument list
+                        argv, env=full, cwd=cwd, stdin=None if tty else given,
+                        stdout=out if pipe else None, stderr=err if pipe else None,
+                    )  # fmt: skip
                 code = proc.wait()
             except KeyboardInterrupt:
+                if proc is None:  # before the command started
+                    raise
                 interrupted = True
-                code = self.end(proc)
+                code = self.end(proc, held=self.held)
             out.seek(0)
             err.seek(0)
             done = subprocess.CompletedProcess(
@@ -387,13 +553,15 @@ class Upgrade:
             raise KeyboardInterrupt
         return done
 
-    def end(self, proc: subprocess.Popen) -> int:
+    def end(self, proc: subprocess.Popen, held: bool = False) -> int:
         """The command a signal interrupted, ended. A Ctrl-C at the terminal reaches it too;
         SIGTERM or SIGHUP sent to the driver alone is passed on to it, the direct child only:
         the commands share the terminal's process group, which a pager and a prompt need, and
-        a signal to that whole group could reach the shell that started the driver. It then has
-        END_WAIT seconds for its own clean-up (deploy.sh's traps), and is killed after that."""
-        if self.signal != signal.SIGINT:
+        a signal to that whole group could reach the shell that started the driver. A signal
+        `held` while the command started is passed on whichever it is, as a Ctrl-C may have come
+        before the command was there to get it. It then has END_WAIT seconds for its own
+        clean-up (deploy.sh's traps), and is killed after that."""
+        if held or self.signal != signal.SIGINT:
             proc.send_signal(self.signal)
         deadline = time.monotonic() + END_WAIT
         while True:
@@ -406,9 +574,27 @@ class Upgrade:
                 pass
 
     def interrupted(self, signum: int, _frame) -> None:
-        """Ctrl-C, SIGTERM or SIGHUP: the run stops, and its clean-ups run."""
+        """Ctrl-C, SIGTERM or SIGHUP: the run stops, and its clean-ups run. While a process
+        starts, the signal is held (`starting`)."""
         self.signal = signum
+        if self.holding:
+            self.held = True
+            return
         raise KeyboardInterrupt
+
+    @contextlib.contextmanager
+    def starting(self) -> Iterator[None]:
+        """Around a process's Popen and the caller's keeping of it: a signal meanwhile is held,
+        and stops the run once the caller can end the process. Raised in Popen itself, after
+        the fork, it left the process running, unsignaled and unwaited, after the clean-ups."""
+        self.held = False  # before the hold: a signal until then raises at once
+        self.holding = True
+        try:
+            yield
+        finally:
+            self.holding = False
+            if self.held:
+                raise KeyboardInterrupt
 
     def git(
         self, *args, user=False, origin=False, where: Path | None = None, env=None, input=b""
@@ -514,16 +700,31 @@ class Upgrade:
             return
         if len(names) == 1:
             why = f"it is {names[0]}'s copy, not {self.since}'s (--since)"
-        q, wt = shlex.quote, shlex.quote(str(Path.home() / "zab-"))
-        clone = q(str(self.clone))
+        # Pasted at once, so one chain: the copy runs only after git's own Good line for the
+        # tag, read from verify-tag's stderr alone, and only where the tag object's own name is
+        # $V, as BOOTSTRAP §6.5's check; and only where the copy is at the tag's commit.
+        # `tag -v`'s exit status alone passed a tag that the deployer's own gpg verifies, and an
+        # existing copy ran whatever it held (#1483, item 21; a renamed ref, PR #1502's review)
+        q = shlex.quote
+        clone, copy = q(str(self.clone)), q(str(Path.home() / "zab-")) + '"$V"'
+        check = (
+            f'G=$(git -C {clone} -c gpg.ssh.allowedSignersFile={q(str(signers))} verify-tag "$V"'
+            f" 2>&1 >/dev/null) && [ \"$(git -C {clone} for-each-ref --format='%(tag)'"
+            ' "refs/tags/$V")" = "$V" ]'
+            " && printf '%s\\n' \"$G\" | grep '^Good \"git\" signature for '"
+        )
+        tagged = f'$(git -C {clone} rev-parse "$V^{{commit}}")'
+        at = f'[ "$(git -C {copy} rev-parse HEAD)" = "{tagged}" ]'
         stop(
             f"{here}: {why}.\n"
-            "Run the copy of the release the server runs, which its signed tag makes:\n"
+            "Run the copy of the release the server runs, which its signed tag makes. It runs"
+            " only once git prints its Good line for the tag, and only from a copy at its commit:\n"
             "  V=<the release the server runs, as !version shows it>\n"
             f"  git -C {clone} fetch origin --tags\n"
-            f'  git -C {clone} -c gpg.ssh.allowedSignersFile={q(str(signers))} tag -v "$V" &&'
-            f' git -C {clone} worktree add --detach {wt}"$V" "$V"\n'
-            f'  python3 -I {wt}"$V"/workshop/adminserver/upgrade.py {self.v}'
+            f"  {check} &&\n"
+            f'    {{ [ -d {copy} ] || git -C {clone} worktree add --detach {copy} "$V"; }} &&\n'
+            f"    {at} &&\n"
+            f"    python3 -I {copy}/workshop/adminserver/upgrade.py {self.v}"
             f" --commit {self.commit} --review-sha256 {self.sha}"
             + (' --since "$V"' if self.since else "")
             + (" --publish" if self.public else "")
@@ -784,16 +985,84 @@ class Upgrade:
 
     # --- the publication (--publish, #991): the export, the public commit and tag, the pushes
 
-    def public_preflight(self) -> None:
-        """Before any tag is touched: uv, which the export's suite runs with; the public clone
-        neither this repository nor a clone of its origin (a slip of --public), with an origin
-        the export can fetch with no SSH agent; clean, on main, at the public main once fetched
-        (fast-forwarded when it is only behind, as a pull would); the identity git will commit
-        and tag with there, which becomes public; and for an HTTPS origin, gh's token with the
-        workflow scope, without which GitHub refuses the tree's .github/workflows/."""
-        pub, q = self.public, shlex.quote(str(self.public))
+    def suite_venv(self) -> None:
+        """Before the review and any signature, unless the export is done (`exported`), when no
+        suite runs again (Codex on #1182): uv, which the export's offline suite runs with, and
+        a venv with pip from the Python 3.12 that uv gives that suite, as a test of the files
+        host makes one there (#1179). Ubuntu 24.04's own 3.12 can't without python3-venv, which
+        the files host's README installs: the export then refused after the signature. The
+        suite's own steps, their venvs in a scratch directory under $TMPDIR, as the export's,
+        and `uv venv` from a test-tree in one beside the export's (the public clone's parent),
+        so that uv finds the same uv.toml or [tool.uv] above it, and resolves a relative uv
+        path, as the suite's `uv sync` does from the export's test-tree (#1187): `uv venv`,
+        with the suite's environment
+        and no seed packages, as `uv sync` makes the suite's venv; it reads UV_PYTHON and picks
+        the interpreter as `uv sync` does (`uv python find` reads no UV_PYTHON). Then that
+        venv's `python -m venv`, as the test runs it, and the new venv's `python -m pip
+        --version`, each with the test's environment alone (HOST_ENV). Not whether ensurepip
+        imports: its module can be there without the wheels it installs. Where uv has no 3.12,
+        its venv downloads one, as `uv sync` would. The release's export.py checks the same
+        before its suite (`venv_problems`), for an export run alone."""
+        done_why = self.exported()
+        if done_why:
+            self.say(f"suite: not checked, since the export won't run again ({done_why})")
+            return
         if not shutil.which("uv"):
             stop("--publish: uv on PATH, which the export's offline suite runs with")
+        # The venvs in a default scratch directory, under $TMPDIR, as export.py's and the files
+        # host's test's are (Codex on #1188: Python refuses a venv path with a `:`); uv's
+        # working directory beside vN, vN-2, …, which `exports` alone reads, so that a
+        # zab-venv.* left there is no export
+        with (
+            tempfile.TemporaryDirectory(prefix="zab-venv.") as tmp,
+            tempfile.TemporaryDirectory(prefix="zab-venv.", dir=self.public.parent) as near,
+        ):
+            base, venv, home = Path(tmp, "uv"), Path(tmp, "venv"), Path(tmp, "home")
+            here = Path(near, "test-tree")  # as deep below public.parent as vN/test-tree
+            home.mkdir()
+            here.mkdir()
+            zab = (name for name in os.environ if name.startswith("ZAB_"))
+            # uv from the scratch test-tree, where the export's test copy isn't made yet: the
+            # uv configuration above it is the test copy's, and a relative uv path resolves
+            # from it as from the test copy (#1187, Codex on #1182 and #1188)
+            suite = {"UV_PYTHON": SUITE_PYTHON}, (*SUITE_UNSET, "UV_VENV_SEED", *zab), here
+            host = {**HOST_ENV, "HOME": str(home)}
+            alone = host, tuple(name for name in os.environ if name not in host), "/"
+            steps = (
+                ("uv venv", ["uv", "venv", "--no-project", "--quiet", base], suite),
+                ("python -m venv", [base / "bin" / "python", "-m", "venv", venv], alone),
+                ("python -m pip --version",
+                 [venv / "bin" / "python", "-m", "pip", "--version"], alone),
+            )  # fmt: skip
+            for what, argv, (env, unset, cwd) in steps:
+                try:
+                    done = self.call(argv, env=env, cwd=cwd, own_agent=False, unset=unset)
+                    code, said = done.returncode, " ".join((done.stderr or done.stdout).split())
+                except OSError as exc:
+                    code, said = 1, str(exc)
+                said = said[:300] or f"exit {code}"
+                if code and what == "uv venv":
+                    stop(f"--publish: uv venv, with UV_PYTHON={SUITE_PYTHON} as the export's suite"
+                         f" has it, failed: {said}. The suite's uv sync would fail the same way,"
+                         " after the signature")  # fmt: skip
+                if code:
+                    who = venv_python(base)
+                    stop(f"--publish: the Python {SUITE_PYTHON} that uv gives the export's suite"
+                         f"{f', {who},' if who else ''} makes no venv with pip, which a test needs"
+                         f" ({what}: {said}): {VENV_FIX}, then run this again")  # fmt: skip
+            who = venv_python(base) or "as uv gives it"
+        self.say(f"suite: the export's Python {SUITE_PYTHON}, {who}, makes a venv with pip")
+
+    def public_preflight(self) -> None:
+        """Before any tag is touched (uv and its Python 3.12 checked after it, `suite_venv`): the
+        public clone neither this repository nor a clone of its origin (a slip of --public),
+        with an origin the export can fetch with no SSH agent, which fetches from and pushes to
+        the public repository alone, the one C's pyproject.toml names (`push_addresses`); clean,
+        on main, at the public main once fetched (fast-forwarded when it is only behind, as a
+        pull would); the identity git will commit and tag with there, which becomes public; and
+        for an HTTPS origin, gh's token with the workflow scope, without which GitHub refuses
+        the tree's .github/workflows/."""
+        pub, q = self.public, shlex.quote(str(self.public))
         top = self.git("rev-parse", "--show-toplevel", where=pub)
         if top.returncode or top.stdout.strip() != str(pub):
             stop(f"{pub}: not a clone of the public repository (--public)")
@@ -805,13 +1074,31 @@ class Upgrade:
             stop(f"{pub} is the repository the public one is exported from, or a clone of its"
                  " origin: --public names the public repository's clone"
                  " (~/zab-public/repo)")  # fmt: skip
+        self.push_addresses(fetch_url)  # first: no stop below prints an address unchecked
         scp_like = "://" not in fetch_url and ":" in fetch_url.split("/")[0]  # [user@]host:path
         if scp_like or fetch_url.startswith(("ssh://", "git+ssh://", "ssh+git://")):
-            # the export fetches the clone with no SSH agent, so its origin must not need one
-            stop(f"{pub}'s origin is {fetch_url}, over SSH, which the export fetches with no"
-                 f" SSH agent: git -C {q} remote set-url origin"
-                 " https://github.com/<owner>/<repo>.git, and push through gh"
-                 " (gh auth setup-git)")  # fmt: skip
+            # the export fetches the clone with no SSH agent, so its origin must not need one;
+            # its address isn't printed, which could hold a credential (Codex on #1183)
+            https = (address(self.repository) or ("",))[0] == "https"
+            # set-url to the repository's HTTPS address mends it, unless your git configuration
+            # rewrites that address to SSH too: then the stop names the rule that does, as git
+            # expands it (#1040 item 3; Codex on #1283)
+            got = self.git("ls-remote", "--get-url", self.repository, user=True, where=pub)
+            expanded = got.stdout.strip()
+            ssh = https and (address(expanded) or ("",))[0] == "ssh"
+            rule = self.rewrite_rule(self.repository, expanded) if ssh else ""
+            if rule:
+                stop(f"{pub}'s origin is an SSH address, which the export fetches with no SSH"
+                     f" agent, and your git configuration's {rule} rewrites {self.repository}"
+                     " to one too, so setting origin to it alone changes nothing. Make that"
+                     " rule a pushInsteadOf, which rewrites pushes alone, or remove it; then"
+                     f" git -C {q} remote set-url origin {shlex.quote(self.repository)}, and"
+                     " run this again")  # fmt: skip
+            stop(f"{pub}'s origin is an SSH address, which the export fetches with no SSH"
+                 f" agent: git -C {q} remote set-url origin"
+                 f" {shlex.quote(self.repository) if https else 'https://<host>/<owner>/<repo>.git'},"
+                 " and"
+                 " push through gh (gh auth setup-git)")  # fmt: skip
         if self.git("symbolic-ref", "-q", "HEAD", where=pub).stdout.strip() != "refs/heads/main":
             stop(f"{pub} is not on its main: git -C {q} switch main")
         if self.read("status", "--porcelain", "--untracked-files=all", where=pub):
@@ -844,6 +1131,67 @@ class Upgrade:
         url = url or self.read("config", "remote.origin.url", where=pub)
         if url.startswith("https://"):
             self.workflow_scope(urllib.parse.urlsplit(url).hostname or "")
+
+    def rewrite_rule(self, raw: str, url: str) -> str:
+        """`url.<base>.insteadOf, in <file>,`: the rule of your git configuration that rewrites
+        `raw` to `url`, the longest match, as git picks it; or "". Its base is the start of
+        `url`, an SSH address that `address` found has no credential; its value isn't printed."""
+        if raw == url:
+            return ""
+        done = self.git("config", "--show-origin", "-z", "--get-regexp", r"^url\..*\.insteadof$",
+                        user=True, where=self.public)  # fmt: skip
+        fields = done.stdout.split("\0")  # origin, NUL, key, LF, value, NUL; each rule
+        found = []
+        for origin, entry in zip(fields[0:-1:2], fields[1::2], strict=False):
+            key, _, value = entry.partition("\n")
+            base = key[len("url.") : -len(".insteadof")]
+            if value and raw.startswith(value) and base + raw[len(value) :] == url:
+                found.append((len(value), base, origin))
+        if not found:
+            return ""
+        _, base, origin = max(found)
+        where = Path(self.public, origin[5:]) if origin.startswith("file:") else ""
+        return f"url.{base}.insteadOf" + (f", in {where}," if where else "")
+
+    def push_addresses(self, fetch: str) -> None:
+        """The public clone fetches from and pushes to the public repository alone, the one
+        C's own pyproject.toml names (`self.repository`, its [project.urls] Repository: signed
+        code, which the review shows when it changes), or the run stops (#1177). Not the
+        clone's own fetch address alone: a clean, writable fork would pass that, and the
+        read-back after the push reads the same fork (Codex on #1183). `git push` sends the
+        release to every push address of origin, which `remote get-url --push --all` lists as
+        the push finds them, with your git configuration: remote.origin.pushurl, else
+        remote.origin.url, each rewritten by a url.<base>.pushInsteadOf or insteadOf. A second
+        one would get the release too, and the read-back from the first would still pass. The
+        stops name each address that names the repository (`push_address`), and `(another
+        address: not shown)` for any other, which may hold a credential."""
+        pub, q, want = self.public, shlex.quote(str(self.public)), self.repository
+        if not address(want):  # its value isn't printed: it may hold a credential (Codex, #1183)
+            stop(f"{self.v}'s pyproject.toml names no public repository the driver reads in"
+                 " [project.urls] Repository: none, or not an HTTPS, SSH or absolute local"
+                 " address without a credential. Nothing is published")  # fmt: skip
+        if not push_address(fetch, want):
+            stop(f"{pub} fetches from another address than {want}, the public repository that"
+                 f" {self.v}'s pyproject.toml names, or from one with a credential in it:"
+                 " --public names that repository's clone (~/zab-public/repo), and git -C"
+                 f" {q} remote set-url origin {shlex.quote(want)} sets its address")  # fmt: skip
+        done = self.git("remote", "get-url", "--push", "--all", "origin", user=True, where=pub)
+        if done.returncode:
+            stop(f"git remote get-url --push --all origin, in {pub}: {done.stderr.strip()[:300]}")
+        urls = done.stdout.splitlines()
+        if len(urls) == 1 and push_address(urls[0], want):
+            return
+        if len(urls) == 1:
+            what = f"an address other than {want}'s, or one with a credential in it"
+        else:
+            what = f"{len(urls)} addresses, where the release goes to {want} alone"
+        hidden = "(another address: not shown)"  # it may hold a credential
+        shown = (url if push_address(url, want) else hidden for url in urls)
+        stop(f"{pub}'s origin pushes to {what}:" + "".join(f"\n  {line}" for line in shown)
+             + f"\nLeave one push address, {want} or its SSH form, with no credential in it."
+             f" git -C {q} config --unset-all remote.origin.pushurl leaves origin's own URL; a"
+             " url.<base>.pushInsteadOf or insteadOf in your git configuration rewrites either."
+             " Nothing is pushed")  # fmt: skip
 
     def workflow_scope(self, host: str) -> None:
         """gh's token for `host` has the workflow scope: over HTTPS, GitHub refuses a push that
@@ -923,13 +1271,15 @@ class Upgrade:
 
     def export(self) -> None:
         """vN's own tools/publish/export.py, from its copy (the tool must be the commit's own),
-        since vP, into a new directory beside the public clone, with no SSH agent: READY, or a
-        stop with the reasons it REFUSED. The line READY prints to paste isn't shown: the next
-        phase does what it says, with argument lists."""
+        since vP, into a new directory beside the public clone, with no SSH agent and the key
+        out of the agents (`Agent.remove`): READY, or a stop with the reasons it REFUSED. The
+        line READY prints to paste isn't shown: the next phase does what it says, with argument
+        lists."""
         copy, out = self.copy_of(self.v), self.exports()[1]
         tool = copy / "tools/publish/export.py"
         if not tool.is_file():
             stop(f"no {tool}: {self.v}'s copy has no export")
+        self.agent.remove()  # back for the public tag, by `ensure` (#1040)
         self.say(f"the export, into {out}: its scan and its offline suite take a few minutes")
         done = self.call(
             [sys.executable, "-I", tool, "--commit", self.v, "--since", self.prev, "--out", out,
@@ -1030,8 +1380,9 @@ class Upgrade:
             if self.local_tag(where=pub):
                 self.read("tag", "-d", v, where=pub)
             said = f" (git tag -s: {sign.stderr.strip()[:300]})" if sign.stderr.strip() else ""
-            stop(f"the public {why}{said}: the tag was deleted, never pushed. Check the agent"
-                 " (ssh-add -l), then run this again")  # fmt: skip
+            # the agent that signed ends with the run, and the terminal's has no key (#1040)
+            stop(f"the public {why}{said}: the tag was deleted, never pushed. Run this again,"
+                 " which adds the key again for the public tag")  # fmt: skip
         self.say(f"signed: the public {v}, on {commit}, verified by SECURITY.md's line")
 
     def pushed(self) -> str:
@@ -1060,6 +1411,9 @@ class Upgrade:
                 stop(f"the public repository has a {v} now, {refs['tag']}: nothing is pushed."
                      " Check it")  # fmt: skip
             self.theirs()  # origin's vN of another commit stops the run too, before any push
+            # the addresses again, as they are now: the review and the export took minutes,
+            # and a push address added since would get the release too (Codex on #1183)
+            self.push_addresses(self.read("ls-remote", "--get-url", "origin", where=pub, user=True))
             done = self.git(
                 "push", "--atomic", "origin", f"{commit}:refs/heads/main",
                 f"refs/tags/{v}:refs/tags/{v}", origin=True, where=pub,
@@ -1091,7 +1445,8 @@ class Upgrade:
 
     def preflight(self) -> None:
         """What every run checks first; nothing here changes anything but the fetches, and the
-        public clone's fast-forward to the public main (`public_preflight`)."""
+        public clone's fast-forward to the public main (`public_preflight`). With --publish,
+        uv's Python for the export's suite last, in a scratch directory (`suite_venv`)."""
         missing = [tool for tool in TOOLS if not shutil.which(tool)]
         if sys.version_info < (3, 12) or missing:
             stop(f"python3 3.12 or newer, and on PATH: {' '.join(TOOLS)} (BOOTSTRAP §1)")
@@ -1119,11 +1474,20 @@ class Upgrade:
             stop(f"{c}: pyproject.toml doesn't parse: {exc}")
         if meta.get("project", {}).get("version") != self.v[1:]:
             stop(f"{c}'s pyproject.toml says version {meta.get('project', {}).get('version')}")
+        urls = meta["project"].get("urls")  # --publish: the public repository (#1177)
+        self.repository = str(urls.get("Repository", "")) if isinstance(urls, dict) else ""
         self.say(f"{self.v}: {c}, on origin/main, after {self.prev}")
         if self.public:
             self.public_preflight()
-        self.agent.ensure()
-        self.say(f"key: {self.agent.fingerprint}, alone in the agent")
+        if self.public and self.signed():  # its next signature comes after the export (#1040)
+            self.agent.identify()
+            self.say(f"key: {self.agent.fingerprint}; {self.v} verifies, so the agent gets the"
+                     " key only if the public tag is still to sign")  # fmt: skip
+        else:
+            self.agent.ensure()
+            self.say(f"key: {self.agent.fingerprint}, alone in the agent")
+        if self.public:  # with the key's fingerprint, which `exported` checks the public tag by
+            self.suite_venv()
 
     def plan(self) -> None:
         self.say("plan:")

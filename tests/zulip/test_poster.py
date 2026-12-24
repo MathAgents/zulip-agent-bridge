@@ -74,7 +74,7 @@ async def test_retry_preserves_same_priority_message_order():
 
 
 async def test_coalesced_edit_promotes_priority_once():
-    from zab.zulip.poster import ACK, APPROVAL
+    from zab.zulip.poster import ACK
 
     fake = FakeZulip()
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
@@ -91,20 +91,18 @@ async def test_coalesced_edit_promotes_priority_once():
     await started.wait()
     low = asyncio.create_task(poster.edit(mid, "status", STATUS))
     ack = asyncio.create_task(poster.send(1, "topic", "ack", ACK))
-    high = asyncio.create_task(poster.edit(mid, "approval", APPROVAL))
+    high = asyncio.create_task(poster.edit(mid, "summary", FINAL))
     await asyncio.sleep(0)
     fake.requests.clear()
     gate.set()
     await asyncio.gather(blocker, low, ack, high)
     await poster.close()
     writes = [(method, params.get("content")) for method, _, params in fake.requests]
-    assert writes == [("PATCH", "approval"), ("POST", "ack")]
+    assert writes == [("PATCH", "summary"), ("POST", "ack")]
     await client.close()
 
 
 async def test_promotion_during_second_throttle_never_writes_twice():
-    from zab.zulip.poster import APPROVAL
-
     fake = FakeZulip()
     client = ZulipClient("https://zulip.example", "bot", "decoy", transport=fake.transport)
     await client.register()
@@ -123,13 +121,13 @@ async def test_promotion_during_second_throttle_never_writes_twice():
     poster._throttle = throttle
     low = asyncio.create_task(poster.edit(mid, "status", STATUS))
     await blocked.wait()
-    high = asyncio.create_task(poster.edit(mid, "approval", APPROVAL))
+    high = asyncio.create_task(poster.edit(mid, "summary", FINAL))
     await asyncio.sleep(0)
     fake.requests.clear()
     release.set()
     await asyncio.gather(low, high)
     await poster.close()
-    assert [(m, p["content"]) for m, _, p in fake.requests] == [("PATCH", "approval")]
+    assert [(m, p["content"]) for m, _, p in fake.requests] == [("PATCH", "summary")]
     await client.close()
 
 

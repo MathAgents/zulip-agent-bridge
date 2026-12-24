@@ -177,7 +177,7 @@ def rebound(fields: list[str], rows: list[dict[str, str]], slug: str, uid: str) 
 
 
 EDIT = (
-    "import csv, json, os, sys, tempfile\n"
+    "import contextlib, csv, json, os, sys, tempfile\n"
     + inspect.getsource(rebound)
     + r"""
 path, slug, *uid = sys.argv[1:]
@@ -195,12 +195,17 @@ if uid:
 else:
     hits[0].update(host="", ip="")
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix="roster.csv.", suffix=".tmp")
-with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
-    writer = csv.DictWriter(f, fieldnames=fields, restval="")
-    writer.writeheader()
-    writer.writerows(rows)
-os.chmod(tmp, os.stat(path).st_mode & 0o777)
-os.replace(tmp, path)
+try:
+    with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, restval="")
+        writer.writeheader()
+        writer.writerows(rows)
+    os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    os.replace(tmp, path)
+except BaseException:  # no temporary file left, as `write_roster` (#1433)
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(tmp)
+    raise
 print(json.dumps({"cleared": cleared}))
 """
 )
@@ -267,12 +272,6 @@ async def retire_unsynced(t: Talk, aws: Any, slugs: list[str], scenario: Any) ->
         await terminated(aws, iid)
 
 
-def crowded(aws: Any) -> list[str]:
-    """The rig's instances running besides A17's own two: with the server, A17's two make the
-    three §7 allows, so any other is one too many."""
-    return [p for p in ending.running(aws.fleet()) if p not in (R, N)]
-
-
 async def ended_as(server: Any, schedule: str, wanted: str, *, within: float) -> tuple[str, str]:
     """`zab-test-r`'s row, once it reaches `wanted`, or fails fast on any other end of a
     month-end row (review of #839, N2): its state and note."""
@@ -296,8 +295,8 @@ async def cancelled(t: Talk, scenario: Any) -> None:
 @pytest.mark.admin_e2e
 @pytest.mark.admin_scenario("A17")
 async def test_a17_month_end(scenario, admin_rig, rigged, server, aws, tester, tester2, nonce):
-    if others := crowded(aws):
-        pytest.skip(f"at most three instances run (§7): {others} run besides the server")
+    if others := aws.crowd(launching=2):  # with the server, A17's two make the three of §7
+        pytest.skip(f"at most three instances run (§7): {others} up besides the server")
     t: Talk = talk(tester, rigged, E2E.name, f"e2e-A17-{nonce}")
     roster = ending.inputs(roster_text(server), ROSTER_COLUMNS)  # none when A17 runs alone
     new = [row(s, f"zab-admin-e2e-{s.removeprefix('zab-test-')}@example.com", admin_rig.region)

@@ -26,24 +26,26 @@ from zab.render.code import (
     protect_code,
     restore_code,
 )
-from zab.render.diff import file_entries
+from zab.render.diff import linkable_files, linked_files
 from zab.render.diff import render_diff as _render_diff
 from zab.render.links import LinkResolver, rewrite_links
 from zab.render.mentions import ZWSP, disarm_mentions
 from zab.render.redact import redact_secrets
+from zab.zulip.client import whole
 
 log = logging.getLogger(__name__)
 
 
 def normalize(text: str) -> str:
-    """Step 0 of every entry point: drop NUL characters (SPEC §11.6 safety).
+    """Step 0 of every entry point: drop NUL characters (SPEC §11.6 safety), and make half of a
+    surrogate pair U+FFFD (`whole`, §4.10): UTF-8, in which parts are counted, has none (#1628).
 
     Zulip refuses NUL in a message, and a NUL inside a secret would let it slip past
     `redact_secrets` only to be reassembled when the placeholder step drops the character
     later, so it goes first. `protect_code` drops NUL as well, as a safety net that keeps its
     placeholder space private whoever calls it.
     """
-    return text.replace("\x00", "")
+    return whole(text.replace("\x00", ""))
 
 
 # §11 step 2, code protection, is `zab.render.code`: the waker reads mentions with it (#683).
@@ -430,20 +432,19 @@ class MarkdownRenderer:
 
     async def _snapshot_links(self, diff: DiffResult, ctx: RenderContext) -> dict[str, str]:
         """Listed files present in the turn's snapshot → their file-server URLs (SPEC §10.7,
-        §11.8): every file the diff message lists except hidden and deleted ones. The snapshot
-        is asked for only when there is such a file to link; the core shares it with the
+        §11.8): every file the diff message lists except hidden and deleted ones
+        (`linkable_files`). The snapshot is asked for only when there is such a file to link,
+        with those files' canonical paths (`linked_files`, #1596); the core shares it with the
         answer's links (one snapshot, one push per turn)."""
-        linkable = [f.path for f in file_entries(diff) if not f.hidden and f.status != "deleted"]
-        if ctx.snapshot is None or self._resolver is None or not linkable:
+        if ctx.snapshot is None or self._resolver is None or not linkable_files(diff):
             return {}
         try:
-            snapshot = await ctx.snapshot()
-            if snapshot is None:
-                return {}
             # the paths are relative to the top level, which is ws.root in Phase 1 (git.py runs
             # the diff from ws.root); no HEAD needed, so a first snapshot links too
-            top = await ctx.workspace.realpath(ctx.workspace.root)
-            by_abs = {posixpath.join(top, p): p for p in linkable}
+            by_abs = await linked_files(diff, ctx.workspace)
+            snapshot = await ctx.snapshot(list(by_abs))
+            if snapshot is None:
+                return {}
             found = await self._resolver.snapshot_paths(ctx.workspace, snapshot.sha, list(by_abs))
         except Exception as exc:  # no links, never no diff
             log.warning("snapshot lookup failed: %s", type(exc).__name__)

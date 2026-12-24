@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,6 +8,7 @@ from zab.config import BackendConfig, BotConfig, BridgeConfig, Config, RenderCon
 from zab.core import types as t
 from zab.core.bridge import BotBridge
 from zab.core.catchup import Catchup
+from zab.core.session import StopTimeout
 from zab.core.store import Store
 from zab.render.markdown import MarkdownRenderer
 from zab.testing.fake_zulip import FakeZulip
@@ -33,7 +35,7 @@ async def bridge(tmp_path):
     backend = AsyncMock()
     backend.update_settings.side_effect = lambda sid, settings: settings
     backend.workspace = lambda root, cwd: LocalWorkspace(root, cwd)
-    backend.capabilities = t.Capabilities(steer=True, approvals=True, live_attach=True, rename=True)
+    backend.capabilities = t.Capabilities(steer=True, live_attach=True, rename=True)
     backend.create_session.return_value = t.SessionInfo(
         native_id="native",
         cwd=str(tmp_path),
@@ -226,6 +228,23 @@ async def test_queue_recovery_retries_transient_card_refresh(bridge):
     assert b.confirm_working_cards.await_count == 2
     await b.housekeeping  # reconciliation follows the replay, in the background (§7.8.2)
     b.reconcile_messages.assert_awaited_once()
+
+
+async def test_a_start_confirms_the_card_of_a_stopped_turn_owed_its_answer(bridge):
+    """#1442, SPEC §4.4: a restart takes up the turn that a stop's note settled, and may post its
+    answer before a message comes: its session's card is confirmed first, as for a running
+    turn's, so that nothing is edited or settled where the card went public meanwhile."""
+    b, fake, _backend = bridge
+    await user_message(b, fake, "@**Test Bot** hello")
+    actor = b.actors["native"]
+    actor.put(StopTimeout("turn1"))
+    await actor.inbox.join()
+    assert not b.has_turn(actor.row["id"])
+    await b.confirm_working_cards()
+    assert actor.row["id"] not in b.unverified
+    b.store.delete(f"unconfirmed_turn:{actor.row['id']}")
+    await b.confirm_working_cards()
+    assert actor.row["id"] in b.unverified
 
 
 async def test_private_move_restores_missing_actor(bridge):
@@ -546,34 +565,69 @@ async def test_startup_reconciles_messages_after_replay_and_listener(bridge):
     assert order == ["replay", ("reconcile", True, True)]
 
 
-async def test_queue_gap_replays_allowed_approval_and_stop(bridge):
+async def test_queue_gap_replays_an_allowed_stop_once(bridge):
     b, fake, backend = bridge
     await user_message(b, fake, "@**Test Bot** hello")
     actor = b.actors["native"]
-    await actor.event(
-        t.ApprovalRequested(
-            session_id="native",
-            turn_id="turn1",
-            request_id="r",
-            kind="command",
-            summary="test",
-            detail="test",
-            decisions=(t.ApprovalDecision.ACCEPT,),
-        )
-    )
-    mid = b.store.rows("approvals", request_id="r")[0]["message_id"]
-    fake.messages[mid]["reactions"] = [
-        {"user_id": 21, "emoji_code": "1f44d", "reaction_type": "unicode_emoji"},
-        {"user_id": 20, "emoji_code": "1f44d", "reaction_type": "unicode_emoji"},
-    ]
+    stop = {"emoji_code": "1f6d1", "reaction_type": "unicode_emoji"}
+    status = fake.messages[actor.turn["status_message_id"]]
+    status["reactions"] = [stop | {"user_id": 21}]
     await b.reconcile_reactions()
-    backend.respond.assert_awaited_once_with("r", t.ApprovalDecision.ACCEPT)
-    fake.messages[actor.turn["status_message_id"]]["reactions"] = [
-        {"user_id": 20, "emoji_code": "1f6d1", "reaction_type": "unicode_emoji"}
-    ]
+    backend.interrupt.assert_not_awaited()
+    status["reactions"].append(stop | {"user_id": 20})
     await b.reconcile_reactions()
     await b.reconcile_reactions()
     backend.interrupt.assert_awaited_once()
+
+
+async def test_a_stop_found_after_a_gap_is_its_own_messages_alone(bridge):
+    """The review of #1744, N3: another emoji does nothing; a status message that was deleted
+    doesn't end the look at the other sessions'; a 🛑 carries the turn that its message is of; and
+    one found while the session is in `error` is looked at again."""
+    b, fake, _ = bridge
+    await user_message(b, fake, "@**Test Bot** hello")
+    actor, looked = b.actors["native"], []
+    actor.put = looked.append
+    gone = SimpleNamespace(row={"state": "running"}, ready=True, turn={"status_message_id": 999})
+    b.actors = {"gone": gone, "native": actor}
+    owners = {"user_id": 20, "reaction_type": "unicode_emoji"}
+    status = fake.messages[actor.turn["status_message_id"]]
+    status["reactions"] = [owners | {"emoji_code": "1f44d"}]
+    await b.reconcile_reactions()
+    assert not looked
+    status["reactions"].append(owners | {"emoji_code": "1f6d1"})
+    actor.row["state"] = "error"
+    await b.reconcile_reactions()
+    await b.reconcile_reactions()
+    actor.row["state"] = "running"
+    await b.reconcile_reactions()
+    await b.reconcile_reactions()
+    b.actors = {"native": actor}
+    assert looked == [("!stop", None, actor.turn["native_turn_id"])] * 3
+
+
+async def test_a_task_that_failed_keeps_nothing_after_it_from_closing(bridge, caplog):
+    """The review of #1754, N1: a listener that failed, as on a full disk, ended its bot's close,
+    and with it the runtime's, before the bots after it and the agents were closed. The same for
+    each task that the bot or a session of its waits for at the stop."""
+    b, fake, _ = bridge
+    await user_message(b, fake, "@**Test Bot** hello")
+    actor = b.actors["native"]
+
+    async def failed() -> asyncio.Task:
+        async def fails():
+            raise RuntimeError("SECRET")
+
+        task = asyncio.create_task(fails())
+        await asyncio.wait({task})
+        return task
+
+    b.listener, b.metric_task, actor.gate_retry = await failed(), await failed(), await failed()
+    b.background.add(await failed())
+    await b.close()
+    assert actor.runner.done() and b.poster.worker.done() and b.client.http.is_closed
+    assert caplog.text.count("A task had failed before the stop (") == 4
+    assert caplog.text.count(".fails: RuntimeError)") == 4 and "SECRET" not in caplog.text
 
 
 async def test_backend_rename_outage_preserves_location_and_defers_retry(bridge):
@@ -877,9 +931,7 @@ async def test_handover_delivers_canned_prompt_with_owner_identity(bridge, busy)
     from zab.core.commands import HANDOVER
 
     b, fake, backend = bridge
-    backend.capabilities = t.Capabilities(
-        steer=False, approvals=True, live_attach=True, rename=True
-    )
+    backend.capabilities = t.Capabilities(steer=False, live_attach=True, rename=True)
     await user_message(b, fake, "@**Test Bot** hello")
     actor = b.actors["native"]
     if not busy:
@@ -1151,67 +1203,6 @@ async def test_detached_topic_can_start_fresh_without_old_held_messages(bridge):
     assert not any(m["content"] == "not mirrored" for m in fake.messages.values())
 
 
-@pytest.mark.parametrize("refresh_fails", [False, True])
-@pytest.mark.parametrize("resolved", [False, True])
-async def test_reattach_moves_pending_approval_controls_to_new_topic(
-    bridge, refresh_fails, resolved
-):
-    b, fake, backend = bridge
-    await user_message(b, fake, "@**Test Bot** start")
-    old = b.actors["native"]
-    await old.event(
-        t.ApprovalRequested(
-            session_id="native",
-            turn_id="turn1",
-            request_id="approval",
-            kind="command",
-            summary="review",
-            detail="command",
-            decisions=(t.ApprovalDecision.ACCEPT,),
-        )
-    )
-    old_mid = b.store.rows("approvals", request_id="approval")[0]["message_id"]
-    await user_message(b, fake, "!detach")
-    if resolved:
-        from zab.commands.run import Runtime
-
-        async def events():
-            yield t.ApprovalResolved(session_id="native", request_id="approval")
-
-        runtime = Runtime.__new__(Runtime)
-        runtime.bridges = [b]
-        backend.events = events
-        await runtime.pump("codex", backend)
-        await old.inbox.join()
-    info = backend.create_session.return_value
-    info.active_turn_id = "turn1"
-    backend.open_session.return_value = info
-    if refresh_fails:
-        backend.open_session.side_effect = [info, RuntimeError("offline")]
-    await user_message(b, fake, "@**Test Bot** !attach native", topic="destination")
-    actor = b.actors["native"]
-    assert actor.row["state"] == (
-        "error" if refresh_fails else "running" if resolved else "awaiting_approval"
-    )
-    if resolved:
-        assert not actor.pending
-        row = b.store.rows("approvals", request_id="approval")[0]
-        assert row["state"] == "resolved_elsewhere" and row["message_id"] == old_mid
-        assert not any(
-            m["subject"] == "destination" and "review" in m["content"]
-            for m in fake.messages.values()
-        )
-        return
-    assert "approval" in actor.pending
-    row = b.store.rows("approvals", request_id="approval")[0]
-    assert row["session_id"] == actor.row["id"]
-    assert row["message_id"] != old_mid
-    assert fake.messages[row["message_id"]]["subject"] == "destination"
-    await user_message(b, fake, "!approve", topic="destination")
-    backend.respond.assert_awaited_once_with("approval", t.ApprovalDecision.ACCEPT)
-    assert b.store.rows("approvals", request_id="approval")[0]["state"] != "pending"
-
-
 async def test_concrete_claude_attach_validates_transcript_and_account(bridge, tmp_path):
     import json
     from pathlib import Path
@@ -1274,7 +1265,9 @@ async def test_concrete_claude_attach_validates_transcript_and_account(bridge, t
 
 
 @pytest.mark.parametrize("owned", [True, False])
-async def test_reattach_restart_preserves_approval_ownership(bridge, tmp_path, owned):
+async def test_reattach_restart_preserves_a_running_turns_ownership(bridge, tmp_path, owned):
+    """A turn that runs across a restart, begun while Codex could still ask (#1520): a request of
+    the bridge's own is declined, and one of a terminal's turn is left to its terminal."""
     from zab.backends.codex import CodexBackend
     from zab.core.recovery import session_spec
 
@@ -1313,7 +1306,7 @@ async def test_reattach_restart_preserves_approval_ownership(bridge, tmp_path, o
         actor.backend = fresh
         actor.put(await fresh.open_session("native", session_spec(actor)))
         await actor.inbox.join()
-        await fresh._approval(
+        await fresh._asked(
             {
                 "id": 7,
                 "method": "item/commandExecution/requestApproval",
@@ -1323,9 +1316,9 @@ async def test_reattach_restart_preserves_approval_ownership(bridge, tmp_path, o
         if owned:
             actor.put(fresh.queue.get_nowait())
             await actor.inbox.join()
-            assert actor.row["state"] == "awaiting_approval"
-            await user_message(b, fake, "!approve", topic="destination")
-            fresh.rpc.send.assert_awaited_once_with({"id": 7, "result": {"decision": "accept"}})
+            assert actor.row["state"] == "running"
+            assert "so the bridge declined it" in list(fake.messages.values())[-1]["content"]
+            fresh.rpc.send.assert_awaited_once_with({"id": 7, "result": {"decision": "decline"}})
         else:
             assert fresh.queue.empty()
             fresh.rpc.send.assert_not_awaited()
@@ -1335,7 +1328,7 @@ async def test_reattach_restart_preserves_approval_ownership(bridge, tmp_path, o
 
 
 @pytest.mark.parametrize("restart", [False, True])
-async def test_attach_buffers_resume_approval_before_failed_refresh(bridge, restart):
+async def test_attach_buffers_a_resumes_events_before_a_failed_refresh(bridge, restart):
     from zab.commands.run import Runtime
 
     b, fake, backend = bridge
@@ -1345,18 +1338,9 @@ async def test_attach_buffers_resume_approval_before_failed_refresh(bridge, rest
         await b.actors.pop("native").close()
     info = backend.create_session.return_value
     info.active_turn_id = "turn1"
-    approval = t.ApprovalRequested(
-        session_id="native",
-        turn_id="turn1",
-        request_id="replayed",
-        kind="command",
-        summary="review",
-        detail="true",
-        decisions=(t.ApprovalDecision.ACCEPT,),
-    )
 
-    async def events():
-        yield approval
+    async def events():  # as for a request of the turn's that the resume replayed (§8.5)
+        yield t.Notice(session_id="native", level="info", message="declined it")
 
     runtime = Runtime.__new__(Runtime)
     runtime.bridges = [b]
@@ -1375,29 +1359,15 @@ async def test_attach_buffers_resume_approval_before_failed_refresh(bridge, rest
     await user_message(b, fake, "@**Test Bot** !attach native", topic="destination")
     actor = b.actors["native"]
     assert actor.row["state"] == "error"
-    assert "replayed" in actor.pending
     assert not b.attaching
-    mid = b.store.rows("approvals", request_id="replayed")[0]["message_id"]
-    assert fake.messages[mid]["subject"] == "destination"
-    await user_message(b, fake, "!approve", topic="destination")
-    backend.respond.assert_awaited_once_with("replayed", t.ApprovalDecision.ACCEPT)
+    (posted,) = [m for m in fake.messages.values() if "declined it" in m["content"]]
+    assert posted["subject"] == "destination"
 
 
-async def test_cross_bot_attachment_transfers_actor_approval_and_slot(bridge):
+async def test_cross_bot_attachment_transfers_actor_and_slot(bridge):
     b, fake, backend = bridge
     await user_message(b, fake, "@**Test Bot** start")
     old = b.actors["native"]
-    await old.event(
-        t.ApprovalRequested(
-            session_id="native",
-            turn_id="turn1",
-            request_id="moving",
-            kind="command",
-            summary="review",
-            detail="true",
-            decisions=(t.ApprovalDecision.ACCEPT,),
-        )
-    )
     await user_message(b, fake, "!detach")
     other = BotBridge(
         b.config,
@@ -1422,19 +1392,16 @@ async def test_cross_bot_attachment_transfers_actor_approval_and_slot(bridge):
         actor = other.actors["native"]
         assert "native" not in b.actors and old.runner.done()
         assert not old.slot_owned and actor.slot_owned
-        assert "moving" in actor.pending
         # Exactly one of two slots is occupied by the single native turn.
         await asyncio.wait_for(b.slots.acquire(), 1)
         assert b.slots.locked()
         b.slots.release()
-        await user_message(other, fake, "!approve", topic="destination")
-        backend.respond.assert_awaited_once_with("moving", t.ApprovalDecision.ACCEPT)
     finally:
         await other.close()
 
 
 @pytest.mark.parametrize("command", ["!file notes.md", "!diff"])
-@pytest.mark.parametrize("state", ["running", "idle", "awaiting_approval"])
+@pytest.mark.parametrize("state", ["running", "idle"])
 async def test_workspace_command_failure_preserves_session(bridge, command, state, caplog):
     b, fake, _ = bridge
     await user_message(b, fake, "@**Test Bot** hello")

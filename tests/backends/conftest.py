@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from backends.claude_backend_helpers import FIXTURES
+from claude_recordings import recording
 from zab.backends import claude as cb
 
 
@@ -15,7 +15,7 @@ def home(tmp_path, monkeypatch):
     account.mkdir()
     work = tmp_path / "work"
     work.mkdir()
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("simple")))
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_LOG", str(tmp_path / "calls.jsonl"))
     monkeypatch.delenv("ZAB_FAKE_CLAUDE_HANG", raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-decoy-must-be-scrubbed")

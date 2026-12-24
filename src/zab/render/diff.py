@@ -7,7 +7,7 @@ import re
 import secrets
 from collections.abc import Callable, Mapping
 
-from zab.core.types import DiffFile, DiffResult, RenderContext, Upload
+from zab.core.types import DiffFile, DiffResult, RenderContext, Upload, Workspace
 from zab.render.mentions import disarm_mentions
 from zab.render.redact import redact_secrets
 
@@ -29,6 +29,25 @@ def file_entries(diff: DiffResult) -> list[DiffFile]:
             out.append(DiffFile(path=m.group("path")))
     out += [DiffFile(path=path, status="new") for path in diff.new_untracked]
     return out
+
+
+def linkable_files(diff: DiffResult) -> list[str]:
+    """The files the diff message links to the turn's snapshot (§11.8, SPEC §10.7): every file
+    it lists but hidden and deleted ones, those the list's "(n more)" leaves out included, as
+    paths relative to the repository's top level. The turn's snapshot holds them (#1596)."""
+    return [f.path for f in file_entries(diff) if not f.hidden and f.status != "deleted"]
+
+
+async def linked_files(diff: DiffResult, ws: Workspace) -> dict[str, str]:
+    """The canonical path of each file the diff message links (`linkable_files`), the
+    workspace root's canonical path joined to it, → its path relative to the top level: what
+    the turn's snapshot is asked for (SPEC §10.7, #1596). The top level is `ws.root`, from which
+    the diff runs. Empty, without asking the workspace, when nothing is linkable."""
+    linkable = linkable_files(diff)
+    if not linkable:
+        return {}
+    top = await ws.realpath(ws.root)
+    return {posixpath.join(top, path): path for path in linkable}
 
 
 def summary_line(diff: DiffResult) -> str:
@@ -195,4 +214,13 @@ async def render_diff(
     return spoiler(head, "", fence_for(listing))
 
 
-__all__ = ["code_span", "fence_for", "file_entries", "human_size", "render_diff", "summary_line"]
+__all__ = [
+    "code_span",
+    "fence_for",
+    "file_entries",
+    "human_size",
+    "linkable_files",
+    "linked_files",
+    "render_diff",
+    "summary_line",
+]

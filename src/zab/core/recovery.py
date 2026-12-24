@@ -17,8 +17,9 @@ def session_spec(actor: SessionActor) -> t.SessionSpec:
 
     settings = t.SessionSettings(**json.loads(actor.row["settings_json"]))
     if actor.backend.kind == "codex":
-        if actor.turn and json.loads(actor.turn["trigger_msg_ids"]):
-            settings.extra["owned_turn_ids"] = [actor.turn["native_turn_id"]]
+        turn = actor.turn or actor.unconfirmed_turn  # which may still run (#1442)
+        if turn and json.loads(turn["trigger_msg_ids"]):
+            settings.extra["owned_turn_ids"] = [turn["native_turn_id"]]
         settings.extra["client_ids"] = actor.store.get(f"client_ids:{actor.row['id']}", [])
     else:
         # Remove keys persisted by versions that added Codex metadata to Claude cards.
@@ -47,8 +48,47 @@ async def recover(actor: SessionActor, info: t.SessionInfo) -> None:
     failure, which raises (`!status` reopens the session, and starts them), nor for a detached
     session."""
     await _reconcile(actor, info)
+    # A turn that runs beside an answer Zulip refused is taken up once that one is out
+    actor.look_again = bool(actor.completion and info.active_turn_id)
+    # A notice that nothing waits under any more: a 🛑's `!stop` posted it, which a restart
+    # doesn't keep, so no held command will strike it out (#1646).
+    if actor.ready and not actor.deferred:
+        await actor.finish_waiting()
     if getattr(actor, "reopened", None) and actor.ready and actor.row["state"] != "detached":
         actor.reopened()  # BotBridge.pending_forks_soon: a background run, never awaited here
+
+
+async def _settle(
+    actor: SessionActor, tid: str, info: t.SessionInfo, *, queued: bool = True
+) -> bool:
+    """Whether turn `tid` has ended, by its own `TurnCompleted` in the inbox, which is left to
+    settle it (not without `queued`), or by the snapshot, whose answer is delivered here."""
+    last = info.last_turn if info.last_turn and info.last_turn.turn_id == tid else None
+    if queued and actor.ending(tid):
+        # The turn's own `TurnCompleted` waits in the inbox, with its `TurnStarted` and items
+        # ahead of it, behind the reopen that took this snapshot: a turn that ended while
+        # the reopen waited for its backend call, such as one begun by catch-up that failed
+        # at once (#1079). Its events settle it, with the settings and actions that the
+        # summary lacks, and that "a late event of a settled turn" would drop (§7.8.1). The
+        # summary's final text goes to that completion (`SessionActor.event`): after a Codex
+        # reconnect the event's may be an interim message's, or none (Codex on #1208).
+        if last and last.final_text:
+            actor.summary_texts[tid] = last.final_text
+    elif last:
+        await actor.complete(
+            t.TurnCompleted(
+                session_id=info.native_id,
+                turn_id=tid,
+                status=last.status,
+                final_text=last.final_text,
+                error=last.error,
+                usage=last.usage,  # counted here, or by the turn's own event: once (#1108)
+            ),
+            drain=False,
+        )
+    else:
+        return False
+    return True
 
 
 async def _reconcile(actor: SessionActor, info: t.SessionInfo) -> None:
@@ -56,23 +96,14 @@ async def _reconcile(actor: SessionActor, info: t.SessionInfo) -> None:
     actor.ready = True
     actor.resume = info.resume_hint
     if actor.completion:
-        await actor.complete(actor.completion, drain=False)
+        # a stop's own note leaves its turn unconfirmed, to be settled below (#1442)
+        await actor.retry_completion(drain=False)
         if actor.completion:
             return
     if actor.turn:
         tid = actor.turn["native_turn_id"]
-        if info.last_turn and info.last_turn.turn_id == tid:
-            summary = info.last_turn
-            await actor.complete(
-                t.TurnCompleted(
-                    session_id=info.native_id,
-                    turn_id=tid,
-                    status=summary.status,
-                    final_text=summary.final_text,
-                    error=summary.error,
-                ),
-                drain=False,
-            )
+        if await _settle(actor, tid, info):
+            pass
         elif info.active_turn_id == tid:
             actor.state(state="running")
             await actor.reserve_slot()
@@ -116,23 +147,21 @@ async def _reconcile(actor: SessionActor, info: t.SessionInfo) -> None:
         if not actor.turn:
             actor.release()
         return
+    late = actor.unconfirmed_turn
+    if late and not actor.turn:
+        # A turn whose stop was never confirmed (§7.7) is still owed its answer: from the
+        # snapshot, or by its completion in the inbox, until which it stays unconfirmed (#1442).
+        # With a turn running, from the snapshot alone: once another is taken up below, a
+        # completion of this one would be dropped
+        if await _settle(actor, late["native_turn_id"], info, queued=not info.active_turn_id):
+            if actor.unconfirmed_turn or actor.turn:  # to come, or refused by Zulip: it waits
+                return
     if info.active_turn_id and not actor.turn:
         previous = actor.store.rows(
             "turns", session_id=actor.row["id"], native_turn_id=info.active_turn_id
         )
         if previous:
-            # A stop timeout is not proof the backend stopped. Reuse its row.
-            actor.turn = previous[0]
-            actor.store.update(
-                "turns",
-                {"id": actor.turn["id"]},
-                state="running",
-                ended_at=None,
-                final_message_ids=None,
-            )
-            actor.turn.update(state="running", ended_at=None, final_message_ids=None)
-            actor.state(state="running")
-            await actor.reserve_slot()
+            await actor.take_up(previous[0])  # a stop timeout is no proof that it stopped
             await actor.status()
         else:
             await actor.event(t.TurnStarted(session_id=info.native_id, turn_id=info.active_turn_id))
@@ -142,6 +171,8 @@ async def _reconcile(actor: SessionActor, info: t.SessionInfo) -> None:
             # A waiter's slot belongs to the "begin" it queued, which uses or releases it.
             actor.release()
         actor.unconfirmed_turn = None
+        if late:
+            actor.store.delete(f"unconfirmed_turn:{actor.row['id']}")
         actor.state(state="idle")
         actor.schedule()
     await actor.card()

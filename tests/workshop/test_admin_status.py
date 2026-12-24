@@ -20,7 +20,7 @@ import pytest
 import status as st
 
 from zab.commands.status import read_status
-from zab.core.store import Store
+from zab.core.store import USAGE_BACKENDS, USAGE_COUNTS, Store
 
 from .scope import FLEET_SCOPE, with_tag
 
@@ -598,7 +598,9 @@ def test_export_script_archives_work_and_excludes_credentials(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     archive = home / "export-alice.tar.gz"
-    assert archive.exists() and "export-alice.tar.gz" in proc.stdout
+    assert archive.exists() and f"wrote {archive} (" in proc.stdout
+    # the way to fetch it is the one that pins the VM's key and checks the archive, no bare `ssh`
+    assert "workshop/admin/collect_exports.py" in proc.stdout and "ssh " not in proc.stdout
     with tarfile.open(archive) as tar:
         names = tar.getnames()
     assert "work/repo/notes.md" in names and ".codex/sessions/r.jsonl" in names
@@ -638,15 +640,28 @@ def test_check_helper(checks, expected):
 # ------------------------------------------------------ stopped kept VMs (issue #207)
 
 
+#: The fake fleet's instance IDs, as EC2 gives them (`aws_common.INSTANCE_RE`, #917)
+FAKE_IDS = {
+    "carol": "i-0c0c0c0c",
+    "dave": "i-0d0d0d0d",
+    "frank": "i-0f0f0f0f",
+    "zab-spare-1": "i-05050505",
+    "erin": "i-0e0e0e0e",
+}
+
+
 class FakeEc2:
     """`find_instances` by region, with each instance's Elastic IP."""
 
     regions: ClassVar[list[str]] = []
     fail = False
+    fail_in: ClassVar[set[str]] = set()  # regions whose read fails (Codex round 7 on #1322)
 
     def __init__(self, region):
         if FakeEc2.fail:
             raise ImportError("No module named 'boto3'")
+        if region in FakeEc2.fail_in:
+            raise RuntimeError("UnauthorizedOperation")
         FakeEc2.regions.append(region)
         self.region = region
 
@@ -663,7 +678,7 @@ class FakeEc2:
         }
         return [
             {
-                "InstanceId": f"i-{who}",
+                "InstanceId": FAKE_IDS[who],
                 "State": {"Name": state},
                 "Tags": [{"Key": "participant", "Value": who}],
                 "NetworkInterfaces": [{"Association": {"PublicIp": ip}}],
@@ -677,6 +692,7 @@ class FakeEc2:
 def fake_ec2(monkeypatch):
     FakeEc2.regions = []
     FakeEc2.fail = False
+    FakeEc2.fail_in = set()
     monkeypatch.setattr(st, "Ec2", FakeEc2)
     return FakeEc2
 
@@ -713,7 +729,169 @@ def test_a_handed_over_vm_is_matched_by_address_not_by_name(fake_ec2):
     st.mark_stopped(results, rows, states)
     assert (results[0].bridge, results[0].last_error) == ("unreachable", "timeout")
     # #998 (Codex round 4 on #1003): the VM a read of frank reaches is the spare, by address
-    assert ids["203.0.113.30"] == "i-zab-spare-1" and ids["203.0.113.20"] == "i-frank"
+    assert ids["203.0.113.30"] == "i-05050505" and ids["203.0.113.20"] == "i-0f0f0f0f"
+
+
+def test_a_row_with_an_instance_is_matched_by_it_never_by_its_address(
+    tmp_path, monkeypatch, capsys, fake_ec2
+):
+    """#917: carol's `ip` is the address her VM had, dave's now: her stopped VM is found by its
+    instance. The JSON's `instance` is hers: a read goes to her instance alone, pinned under it
+    (#998; Codex on #1311)."""
+    rows = [{"slug": "carol", "region": "", "ip": "203.0.113.8", "instance": "i-0c0c0c0c"}]
+    results = [st.VmStatus(slug="carol", bridge="unreachable", last_error="timeout")]
+    states, _ = st.ec2_states({"us-west-2"}, tag=FLEET_SCOPE)
+    st.mark_stopped(results, rows, states)
+    assert results[0].bridge == "stopped" and st.ec2_label({"ip": "203.0.113.8"}, states) == ""
+    runner = FakeRunner()
+    monkeypatch.setattr(st, "subprocess_runner", runner)
+    roster = tmp_path / "roster.csv"
+    roster.write_text(
+        "slug,email,region,ip,instance\ncarol,c@example.org,,203.0.113.8,i-0c0c0c0c\n"
+    )
+    argv = ["--roster", str(roster), "--known-hosts", str(tmp_path / "kh"), "--json"]
+    assert with_tag(st.main, argv) == 0
+    (carol,) = json.loads(capsys.readouterr().out)["vms"]
+    assert (carol["bridge"], carol["instance"]) == ("stopped", "i-0c0c0c0c") and not runner.calls
+
+
+def test_a_vm_named_by_its_instance_is_read_where_ec2_says(tmp_path, monkeypatch, capsys, fake_ec2):
+    """#917: alice's row keeps the address her VM had (bob's VM's now); the read goes to the
+    address EC2 shows for her instance, its key pinned under the instance. With `--no-ec2`,
+    there is none: the row says so, and nothing is tried."""
+    iid = "i-0123456789abcdef0"
+
+    def find_instances(self, tags, states):
+        return [{"InstanceId": iid, "State": {"Name": "running"}, "PublicIpAddress": "203.0.113.5",
+                 "Tags": [{"Key": "participant", "Value": "alice"}]}]  # fmt: skip
+
+    monkeypatch.setattr(fake_ec2, "find_instances", find_instances)
+    runner = FakeRunner()
+    monkeypatch.setattr(st, "subprocess_runner", runner)
+    roster = tmp_path / "roster.csv"
+    roster.write_text(f"slug,email,region,ip,instance\nalice,a@x.org,us-west-2,203.0.113.6,{iid}\n")
+    argv = ["--roster", str(roster), "--known-hosts", str(tmp_path / "kh"), "--json"]
+    assert with_tag(st.main, argv) == 0
+    (alice,) = json.loads(capsys.readouterr().out)["vms"]
+    assert (alice["host"], alice["instance"]) == ("203.0.113.5", iid) and alice["bridge"]
+    assert ssh_hosts(runner) == ["203.0.113.5"] and f"HostKeyAlias={iid}" in runner.calls[0]
+    runner.calls.clear()
+    assert with_tag(st.main, [*argv, "--no-ec2"]) == 0
+    (alice,) = json.loads(capsys.readouterr().out)["vms"]
+    assert "--no-ec2: EC2 isn't read" in alice["last_error"] and not runner.calls
+    fake_ec2.fail = True  # a failed lookup: unreachable, and said (Codex on #1322)
+    assert with_tag(st.main, argv) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["vms"][0]["bridge"] == "unreachable" and answer["ec2_error"]
+    assert answer["summary"]["unreachable"] == 1 and not runner.calls
+
+
+def test_a_row_named_by_its_address_is_read_only_where_ec2_tells_its_vm(
+    tmp_path, monkeypatch, capsys, fake_ec2
+):
+    """Codex round 7 on #1322, README.md §4's "One VM, one row": the roster names dave's VM by
+    its instance, so erin's row, named by its address, is read only where EC2 shows its VM.
+    us-east-2's read failing, or `--no-ec2`, she is unreachable, and said why, never read at
+    her stored address. A roster that names no VM by its instance is read as before."""
+    runner = FakeRunner()
+    monkeypatch.setattr(st, "subprocess_runner", runner)
+    roster = tmp_path / "roster.csv"
+    roster.write_text("slug,email,region,ip,instance\ndave,d@x.org,us-west-2,203.0.113.99,i-0d0d0d0d\n"
+                      "erin,e@x.org,us-east-2,203.0.113.9,\n")  # fmt: skip
+    argv = ["--roster", str(roster), "--known-hosts", str(tmp_path / "kh"), "--json", "--only",
+            "erin"]  # fmt: skip
+    fake_ec2.fail_in = {"us-east-2"}
+    assert with_tag(st.main, argv) == 0
+    (erin,) = json.loads(capsys.readouterr().out)["vms"]
+    assert erin["bridge"] == "unreachable" and not runner.calls
+    assert (
+        "EC2's read of us-east-2 failed (RuntimeError: UnauthorizedOperation)"
+        in (erin["last_error"])
+    )
+    fake_ec2.fail_in = set()
+    assert with_tag(st.main, [*argv, "--no-ec2"]) == 0
+    (erin,) = json.loads(capsys.readouterr().out)["vms"]
+    assert "--no-ec2: EC2 isn't read" in erin["last_error"] and not runner.calls
+    roster.write_text("slug,email,region,ip\nerin,e@x.org,us-east-2,203.0.113.9\n")
+    assert with_tag(st.main, [*argv, "--no-ec2"]) == 0  # as on main: read at her ip
+    assert ssh_hosts(runner) == ["203.0.113.9"]
+
+
+def test_a_stopped_vm_that_two_rows_name_is_their_conflict_not_stopped(
+    tmp_path, monkeypatch, capsys, fake_ec2
+):
+    """Codex round 7 on #1322: carol's row, named by its address, and gina's, by its instance,
+    name one stopped VM: both rows say so, unreachable, never `stopped`, and nothing is read."""
+    runner = FakeRunner()
+    monkeypatch.setattr(st, "subprocess_runner", runner)
+    roster = tmp_path / "roster.csv"
+    roster.write_text("slug,email,region,ip,instance\ncarol,c@x.org,us-west-2,203.0.113.7,\n"
+                      "gina,g@x.org,us-west-2,198.51.100.3,i-0c0c0c0c\n")  # fmt: skip
+    argv = ["--roster", str(roster), "--known-hosts", str(tmp_path / "kh"), "--json"]
+    assert with_tag(st.main, argv) == 0
+    vms = {v["slug"]: v for v in json.loads(capsys.readouterr().out)["vms"]}
+    assert vms["carol"]["bridge"] == vms["gina"]["bridge"] == "unreachable" and not runner.calls
+    assert (
+        "carol's VM i-0c0c0c0c is also gina's in the roster: fix the roster"
+        in (vms["carol"]["last_error"])
+    )
+    assert "gina's VM i-0c0c0c0c is also carol's in the roster" in vms["gina"]["last_error"]
+
+
+def status_json(tmp_path, capsys, roster: str, *flags: str) -> dict[str, dict]:
+    """`status.py --json`'s VMs over `roster`, by slug."""
+    path = tmp_path / "roster.csv"
+    path.write_text(roster)
+    argv = ["--roster", str(path), "--known-hosts", str(tmp_path / "kh"), "--json", *flags]
+    assert with_tag(st.main, argv) == 0
+    return {v["slug"]: v for v in json.loads(capsys.readouterr().out)["vms"]}
+
+
+def test_a_stopped_vm_tagged_as_anothers_is_refused_as_a_running_one(
+    tmp_path, monkeypatch, capsys, fake_ec2
+):
+    """#1408, item 1: alice's `instance` is carol's stopped VM, and gina's dave's running one, by
+    mistake: both are refused by the tag, neither `stopped` nor read. Frank's own reads `stopped`,
+    and so does hal's, a stopped spare handed over by hand, whose tag is still the spare's."""
+    found = FakeEc2.find_instances
+
+    def find_instances(self, tags, states):
+        spare = {"InstanceId": "i-06060606", "State": {"Name": "stopped"},
+                 "Tags": [{"Key": "participant", "Value": "zab-spare-2"}]}  # fmt: skip
+        return [*found(self, tags, states), spare]
+
+    monkeypatch.setattr(fake_ec2, "find_instances", find_instances)
+    runner = FakeRunner()
+    monkeypatch.setattr(st, "subprocess_runner", runner)
+    roster = "slug,email,region,ip,instance\n" + "".join(
+        f"{slug},{slug}@x.org,us-west-2,,{iid}\n"
+        for slug, iid in (("alice", "i-0c0c0c0c"), ("gina", "i-0d0d0d0d"), ("frank", "i-0f0f0f0f"),
+                          ("hal", "i-06060606"))
+    )  # fmt: skip
+    vms = status_json(tmp_path, capsys, roster)
+    assert {slug: (vm["bridge"], vm["last_error"]) for slug, vm in vms.items()} == {
+        "alice": ("unreachable", "alice's VM i-0c0c0c0c is tagged participant=carol, not alice: "
+                  "fix the roster's instance"),
+        "gina": ("unreachable", "gina's VM i-0d0d0d0d is tagged participant=dave, not gina: "
+                 "fix the roster's instance"),
+        "frank": ("stopped", None),
+        "hal": ("stopped", None),
+    }  # fmt: skip
+    assert not runner.calls
+
+
+@pytest.mark.parametrize("named", ["i-0c0c0c0c", ""], ids=["by instance", "by address"])
+def test_a_row_with_a_wrong_region_reads_the_same_with_only(
+    tmp_path, monkeypatch, capsys, fake_ec2, named
+):
+    """#1408, item 2: carol's `region` cell is wrong. A full run finds her stopped VM in dave's
+    region, and so does `--only carol`, which reads every row's region."""
+    monkeypatch.setattr(st, "subprocess_runner", FakeRunner())
+    roster = ("slug,email,region,ip,instance\ndave,d@x.org,us-west-2,203.0.113.8,i-0d0d0d0d\n"
+              f"carol,c@x.org,us-east-2,203.0.113.7,{named}\n")  # fmt: skip
+    whole = status_json(tmp_path, capsys, roster)["carol"]
+    assert (whole["bridge"], whole["instance"]) == ("stopped", "i-0c0c0c0c")
+    assert status_json(tmp_path, capsys, roster, "--only", "carol") == {"carol": whole}
 
 
 def test_a_failed_ec2_lookup_says_why_and_changes_nothing(fake_ec2):
@@ -822,8 +1000,8 @@ def test_a_failed_lookup_is_said_only_when_a_vm_is_unreachable(
 def test_a_vm_that_stops_while_ssh_tries_is_looked_up_again(
     tmp_path, monkeypatch, capsys, fake_ec2
 ):
-    """dave runs at the first lookup, then stops: SSH can't reach him, and the second lookup,
-    for the unreachable rows alone, says why."""
+    """dave runs at the first lookup, then stops: SSH can't reach him, and the second lookup
+    says why."""
     calls = []
 
     def find_instances(self, tags, states):
@@ -846,6 +1024,50 @@ def test_a_vm_that_stops_while_ssh_tries_is_looked_up_again(
     (dave,) = json.loads(capsys.readouterr().out)["vms"]
     assert (dave["bridge"], dave["last_error"]) == ("stopping", None)
     assert calls == ["us-west-2"] * 2 and ssh_hosts(runner) == ["203.0.113.8"]
+
+
+@pytest.mark.parametrize(
+    ("only", "again", "bridges", "problem"),
+    [
+        (["--only", "dave"], "stopping", {"dave": "stopping"}, None),
+        ([], "stopping", {"dave": "stopping", "erin": "unreachable"}, "{} (in us-east-2)"),
+        (["--only", "dave"], "", {"dave": "unreachable"}, "{}"),  # his region too: every one
+    ],
+)
+def test_a_vm_that_stops_is_looked_up_again_though_another_region_failed(
+    tmp_path, monkeypatch, capsys, fake_ec2, only, again, bridges, problem
+):
+    """#1410 (7992259115): us-east-2, erin's region, can't be read, and dave's VM stops after the
+    first lookup. That read's failure skipped the second lookup, and dave read `unreachable`, with
+    `--only dave` too, which reads every row's region (#1408). His region is read again (`again`,
+    "" where that read fails), the failed one is not, and what failed is said only while a VM is
+    unreachable. Dave's VM, named by its instance, stays the one his row is of when only the first
+    lookup had it (#1725's N5): the console and the automatic disk growth go by it."""
+    calls, DAVES = [], "i-0123456789abcdef0"
+
+    def find_instances(self, tags, states):
+        calls.append(self.region)
+        state = "running" if calls.count(self.region) == 1 else again
+        if self.region == "us-east-2" or not state:
+            raise RuntimeError("RequestLimitExceeded")
+        vm = {"InstanceId": DAVES, "Tags": [{"Key": "participant", "Value": "dave"}]}
+        return [{"State": {"Name": state}, "PublicIpAddress": "203.0.113.8"} | vm]
+
+    monkeypatch.setattr(fake_ec2, "find_instances", find_instances)
+    monkeypatch.setattr(st, "subprocess_runner", FakeRunner())  # it reaches neither VM
+    roster = tmp_path / "roster.csv"
+    roster.write_text(f"slug,email,region,ip,instance\ndave,d@x.org,us-west-2,,{DAVES}\n"
+                      "erin,e@x.org,us-east-2,203.0.113.9,\n")  # fmt: skip
+    argv = ["--roster", str(roster), "--known-hosts", str(tmp_path / "kh"), "--json", *only]
+    assert with_tag(st.main, argv) == 0
+    captured = capsys.readouterr()
+    answer = json.loads(captured.out)
+    assert {v["slug"]: v["bridge"] for v in answer["vms"]} == bridges
+    assert answer["vms"][0]["instance"] == DAVES
+    assert calls == ["us-east-2", "us-west-2", "us-west-2"]
+    said = problem and problem.format("RuntimeError: RequestLimitExceeded")
+    assert answer["ec2_error"] == said
+    assert captured.err.startswith(f"EC2 lookup failed ({said}): ") if said else not captured.err
 
 
 # ------------------------------------------------ --json and --tag (docs/ADMIN.md §4.1, #312)
@@ -879,7 +1101,16 @@ GOLDEN_STATUS = {
     ],
     "running_turns": [{"session_id": "s2", "started_at": 1791996600.0}],  # 2026-10-14 16:50
     "last_activity": 1791996900.5,  # 16:55: idle stop's 16:58 verdict says "3 min ago"
-}
+    # #1163: the five as its bridge started with them, and its participant's own rule
+    "settings": {
+        "running": {"steer": "on", "multi-party": "on", "raw-log": "off", "unmentioned": "last",
+                    "claude-effort": "medium"},
+        "ready_at": 1791990000.25,  # 15:00:00 that day
+        "chosen": {"unmentioned": "all"},
+        "file": {"steer": "on", "multi-party": "on", "raw-log": "meta", "unmentioned": "last",
+                 "claude-effort": "medium"},
+    },
+}  # fmt: skip
 DAVE_DOCTOR = [*FLEET_DOCTOR, {"name": "zulip:claude", "ok": False, "detail": "401"}]
 GOLDEN_VMS = {
     # alice: zab newer than 0.2.3 (last_activity), a Claude turn running, idle stop on
@@ -933,8 +1164,8 @@ def test_the_table_output_is_unchanged(tmp_path, monkeypatch, capsys, fake_ec2):
     """The golden table was printed by status.py as it was before --json (origin/main 8243207),
     for the same VM answers: the new sections and --json change nothing in it. Since #552, a
     disk under strain also names its free space (bob's `94% ! (6.2 GB free)`), which widens
-    the disk column; since #588, the `sentinel` column follows `bridge`. Nothing else
-    changed."""
+    the disk column; since #588, the `sentinel` column follows `bridge`; since #1648, no line
+    ends in blanks. Nothing else changed."""
     out = golden_run(tmp_path, monkeypatch, capsys)
     assert out == (GOLDEN / "status_table.txt").read_text()
 
@@ -1099,6 +1330,99 @@ def test_checks_of_the_wrong_shape_and_deep_json_read_as_nothing(sections):
     vm = st.summarize({"slug": "x", "host": "h"}, golden_stdout(sections))
     assert vm.last_error == "" and vm.doctor_failures == []
     assert (vm.codex_login, vm.claude_login, vm.git_push) == ("?", "?", "?")
+
+
+#: A bridge's five settings as `zab status --json` reports them (#1163)
+FIVE = {"steer": "on", "multi-party": "off", "raw-log": "off", "unmentioned": "last",
+        "claude-effort": "medium"}  # fmt: skip
+
+
+def test_the_settings_a_vm_reports_go_into_the_json_bounded():
+    """#1163: `zab status --json`'s `settings`, `running` and `file`, each with the five keys
+    (`kept.KEYS`, as zab's own `SETTINGS` names them). The VM's owner writes this text (#327):
+    a value not of `!rollout`'s shape is null, a key missing or extra is null or dropped; a hand
+    set value of that shape that `!rollout` never gives (`raw-log=content`) is shown as it is. A
+    zab before 0.2.27 reports none: null, which the table never shows."""
+    from zab.admin import kept
+    from zab.commands import status as zab_status
+
+    assert st.SETTINGS == kept.KEYS == zab_status.SETTINGS
+    assert st.CHOSEN == zab_status.CHOSEN
+    hand = {**FIVE, "raw-log": "content", "steer": "ON", "multi-party": "o" * 17,
+            "claude-effort": 3, "extra": "x"}  # fmt: skip
+    del hand["unmentioned"]
+    given = {"running": FIVE, "ready_at": 1791996900.5, "chosen": {"unmentioned": "all"},
+             "file": hand}  # fmt: skip
+    status = {"sessions": [], "running_turns": [], "settings": given}
+    vm = st.summarize({"slug": "x", "host": "h"}, golden_stdout({"STATUS": json.dumps(status)}))
+    assert st.vm_json(vm)["settings"] == {
+        "running": FIVE,
+        "ready_at": "2026-10-14T16:55:00Z",
+        "chosen": {"unmentioned": "all"},  # the participant's, over `running`'s `last`
+        "file": {"steer": None, "multi-party": None, "raw-log": "content", "unmentioned": None,
+                 "claude-effort": None},
+    }  # fmt: skip
+    empty = {"running": None, "ready_at": None, "chosen": None, "file": None}
+    for given, said in (
+        ({"running": None, "file": FIVE}, {**empty, "file": FIVE}),
+        ({"running": [1], "file": "x", "chosen": "all"}, empty),
+        ({"ready_at": "2026", "chosen": {"unmentioned": "ALL", "steer": "on"}},
+         {**empty, "chosen": {"unmentioned": None}}),  # the review of #1317, B1 and N1
+        ({"ready_at": 1e12, "chosen": {}}, {**empty, "chosen": {"unmentioned": None}}),
+        ("x", None),
+    ):  # fmt: skip
+        assert st.settings_json(given) == said
+    old = {"sessions": [], "running_turns": [], "last_activity": None}  # 0.2.26's
+    vm = st.summarize({"slug": "x", "host": "h"}, golden_stdout({"STATUS": json.dumps(old)}))
+    assert st.vm_json(vm)["settings"] is None and "settings" not in st.COLUMNS
+
+
+def test_a_vms_token_totals_are_passed_on_as_numbers_alone():
+    """#1108: `zab status --json`'s `tokens_last_hour`, whatever a VM answers there: the known
+    keys alone, each a whole number in its bound or null; null for an older VM's answer. The
+    rest of the VM's values, and the other VMs', are as without it."""
+    old = {"sessions": [], "running_turns": [], "last_activity": 1791996900.5, "settings": None}
+    counts = {"turns": 2, "input_tokens": 100, "cache_read_tokens": 70,
+              "cache_write_tokens": None, "output_tokens": 7}  # fmt: skip
+    none = dict.fromkeys(counts)
+
+    def read(given):
+        stdout = golden_stdout({"STATUS": json.dumps(given)})
+        return st.vm_json(st.summarize({"slug": "x", "host": "h"}, stdout))
+
+    was = read(old)
+    assert was["tokens_last_hour"] is None and "tokens_last_hour" not in st.COLUMNS
+    assert was["last_activity"] == "2026-10-14T16:55:00Z"
+    evil = "<img src=x onerror=alert(1)> @**all** `; reboot`"
+    top = {"turns": st.MAX_HOUR_TURNS} | dict.fromkeys(st.TOKEN_COUNTS, st.MAX_HOUR_TOKENS)
+    for given, said in (
+        ({"claude": counts, "codex": counts}, {"claude": counts, "codex": counts}),
+        ({"claude": {**counts, evil: evil}, evil: 1}, {"claude": counts, "codex": None}),
+        ({"claude": top, "codex": {k: n + 1 for k, n in top.items()}},
+         {"claude": top, "codex": none}),
+        ({"claude": dict.fromkeys(counts, -1), "codex": dict.fromkeys(counts, 1.0)},
+         {"claude": none, "codex": none}),
+        ({"claude": dict.fromkeys(counts, evil), "codex": dict.fromkeys(counts, True)},
+         {"claude": none, "codex": none}),
+        ({"claude": dict.fromkeys(counts, float("nan")), "codex": {k: [1] for k in counts}},
+         {"claude": none, "codex": none}),
+        ({"claude": [counts], "codex": evil}, {"claude": None, "codex": None}),
+        ({}, {"claude": None, "codex": None}),
+        ([counts], None), (evil, None), (5, None), (None, None),
+    ):  # fmt: skip
+        assert read({**old, "tokens_last_hour": given}) == {**was, "tokens_last_hour": said}, given
+    # an integer too long for Python's reader leaves that VM without a status, not the table
+    stdout = golden_stdout({"STATUS": '{"tokens_last_hour": {"claude": {"turns": ' + "9" * 5000})
+    odd = st.summarize({"slug": "x", "host": "h"}, stdout)
+    good = st.summarize({"slug": "y", "host": "h"}, golden_stdout({"STATUS": json.dumps(old)}))
+    answer = st.fleet_json([odd, good])
+    assert answer["vms"][0]["tokens_last_hour"] is None
+    assert answer["vms"][1] == {**was, "slug": "y"}
+
+
+def test_the_token_totals_keys_are_the_logs():
+    """status.py's names for the token log's backends and counts are `zab.core.store`'s."""
+    assert st.TOKEN_BACKENDS == tuple(USAGE_BACKENDS) and st.TOKEN_COUNTS == tuple(USAGE_COUNTS)
 
 
 def test_zab_status_last_activity_counts_what_idle_stop_counts(tmp_path):

@@ -174,20 +174,24 @@ def record(recorder: Recorder, number: int, name: str, rep: pytest.TestReport) -
     recorder.finish(number, name, rep.outcome, rep.duration, reason)
 
 
-def left_behind(recorder: Recorder, session: pytest.Session, number: int, left: Leftover) -> None:
+def left_behind(
+    recorder: Recorder, session: pytest.Session, number: int, left: Leftover, label: str = ""
+) -> None:
     """Scenario `number`'s clean-up failed (#517): a run problem naming what it left. When the
     later scenarios can't run in that state, the run stops once this scenario's teardown is
     done (`shouldstop`, which pytest checks between tests), and pytest exits 2. The row keeps
-    the scenario's own failure that came before (`Leftover.after`)."""
+    the scenario's own failure that came before (`Leftover.after`). `label` names it, as the
+    admin suite's report does (`A16`, #1171); `scenario <number>` otherwise."""
+    who = label or f"scenario {number}"
     if left.after:
         row = recorder.row(number)
         row.reason = f"{row.reason}; after the scenario failed: {left.after}"
     if left.stops:
-        recorder.stop(f"the run stopped after scenario {number}: {left}",
-                      why=f"the run stopped after scenario {number}: {left.what}")  # fmt: skip
-        session.shouldstop = f"scenario {number}'s clean-up failed: {left.what}"
+        recorder.stop(f"the run stopped after {who}: {left}",
+                      why=f"the run stopped after {who}: {left.what}")  # fmt: skip
+        session.shouldstop = f"{who}'s clean-up failed: {left.what}"
     else:
-        recorder.problems.append(f"scenario {number}'s clean-up failed: {left}")
+        recorder.problems.append(f"{who}'s clean-up failed: {left}")
 
 
 def noted(recorder: Recorder, number: int | None) -> Callable[[str], None]:
@@ -242,12 +246,15 @@ def instance_id(rig: config.RigConfig, ec2) -> str:
 
 @pytest.fixture
 def vm(request: pytest.FixtureRequest, rig: config.RigConfig, ec2, instance_id: str):
-    """SSH to the test VM at its current address (it keeps its Elastic IP across stops); its
-    connect failures in the scenario's notes (`noted`)."""
+    """SSH to the test VM at its current address, which changes at each start once it has no
+    Elastic IP (#917): its key pinned under its instance when the roster names it so, as the
+    scripts pin it; its connect failures in the scenario's notes (`noted`)."""
     from e2e.harness.vm import Vm
 
     log = noted(_RECORDER, _number(request.node))
-    return Vm(ec2.public_ip(instance_id), key=rig.ssh_key, known_hosts=rig.known_hosts, log=log)
+    alias = instance_id if rig.roster_row().get("instance") else ""
+    return Vm(ec2.public_ip(instance_id), key=rig.ssh_key, known_hosts=rig.known_hosts, log=log,
+              alias=alias)  # fmt: skip
 
 
 async def _user(path: Path, rig: config.RigConfig) -> AsyncIterator:

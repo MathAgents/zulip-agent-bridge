@@ -1,0 +1,46 @@
+{"type":"queue-operation","timestamp":"2026-12-23T21:25:22.102Z"}
+{"type":"queue-operation","timestamp":"2026-12-23T21:25:22.103Z"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.070Z","version":"2.1.311","attachment":{"type":"hook_success"}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-23T21:25:22.759Z","version":"2.1.311","message":{"role":"user","content":"This is a test of the bridge (`S17A-162519-03135d`). Start a sub-agent with the Agent tool in the background (run_in_background: true). Its task: run the shell command `python3 -c 'import time; time.sleep(60)' S17A-162519-03135d` with the Bash tool in the foreground (not in the background), then reply with exactly `SUB-162519-03135d`. Don't wait for it and don't check on it: reply at once with one short sentence saying that you started it, and end your reply. When its result comes back to you, reply with exactly `DONE-162519-03135d` followed by the word it replied with."}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.758Z","version":"2.1.311","attachment":{"type":"environment"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.758Z","version":"2.1.311","attachment":{"type":"model"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.759Z","version":"2.1.311","attachment":{"type":"deferred_tools_delta"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.759Z","version":"2.1.311","attachment":{"type":"agent_listing_delta"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.759Z","version":"2.1.311","attachment":{"type":"mcp_instructions_delta"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.759Z","version":"2.1.311","attachment":{"type":"skill_listing"}}
+{"type":"atis-latch"}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.804Z","version":"2.1.311","attachment":{"type":"instructions"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.804Z","version":"2.1.311","attachment":{"type":"session_context"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.804Z","version":"2.1.311","attachment":{"type":"date"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.805Z","version":"2.1.311","attachment":{"type":"credential_org"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.806Z","version":"2.1.311","attachment":{"type":"remote_session_change"}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:22.807Z","version":"2.1.311","attachment":{"type":"prompt_snapshot"}}
+{"type":"api-request-shape","timestamp":"2026-12-23T21:25:22.826Z","version":"2.1.311"}
+{"type":"api-request-blob"}
+{"type":"api-request-blob"}
+{"type":"api-request","timestamp":"2026-12-23T21:25:22.826Z","version":"2.1.311"}
+{"type":"last-prompt"}
+{"type":"atis-latch"}
+{"type":"tools-used"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-23T21:25:25.748Z","version":"2.1.311","message":{"id":"msg_011CiKN3BsT9gZUn53gDK4a7","role":"assistant","content":[{"type":"tool_use","id":"toolu_01J7fKeFQT8vw5xAq9cMzDqw","name":"Agent","input":{"run_in_background":true}}]}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-23T21:25:25.770Z","version":"2.1.311","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01J7fKeFQT8vw5xAq9cMzDqw"}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-23T21:25:25.781Z","version":"2.1.311","attachment":{"type":"prompt_snapshot"}}
+{"type":"api-request","timestamp":"2026-12-23T21:25:25.810Z","version":"2.1.311"}
+{"type":"last-prompt"}
+{"type":"atis-latch"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-23T21:25:27.040Z","version":"2.1.311","message":{"id":"msg_011CiKN3QYSzxxwWb8FMW9ix","role":"assistant","content":[{"type":"text","text":"I started the sub-agent in the background; it is running the 60-second command now."}]}}
+{"type":"tools-used"}
+{"type":"queue-operation","timestamp":"2026-12-23T21:25:34.072Z"}
+{"type":"queue-operation","timestamp":"2026-12-23T21:25:34.106Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-23T21:25:34.115Z","version":"2.1.311","message":{"role":"user","content":"[Addressed to you and to Codex bot (other AI agents in this topic); answer it yourself.]\n\nWhat's the status? Reply with `STAT-162519-03135d` and one sentence."}}
+{"type":"api-request","timestamp":"2026-12-23T21:25:34.156Z","version":"2.1.311"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-23T21:25:35.513Z","version":"2.1.311","message":{"id":"msg_011CiKN42L11Q1BivKRQKo5q","role":"assistant","content":[{"type":"text","text":"`STAT-162519-03135d` The sub-agent I started is still running its 60-second command, and I have not received its result yet."}]}}
+{"type":"queue-operation","timestamp":"2026-12-23T21:26:29.190Z"}
+{"type":"queue-operation","timestamp":"2026-12-23T21:26:29.247Z"}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-23T21:26:29.250Z","version":"2.1.311","message":{"role":"user","content":"<system-reminder>\n<tools-used-before-summary>Bash</tools-used-before-summary>\n</system-reminder>"}}
+{"type":"user","isSidechain":false,"timestamp":"2026-12-23T21:26:29.250Z","version":"2.1.311","message":{"role":"user","content":"<task-notification>\n<task-id>a2fd8b75a0441b850</task-id>\n<tool-use-id>toolu_01J7fKeFQT8vw5xAq9cMzDqw</tool-use-id>\n<output-file>/tmp/claude-1001/-work-scratch/cd9af0d9-96dd-447f-889c-50bad37d13a2/tasks/a2fd8b75a0441b850.output</output-file>\n<status>completed</status>\n<summary>Agent \"Bridge test sleep\" finished</summary>\n<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n<result>SUB-162519-03135d</result>\n<usage><subagent_tokens>35211</subagent_tokens><tool_uses>1</tool_uses><duration_ms>63432</duration_ms></usage>\n</task-notification>"}}
+{"type":"api-request-blob"}
+{"type":"api-request","timestamp":"2026-12-23T21:26:29.292Z","version":"2.1.311"}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-23T21:26:30.519Z","version":"2.1.311","message":{"id":"msg_011CiKN85yPFHygAzi4cn1ab","role":"assistant","content":[{"type":"text","text":"DONE-162519-03135d SUB-162519-03135d"}]}}
+{"type":"last-prompt"}
+{"type":"cost-state"}

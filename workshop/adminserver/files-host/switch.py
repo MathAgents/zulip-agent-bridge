@@ -6,8 +6,10 @@ checks have passed.
 1. **Recover** (step 1), at the start of every run, with or without a request: a switch cut
    between its renames (`.old` and `.new`, no `/opt/zab-files`) is undone, `.old` back in place,
    since the unit and the service weren't changed yet; a rollback cut between its renames
-   (`.failed` and `.old`) is finished from its second rename. Anything else without
-   `/opt/zab-files` is `broken`, the one case left for break-glass SSH.
+   (`.failed` and `.old`) is finished from its second rename. Each has the service it put back
+   answer, or is `broken`; one found with no marker (a cut by hand, say) has the marker its own
+   would have written first, so that a cut in that wait is the next run's too (#1376). Anything
+   else without `/opt/zab-files` is `broken`, the one case left for break-glass SSH.
 2. **Switch** (step 6): the running unit saved beside the running code
    (`zab-files.service.installed`); `/opt/zab-files` renamed to `.old` and `.new` to
    `/opt/zab-files`, the release before's `.old` and an earlier `.failed` removed first; the new
@@ -182,11 +184,14 @@ def recover(paths: Paths, system: System) -> tuple[str, str]:
             return "rolled back: cut", "a switch cut before its checks passed was rolled back"
         if not running and old and new:  # the first alone
             _rename(paths.old, paths.running)  # the unit and the service weren't changed yet
-            _unmark(_switching(paths))
             _started(system)
-            return "rolled back: cut", "a switch cut between its renames was undone"
-        if running and new and not old:  # before its first rename: nothing moved
+            answering(system)  # as below, the marker kept until it answers (#1376)
             _unmark(_switching(paths))
+            return "rolled back: cut", "a switch cut between its renames was undone"
+        if running and new and not old:  # before its first rename, or put back: nothing to move
+            _started(system)  # one down and not retrying: an exit 78, a stop (#1336, #1363)
+            answering(system)  # a start that exits at once is `broken` (Codex round 1, #1363)
+            _unmark(_switching(paths))  # once it answers: until then, each run asks again
             return "rolled back: cut", "a switch cut before its renames changed nothing"
         raise Broken(
             f"a switch was under way, and {paths.running}, .new and .old don't say which of its "
@@ -195,13 +200,11 @@ def recover(paths: Paths, system: System) -> tuple[str, str]:
     if os.path.isdir(paths.running):
         return "", ""
     if os.path.isdir(paths.failed) and os.path.isdir(paths.old):  # the rollback's, cut
-        _rename(paths.old, paths.running)
-        _restart_installed(paths, system)
+        rollback(paths, system, "cut")  # its marker first, then its checks (#1376, Codex round 1)
         return "rolled back: cut", "a rollback cut between its renames was finished"
     if os.path.isdir(paths.old) and os.path.isdir(paths.staged):  # the switch's, cut
-        _rename(paths.old, paths.running)  # the unit and the service weren't changed yet
-        _started(system)
-        return "rolled back: cut", "a switch cut between its renames was undone"
+        _mark(_switching(paths), {"step": "renames"})  # as its own: kept until it answers (#1376)
+        return recover(paths, system)  # the switch cut between its renames, above, marked
     raise Broken(f"{paths.running} is missing, and no cut switch or rollback explains it")
 
 
@@ -211,8 +214,8 @@ def started(system: System) -> None:
 
 
 def _started(system: System) -> None:
-    """The service running once its release is back in place: a boot while /opt/zab-files was
-    missing left it failed (#1121's review, E2). `start` does nothing to a running one."""
+    """The service running once its release is back in place, where it was down and not
+    retrying (#1121's review, E2; #1363's review, N1). `start` does nothing to a running one."""
     if not system.systemctl("start", UNIT):
         raise Broken("the release before is back in place, but zab-files doesn't start")
 

@@ -6,7 +6,9 @@ import pytest
 from test_session import actor as actor
 from test_session import send
 
+from claude_recordings import recording
 from zab.core import types as t
+from zab.core import vm
 from zab.core.usage import CACHE_WRITES, render_usage, stamp
 from zab.render.bars import bar
 
@@ -126,18 +128,23 @@ def test_unknown_limit_does_not_become_zero_and_invalid_time_is_safe():
     assert "**This session** · as of unknown time" in odd
 
 
-async def test_usage_command_hides_a_passed_reset(actor):
+async def test_usage_command_hides_a_passed_reset(actor, monkeypatch):
     """Through `!usage` and `_account_usage`, on the real clock: no test-injected `now`
-    (review of #648), so a default of 0 or the report's own time fails here."""
+    (review of #648), so a default of 0 or the report's own time fails here. The VM line,
+    which the reply ends with, is pinned to read 91% itself, so the check is on the account's
+    part alone: the host's live memory reading once read 91% (#1068)."""
     a, fake, backend = actor
     backend.kind = "claude"
     backend.usage.return_value = t.Usage(
         limits_as_of=900,
         windows=(t.UsageWindow(label="Weekly · all models", used_fraction=0.91, resets_at=1000),),
     )
+    machine = "VM: 0.4 of 8 CPUs · memory 91% · disk 91%"
+    monkeypatch.setattr(vm, "summary", AsyncMock(return_value=machine))
     await a.command("!usage")
-    reply = list(fake.messages.values())[-1]["content"]
-    assert "91%" not in reply and "unknown until the next Claude turn" in reply
+    account, _, line = list(fake.messages.values())[-1]["content"].rpartition("\n\n")
+    assert line == machine and "91%" not in account
+    assert f"| Weekly · all models | {PAST} | reset at {stamp(1000)} |" in account
 
 
 async def test_usage_posts_to_topic_without_starting_turn(actor):
@@ -188,7 +195,7 @@ def test_fixture_usage_tables_end_before_following_paragraphs(backend):
     fixtures = Path(__file__).parents[1] / "fixtures"
     if backend == "claude":
         store = UsageStore(None)
-        for line in (fixtures / "claude/2.1.283/simple.jsonl").read_text().splitlines():
+        for line in recording("simple").read_text().splitlines():
             record = json.loads(line)
             data = record.get("data", {})
             if data.get("type") == "rate_limit_event":

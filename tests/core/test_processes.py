@@ -60,6 +60,21 @@ async def test_unverified_group_is_never_signalled(monkeypatch):
     kill.assert_not_called()
 
 
+@pytest.mark.parametrize("pgid", [2**31, 2**63 - 1, 1, 0, -1, "42", 42.5])
+async def test_a_value_that_cant_be_a_group_is_neither_looked_up_nor_signalled(monkeypatch, pgid):
+    """#1387: a stored `pgid` of 2^31 or more made `os.getpgid` raise `OverflowError`, which the
+    recovery of the turn didn't catch. The reaper returns, as for any leader it can't verify."""
+    called = Mock()
+    for name in ("getpgid", "getsid", "killpg", "kill"):
+        monkeypatch.setattr(os, name, called)
+    await processes.reap_claude_turn(pgid, "session")
+    called.assert_not_called()
+
+
+async def test_the_largest_group_is_looked_up_and_isnt_there():
+    assert processes.leader_identity(2**31 - 1, "session", "claude") is None
+
+
 async def test_verified_orphan_receives_term_then_kill(monkeypatch):
     monkeypatch.setattr(processes, "leader_identity", lambda *args: "start")
     kill = Mock()

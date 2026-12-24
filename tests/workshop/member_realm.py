@@ -24,11 +24,20 @@ then a Member's) in the same way.
 **The listing:** the bulk `GET /users` can leave out a bot made moments before (`unlisted`),
 which `GET /users/{its e-mail}` and `GET /users/{id}` still return. `GET /bots` lists the
 caller's own active bots, by `username` (the e-mail), with no user ID (`get_bots_backend`).
-`PATCH /bots/{id}` with `bot_owner_id` and `DELETE /bots/{id}` are allowed to the bot's owner and
-to an administrator (`access_bot_by_id`). **An owner change, though, only to an administrator or
-an owner,** as Zulip Cloud has refused it to any other key since Nov 2, the bot's owner's
-included (#758): HTTP 400 with `NOT_ADMINISTRATOR`, its exact answer. Zulip's open-source
-`patch_bot_backend` has no such check.
+`PATCH /bots/{id}` with `bot_owner_id`, `DELETE /bots/{id}` and `POST
+/bots/{id}/api_key/regenerate` are allowed to the bot's owner and to an administrator
+(`access_bot_by_id`).
+
+**An owner change, though, only to an administrator or an owner,** as Zulip Cloud has refused
+it to any other key since Nov 2, the bot's owner's included (#758): HTTP 400 with
+`NOT_ADMINISTRATOR`, its exact answer. Zulip's open-source `patch_bot_backend` has no such check.
+
+**Keys** (#1489). A user is admitted by its e-mail alone, unless it has a key (`api_key`, which a
+test may give it): then only with that key, and anything else is `401 UNAUTHORIZED` "Invalid API
+key". A regeneration gives the bot a new key, which `GET /bots` lists from then on, so the old
+one stops working at once. A bot without a key is listed with `K` * 32, as before. `GET /users`
+shows no key. That Zulip Cloud lets a Moderator who owns the bot regenerate its key, as Zulip's
+code does, is not on record yet: #1489's live check.
 
 **Channels** (#627, `channel`): `GET /streams`, `GET /streams/{id}` and `GET
 /streams/{id}/members` show a private channel only to its subscribers and the administrators,
@@ -39,6 +48,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import urllib.parse
 from typing import Any
 
@@ -72,6 +82,7 @@ class MemberRealm:
         self.requests: list[tuple[str, str, str]] = []  # (caller's e-mail, method, path)
         #: stream ID → {"name", "invite_only", "subscribers": set of user IDs} (#627)
         self.streams: dict[int, dict[str, Any]] = {}
+        self.regenerated = 0  # keys given by `POST /bots/{id}/api_key/regenerate` (#1489)
 
     # --- the organization
 
@@ -121,7 +132,7 @@ class MemberRealm:
         """`user` as `caller`'s key gets it (feature level 163 and later)."""
         visibility = user["visibility"]
         readable = user["user_id"] == caller["user_id"] or visibility in READS[caller["role"]]
-        shown = {k: v for k, v in user.items() if k != "visibility"}
+        shown = {k: v for k, v in user.items() if k not in ("visibility", "api_key")}
         shown["delivery_email"] = user["email"] if readable else None
         if visibility != EVERYONE:
             shown["email"] = f"user{user['user_id']}@{self.host}"
@@ -142,10 +153,12 @@ class MemberRealm:
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = urllib.parse.unquote(request.url.path.removeprefix("/api/v1/"))
         scheme, _, token = request.headers.get("Authorization", "").partition(" ")
-        email = base64.b64decode(token).decode().partition(":")[0] if scheme == "Basic" else ""
+        basic = base64.b64decode(token).decode() if scheme == "Basic" else ""
+        email, _, key = basic.partition(":")
         self.requests.append((email, request.method, path))
         callers = [u for u in self.users.values() if u["email"] == email and u["is_active"]]
-        if not callers:
+        # a user given a key (`api_key`, or by a regeneration) is admitted with it alone (#1489)
+        if not callers or callers[0].get("api_key", key) != key:
             return self.error(401, "UNAUTHORIZED", "Invalid API key")
         caller = callers[0]
         if request.method == "GET" and path == "users/me":
@@ -174,11 +187,27 @@ class MemberRealm:
             return self.ok(user=self.seen(caller, user))
         if request.method == "GET" and path == "bots":
             mine = [
-                {"username": u["email"], "full_name": u["full_name"], "api_key": "K" * 32}
+                {
+                    "username": u["email"],
+                    "full_name": u["full_name"],
+                    "api_key": u.get("api_key", "K" * 32),
+                }
                 for u in self.users.values()
                 if u["is_bot"] and u["is_active"] and u.get("bot_owner_id") == caller["user_id"]
             ]
             return self.ok(bots=mine)
+        regenerate = re.fullmatch(r"bots/([0-9]+)/api_key/regenerate", path)
+        if request.method == "POST" and regenerate:
+            # `regenerate_bot_api_key`: `access_bot_by_id`, the bot's owner or an administrator;
+            # the old key stops working at once (#1489)
+            bot = self.users.get(int(regenerate[1]))
+            if bot is None or not bot["is_bot"]:
+                return self.error(400, "BAD_REQUEST", "No such bot")
+            if bot.get("bot_owner_id") != caller["user_id"] and caller["role"] > ADMIN:
+                return self.error(400, "BAD_REQUEST", "Insufficient permission")
+            self.regenerated += 1
+            bot["api_key"] = f"R{self.regenerated:031d}"
+            return self.ok(api_key=bot["api_key"])
         if request.method in ("PATCH", "DELETE") and path.startswith("bots/"):
             bot = self.users.get(int(path.removeprefix("bots/")))
             if bot is None or not bot["is_bot"]:

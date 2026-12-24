@@ -442,7 +442,8 @@ def test_every_redaction_rule_is_checked() -> None:
     from zab.render import redact
 
     checked = {id(p) for p in MODULE_PATTERNS.values()}
-    rules = [p for p, _ in redact.SECRET_PATTERNS] + [redact._ZULIP_KEY_ANY_LINE_END]
+    rules = [p for p, _ in redact.SECRET_PATTERNS]
+    rules += [redact._ZULIP_KEY_ANY_LINE_END, redact._AUTHORIZATION]
     assert all(id(p) in checked for p in rules)
 
 

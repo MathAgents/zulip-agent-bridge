@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from zab.core import types as t
-from zab.core.session import PAUSED, Delivery, SessionActor
+from zab.core.session import PAUSED, Delivery, SessionActor, StopTimeout
 from zab.core.store import Store
 from zab.render.markdown import MarkdownRenderer
 from zab.testing.fake_clock import FrozenClock
@@ -44,9 +44,7 @@ async def actor(tmp_path):
         updated_at=0,
     )
     backend = AsyncMock()
-    backend.capabilities = t.Capabilities(
-        steer=False, approvals=True, live_attach=True, rename=True
-    )
+    backend.capabilities = t.Capabilities(steer=False, live_attach=True, rename=True)
     backend.start_turn.side_effect = ["turn1", "turn2", "turn3"]
     manager = AsyncMock()
     manager.snapshot.return_value = None
@@ -141,24 +139,12 @@ async def test_other_reaction_errors_still_raise(actor):
         await a.react(999, "eyes")
 
 
-async def test_approval_stop_keeps_held_and_deduplicates_completion(actor):
+async def test_a_stop_keeps_held_and_deduplicates_completion(actor):
     a, fake, backend = actor
     await send(a, fake, "first")
-    a.put(
-        t.ApprovalRequested(
-            session_id="native",
-            turn_id="turn1",
-            request_id="r",
-            kind="command",
-            summary="echo hello",
-        )
-    )
-    await a.inbox.join()
-    assert a.row["state"] == "awaiting_approval"
     await send(a, fake, "later")
     a.put(("!stop",))
     await a.inbox.join()
-    backend.respond.assert_awaited_with("r", t.ApprovalDecision.CANCEL)
     backend.interrupt.assert_awaited_once_with("native")
     assert len(a.store.held("s")) == 1
     event = t.TurnCompleted(
@@ -309,25 +295,6 @@ async def test_slot_acquisition_does_not_replace_external_turn(actor):
     assert len(a.store.held("s")) == 1
 
 
-async def test_large_approval_preserves_controls_within_limit(actor):
-    a, fake, _backend = actor
-    await send(a, fake, "first")
-    await a.event(
-        t.ApprovalRequested(
-            session_id="native",
-            turn_id="turn1",
-            request_id="huge",
-            kind="file_change",
-            summary="edit files",
-            detail="x" * 50000,
-        )
-    )
-    row = a.store.rows("approvals", request_id="huge")[0]
-    text = fake.messages[row["message_id"]]["content"]
-    assert len(text) <= 9800
-    assert "👍 approve" in text
-
-
 async def test_recovery_adopts_newer_terminal_turn_before_draining(actor):
     from zab.core.recovery import recover
 
@@ -436,7 +403,7 @@ async def test_disconnected_steer_keeps_input_durably(actor):
     await a.deliver(Delivery(10, 20, "User", "first"))
     await asyncio.sleep(0)
     await a.inbox.join()
-    backend.capabilities = t.Capabilities(steer=True, approvals=True, live_attach=True, rename=True)
+    backend.capabilities = t.Capabilities(steer=True, live_attach=True, rename=True)
     backend.steer.side_effect = t.BackendUnavailable("offline")
     with pytest.raises(t.BackendUnavailable):
         await a.deliver(Delivery(11, 20, "User", "keep this"))
@@ -551,15 +518,24 @@ async def test_the_final_answer_is_rendered_with_the_files_the_turn_touched(acto
 async def test_the_answer_and_diff_share_one_lazy_snapshot(actor, enabled):
     """rc6 (SPEC §10.7, Drew on #36 Mon 04:01): with refserve_url set, the answer and its diff
     get one provider; the snapshot is published on first use only, once, under
-    "<session id>/<turn row>" for the server's owner, and linked at {url}/{repo}/{sha}."""
+    "<session id>/<turn row>" for the server's owner, and linked at {url}/{repo}/{sha}. #1596:
+    the provider is seeded with the files the diff message links, so that the answer, which
+    asks first, gets the one commit that holds both sets; a later message's paths don't
+    publish again."""
     a, fake, _ = actor
     await send(a, fake, "first")
     a.refserve_url = "https://files.mathagents.org/" if enabled else ""
     a.turn["start_snapshot"] = '{"ref":"before"}'
+    files = (
+        t.DiffFile(path="report/index.html", status="new", insertions=1, deletions=0),
+        t.DiffFile(path="gone.txt", status="deleted"),  # neither linked by the diff
+        t.DiffFile(path=".env", hidden=True),
+    )
     a.manager.diff.return_value = t.DiffResult(
-        files_changed=1, insertions=1, deletions=0, patch="+x", stat="1 file"
+        files_changed=3, insertions=1, deletions=0, patch="+x", stat="3 files", files=files
     )
     a.manager.publish_snapshot.return_value = t.SnapshotRef(sha="d" * 40, repo="alice")
+    top = await a.context.workspace.realpath(a.context.workspace.root)
     seen, got = [], []
     render_text, render_diff = a.renderer.render_agent_text, a.renderer.render_diff
 
@@ -567,13 +543,13 @@ async def test_the_answer_and_diff_share_one_lazy_snapshot(actor, enabled):
         seen.append(("answer", ctx.snapshot))
         if ctx.snapshot is not None:
             assert a.manager.publish_snapshot.await_count == 0  # nothing before first use
-            got.extend([await ctx.snapshot(), await ctx.snapshot()])
+            got.extend([await ctx.snapshot([f"{top}/notes.md"]), await ctx.snapshot([f"{top}/x"])])
         return await render_text(text, ctx)
 
     async def spy_diff(diff, ctx):
         seen.append(("diff", ctx.snapshot))
         if ctx.snapshot is not None:
-            got.append(await ctx.snapshot())
+            got.append(await ctx.snapshot([f"{top}/report/index.html"]))
         return await render_diff(diff, ctx)
 
     a.renderer.render_agent_text, a.renderer.render_diff = spy_text, spy_diff
@@ -591,7 +567,8 @@ async def test_the_answer_and_diff_share_one_lazy_snapshot(actor, enabled):
         assert a.manager.publish_snapshot.await_count == 1  # one snapshot, one push
         call = a.manager.publish_snapshot.call_args
         assert call.args[1] == f"{a.row['id']}/{a.store.rows('turns')[0]['id']}"
-        assert call.kwargs == {"github_owner": "MathAgents"}
+        both = (f"{top}/report/index.html", f"{top}/notes.md")  # the diff's, then the answer's
+        assert call.kwargs == {"github_owner": "MathAgents", "linked": both}
     else:
         assert seen == [("answer", None), ("diff", None)]
         a.manager.publish_snapshot.assert_not_awaited()
@@ -617,9 +594,9 @@ async def test_a_failing_or_absent_snapshot_renders_as_without_one(actor):
     await send(a, fake, "first")
     a.refserve_url = "https://files.mathagents.org"
     a.manager.publish_snapshot.side_effect = [RuntimeError("boom"), None]
-    first, second = a.snapshot_provider(), a.snapshot_provider()
-    assert await first() is None and await first() is None  # memoized, even a failure
-    assert await second() is None  # None from the manager: no snapshot either
+    first, second = a.snapshot_provider([]), a.snapshot_provider([])
+    assert await first(["/x"]) is None and await first(["/y"]) is None  # memoized, a failure too
+    assert await second(["/x"]) is None  # None from the manager: no snapshot either
     assert a.manager.publish_snapshot.await_count == 2
 
 
@@ -754,7 +731,7 @@ async def test_attachments_are_saved_and_passed_on_start_and_steer(actor):
         "type": "localImage",
         "path": supplied.attachments[0].path,
     }
-    backend.capabilities = t.Capabilities(steer=True, approvals=True, live_attach=True, rename=True)
+    backend.capabilities = t.Capabilities(steer=True, live_attach=True, rename=True)
     await send(a, fake, "also [csv](/user_uploads/1/ab/report%3A2026.csv)")
     assert backend.steer.call_args.args[2].attachments[0].mime_type == "text/csv"
 
@@ -836,10 +813,18 @@ async def test_transient_download_error_remains_retryable(actor):
     assert not any("attachment was rejected" in m["content"] for m in fake.messages.values())
 
 
-@pytest.mark.parametrize("render_fails_on_retry", [False, True])
+@pytest.mark.parametrize(
+    ("render_fails_on_retry", "parts_kept"),
+    [(False, True), (True, True), (True, False)],
+    ids=["renders", "render-fails", "render-fails-no-parts-kept"],
+)
 async def test_partial_delivery_survives_restart_without_duplicate_parts(
-    actor, render_fails_on_retry
+    actor, render_fails_on_retry, parts_kept
 ):
+    """A restart's retry posts what is left of the answer, once. Since #1385 it posts the parts
+    the first render kept, without rendering again, so a renderer that fails then holds
+    nothing back. A turn left pending by a release that kept no parts (`answer_parts:`) is
+    rendered again, as it was: a render that fails keeps it pending until one succeeds."""
     from zab.core.recovery import recover
     from zab.zulip.client import ZulipError
 
@@ -861,6 +846,10 @@ async def test_partial_delivery_survives_restart_without_duplicate_parts(
     )
     assert a.store.rows("turns", native_turn_id="turn1")[0]["state"] == "delivery_pending"
     assert not a.slot_owned
+    turn_id = a.turn["id"]
+    assert a.store.get(f"answer_parts:{turn_id}")["parts"] == ["part one", "part two"]
+    if not parts_kept:
+        a.store.delete(f"answer_parts:{turn_id}")
     await a.close()
     restored = SessionActor(
         a.row.copy(),
@@ -879,6 +868,11 @@ async def test_partial_delivery_survives_restart_without_duplicate_parts(
             restored.renderer.render_agent_text.side_effect = ValueError("render failure")
             await restored.complete(restored.completion)
             turn = a.store.rows("turns", native_turn_id="turn1")[0]
+            if parts_kept:  # no render: delivered
+                assert turn["state"] == "completed" and restored.turn is None
+                assert sum(m["content"] == "part two" for m in fake.messages.values()) == 1
+                assert a.store.get(f"answer_parts:{turn_id}") is None
+                return
             assert turn["state"] == "delivery_pending"
             assert a.store.get(f"completion:{turn['id']}")["final_text"] == "answer"
             assert not restored.slot_owned
@@ -1196,28 +1190,13 @@ async def test_status_replies_once_while_idle(actor, completed):
     assert a.row["state"] == "idle"
 
 
-async def test_status_replies_once_while_waiting_for_approval(actor):
-    a, fake, _ = actor
-    await send(a, fake, "first")
-    await a.event(
-        t.ApprovalRequested(
-            session_id="native",
-            turn_id="turn1",
-            request_id="r",
-            kind="command",
-            summary="run tests",
-        )
-    )
-    assert await status_replies(a, fake) == ["⏸ Waiting for approval · git: off (user git config)"]
-    assert a.row["state"] == "awaiting_approval"
-
-
 async def test_status_replies_once_when_recovery_fails_without_private_details(actor):
     a, fake, backend = actor
     a.state(state="error")
     backend.open_session.side_effect = t.BackendUnavailable("PRIVATE_REQUEST @**all**\nsecret")
     assert await status_replies(a, fake) == [
-        "⚠️ Error: BackendUnavailable · recovery attempted · git: off (user git config)"
+        "⚠️ Error: BackendUnavailable; use !status to retry · recovery attempted"
+        " · git: off (user git config)"
     ]
     assert a.row["state"] == "error"
 
@@ -1259,55 +1238,6 @@ async def test_status_reply_reports_pending_answer_delivery(actor):
     assert a.row["state"] == "idle" and a.completion is None
 
 
-async def test_detached_resolution_cannot_consume_replacement_binding_approval(actor):
-    a, fake, _ = actor
-    await send(a, fake, "first")
-    request = t.ApprovalRequested(
-        session_id="native",
-        turn_id="turn1",
-        request_id="shared-request",
-        kind="command",
-        summary="review",
-        detail="true",
-        decisions=(t.ApprovalDecision.ACCEPT,),
-    )
-    await a.event(request)
-    mid = a.store.rows("approvals", request_id=request.request_id)[0]["message_id"]
-    old_card = await a.poster.client.send(1, "old-topic", "**zab session**")
-    old_row = a.row | {
-        "id": "old",
-        "bot": "other-bot",
-        "state": "detached",
-        "card_message_id": old_card,
-    }
-    a.store.insert("sessions", **old_row)
-    old = SessionActor(
-        old_row,
-        a.store,
-        a.backend,
-        a.poster,
-        a.renderer,
-        a.manager,
-        a.context,
-        a.slots,
-        machine="test",
-        resume="resume",
-    )
-    old.pending[request.request_id] = request
-    resolved = t.ApprovalResolved(session_id="native", request_id=request.request_id)
-    try:
-        # Runtime fans out a shared backend's event; the detached bot may receive it first.
-        await old.event(resolved)
-        assert not old.pending
-        assert a.store.rows("approvals", request_id=request.request_id)[0]["state"] == "pending"
-        await a.event(resolved)
-        assert not a.pending
-        assert a.row["state"] == "running"
-        assert fake.messages[mid]["content"] == "Approval: resolved elsewhere"
-    finally:
-        await old.close()
-
-
 @pytest.mark.parametrize("peer", ["Codex · X", "Claude · X"])
 async def test_coaddressed_input_explicitly_addresses_this_agent(actor, peer):
     a, _, backend = actor
@@ -1323,7 +1253,15 @@ async def test_coaddressed_input_explicitly_addresses_this_agent(actor, peer):
 
 
 @pytest.mark.parametrize("kind,service", [("claude", "Claude"), ("codex", "ChatGPT")])
-async def test_auth_failure_posts_only_subscription_guidance(actor, kind, service):
+@pytest.mark.parametrize(
+    "final_text",
+    [None, " \n\t ", "\x00", "\x00\n", " \x00 \n"],
+    ids=["no-text", "blank-text", "nul", "nul-nl", "nul-blanks"],
+)
+async def test_auth_failure_posts_only_subscription_guidance(actor, kind, service, final_text):
+    """A turn that failed on sign-in with no text of the agent's (a blank one included, and one
+    of NULs and blanks, which the renderer drops, #1385) gets the one line, never the error's
+    text."""
     a, fake, backend = actor
     backend.kind = kind
     await send(a, fake, "first")
@@ -1332,7 +1270,7 @@ async def test_auth_failure_posts_only_subscription_guidance(actor, kind, servic
         session_id="native",
         turn_id="turn1",
         status=t.TurnStatus.FAILED,
-        final_text="PRIVATE_AUTH_OUTPUT",
+        final_text=final_text,
         error=t.ErrorInfo(kind=t.ErrorKind.AUTH, message="PRIVATE_AUTH_ERROR"),
     )
     await a.complete(event)
@@ -1343,6 +1281,438 @@ async def test_auth_failure_posts_only_subscription_guidance(actor, kind, servic
     assert a.turn is None and not a.slot_owned
     a.backend.doctor.return_value = [t.Check(name="codex:login", ok=False)]
     assert "!login" in (await status_replies(a, fake))[0]
+
+
+def auth_failed(final_text: str | None) -> t.TurnCompleted:
+    """A turn that failed on sign-in after `final_text` (#1329); its error is never posted."""
+    error = t.ErrorInfo(kind=t.ErrorKind.AUTH, message="PRIVATE_AUTH_ERROR decoy@example.org")
+    return t.TurnCompleted(
+        session_id="native",
+        turn_id="turn1",
+        status=t.TurnStatus.FAILED,
+        final_text=final_text,
+        error=error,
+    )
+
+
+def login_line(a, kind: str) -> str:
+    """The line after an answer: the bridge's note, the owner's mention after its marker."""
+    from zab.core.commands import login_required
+
+    return a.note(f"@**Tester|20** {login_required(kind)}")
+
+
+def new_posts(fake, before) -> list[str]:
+    return [m["content"] for mid, m in fake.messages.items() if mid not in before]
+
+
+@pytest.mark.parametrize("kind", ["claude", "codex"])
+async def test_an_auth_failure_after_an_answer_posts_it_then_the_login_line(actor, kind):
+    """#1329: a turn that answered, then failed on sign-in (a later loop of a Claude turn; the
+    last agent message of a Codex one). The answer is posted as any answer is, then the diff,
+    as files changed (#1442 item 9), then the login line in a message of its own, which
+    carries the turn's one mention of the owner (SPEC §4.8: a failed turn mentions them
+    once), in place of the "turn failed" ping. No error text; the answer links with the files
+    the turn touched. The status message ends ❌ Failed, as on main."""
+    import json
+
+    a, fake, backend = actor
+    backend.kind = kind
+    await send(a, fake, "first")
+    a.turn["start_snapshot"] = '{"ref":"before"}'
+    a.manager.diff.return_value = t.DiffResult(
+        files_changed=1, insertions=1, deletions=0, patch="+x", stat="1 file", changed=("a.py",)
+    )
+    seen = []
+    render = a.renderer.render_agent_text
+
+    async def spy(text, ctx):
+        seen.append(ctx.turn_files)
+        return await render(text, ctx)
+
+    a.renderer.render_agent_text = spy
+    before = set(fake.messages)
+    await a.complete(auth_failed("First answer.\n\nSecond answer.\n"))
+    answer, diff, line = posted = new_posts(fake, before)
+    assert answer == "First answer.\n\nSecond answer.\n" and line == login_line(a, kind)
+    assert diff.startswith("Changes: 1 file")
+    assert sum("@**" in p for p in posted) == 1 and not any("turn failed" in p for p in posted)
+    assert not any("decoy@" in p or "PRIVATE" in p for p in posted)
+    assert seen == [frozenset({"a.py"})]
+    (turn,) = a.store.rows("turns")
+    assert turn["state"] == "failed" and len(json.loads(turn["final_message_ids"])) == 2
+    assert fake.messages[turn["status_message_id"]]["content"].startswith("❌ **Failed**")
+    assert a.store.get(f"login_line:{turn['id']}") is None  # forgotten once the turn settles
+
+
+LONG_TITLE = "```spoiler " + "t" * 10_000 + "\nbody\n```"
+ALL_FENCE = "~" * 20_000 + "\n" + ("word " * 15 + "\n\n") * 12_000  # about 1 MB
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "\n\n".join(f"Part {i}. " + "word " * 400 for i in range(20)),
+        "Found it.\n\n```spoiler Details\nThe first case",
+        "Found it.\n\n```spoiler Details\n-----BEGIN PRIVATE KEY-----\nMIIEvQ",
+        LONG_TITLE,
+        "Answer.\n\n" + "~" * 5000,
+        ALL_FENCE,
+    ],
+    ids=["uploaded", "open-spoiler", "open-spoiler-key", "long-title", "tilde-line", "all-fence"],
+)
+async def test_the_answer_before_the_login_line_is_rendered_as_any_answer(actor, answer):
+    """Codex rounds 1 to 5 on #1366: the answer is rendered as on any completion, the same
+    call with the same limit, and posted as its parts are, then the line alone. So an answer
+    long enough to be uploaded (its preview and link), one that leaves a spoiler open, also on
+    a private key, a spoiler whose opening line is longer than a part, and an all-fence preview
+    look as on main, and the line is in none of them nor in the file. Every message fits; the
+    all-fence answer, about 1 MB, renders in a fraction of a second, as on main (0.06 s of CPU
+    here), not the seconds a split one character at a time took."""
+    a, fake, backend = actor
+    backend.kind = "claude"
+    uploads = []
+
+    async def upload(item):
+        uploads.append(item)
+        return "/user_uploads/1/ab/answer-turn1.md"
+
+    a.context = replace(a.context, upload=upload, max_upload_bytes=2 << 20)
+    rendered = []
+    render = a.renderer.render_agent_text
+
+    async def spy(text, ctx):
+        parts = await render(text, ctx)
+        rendered.append((text, ctx.max_message_length, list(parts)))
+        return parts
+
+    a.renderer.render_agent_text = spy
+    await send(a, fake, "first")
+    before = set(fake.messages)
+    cpu = time.process_time()
+    await a.complete(auth_failed(answer))
+    cpu = time.process_time() - cpu
+    ((text, limit, parts),) = rendered
+    assert text == answer and limit == a.context.max_message_length
+    assert new_posts(fake, before) == [*parts, login_line(a, "claude")]
+    assert all(len(p) <= a.context.max_message_length - 200 for p in parts)
+    for item in uploads:
+        assert b"!login" not in await a.context.workspace.read_bytes(item.path, 2 << 20)
+    assert cpu < 0.5
+
+
+@pytest.mark.parametrize("fails", ["a-part", "the-line"])
+async def test_a_retried_delivery_posts_the_login_line_once_after_the_answer(actor, fails):
+    """#1329: Zulip refuses a post (the fake's 502): the answer's second part, or the line.
+    The turn waits as `delivery_pending`, with no line before the answer is all delivered.
+    The retry (`!status`'s) posts what is left of the answer, then the line, once."""
+    a, fake, backend = actor
+    backend.kind = "claude"
+    await send(a, fake, "first")
+    a.renderer.render_agent_text = AsyncMock(return_value=["part one", "part two"])
+    original = a.post
+    target = "part two" if fails == "a-part" else login_line(a, "claude")
+    refused: list[str] = []
+
+    async def refuse_once(content, *args):
+        if content == target and not refused:
+            refused.append(content)
+            fake.post_failure = 502
+        try:
+            return await original(content, *args)
+        finally:
+            fake.post_failure = None
+
+    a.post = refuse_once
+    before = set(fake.messages)
+    await a.complete(auth_failed("an answer"))
+    (turn,) = a.store.rows("turns")
+    assert turn["state"] == "delivery_pending" and refused == [target]
+    pending = a.note("Answer delivery is pending; use !status to retry.")
+    first = ["part one", pending] if fails == "a-part" else ["part one", "part two", pending]
+    assert new_posts(fake, before) == first
+    await a.complete(a.completion)
+    rest = ["part two"] if fails == "a-part" else []
+    assert new_posts(fake, before) == [*first, *rest, login_line(a, "claude")]
+    assert a.store.rows("turns")[0]["state"] == "failed" and a.turn is None
+
+
+async def test_a_retry_whose_render_comes_out_shorter_still_posts_the_line(actor):
+    """#1329: a retry renders the answer again, and the cursor posts what is past the parts
+    already posted; a render that comes out shorter leaves no part to post (a follow-up for
+    every answer), but the line, kept apart from that cursor, is still posted, once."""
+    a, fake, backend = actor
+    backend.kind = "claude"
+    await send(a, fake, "first")
+    a.renderer.render_agent_text = AsyncMock(return_value=["part one", "part two"])
+    original = a.post
+
+    async def refuse_the_line(content, *args):
+        if content == login_line(a, "claude"):
+            raise ZulipError("SERVER_ERROR", 502)
+        return await original(content, *args)
+
+    a.post = refuse_the_line
+    before = set(fake.messages)
+    await a.complete(auth_failed("an answer"))
+    a.post = original
+    a.renderer.render_agent_text = AsyncMock(return_value=["part one, shorter"])
+    await a.complete(a.completion)
+    posted = new_posts(fake, before)
+    assert posted[:2] == ["part one", "part two"] and posted[-1] == login_line(a, "claude")
+    assert posted.count(login_line(a, "claude")) == 1 and a.turn is None
+
+
+@pytest.mark.parametrize("kind", ["codex", "claude"])
+async def test_an_auth_failure_with_only_a_backend_note(actor, kind):
+    """Codex round 1 on #1366: Codex's note that a sub-agent still ran, with no agent message
+    before the failure, is no answer: the login line alone, exactly as on main. Claude's note
+    that a message sent during the turn never reached it is the participant's to act on: it
+    is posted as an answer would be, then the line, so that the message is sent again after
+    `!login`."""
+    from zab.backends.claude import _with_undelivered_note
+    from zab.backends.codex_events import subagent_note
+    from zab.core.commands import login_required
+
+    a, fake, backend = actor
+    backend.kind = kind
+    await send(a, fake, "first")
+    before = set(fake.messages)
+    event = auth_failed(None)
+    if kind == "codex":
+        expected = [a.note(login_required(kind))]
+        event = replace(event, final_text=subagent_note(1))
+    else:
+        event = _with_undelivered_note(event, 1)
+        expected = [event.final_text, login_line(a, kind)]
+    await a.complete(event)
+    assert new_posts(fake, before) == expected
+
+
+async def test_a_second_publish_posts_neither_the_answer_nor_the_line_again(actor):
+    """Review round 1 on #1366, N1: the `login_line:` check, which a failure past the line
+    (`report_fork`, a crash before the turn settles) leaves to stop a second line."""
+    a, fake, backend = actor
+    backend.kind = "claude"
+    await send(a, fake, "first")
+    before = set(fake.messages)
+    event = auth_failed("My answer.")
+    a.completion = event
+    await a.publish_completion(event)
+    await a.publish_completion(event)  # the retry after a failure past the line
+    assert new_posts(fake, before) == ["My answer.", login_line(a, "claude")]
+
+
+async def test_an_answer_that_fails_to_render_still_gets_the_login_line(actor):
+    """#1329: the renderer's fallback for an answer it can't format, as on main, then the
+    line."""
+    a, fake, backend = actor
+    backend.kind = "claude"
+    await send(a, fake, "first")
+    a.renderer.render_agent_text = AsyncMock(side_effect=RuntimeError("boom"))
+    before = set(fake.messages)
+    await a.complete(auth_failed("An answer"))
+    fallback = a.note("Unable to format this answer. View it in the terminal.")
+    assert new_posts(fake, before) == [fallback, login_line(a, "claude")]
+
+
+def store_files(a) -> bytes:
+    """The store's database and its write-ahead log, as a reader of the disk has them."""
+    return b"".join(
+        (a.store.state_dir / name).read_bytes()
+        for name in ("zab.db", "zab.db-wal")
+        if (a.store.state_dir / name).exists()
+    )
+
+
+def refuse_first(a, target: str) -> None:
+    """Zulip refuses the first post that starts with `target`: the turn's delivery waits."""
+    original = a.post
+
+    async def post(content, *args):
+        if content.startswith(target):
+            a.post = original
+            raise ZulipError("SERVER_ERROR", 502)
+        return await original(content, *args)
+
+    a.post = post
+
+
+async def test_a_sign_in_failure_waits_with_its_kind_alone(actor):
+    """#1382 (SPEC §1.2, §6.3): while an AUTH turn's delivery waits, `completion:{turn}` keeps
+    its kind and the agent's text, nothing of the error's message, which can hold an account's
+    e-mail or a login URL's code; the actor's own copy neither. A restart's retry needs no more:
+    it posts the answer, then the line. Nothing of the error is in the store's files after."""
+    a, fake, backend = actor
+    backend.kind = "claude"
+    await send(a, fake, "first")
+    turn_id = a.turn["id"]
+    refuse_first(a, "My answer.")
+    before = set(fake.messages)
+    await a.complete(auth_failed("My answer."))
+    assert a.store.rows("turns")[0]["state"] == "delivery_pending"
+    stored = a.store.get(f"completion:{turn_id}")
+    auth = {"kind": "auth", "message": "", "retry_after_s": None, "raw": None}
+    assert stored["error"] == auth and stored["final_text"] == "My answer."
+    assert a.completion.error == t.ErrorInfo(kind=t.ErrorKind.AUTH, message="")
+    await a.close()
+    restored = SessionActor(
+        a.row.copy(), a.store, backend, a.poster, a.renderer, a.manager, a.context, a.slots,
+        machine="test", resume="resume",
+    )  # fmt: skip
+    try:
+        await restored.complete(restored.completion)
+    finally:
+        await restored.close()
+    pending = a.note("Answer delivery is pending; use !status to retry.")
+    assert new_posts(fake, before) == [pending, "My answer.", login_line(restored, "claude")]
+    assert a.store.get(f"completion:{turn_id}") is None
+    assert b"PRIVATE_AUTH_ERROR" not in store_files(a) and b"decoy@" not in store_files(a)
+
+
+async def test_an_earlier_releases_pending_sign_in_failure_is_kept_as_its_kind(actor):
+    """Codex round 2 on #1382: an AUTH turn that a release before #1382 left pending, its row
+    holding the error's text. The actor made at the next start holds the kind alone, and so
+    does the row, at once, not at the first retry; the retry then posts the answer and line."""
+    a, fake, backend = actor
+    backend.kind = "claude"
+    await send(a, fake, "first")
+    turn_id = a.turn["id"]
+    refuse_first(a, "My answer.")
+    before = set(fake.messages)
+    await a.complete(auth_failed("My answer."))
+    key = f"completion:{turn_id}"
+    earlier = a.store.get(key)
+    earlier["error"]["message"] = "Token revoked for zab-decoy@example.org; ?code=DECOY1382CODE"
+    a.store.set(key, earlier)
+    await a.close()
+    restored = SessionActor(
+        a.row.copy(), a.store, backend, a.poster, a.renderer, a.manager, a.context, a.slots,
+        machine="test", resume="resume",
+    )  # fmt: skip
+    try:
+        assert restored.completion.error == t.ErrorInfo(kind=t.ErrorKind.AUTH, message="")
+        assert a.store.get(key)["error"]["message"] == ""
+        assert a.store.get(key)["final_text"] == "My answer."
+        await restored.complete(restored.completion)
+    finally:
+        await restored.close()
+    pending = a.note("Answer delivery is pending; use !status to retry.")
+    assert new_posts(fake, before) == [pending, "My answer.", login_line(restored, "claude")]
+
+
+TOKEN = "sk-proj-" + "D1382" * 8
+#: A zuliprc line's key that the cut leaves alone on its line (Codex round 1 on #1382): before
+#: the cut, " (expired)" after it keeps the whole-line rule from matching
+CUT_KEY = "x" * 963 + "\nkey=" + "A" * 32 + " (expired)"
+
+
+@pytest.mark.parametrize(
+    ("message", "secret", "kept"),
+    [
+        (f"boom\x00 {TOKEN}\n" + "x" * 2000, TOKEN, ("boom [redacted openai key]\n" + "x" * 2000)),
+        (CUT_KEY, "A" * 32, "x" * 963 + "\n[redacted zulip api key]"),
+    ],
+    ids=["token", "key-left-by-the-cut"],
+)
+async def test_a_failed_turns_error_is_kept_as_it_is_posted(actor, message, secret, kept):
+    """#1382: any other error waits in the store as the failed turn posts it, NULs dropped,
+    redacted, cut and redacted again (§11.6), never more: a Codex error's message comes from
+    the daemon unredacted (`codex_events.error_info`)."""
+    a, fake, backend = actor
+    backend.kind = "codex"
+    await send(a, fake, "first")
+    turn_id = a.turn["id"]
+    refuse_first(a, "An answer.")
+    await a.complete(
+        t.TurnCompleted(
+            session_id="native", turn_id="turn1", status=t.TurnStatus.FAILED,
+            final_text="An answer.", error=t.ErrorInfo(kind=t.ErrorKind.OTHER, message=message),
+        )
+    )  # fmt: skip
+    assert a.store.get(f"completion:{turn_id}")["error"]["message"] == kept[:1000]
+    before = set(fake.messages)
+    await a.complete(a.completion)
+    assert new_posts(fake, before)[0] == "An answer.\n\n" + a.note(f"other: {kept[:1000]}")
+    assert secret.encode() not in store_files(a)
+
+
+async def test_a_completion_keeps_no_codex_diff_and_its_settle_deletes_the_row(actor):
+    """#1439: Codex's `native_diff`, which nothing reads and which can hold a change to a file
+    the topic's diff hides (§11.4), is kept neither by the actor nor in `completion:{turn}`; and
+    the turn's settle deletes that row, which releases before set to `null` for good, and the
+    mark that its "Answer delivery is pending" note went out (`completion_warning:`), which they
+    never deleted (#1439 item 9)."""
+    a, fake, backend = actor
+    backend.kind = "codex"
+    await send(a, fake, "first")
+    turn_id = a.turn["id"]
+    refuse_first(a, "An answer.")
+    diff = "--- a/.env\n+++ b/.env\n+OPENAI_API_KEY=D1439NATIVEDIFF\n"
+    await a.complete(
+        t.TurnCompleted(
+            session_id="native", turn_id="turn1", status=t.TurnStatus.COMPLETED,
+            final_text="An answer.", native_diff=diff,
+        )
+    )  # fmt: skip
+    assert a.store.rows("turns")[0]["state"] == "delivery_pending"
+    assert a.store.get(f"completion:{turn_id}")["native_diff"] is None
+    assert a.completion.native_diff is None
+    assert a.store.get(f"completion_warning:{turn_id}") is True
+    await a.complete(a.completion)  # the retry delivers it
+    rows = a.store.db.execute("SELECT key FROM kv WHERE key GLOB 'completion*'").fetchall()
+    assert a.store.rows("turns")[0]["state"] == "completed" and rows == []
+    assert b"D1439NATIVEDIFF" not in store_files(a)
+
+
+async def test_an_earlier_releases_pending_codex_diff_is_dropped_at_restore(actor):
+    """Codex round 1 on #1439: a row an earlier release left pending, holding Codex's
+    `native_diff`. The actor made at the next start holds none, and the row is rewritten at
+    once, not at the first retry, which Zulip or the backend may hold off."""
+    a, fake, backend = actor
+    backend.kind = "codex"
+    await send(a, fake, "first")
+    turn_id = a.turn["id"]
+    refuse_first(a, "An answer.")
+    await a.complete(
+        t.TurnCompleted(
+            session_id="native", turn_id="turn1", status=t.TurnStatus.COMPLETED,
+            final_text="An answer.",
+        )
+    )  # fmt: skip
+    key = f"completion:{turn_id}"
+    earlier = a.store.get(key)
+    earlier["native_diff"] = "--- a/.env\n+++ b/.env\n+OPENAI_API_KEY=D1439EARLIERDIFF\n"
+    a.store.set(key, earlier)
+    await a.close()
+    restored = SessionActor(
+        a.row.copy(), a.store, backend, a.poster, a.renderer, a.manager, a.context, a.slots,
+        machine="test", resume="resume",
+    )  # fmt: skip
+    try:
+        assert restored.completion.native_diff is None
+        assert a.store.get(key) == earlier | {"native_diff": None}
+    finally:
+        await restored.close()
+
+
+async def test_an_error_whose_message_is_no_string_still_settles(actor):
+    """Codex round 1 on #1382: a daemon's error with a `null` message (`codex_events.error_info`
+    passes it on) is kept as `(no message)`; the completion goes out and the turn's slot is
+    released, as before `kept_error`, which runs ahead of `complete()`'s cleanup."""
+    a, fake, backend = actor
+    backend.kind = "codex"
+    await send(a, fake, "first")
+    before = set(fake.messages)
+    error = t.ErrorInfo(kind=t.ErrorKind.OTHER, message=None)  # type: ignore[arg-type]
+    await a.complete(
+        t.TurnCompleted(
+            session_id="native", turn_id="turn1", status=t.TurnStatus.FAILED,
+            final_text="An answer.", error=error,
+        )
+    )  # fmt: skip
+    assert new_posts(fake, before)[0] == "An answer.\n\n" + a.note("other: (no message)")
+    assert a.turn is None and not a.slot_owned and not a.slots.locked()
 
 
 async def test_a_lost_claude_refresh_race_is_reported_as_transient_not_login(actor):
@@ -1394,19 +1764,20 @@ async def test_a_transient_error_after_some_text_keeps_the_text(actor):
 
 
 async def test_other_failures_still_name_their_kind(actor):
-    """A failed turn's error keeps its kind, marked as the bridge's words (#677)."""
+    """A failed turn's error of a kind without advice keeps its kind, marked as the bridge's words
+    (#677); `test_failed_turn_advice.py` has every kind."""
     a, fake, backend = actor
     backend.kind = "codex"
     await send(a, fake, "first")
     before = set(fake.messages)
-    error = t.ErrorInfo(kind=t.ErrorKind.NETWORK, message="ECONNRESET")
+    error = t.ErrorInfo(kind=t.ErrorKind.SANDBOX, message="no user namespace")
     await a.complete(
         t.TurnCompleted(
             session_id="native", turn_id="turn1", status=t.TurnStatus.FAILED, error=error
         )
     )
     posted = "\n".join(m["content"] for mid, m in fake.messages.items() if mid not in before)
-    assert "(no final message)\n\n⚠️ **Bridge** (not Codex): network: ECONNRESET" in posted
+    assert "(no final message)\n\n⚠️ **Bridge** (not Codex): sandbox: no user namespace" in posted
 
 
 @pytest.mark.parametrize(
@@ -1472,7 +1843,7 @@ async def test_diff_warns_only_for_overlapping_workspace_turns(
         assert "Changes" in notes[0]
 
 
-STEER = t.Capabilities(steer=True, approvals=True, live_attach=True, rename=True)
+STEER = t.Capabilities(steer=True, live_attach=True, rename=True)
 
 
 def taken_in(client_id, turn="turn1"):
@@ -1578,25 +1949,6 @@ async def test_the_status_shows_the_last_notes_and_no_running_time(actor):
 DECOY = "Q7xK" + "a1B2" * 7  # 32 alphanumerics: a fake zuliprc key
 
 
-@pytest.mark.parametrize("field", ["summary", "detail"])
-async def test_an_approval_is_redacted_before_it_is_cut(actor, field):
-    """Review of #658, the defect class of its finding 1: a cut through `key=<32>` leaves a
-    line the zuliprc rule (SPEC §11.6) no longer matches, so the text is redacted first."""
-    a, fake, _backend = actor
-    await send(a, fake, "first")
-    a.context.max_message_length = 1000  # the detail is halved down to 510 characters
-    secret = "a" * 490 + "\nkey=" + DECOY + "\n"  # the key's line ends at 527
-    secret += "z" * (510 * 2**7 - len(secret) if field == "detail" else 9)
-    texts = {"summary": "edit files", "detail": "diff"} | {field: secret}
-    await a.event(
-        t.ApprovalRequested(
-            session_id="native", turn_id="turn1", request_id="r", kind="command", **texts
-        )
-    )
-    text = fake.messages[a.store.rows("approvals", request_id="r")[0]["message_id"]]["content"]
-    assert DECOY[:4] not in text and "👍 approve" in text
-
-
 async def test_a_failed_turns_error_is_redacted_before_it_is_cut(actor):
     a, fake, _backend = actor
     await send(a, fake, "first")
@@ -1662,15 +2014,6 @@ async def test_a_three_hour_busy_turn_edits_its_status_within_the_bounds(actor):
         if second % 300 == 0:
             plan = ((f"part {n}", "in_progress"), ("the rest", "pending"))
             a.put(t.PlanUpdated(session_id="native", turn_id="turn1", steps=plan))
-        if second == 3600:
-            a.put(
-                t.ApprovalRequested(
-                    session_id="native", turn_id="turn1", request_id="r", kind="command",
-                    summary="rm -r build",
-                )
-            )  # fmt: skip
-        if second == 3620:
-            a.put(("!approve",))
         await a.inbox.join()
         assert set(a.poster.held) <= {mid}  # one held edit at most, never a queue
         await later(a, clock, 20)
@@ -1687,8 +2030,7 @@ async def test_a_three_hour_busy_turn_edits_its_status_within_the_bounds(actor):
     assert contents[-1] == fake.messages[mid]["content"]
     assert contents[-1].startswith("✅ **Done** · 180m 00s · ")
     assert times[-1] == clock.now  # the summary at once, whatever the gap
-    approval = next(m for m, c in sent.items() if c[0][1] == "Approval: accepted")
-    assert len(sent[approval]) == 1 and set(sent) == {mid, approval}
+    assert set(sent) == {mid}
 
 
 async def test_a_held_status_edit_that_failed_is_tried_again(actor):
@@ -2003,3 +2345,43 @@ async def test_a_change_to_the_first_line_alone_makes_no_edit_at_a_look(actor):
     for _ in range(12):
         await later(a, clock, 10)  # looks at 60, 90 and 120 s
     assert "Error" in a.status_text().splitlines()[0] and mid not in sent
+
+
+async def test_a_turn_whose_completion_is_queued_is_ended_for_a_stop_and_held_commands(actor):
+    """Codex round 2 on #1208: recovery keeps a turn whose `TurnCompleted` waits in the inbox
+    (#1079), but it has ended. A 🛑 for it (a turn-specific `!stop`) is dropped, never the stop
+    of a newer turn a terminal client runs, which Codex's `interrupt` would reach; and a held
+    `!model` waits for a prompt sent before it, as with no turn (`due`)."""
+    a, fake, backend = actor
+    await send(a, fake, "first")
+    assert a.turn["native_turn_id"] == "turn1"
+    a.queued_ends["turn1"] = 1  # its completion queued behind what runs now
+    await a.command("!stop", turn_id="turn1")
+    backend.interrupt.assert_not_awaited()
+    earlier = await a.poster.client.send(1, "topic", "a prompt held before it")
+    a.store.hold("s", earlier, "Tester", "a prompt held before it")
+    later = await a.poster.client.send(1, "topic", "!model gpt-x")
+    a.deferred.append(("!model gpt-x", Delivery(later, 20, "Tester", "!model gpt-x")))
+    assert a.due() is None  # the earlier prompt first, as after the turn's end
+    del a.queued_ends["turn1"]
+    assert a.due() is not None  # a running turn: the command needn't wait (it may be its stop)
+    a.deferred.clear()
+
+
+async def test_a_typed_stop_or_a_stop_timeout_leaves_a_turn_whose_completion_is_queued(actor):
+    """#1227: a turn whose `TurnCompleted` waits in the inbox has ended. A typed `!stop` held
+    over the reopen, which carries no turn id, goes where one with no turn goes (`stop_idle`),
+    never to `interrupt`, which Codex gives the thread's active turn, a terminal client's newer
+    one; and a stop timeout queued before that completion posts no "No stop confirmation"."""
+    a, fake, backend = actor
+    await send(a, fake, "first")
+    assert a.turn["native_turn_id"] == "turn1"
+    a.queued_ends["turn1"] = 1  # its completion queued behind what runs now
+    await a.command("!stop")
+    backend.interrupt.assert_not_awaited()
+    assert [m["content"] for m in fake.messages.values()][-1] == "No turn is running."
+    await a.handle(StopTimeout("turn1"))
+    contents = "\n".join(m["content"] for m in fake.messages.values())
+    assert "No stop confirmation" not in contents and a.row["state"] != "error"
+    assert a.unconfirmed_turn is None and a.turn["native_turn_id"] == "turn1"
+    del a.queued_ends["turn1"]

@@ -1,5 +1,6 @@
-"""Shared pieces of the `ClaudeBackend` tests (SPEC §15.2): the fake binary, the recorded
-fixtures, a backend factory and an event drain. The `home` fixture lives in `conftest.py`."""
+"""Shared pieces of the `ClaudeBackend` tests (SPEC §15.2): the fake binary, a backend
+factory and an event drain. The recorded fixtures' paths are `claude_recordings`'s, and the `home`
+fixture lives in `conftest.py`."""
 
 from __future__ import annotations
 
@@ -10,8 +11,6 @@ import pathlib
 from zab.backends import claude as cb
 from zab.core.types import SessionSettings, TurnCompleted
 
-#: The recorded fixtures, of 2.1.283 (the pin before zab/pins.py moved it, SPEC §8.3)
-FIXTURES = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "claude" / "2.1.283"
 FAKE = pathlib.Path(__file__).resolve().parents[2] / "src" / "zab" / "testing" / "fake_claude.py"
 
 

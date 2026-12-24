@@ -5,6 +5,7 @@ fake EC2 per region, and the waker's own client. Each guard has a test that fail
 import ast
 import asyncio
 import copy
+import errno
 import json
 import os
 import select
@@ -18,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from zab.admin import __main__ as cli
-from zab.admin import starter
+from zab.admin import checks, starter
 from zab.admin.config import parse_admin_config
 from zab.waker import starter_client
 from zab.waker.starter_client import StarterClient, StarterError
@@ -189,7 +190,10 @@ async def test_describe_answers_with_the_workshops_fleet_vms_only(rig):
         {
             "InstanceId": A,
             "State": {"Name": "stopped"},
-            "Tags": [{"Key": "workshop", "Value": "alpha"}],
+            "Tags": [
+                {"Key": "workshop", "Value": "alpha"},
+                {"Key": "participant", "Value": "alice"},
+            ],
         }
     ]
     sent = rig.east.calls[0][1]["Filters"]
@@ -200,10 +204,16 @@ async def test_describe_answers_with_the_workshops_fleet_vms_only(rig):
 
 
 async def test_a_stopped_fleet_vm_starts(rig):
-    assert await asyncio.to_thread(rig.client.start_instances, InstanceIds=[A]) == {}
+    assert (
+        await asyncio.to_thread(rig.client.start_instances, InstanceIds=[A], participant="alice")
+        == {}
+    )
     assert rig.east.starts() == [[A]] and not rig.west.starts()
     assert json.loads((rig.state / "starts.json").read_text()) == {A: 1000.0}
-    assert await asyncio.to_thread(rig.client.start_instances, InstanceIds=[B]) == {}
+    assert (
+        await asyncio.to_thread(rig.client.start_instances, InstanceIds=[B], participant="alice")
+        == {}
+    )
     assert rig.west.starts() == [[B]]
     lines = (rig.state / starter.LOG_DIR / starter.LOG_NAME).read_text().splitlines()
     me = starter.peer_name(os.getuid())  # the peer that asked: here this test, as the waker
@@ -211,6 +221,19 @@ async def test_a_stopped_fleet_vm_starts(rig):
         {"t": 1000.0, "workshop": w, "participant": "alice", "instance": i, "peer": me}
         for w, i in (("alpha", A), ("beta", B))
     ]
+
+
+async def test_a_start_names_the_tag_the_vm_must_still_have(rig, caplog):
+    """#1407 (Codex round 1): alice's VM is retagged as bob's after the waker's describe, before
+    its start: the starter's own read, just before StartInstances, refuses it. A start by hand,
+    root's, names no tag; one that isn't a string is a bad request."""
+    rig.east.vms[:] = [vm(A, participant="bob")]
+    with pytest.raises(StarterError, match="refused"):
+        await asyncio.to_thread(rig.client.start_instances, InstanceIds=[A], participant="alice")
+    assert not rig.east.starts() and "its participant tag changed" in caplog.text
+    start = {"op": "start", "workshop": "alpha", "instance": A}
+    assert (await ask(rig, start | {"participant": None}))["error"] == "bad-request"
+    assert (await ask(rig, start))["ok"] is True
 
 
 async def test_a_start_that_cant_be_logged_is_not_made(rig):
@@ -221,6 +244,24 @@ async def test_a_start_that_cant_be_logged_is_not_made(rig):
     assert "starts.json" not in os.listdir(rig.state)  # nor counted against the VM's limit
     (rig.state / starter.LOG_DIR).mkdir()
     assert (await ask(rig, {"op": "start", "workshop": "alpha", "instance": A}))["ok"] is True
+
+
+async def test_a_start_that_starts_json_cant_keep_is_answered_unlogged(rig, monkeypatch, caplog):
+    """#1639: the start is in the log, and `starts.json` can't be written. No start is made, since
+    a restart would forget it; without an answer the waker asked again for five minutes. The limit
+    counts it, as before, and once the file can be written the VM starts."""
+    start = {"op": "start", "workshop": "alpha", "instance": A}
+
+    def full(**_):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as disk:
+        disk.setattr(starter.tempfile, "mkstemp", full)
+        assert (await ask(rig, start))["error"] == "unlogged"
+    assert not rig.east.starts() and "starts.json failed (No space left" in caplog.text
+    assert (await ask(rig, start))["error"] == "rate-limited"
+    rig.clock[0] += starter.INTERVAL
+    assert (await ask(rig, start))["ok"] is True and rig.east.starts() == [[A]]
 
 
 def test_the_peer_is_named(monkeypatch):
@@ -268,7 +309,7 @@ async def test_a_vm_outside_the_fleet_is_refused(rig, change):
         "code": "refused",
     }
     reply = await ask(rig, {"op": "describe", "workshop": "alpha", "instances": [A]})
-    assert reply == {"ok": True, "states": {}}
+    assert reply == {"ok": True, "states": {}, "participants": {}}
     assert not rig.east.starts()
 
 
@@ -319,15 +360,11 @@ async def test_starts_are_rate_limited_per_vm_across_restarts(rig):
 
 
 async def test_concurrent_starts_of_one_vm_call_start_once(rig, monkeypatch):
-    """Five requests all see the VM stopped: one StartInstances, four refusals."""
-    barrier, describe = threading.Barrier(5, timeout=5), rig.east.describe_instances
-
-    def together(**kwargs):
-        page = describe(**kwargs)  # every request's view, before any start
-        barrier.wait()
-        return page
-
-    monkeypatch.setattr(rig.east, "describe_instances", together)
+    """Five requests all see the VM stopped, as EC2 may still show it just after a start: one
+    StartInstances, four refusals."""
+    monkeypatch.setattr(rig.starter.turns["us-east-1"][1], "wait", lambda: 0.0)
+    stopped = {"Reservations": [{"Instances": [copy.deepcopy(rig.east.vms[0])]}]}
+    monkeypatch.setattr(rig.east, "describe_instances", lambda **_: stopped)
     start = {"op": "start", "workshop": "alpha", "instance": A}
     replies = await asyncio.gather(*(rig.starter.answer(start) for _ in range(5)))
     assert sorted(r.get("error", "ok") for r in replies) == ["ok"] + ["rate-limited"] * 4
@@ -472,6 +509,29 @@ async def test_describe_pages_and_splits_large_requests(rig):
     assert sum(1 for _, kw in rig.east.calls if kw["NextToken"]) == 14 + 14 + 7
 
 
+async def test_a_workshop_of_a_thousand_vms_is_read_twice_without_a_wait(rig):
+    """#918: the waker asks for all its workshop's VMs in one request, and above the most that the
+    starter takes it learns the state of none. A thousand fit the request's size, in calls within
+    the 200 filter values that AWS documents for one; and two such reads, a poll's and a wake's, or
+    two of ten workshops of a hundred, fit the bucket's burst. After them it lets ten calls a
+    second through. Its clock stands still, so that none comes back meanwhile."""
+    ids = [f"i-{n:017x}" for n in range(1000)]
+    rig.east.vms[:] = [vm(i) for i in ids]
+    bucket = rig.starter.bucket
+    bucket.clock = lambda: bucket.at
+    filters = [
+        {"Name": "tag:workshop", "Values": ["alpha"]},
+        {"Name": "instance-id", "Values": ids},
+    ]
+    for _ in range(2):
+        reply = await asyncio.to_thread(rig.client.describe_instances, Filters=filters)
+        assert [i["InstanceId"] for r in reply["Reservations"] for i in r["Instances"]] == ids
+    asked = [kw["Filters"] for _, kw in rig.east.calls]
+    assert len(asked) == 20 and bucket.tokens == 0
+    assert max(sum(len(f["Values"]) for f in call) for call in asked) <= 200
+    assert bucket.wait() == pytest.approx(0.1)
+
+
 async def test_only_the_requested_vms_are_answered(rig, monkeypatch):
     """Should EC2 return more than the instance-id filter asked for, only those asked count."""
     other = vm("i-0ccccccccccccccc3")
@@ -483,7 +543,7 @@ async def test_only_the_requested_vms_are_answered(rig, monkeypatch):
 
     monkeypatch.setattr(rig.east, "describe_instances", unfiltered)
     reply = await ask(rig, {"op": "describe", "workshop": "alpha", "instances": [A]})
-    assert reply == {"ok": True, "states": {A: "stopped"}}
+    assert reply == {"ok": True, "states": {A: "stopped"}, "participants": {A: "alice"}}
 
 
 async def test_describe_waits_for_the_bucket(rig, monkeypatch):
@@ -493,6 +553,69 @@ async def test_describe_waits_for_the_bucket(rig, monkeypatch):
     assert time.monotonic() - started >= 0.2
 
 
+async def test_a_start_reads_its_vm_after_its_turn_and_not_from_the_describes_bucket(
+    rig, monkeypatch
+):
+    """#1639: a start waits for no describe's token, and its own read comes after its turn: a VM
+    retagged while it waited is refused. The turns stay within AWS's limit, 5 and 2 a second."""
+
+    def retagged():
+        rig.east.vms[:] = [vm(A, participant="bob")]
+        return 0.0
+
+    monkeypatch.setattr(rig.starter.bucket, "wait", lambda: pytest.fail("a describe's token"))
+    turns = rig.starter.turns["us-east-1"][1]
+    monkeypatch.setattr(turns, "wait", retagged)
+    with pytest.raises(StarterError, match="refused"):
+        await asyncio.to_thread(rig.client.start_instances, InstanceIds=[A], participant="alice")
+    assert not rig.east.starts()
+    start = {"op": "start", "workshop": "alpha", "instance": A, "participant": "bob"}
+    assert (await ask(rig, start))["ok"] is True
+    assert turns.burst < 5 and turns.rate <= 2.0
+
+
+async def test_a_slow_read_holds_the_starts_behind_it(rig, monkeypatch):
+    """#1639 (Codex round 1): turns alone would let starts bunch past AWS's limit when the first
+    reads are slow. While one start's read is under way, no other of its region takes a turn;
+    another region's start goes on. Then each is sent."""
+    ids = [f"i-{n:017x}" for n in range(4)]
+    rig.east.vms[:] = [vm(i) for i in ids]
+    describe, release, under_way = rig.east.describe_instances, threading.Event(), asyncio.Event()
+    loop, turns = asyncio.get_running_loop(), []
+
+    def slow(**kwargs):
+        page = describe(**kwargs)
+        loop.call_soon_threadsafe(under_way.set)
+        assert release.wait(5)
+        return page
+
+    monkeypatch.setattr(rig.east, "describe_instances", slow)
+    monkeypatch.setattr(rig.starter.turns["us-east-1"][1], "wait", lambda: turns.append(1) or 0.0)
+    start = {"op": "start", "workshop": "alpha"}
+    starts = [asyncio.create_task(rig.starter.answer(start | {"instance": i})) for i in ids]
+    await under_way.wait()
+    beta = {"op": "start", "workshop": "beta", "instance": B}
+    assert (await rig.starter.answer(beta))["ok"] is True
+    assert len(turns) == 1 and not rig.east.starts()
+    release.set()
+    assert all(r["ok"] for r in await asyncio.gather(*starts))
+    assert len(turns) == 4 and sorted(rig.east.starts()) == [[i] for i in ids]
+
+
+async def test_a_start_waits_longer_for_its_answer_than_a_describe(rig, monkeypatch):
+    """#1639 (Codex round 2): a start behind others whose reads are slow is still answered, so
+    its wake isn't given up while its VM starts. Here its turn outlasts a describe's timeout."""
+    rig.client.timeout = 0.05
+    monkeypatch.setattr(rig.starter.turns["us-east-1"][1], "wait", lambda: 0.2)
+    monkeypatch.setattr(rig.starter.bucket, "wait", lambda: 0.2)
+    with pytest.raises(TimeoutError):
+        await ask(rig, {"op": "describe", "workshop": "alpha", "instances": [A]})
+    assert (await ask(rig, {"op": "start", "workshop": "alpha", "instance": A}))["ok"] is True
+    # eleven reads ahead (after a restart, the last run's six starts may still be queued), its own
+    # and the start, at connect_timeout + read_timeout each
+    assert starter_client.START_TIMEOUT > 13 * (10 + 20)
+
+
 async def test_aws_errors_return_their_code_for_the_wakers_retry(rig):
     """InsufficientInstanceCapacity reaches the waker as botocore's error shape, which
     `Waker.wake` retries on; an unexpected code is never echoed raw."""
@@ -500,7 +623,7 @@ async def test_aws_errors_return_their_code_for_the_wakers_retry(rig):
     error.response = {"Error": {"Code": "InsufficientInstanceCapacity"}}
     rig.east.error = error
     with pytest.raises(StarterError) as caught:
-        await asyncio.to_thread(rig.client.start_instances, InstanceIds=[A])
+        await asyncio.to_thread(rig.client.start_instances, InstanceIds=[A], participant="alice")
     assert caught.value.response == {"Error": {"Code": "InsufficientInstanceCapacity"}}
     rig.clock[0] += starter.INTERVAL
     rig.east.error = Exception()
@@ -591,13 +714,15 @@ async def test_the_starter_exits_when_admin_toml_changes(sockdir, tmp_path, monk
 def test_main_wires_regions_socket_and_state(sockdir, tmp_path, monkeypatch):
     made, served = [], []
 
-    class Boto3:
-        @staticmethod
-        def client(service, region_name, config):
+    class Session:
+        def get_credentials(self):
+            return "the role's"
+
+        def client(self, service, region_name, config):
             made.append((service, region_name, config))
             return FakeEc2()
 
-    monkeypatch.setattr(starter, "sdk", lambda: (Boto3, lambda **kw: kw))
+    monkeypatch.setattr(starter, "sdk", lambda: (SimpleNamespace(Session=Session), dict))
 
     async def serve(self, sock, config):
         served.append((self, sock.getsockname(), config))
@@ -617,12 +742,16 @@ def test_main_wires_regions_socket_and_state(sockdir, tmp_path, monkeypatch):
     }
     ((service, name, path),) = served
     assert (name, path, service.state) == (str(sockdir / "s"), config, tmp_path)
+    assert all(e._client is e.clients.made[r] for r, e in service.ec2.items())  # its own region's
 
 
 def test_the_entry_point_and_the_selfcheck(tmp_path, monkeypatch, capsys):
+    """The exit codes, and the starter's SDK in the self-check. The scripts' `--help`, 24 more
+    interpreters, is run by `test_the_selfcheck_checks_what_zab_build_can` (#1446, C13)."""
     config = tmp_path / "admin.toml"
     config.write_text(CONFIG)
     monkeypatch.setattr(starter, "sdk", lambda: (None, None))
+    monkeypatch.setattr(checks, "check_scripts", lambda root: [])
     assert cli.main(["selfcheck", "--config", str(config)]) == 0
     assert "selfcheck: OK" in capsys.readouterr().out
     config.write_text(CONFIG.replace('provider = "aws"', 'provider = "gcp"'))

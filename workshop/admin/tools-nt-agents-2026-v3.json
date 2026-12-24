@@ -2,7 +2,7 @@
  "schema": 1,
  "image": "nt-agents-2026-v3",
  "built": "2026-10-05",
- "note": "The software of the Oct 9 fleet image (nt-agents-2026-v3, copied as zab-fleet-20261009), which push_config.py installs as /etc/zab/tools.json where an image has none (#475; tools_list.py). Versions come from workshop/ami/build.sh's pins, docs/DECISIONS.md, workshop/ami/files/julia/Manifest.toml and Ubuntu 24.04's archive (each entry's source); none is guessed, so some are empty. `unverified` marks what the image build's smoke test didn't run: the Sage environment's programs other than sage itself, and FLINT. `requires` lists the paths that must all exist on a VM for the entry to be installed there. `with` holds an entry's fields for a feature the rollout found on the VM (`sage-wrapper`: ~agent/.local/bin/sage is the image's wrapper, #482; sage_wrapper.py). `note`, `source`, `requires` and `with` are left out of the installed file.",
+ "note": "The software of the Oct 9 fleet image (nt-agents-2026-v3, copied as zab-fleet-20261009), which push_config.py installs as /etc/zab/tools.json where an image has none and writes none, an image built before #474 (#475, #1539; tools_list.py). Versions come from workshop/ami/build.sh's pins, docs/DECISIONS.md, workshop/ami/files/julia/Manifest.toml and Ubuntu 24.04's archive (each entry's source); none is guessed, so some are empty. `unverified` marks what the image build's smoke test didn't run: the Sage environment's programs other than sage itself, and FLINT. `requires` lists the paths that must all exist on a VM for the entry to be installed there. `with` holds an entry's fields for a feature the rollout found on the VM (`sage-wrapper`: ~agent/.local/bin/sage is the image's wrapper, #482; sage_wrapper.py). `note`, `source`, `requires` and `with` are left out of the installed file.",
  "tools": [
   {
    "name": "PARI/GP",
@@ -180,7 +180,7 @@
    "version": "",
    "area": "Formal proof",
    "call": "lean-project DIR",
-   "summary": "a Lean project in DIR on the VM's one shared, built Mathlib",
+   "summary": "a Lean project in DIR on the VM's shared, built Mathlib",
    "requires": ["/usr/local/bin/lean-project"],
    "source": "push_config.py --lean-shared (#205), not the image: listed from the rollout after the one that installs it, since the tools step runs before --lean-shared's"
   },
@@ -189,9 +189,9 @@
    "version": "d03acab",
    "area": "Formal proof",
    "call": "comparator-run config.json",
-   "summary": "from a Lake project's root with a config.json: checks that a solution proves the challenge's statement with only the permitted axioms",
+   "summary": "from a Lean v4.34.1 project's root with a config.json: checks that a solution proves the challenge's statement with only the permitted axioms",
    "requires": ["/usr/local/bin/comparator-run"],
-   "source": "docs/DECISIONS.md versions table; smoke test"
+   "source": "docs/DECISIONS.md versions table; smoke test; built for Lean v4.34.1 only (build.sh, d03acab), the summary says so (#1539)"
   },
   {
    "name": "lean-lsp",

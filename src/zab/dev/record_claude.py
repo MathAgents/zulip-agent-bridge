@@ -17,8 +17,10 @@ Fixture format, one JSON object per line:
 
 Scenarios (§15.2): `simple`, `tool_use`, `error`, `denial`, `resume` (two turns; the second is
 the fixture). `interrupt` is recorded in M2 once the backend's stop path exists.
-`background_resume` (two turns): a background task left running by the first turn is stopped
-when that process exits, and the second turn's process reports it first, with an empty result.
+`background_resume` (two turns): the first turn is stopped after its answer, as by `!stop` (§9.6),
+with a background task still running, and the second turn's process reports that task first, with
+an empty result. Claude Code 2.1.311 would otherwise hold the first turn until the task ends;
+2.1.283 stopped the task as the process exited (DECISIONS, 2026-12-05).
 
 The `steer_*` scenarios run with `--input-format stream-json` (`ClaudeConfig.steer`) and write a
 second user line during the turn, through the backend's own `StreamInput` (PM on issue #36, Fri
@@ -60,13 +62,18 @@ from zab.backends.claude import (
     turn_env,
 )
 from zab.core.types import SessionSettings, SteerRejected
-from zab.dev.scrub import Scrubber, default_rules
+from zab.dev.scrub import MCP_TOOL_PREFIX, Refused, Scrubber, default_rules, scrub_lines
+
+#: How long after its trigger a turn is interrupted (`interrupt_after_tool`, `stop_first_turn`)
+STOP_AFTER_S = 1.0
 
 
 @dataclass(frozen=True, slots=True)
 class Steer:
     """A user line written during the last turn: `delay` seconds after `on`, which is `start`
-    (the process exists), `echo` (the prompt was echoed), `tool_use:<name>` or `result#<n>`."""
+    (the process exists), `init` (its `system/init` came: it has taken the prompt and asks the
+    model next), `tool_use:<name>` or `result#<n>`. Not the prompt's echo: that comes only with
+    the model's first finished block, which may be the whole answer (`steer_text`, #1291)."""
 
     on: str
     text: str
@@ -80,9 +87,15 @@ class Scenario:
     settings: Callable[[str], SessionSettings]  # model → settings
     note: str = ""
     interrupt_after_tool: str | None = None  # send the §9.6 interrupt once this tool starts
+    # send that interrupt to the first turn once it has given its first `result`, while what it
+    # left in the background still runs (#1291)
+    stop_first_turn: bool = False
     steers: tuple[Steer, ...] = ()  # every turn then takes stream-json input
     hold_open: int = 0  # results after which stdin stays open, for a steer written there
     stream_input: bool = False  # stream-json input (`StreamInput`) even without a steer
+    # the task tools (`[backends.claude] task_tools`): `turn_env` removes the variable otherwise,
+    # and Claude Code 2.1.311 offers them to a current model only with it (#1065)
+    task_tools: bool = False
 
 
 def _std(model: str) -> SessionSettings:
@@ -105,6 +118,7 @@ SCENARIOS: dict[str, Scenario] = {
         ),
         _std,
         "Write, Bash, Read and the task tools",
+        task_tools=True,
     ),
     "error": Scenario(
         "error",
@@ -140,8 +154,10 @@ SCENARIOS: dict[str, Scenario] = {
             "Summarise what you did in your last turn in one sentence.",
         ),
         _std,
-        "the first turn leaves a background task running; its notification is delivered when "
-        "the second resumes, as an empty `num_turns: 0` result before the turn's own (issue #36)",
+        "the first turn is stopped with a background task running; its notification is delivered "
+        "when the second resumes, as an empty `num_turns: 0` result before the turn's own (issue "
+        "#36)",
+        stop_first_turn=True,
     ),
     "interrupt": Scenario(
         "interrupt",
@@ -165,10 +181,12 @@ SCENARIOS: dict[str, Scenario] = {
     ),
     "steer_text": Scenario(
         "steer_text",
-        ("Write a 200-word story about a lighthouse keeper. Do not use any tools.",),
+        # still being written at the steer: on 2.1.311, `claude-haiku-5-5` had finished one
+        # word 0.6 s after `init`, and a 200-word story 3.3 s after it
+        ("Write a 400-word story about a lighthouse keeper. Do not use any tools.",),
         _std,
         "a steer while the model writes its final text: a second loop and result",
-        steers=(Steer("echo", "Also add a one-line title at the top.", 0.5),),
+        steers=(Steer("init", "Also add a one-line title at the top.", 2.0),),
     ),
     "steer_after_result": Scenario(
         "steer_after_result",
@@ -189,6 +207,7 @@ SCENARIOS: dict[str, Scenario] = {
         _std,
         "a resume with a stopped task's notification pending (the empty preamble result) and a "
         "steer written right after the prompt",
+        stop_first_turn=True,
         steers=(Steer("start", _STEER_ECHO, 0.3),),
     ),
     "subagent_background": Scenario(
@@ -283,9 +302,10 @@ async def record_scenario(
 ) -> tuple[Recording, list[str], str, int]:
     """Run the scenario's turns; return the last turn's recording, argv, prompt and exit code."""
     session_id = new_session_id()
-    env = turn_env(config_dir, nested_ok=False)
+    env = turn_env(config_dir, nested_ok=False, task_tools=scenario.task_tools)
     config = replace(config, steer=bool(scenario.steers) or scenario.stream_input)
     recording = Recording()
+    problems: list[str] = []
     argv: list[str] = []
     code = 0
     for i, prompt in enumerate(scenario.prompts):
@@ -299,8 +319,26 @@ async def record_scenario(
             prompt=prompt,
             steers=list(scenario.steers) if last else [],
             hold_open=scenario.hold_open if last else 0,
+            stop=scenario.stop_first_turn and i == 0,
         )
+        problems += recording.problems
+    recording.problems = problems
     return recording, argv, scenario.prompts[-1], code
+
+
+def tool_calls(obj: Mapping[str, Any]) -> list[str]:
+    """The tools an assistant message calls, for the `tool_use:<name>` triggers: its `tool_use`
+    blocks, and nothing else's. Not every object's `message` is a dict of content blocks: a
+    `system/permission_denied`'s is the rejection text, a string (#1065)."""
+    message = obj.get("message")
+    if obj.get("type") != "assistant" or not isinstance(message, Mapping):
+        return []
+    content = message.get("content")
+    return [
+        str(block.get("name"))
+        for block in (content if isinstance(content, list) else [])
+        if isinstance(block, Mapping) and block.get("type") == "tool_use"
+    ]
 
 
 class _HeldInput(StreamInput):
@@ -327,6 +365,7 @@ async def _record_turn(
     prompt: str,
     steers: list[Steer],
     hold_open: int,
+    stop: bool = False,
 ) -> tuple[Recording, int]:
     recording = Recording()
     streamed = bool(scenario.steers) or scenario.stream_input
@@ -338,6 +377,8 @@ async def _record_turn(
     holder: list[Any] = []
     pending: list[asyncio.Task[None]] = []
     results = 0
+    running = False  # a background command of the main thread, by the CLI's own list
+    stopped = False  # ... and it was, when the turn was interrupted
 
     async def write(steer: Steer) -> None:
         assert stdin is not None
@@ -375,31 +416,35 @@ async def _record_turn(
             steers.remove(steer)
             pending.append(asyncio.create_task(write(steer)))
 
+    async def interrupt() -> None:
+        nonlocal stopped
+        await asyncio.sleep(STOP_AFTER_S)
+        stopped = running and holder[0].group_alive()
+        await holder[0].interrupt()
+
     async def on_object(obj: dict[str, Any]) -> None:
-        nonlocal results
-        names = [
-            b.get("name")
-            for b in (obj.get("message") or {}).get("content") or []
-            if obj.get("type") == "assistant" and b.get("type") == "tool_use"
-        ]
+        nonlocal results, running
+        if obj.get("subtype") == "background_tasks_changed":
+            running = any(
+                task.get("task_type") == "local_bash" and not task.get("parent_task_id")
+                for task in obj.get("tasks") or []
+            )
+        names = tool_calls(obj)
         for name in names:
             fire(f"tool_use:{name}")
-        if stdin is not None and obj.get("isReplay") and obj.get("uuid") == stdin.prompt_uuid:
-            fire("echo")
+        if obj.get("type") == "system" and obj.get("subtype") == "init":
+            fire("init")
         if obj.get("type") == "result":
             results += 1
             fire(f"result#{results}")
+            if stop and results == 1:
+                pending.append(asyncio.create_task(interrupt()))
         if (
             scenario.interrupt_after_tool is not None
             and not pending
             and (scenario.interrupt_after_tool in names)
         ):
-
-            async def stop() -> None:
-                await asyncio.sleep(1.0)
-                await holder[0].interrupt()
-
-            pending.append(asyncio.create_task(stop()))
+            pending.append(asyncio.create_task(interrupt()))
 
     code, _stderr = await run_turn(
         argv,
@@ -415,6 +460,8 @@ async def _record_turn(
     for task in pending:
         await task
     recording.problems += [f"steer not written: {s.on} never came" for s in steers]
+    if stop and not stopped:  # so the next turn has nothing to report
+        recording.problems.append("the first turn had no background command running at its stop")
     t = max((r["t"] for r in recording.records), default=0.0)
     recording.records.append({"kind": "exit", "t": t, "code": code})
     return recording, code
@@ -427,12 +474,14 @@ def write_fixture(
     lines = [json.dumps(meta, ensure_ascii=False, separators=(",", ":"))]
     lines += [json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in recording.records]
     if scrubber is not None:
-        lines = [scrubber.line(line) for line in lines]
+        lines = scrub_lines(lines, scrubber)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
 
 def _summary(recording: Recording) -> str:
+    """The last result in one line, and of its text the length alone: it isn't scrubbed. An
+    account's own MCP tool, whose name may tell whose it is, shows as `mcp__…`."""
     results = [
         r["data"]
         for r in recording.records
@@ -440,7 +489,7 @@ def _summary(recording: Recording) -> str:
     ]
     result = results[-1] if results else None
     tools = [
-        b.get("name")
+        f"{MCP_TOOL_PREFIX}…" if str(b.get("name")).startswith(MCP_TOOL_PREFIX) else b.get("name")
         for r in recording.records
         if r.get("kind") == "stdout" and r["data"].get("type") == "assistant"
         for b in (r["data"].get("message") or {}).get("content") or []
@@ -448,11 +497,11 @@ def _summary(recording: Recording) -> str:
     ]
     if result is None:
         return "no result event"
-    text = str(result.get("result") or "").replace("\n", " ")[:80]
     return (
         f"results={len(results)} is_error={result.get('is_error')} "
         f"subtype={result.get('subtype')} "
-        f"denials={len(result.get('permission_denials') or [])} tools={tools} result={text!r}"
+        f"denials={len(result.get('permission_denials') or [])} tools={tools} "
+        f"result={len(str(result.get('result') or ''))} characters"
     )
 
 
@@ -508,12 +557,17 @@ def main(argv: list[str] | None = None) -> int:
             default_rules(home=os.path.expanduser("~"), cwd=cwd, config_dir=config_dir)
         )
         out_path = os.path.join(args.out, version, f"{name}.jsonl")
-        write_fixture(out_path, meta, recording, scrubber)
+        wrote = f"wrote {out_path} ({len(recording.records)} records)"
+        try:
+            write_fixture(out_path, meta, recording, scrubber)
+        except Refused as e:
+            wrote = f"nothing written to {out_path}"
+            recording.problems.append(f"{out_path}: refused by the scrubber: {e}")
         print(f"[{name}] exit {code}; {_summary(recording)}", file=sys.stderr)
         for problem in recording.problems:  # the scenario did not happen as planned
             print(f"[{name}] MISMATCH: {problem}", file=sys.stderr)
             status = 1
-        print(f"[{name}] wrote {out_path} ({len(recording.records)} records)", file=sys.stderr)
+        print(f"[{name}] {wrote}", file=sys.stderr)
         if not args.keep:
             subprocess.run(["rm", "-rf", "--", cwd], check=False)  # noqa: S603, S607
         if name == "error" and code == 0:

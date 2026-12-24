@@ -5,13 +5,23 @@ on:
   pull_request:
 permissions:
   contents: read
+# A push to a pull request ends the run of the commit it replaces, whose result nobody reads: its
+# jobs held runners that the new commit's waited for (#1446). A push to main ends none: each merge
+# has its own run (`slow` tests run nowhere else), so its group is its own.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
+    # `test (3.x, workshop)` and `test (3.x, others)`, and on a push to main `test (3.x, rigs)`
+    # too: the parts of the pytest step below (#1418, #1426)
+    name: test (${{ matrix.python }}, ${{ matrix.part }})
     runs-on: ubuntu-24.04  # what zab runs on: the VMs, the image, the admin server
     timeout-minutes: 30
     strategy:
       matrix:
         python: ['3.12', '3.13', '3.14']
+        part: ${{ fromJSON(github.event_name == 'pull_request' && '["workshop", "others"]' || '["workshop", "others", "rigs"]') }}
     env:
       UV_PYTHON: ${{ matrix.python }}
       # the IMDS rule's nftables tests fail here, not skip, if they can't run (#785)
@@ -71,35 +81,73 @@ jobs:
             echo "::warning::installing uv and the environment, attempt $attempt: exit status $status"
           done
           exit "$status"
-      # In parallel (pytest-xdist). A pull request leaves out the tests marked `slow`
-      # (pyproject.toml); a push to main runs them all. The step's own timeout ends a hung
-      # run while the runner can still upload its log, which the job's would lose (#473).
-      # By Nov 5 the run took 9 to 11 minutes on a pull request and 8 to 12 on main (the slow
-      # tests are few, but long), at the old 12-minute limit; so 20 and 25 (#845), inside the
-      # job's 30. By Nov 9 a pull request's took 10 to 18 minutes, half of it the tests marked
-      # `deploy_rig`, which a pull request runs in the `rigs` job instead (#988).
-      # The tests marked `timing` run in the job below.
-      - if: github.event_name == 'pull_request'
-        timeout-minutes: 20
-        run: uv run pytest -n auto -m "not slow and not timing and not deploy_rig" -rs --durations=20
-      - if: github.event_name != 'pull_request'
-        timeout-minutes: 25
-        run: uv run pytest -n auto -m "not timing" -rs --durations=20
+      # In parallel (pytest-xdist), each part on a runner of its own. The marker `deploy_rig` and
+      # two directories cut the tests, so that each test is in one part: `rigs`, the tests marked
+      # `deploy_rig`, wherever they are; of the rest, `workshop` has tests/workshop and
+      # tests/admin, and `others` everything else. Measured locally on Dec 22, `rigs` holds
+      # 32% of a push's test time and the other two 34% each. A pull request runs `workshop` and
+      # `others` here, without the tests marked `slow` (pyproject.toml), and the deploy rig once,
+      # in the `rigs` jobs below (#988); a push to main runs all three on every version. The tests
+      # marked `timing` run in a job of their own, below.
+      # The step's own timeout ends a hung run while the runner can still upload its log, which
+      # the job's would lose (#473). The same tests take about 1.6 times as long on some runners
+      # as on others, by their hardware. On Dec 22 and 23 these steps took 4 to 9 of a pull
+      # request's 20 minutes and, the rig's among them, 4 to 14 of a push's 25 (#1426).
+      # tests/tools/test_ci_parts.py holds this script, and the `rigs` job's, to the cut.
+      - name: Run this part's tests
+        timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 25 }}
+        env:
+          PART: ${{ matrix.part }}
+          NOT_SLOW: ${{ github.event_name == 'pull_request' && ' and not slow' || '' }}
+        run: |
+          marks="not deploy_rig and not timing$NOT_SLOW"
+          case "$PART" in
+            workshop) where=(tests/workshop tests/admin) ;;
+            others) where=(tests --ignore=tests/workshop --ignore=tests/admin) ;;
+            rigs) where=(tests); marks="deploy_rig and not timing$NOT_SLOW" ;;
+            *) echo "::error::no such part: $PART"; exit 2 ;;
+          esac
+          uv run pytest -n auto -m "$marks" -rs --durations=20 "${where[@]}"
       - run: uv run ruff check
       - run: uv run ruff format --check
-  # On a pull request, the tests marked `deploy_rig` run here, once, under Python 3.12: tests of
+  # Each pull request's CHANGELOG entry is a fragment, changelog.d/<issue or slug>.md, which the
+  # version PR assembles (#1274): a known section, then an entry wrapped as CHANGELOG's. A change
+  # that adds a release's `## X.Y.Z` must leave no fragment: one merged after the version PR ran
+  # `assemble` would miss that release's notes. So the job compares with the commit before, the
+  # first parent of the pull request's merge or of the push (fetch-depth 2). The standard library
+  # and git only. The verification log's rows are fragments too, docs/verification.d/<issue or
+  # slug>.md, which the version PR moves into DECISIONS' table (#1330): each a row of it, and
+  # none it has already.
+  changelog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - run: python3 tools/changelog.py check --base HEAD^1
+      - run: python3 tools/verification.py check --base HEAD^1
+  # On a pull request, the tests marked `deploy_rig` run here, once, under Python 3.12, in two
+  # parts, each on a runner of its own: `rigs (3.12, deploy)` and `rigs (3.12, others)`. Tests of
   # what runs on the admin server (deploy.sh's server half and the upgrade helper, in their rig,
   # tests/workshop), under its /usr/bin/python3 of Ubuntu 24.04. The `test` jobs above leave
   # them out: they were half of each one's time, three times over (#988). What runs on the
   # deployer's machine, under any Python, stays in the `test` jobs: deploy.sh's laptop-half
   # programs (tests/workshop/test_deploy_sh_python.py), upgrade.py and the admin harness. A push
-  # to main runs every test in every `test` job, as before, so this job is for pull requests
-  # alone. Its tests need neither age nor nft.
+  # to main runs these tests on every version, in its `test (3.x, rigs)` jobs, so this job is for
+  # pull requests alone. Its tests need neither age nor nft. As one part its step took 7.5 to 13
+  # of its 20 minutes over 30 runs on Dec 22 and 23. Measured locally on Dec 23, twice, `deploy`
+  # holds 49% of its test time and `others`, where a new module goes, 51% (#1426).
   rigs:
-    name: rigs (3.12)
+    name: rigs (3.12, ${{ matrix.part }})
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04  # what zab runs on: the VMs, the image, the admin server
     timeout-minutes: 30
+    strategy:
+      matrix:
+        part: ['deploy', 'others']
     env:
       UV_PYTHON: '3.12'
     steps:
@@ -122,8 +170,18 @@ jobs:
             echo "::warning::installing uv and the environment, attempt $attempt: exit status $status"
           done
           exit "$status"
-      - timeout-minutes: 20
-        run: uv run pytest -n auto -m "deploy_rig and not slow and not timing" -rs --durations=20
+      - name: Run this part of the rig's tests
+        timeout-minutes: 20
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          deploy=(tests/workshop/test_adminserver_deploy.py tests/workshop/test_deploy_finished.py)
+          case "$PART" in
+            deploy) where=("${deploy[@]}") ;;
+            others) where=(tests "${deploy[@]/#/--ignore=}") ;;
+            *) echo "::error::no such part: $PART"; exit 2 ;;
+          esac
+          uv run pytest -n auto -m "deploy_rig and not slow and not timing" -rs --durations=20 "${where[@]}"
   # The tests marked `timing` bound CPU against a reference timed in the same run. A runner's
   # two vCPUs are one core's two threads, and another xdist worker on the second thread swings
   # a process's CPU by up to 1.7 times, more than these bounds allow; so they run here, one at

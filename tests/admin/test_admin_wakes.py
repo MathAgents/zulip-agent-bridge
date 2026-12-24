@@ -726,3 +726,37 @@ def test_a_fragment_left_behind_never_joins_the_next_line(started):
     log_vm(started, I3, 3000.0)
     starts, problem = logged(started)
     assert [s.t for s in starts] == [1000.0, 3000.0] and problem == "1 of its lines are not starts"
+
+
+@pytest.mark.parametrize(
+    "tables",
+    ["workshop = true", "workshop = 7", "workshop = 2026-12-23",
+     'workshop = "harvard-2026"', 'workshop = ["harvard-2026"]',
+     '[workshop]\nname = "harvard-2026"', "[[workshop]]\nbots = true",
+     '[[workshop]]\nbots = ["codex-bob"]',
+     f'[[workshop]]\nname = 2026\nbots = [{{instance_id = "{I1}"}}]',
+     f'[[workshop]]\nname = 0x1{"0" * 4000}\nbots = [{{instance_id = "{I1}"}}]'],
+)  # fmt: skip
+def test_a_waker_config_of_another_shape_opts_nobody_in(tmp_path, tables):
+    """A hand edit that is TOML and no list of tables: read, and nobody is opted in, as the waker
+    refuses such a config; nor does a workshop whose name is no string. Before, `true`, a number
+    and a date raised TypeError, and a name of thousands of hex digits ValueError, which ended each
+    of the monitor's passes."""
+    path = tmp_path / "config.toml"
+    path.write_text(f"{tables}\n")
+    assert wakes.read_opt_ins(str(path)) == (frozenset(), path.stat().st_mtime)
+
+
+def test_a_waker_config_is_read_whole_or_not_at_all(tmp_path):
+    """At `MAX_CONFIG` bytes it is read; a byte more, or nested past Python's limit, and it can't
+    be. Before, its first part was read as the whole, so that a start of a VM past the cut looked
+    not opted in; and the nesting ended each of the monitor's passes."""
+    path = tmp_path / "config.toml"
+    room = wakes.MAX_CONFIG - len(OPT_INS.encode()) - 1
+    path.write_text(f"#{'x' * (room - 1)}\n{OPT_INS}")
+    assert path.stat().st_size == wakes.MAX_CONFIG
+    opted, _ = wakes.read_opt_ins(str(path))
+    assert opted and ("harvard-2026", I1) in opted
+    for text in (f"#{'x' * room}\n{OPT_INS}", f"{OPT_INS}#{'x' * room}\n", "a = " + "[" * 5000):
+        path.write_text(text)
+        assert wakes.read_opt_ins(str(path)) == (None, 0.0)

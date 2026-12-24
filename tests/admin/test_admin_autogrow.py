@@ -150,6 +150,7 @@ async def test_at_the_threshold_it_grows_and_says_so_once(site, server):
     assert argv[argv.index("--region") + 1] == "us-west-2"
     assert argv[argv.index("--tag") + 1] == "workshop=harvard-2026"
     assert argv[-2:] == ["--expect-instance", "i-1"]  # the VM read (Codex round 3 on #1003)
+    assert argv[argv.index("--auto-threshold") + 1] == str(THRESHOLD)  # its df check (#1005)
     (line,) = alerts(site)
     assert line == (
         "✅ **alice**'s disk grew from 80 to 120 GB, online: its root file system was 85% used at "
@@ -736,6 +737,80 @@ async def test_a_row_whose_vm_was_replaced_grows_on_its_new_vms_reading(site, se
     assert argv[-2:] == ["--expect-instance", "i-2"] and len(alerts(site)) == 1
 
 
+async def test_a_disk_freed_since_the_read_grows_nothing_and_says_nothing(site, server):
+    """#1005 (the review of #1003, N6): the script's own `df` read, just before ModifyVolume,
+    finds the disk below the threshold now (`freed`): nothing grows, nothing is said, nothing
+    is counted, and no read from before the try grows it; the next fresh read above it does."""
+    snapshot(site, 91)
+    answer(site, "freed", **{"to": 80}, used=79, reason="alice's root file system is 79% used now")
+    await look(server)
+    assert alerts(site) == [] and [r["outcome"] for r in records(site)] == ["freed"]
+    vm = server.grower.vms["i-1"]
+    assert (vm.failures, vm.held) == (0, False)
+    await look(server)  # the same read: from before the try
+    assert len(calls(site)) == 1
+    site.clock.now += 120  # a read a minute after the try
+    snapshot(site, 92)
+    answer(site, "grown")
+    await look(server)
+    assert len(calls(site)) == 2 and alerts(site)[-1].startswith("✅ **alice**'s disk grew")
+
+
+@pytest.mark.parametrize("used", [autogrow.CLEAR - 1, autogrow.CLEAR])
+async def test_a_try_freed_below_clear_clears_the_failures(site, server, used):
+    """Codex round 1 on #1297: failed, failed, then `freed` with the script's `df` at 79%: the
+    failures clear, as a read below CLEAR clears them, so the next failure is the first of
+    TRIES; at 80% they don't, as for a read. Round 2: the `freed` record alone keeps that across
+    a restart right after it."""
+    for _ in range(2):
+        snapshot(site, 91)
+        answer(site, "failed", reason="refused", fs="")
+        await look(server)
+        site.clock.now += RETRY
+    snapshot(site, 91)
+    answer(site, "freed", **{"to": 80}, used=used)
+    await look(server)
+    cleared = used < autogrow.CLEAR
+    assert [(r["outcome"], r["failures"]) for r in records(site)][2:] == [
+        ("freed", 0 if cleared else 2)]  # fmt: skip
+    await server.close()  # round 2: the `freed` record alone keeps the clearing
+    server = await start(site)
+    assert server.grower.vms["i-1"].failures == (0 if cleared else 2)
+    site.clock.now += RETRY
+    snapshot(site, 91)
+    answer(site, "failed", reason="refused", fs="")
+    await look(server)
+    tries = 1 if cleared else 3
+    assert f"(try {tries} of {TRIES})" in alerts(site)[-1]
+    await server.close()
+    restarted = await start(site)
+    try:
+        vm = restarted.grower.vms["i-1"]
+        assert (vm.failures, vm.held) == (tries, not cleared)
+    finally:
+        await restarted.close()
+
+
+async def test_a_retired_row_is_skipped_and_said_nowhere(site, server, monkeypatch):
+    """#1005 (N7): a row a `!retire` ended may still be in the snapshot for a while; its try
+    runs no script and says nothing (`retired`, uncounted), where `!grow-disk`'s refusal made
+    one spurious "didn't grow" line."""
+    from dataclasses import replace as replaced
+
+    real = server.read_fleet
+
+    async def read_fleet(ws):
+        return replaced(await real(ws), retired={"alice": "P-9 at 2026-12-05T08:00:00Z"})
+
+    monkeypatch.setattr(server, "read_fleet", read_fleet)
+    snapshot(site, 95)
+    await look(server)
+    assert calls(site) == [] and alerts(site) == []
+    (record,) = records(site)
+    assert (record["outcome"], record["failures"]) == ("retired", 0)
+    assert record["reason"] == "alice was retired by P-9 at 2026-12-05T08:00:00Z"
+
+
 @pytest.mark.parametrize("read_from", ["i-0old", None])
 async def test_a_read_of_another_vm_or_of_none_grows_nothing(site, server, read_from):
     """Codex round 4 on #1003: the snapshot pairs the row's VM now with values read from another
@@ -771,3 +846,494 @@ def test_only_a_stop_or_start_of_another_vm_goes_beside_a_growth():
         assert planner.growing("harvard-2026", plan(command, *targets)) == held, command
     assert planner.growing("", plan("!upgrade-server v0.2.20", workshop="")) == "alice"
     assert planner.growing("zab-test", plan("!protect on erin", "erin")) is None
+
+
+# --- #1005: hysteresis, and the review of #1003's surviving mutants (N4, N5) ------------------
+
+
+@pytest.mark.parametrize("stop", ["capped", "failed"])
+async def test_a_disk_hovering_at_the_threshold_is_not_tried_at_each_rise(site, server, stop):
+    """#1005 (the review of #1003, N5): after the cap, or the last of TRIES failures, a read
+    that swings 84% ↔ 86% clears nothing and tries nothing, where each dip used to clear it and
+    each rise try again: one more cap line, or TRIES more failures, per swing. Only a read
+    below `CLEAR` (80%) clears it, with its `cleared` record; then a rise tries again."""
+    assert autogrow.CLEAR == THRESHOLD - 5 == 80
+    for _ in range(1 if stop == "capped" else TRIES):
+        snapshot(site, 86)
+        answer(site, stop, fs="", reason="refused")
+        await look(server)
+        site.clock.now += RETRY
+    tried, said = len(calls(site)), len(alerts(site))
+    for used in (84, 86, 84, 86, autogrow.CLEAR):
+        snapshot(site, used)
+        await look(server)
+        site.clock.now += RETRY
+    assert (len(calls(site)), len(alerts(site))) == (tried, said)
+    assert [r["outcome"] for r in records(site)][tried:] == []  # 80% isn't below 80%
+    snapshot(site, autogrow.CLEAR - 1)
+    await look(server)
+    assert records(site)[-1]["outcome"] == autogrow.CLEARED
+    site.clock.now += 60
+    snapshot(site, 86)
+    answer(site, "grown")
+    await look(server)
+    assert len(calls(site)) == tried + 1 and alerts(site)[-1].startswith("✅ **alice**'s disk")
+
+
+async def test_failures_in_a_row_outlast_a_dip_below_the_threshold(site, server):
+    """#1005: a failed try, a read at 84%, then a rise: the next failure is the second of TRIES,
+    not a first again."""
+    snapshot(site, 86)
+    answer(site, "failed", reason="refused", fs="")
+    await look(server)
+    site.clock.now += RETRY
+    snapshot(site, 84)
+    await look(server)
+    site.clock.now += 60
+    snapshot(site, 86)
+    answer(site, "failed", reason="refused", fs="")
+    await look(server)
+    assert f"(try 2 of {TRIES})" in alerts(site)[-1]
+    assert [r["outcome"] for r in records(site)] == ["failed", "failed"]
+
+
+async def test_a_lost_cleared_record_still_restores_the_failures_in_a_row(
+    site, server, monkeypatch
+):
+    """#1005 (N4): the replay takes each record's own `failures`, not one more than the last:
+    two failures, a read below that cleared them in memory but whose `cleared` record was never
+    written (the audit write failed: that look fails, as `run` logs it), then one failure, are
+    one failure in a row after a restart, as before it, never TRIES and held."""
+    for _ in range(2):
+        snapshot(site, 91)
+        answer(site, "failed", reason="refused", fs="")
+        await look(server)
+        site.clock.now += RETRY
+    real = server.audit
+
+    async def audit(event, **fields):
+        if fields.get("outcome") == autogrow.CLEARED:
+            raise OSError("the audit log can't be written")
+        return await real(event, **fields)
+
+    with monkeypatch.context() as m:
+        m.setattr(server, "audit", audit)
+        snapshot(site, 50)
+        with pytest.raises(OSError):
+            await look(server)
+    site.clock.now += 60
+    snapshot(site, 91)
+    answer(site, "failed", reason="refused", fs="")
+    await look(server)
+    assert [(r["outcome"], r["failures"]) for r in records(site)] == [
+        ("failed", 1), ("failed", 2), ("failed", 1)]  # fmt: skip
+    await server.close()
+    restarted = await start(site)
+    try:
+        vm = restarted.grower.vms["i-1"]
+        assert (vm.failures, vm.held) == (1, False)
+    finally:
+        await restarted.close()
+
+
+async def test_a_read_from_before_the_last_try_grows_nothing_however_fresh(
+    site, server, monkeypatch
+):
+    """#1005 (N4): with RETRY shorter than FRESH, a read made before a failed try is still fresh
+    once RETRY has passed; it says nothing of the disk since the try, so no try comes until a
+    read made since. (With them equal, FRESH alone hid the check.)"""
+    monkeypatch.setattr(autogrow, "RETRY", autogrow.FRESH / 3)
+    read = site.clock.now - 60
+    snapshot(site, 91, read=read)
+    answer(site, "failed", reason="refused", fs="")
+    await look(server)
+    site.clock.now += autogrow.RETRY
+    snapshot(site, 91, read=read)  # still fresh: 660 s old, under FRESH
+    await look(server)
+    assert len(calls(site)) == 1
+    snapshot(site, 91)  # a read since the try
+    answer(site, "failed", reason="refused", fs="")
+    await look(server)
+    assert len(calls(site)) == 2
+
+
+async def test_two_growths_of_one_workshop_run_side_by_side(site, server):
+    """#1005 (N4): ADMIN §3.4's "Growths of one workshop's VMs run side by side": alice's and
+    bob's disks, both full, grow at once, each holding the workshop, until both end."""
+    go = site.tmp / "go"
+    line = AUTO + json.dumps({"outcome": "grown", "instance": "i-1", "from": 80, "to": 120,
+                              "fs": "grown", "used": 58, "again": None, "reason": ""})  # fmt: skip
+    script = Path(site.paths.layout.release) / "workshop" / "aws" / "grow_disk.py"
+    script.write_text(BLOCKING.format(calls=str(site.tmp / "calls.jsonl"), go=str(go), line=line))
+    snapshot(site, 90)
+    path = Path(site.paths.state) / "console" / "snapshot.json"
+    data = json.loads(path.read_text())
+    (alice,) = data["workshops"]["harvard-2026"]["vms"]
+    bob = json.loads(json.dumps(alice).replace('"alice"', '"bob"').replace('"i-1"', '"i-2"'))
+    data["workshops"]["harvard-2026"]["vms"].append(bob)
+    path.write_text(json.dumps(data))
+    await server.grower.check()
+    for _ in range(1000):  # until both scripts run
+        if len(calls(site)) == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert sorted(argv[argv.index("--slug") + 1] for argv in calls(site)) == ["alice", "bob"]
+    assert server.planner.growths == {"harvard-2026": {"alice", "bob"}}
+    go.write_text("")
+    await asyncio.gather(*list(server.grower.tasks))
+    assert len(alerts(site)) == 2 and server.planner.growing("harvard-2026") is None
+
+
+async def test_the_month_end_waits_for_a_growth(site, server, monkeypatch):
+    """#1005 (N4): ADMIN §3.4's "the month-end's runs wait": a month-end run due while a disk
+    of its workshop grows makes no plan; once the growth ends, it goes on (here, to looking up
+    its schedule's topic, `_where`, which the test answers with none)."""
+    from types import SimpleNamespace
+
+    from zab.admin import monthend
+
+    planner = server.planner
+    ws = next(b for b in server.bots if b.user_id == HARVARD).workshop
+    monkeypatch.setattr(monthend, "due_rows", lambda held, now: [SimpleNamespace(plan=1)])
+    looked: list[int] = []
+    monkeypatch.setattr(planner, "_where", lambda plan: looked.append(plan))
+    assert planner.hold_growth(ws.name, "alice")
+    await planner._run(ws)
+    assert looked == []
+    planner.release_growth(ws.name, "alice")
+    await planner._run(ws)
+    assert looked == [1]
+
+
+def with_bob(site, **status):
+    """The snapshot as written, and bob's running VM beside alice's, read now with `status`."""
+    path = Path(site.paths.state) / "console" / "snapshot.json"
+    data = json.loads(path.read_text())
+    (alice,) = data["workshops"]["harvard-2026"]["vms"]
+    bob = json.loads(json.dumps(alice).replace('"alice"', '"bob"').replace('"i-1"', '"i-2"'))
+    bob["state"], bob["status"] = "running", bob["status"] | {"at": site.clock.now - 60} | status
+    data["workshops"]["harvard-2026"]["vms"].append(bob)
+    path.write_text(json.dumps(data))
+
+
+def beside(site, slug, instance, *, kind="participant", status=()):
+    """The snapshot as written, and `slug`'s running VM beside alice's, with `status`'s fields
+    over hers, read a minute ago; with None, or a `kind` not a participant's, no status, as the
+    collector reads participants' rows alone."""
+    path = Path(site.paths.state) / "console" / "snapshot.json"
+    data = json.loads(path.read_text())
+    vms = data["workshops"]["harvard-2026"]["vms"]
+    vm = json.loads(json.dumps(vms[0]))
+    vm |= {"slug": slug, "kind": kind, "instance": instance, "state": "running"}
+    fields = {"slug": slug, "instance": instance, "at": site.clock.now - 60}
+    if status is None or kind != "participant":
+        vm["status"] = None
+    else:
+        vm["status"] = vm["status"] | fields | dict(status)
+    vms.append(vm)
+    path.write_text(json.dumps(data))
+
+
+def stale_line(names: str, late: int, running: int, oldest: float) -> str:
+    """The bots' log line of a workshop's stale reads (`Grower.stale`)."""
+    return (f"harvard-2026: {names} had no disk read for over {int(autogrow.FRESH)} s ({late} of "
+            f"its {running} running VMs, the oldest {int(oldest)} s): no disk of those grows until "
+            "a fresh read comes, from a sweep or a !status (ADMIN §3.4)")  # fmt: skip
+
+
+async def test_a_workshop_whose_reads_are_stale_is_logged(site, server, caplog):
+    """#1005 (N8, and #1001's N1): a running VM whose last disk read is older than FRESH grows
+    nothing, so the bots' log names it, once per FRESH for its workshop; a fresh read, or no VM
+    running, says nothing. A read without the disk's use, or of another VM than the row's, is no
+    disk read (Codex round 1 on #1296)."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, 99, read=site.clock.now - autogrow.FRESH - 1)
+    with_bob(site, disk_percent=None)  # read a minute ago, without `df`'s line
+    await look(server)
+    (warned,) = [r.getMessage() for r in caplog.records]
+    assert warned == stale_line("alice", 1, 2, autogrow.FRESH + 1)
+    site.clock.now += autogrow.FRESH - 1
+    snapshot(site, 99, read=site.clock.now - autogrow.FRESH - 1)
+    with_bob(site, instance="i-0old")  # a read of bob's VM before a hand-over
+    await look(server)
+    assert len(caplog.records) == 1  # within FRESH of the last
+    site.clock.now += 1
+    await look(server)
+    assert len(caplog.records) == 2
+    for case in ("fresh", "stopped"):
+        caplog.clear()
+        site.clock.now += autogrow.FRESH
+        if case == "fresh":
+            snapshot(site, 10)
+        else:
+            snapshot(site, 99, read=site.clock.now - autogrow.FRESH - 1, state="stopped")
+        await look(server)
+        assert caplog.records == [], case
+
+
+async def test_a_read_of_another_vm_is_no_disk_read(site, server, caplog):
+    """Codex round 1 on #1296, judged per VM (#1319's review, B1): bob's own disk read, 10
+    minutes old at the first look; 35 minutes on, his row shows a fresh read with the disk's
+    use, of the VM before a hand-over. His last disk read is 45 minutes old, alice's fresh: the
+    line names bob."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, 50)
+    beside(site, "bob", "i-2", status={"at": site.clock.now - 600})
+    await look(server)
+    site.clock.now += 35 * 60
+    snapshot(site, 50)
+    beside(site, "bob", "i-2", status={"instance": "i-0old"})
+    await look(server)
+    assert [r.getMessage() for r in caplog.records] == [stale_line("bob", 1, 2, 45 * 60)]
+
+
+async def test_the_line_names_participants_alone(site, server, caplog):
+    """#1319's review, N1: bob, read at 12:00, then shown `unlisted` with no read, keeps his
+    clock (#1319's Codex, round 2) but is named by no line: alice fresh, nothing at 12:31."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, 50)
+    beside(site, "bob", "i-2")
+    await look(server)
+    for step in (29 * 60, 2 * 60):
+        site.clock.now += step
+        snapshot(site, 50)
+        beside(site, "zab-bob", "i-2", kind="unlisted")
+        await look(server)
+    assert caplog.records == []
+    assert "i-2" in server.grower.reads["harvard-2026"]  # his clock kept
+
+
+async def test_a_participant_never_read_keeps_its_clock_while_unlisted(site, server, caplog):
+    """#1319's re-review, N1: bob's first read at 12:00 lacks the disk's use, so his clock is the
+    bots' first sight of him (`unread`); shown `unlisted` at 12:29, his row back at 12:31 still
+    without one: the line names him then, from 12:00. A clock kept for a VM with a disk read
+    alone (`known = instance in reads`) would start again at 12:31, and no line come."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    for step, kind in ((0, "participant"), (29 * 60, "unlisted"), (2 * 60, "participant")):
+        site.clock.now += step
+        snapshot(site, 50)
+        slug = "bob" if kind == "participant" else "zab-bob"
+        beside(site, slug, "i-2", kind=kind, status={"disk_percent": None})
+        await look(server)
+    assert [r.getMessage() for r in caplog.records] == [stale_line("bob", 1, 2, 31 * 60)]
+
+
+async def test_the_line_names_the_oldest_first(site, server, caplog):
+    """#1319's review, N1: dave, read 2,000 s ago, comes before carol, read 3,000 s ago, in the
+    snapshot; the line names carol first."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, 50)
+    beside(site, "dave", "i-4", status={"at": site.clock.now - 2000})
+    beside(site, "carol", "i-3", status={"at": site.clock.now - 3000})
+    await look(server)
+    assert [r.getMessage() for r in caplog.records] == [stale_line("carol, dave", 2, 3, 3000)]
+
+
+async def test_an_adopted_spare_counts_from_its_adoption(site, server, caplog):
+    """#1319's review, N2: a spare is never read, so its row starts no clock. One that ran 35
+    minutes, then adopted as carol's VM with no read yet, isn't named at the first look after
+    the adoption, before a sweep could read it, but FRESH after it."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    for step in (0, 35 * 60):
+        site.clock.now += step
+        snapshot(site, 50)
+        beside(site, "zab-spare-1", "i-3", kind="spare")
+        await look(server)
+    for step in (60, autogrow.FRESH, 1):
+        site.clock.now += step
+        snapshot(site, 50)
+        beside(site, "carol", "i-3", status=None)
+        await look(server)
+        assert len(caplog.records) == (step == 1), step
+    assert caplog.records[0].getMessage() == stale_line("carol", 1, 2, autogrow.FRESH + 1)
+
+
+async def test_each_vm_is_judged_by_its_own_reads(site, server, caplog):
+    """#1299 (Codex round 5 on #1296): bob runs with no disk read in any of his reads, alice
+    fresh at every look. The line names bob once that has lasted over FRESH since the bots
+    first saw him so, though the workshop's newest read is alice's; and when alice stops, it
+    comes again FRESH after the last, not FRESH after her last read. A VM read stale beside a
+    fresh one is named, alone; a VM that stops is forgotten."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    for step in (0, autogrow.FRESH, 1):
+        site.clock.now += step
+        snapshot(site, 50)
+        with_bob(site, disk_percent=None)
+        await look(server)
+        assert len(caplog.records) == (step == 1)
+    assert caplog.records[0].getMessage() == stale_line("bob", 1, 2, autogrow.FRESH + 1)
+    site.clock.now += autogrow.FRESH - 1
+    snapshot(site, 50, state="stopped")
+    with_bob(site, disk_percent=None)
+    await look(server)
+    assert len(caplog.records) == 1  # within FRESH of the last
+    site.clock.now += 1
+    await look(server)
+    assert caplog.records[-1].getMessage() == stale_line("bob", 1, 1, 2 * autogrow.FRESH + 1)
+    caplog.clear()
+    site.clock.now += autogrow.FRESH
+    snapshot(site, 10, read=site.clock.now - autogrow.FRESH - 1)
+    with_bob(site, disk_percent=10)  # bob fresh now, alice stale
+    await look(server)
+    assert [r.getMessage() for r in caplog.records] == [
+        stale_line("alice", 1, 2, autogrow.FRESH + 1)
+    ]
+    assert server.grower.unread == {}  # bob's time without one forgotten once he had one
+
+
+async def test_the_line_names_the_oldest_ten(site, server, caplog):
+    """#1299: one line for the workshop, its stale VMs the oldest first, ten of them named."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, 50)
+    path = Path(site.paths.state) / "console" / "snapshot.json"
+    data = json.loads(path.read_text())
+    (alice,) = data["workshops"]["harvard-2026"]["vms"]
+    for n in range(12):  # p00's read the oldest
+        vm = json.loads(json.dumps(alice).replace('"alice"', f'"p{n:02}"'))
+        vm["instance"] = vm["status"]["instance"] = f"i-{n + 10}"
+        vm["status"]["at"] = site.clock.now - autogrow.FRESH - 100 + n
+        data["workshops"]["harvard-2026"]["vms"].append(vm)
+    path.write_text(json.dumps(data))
+    await look(server)
+    names = ", ".join(f"p{n:02}" for n in range(10)) + ", and 2 more"
+    assert [r.getMessage() for r in caplog.records] == [
+        stale_line(names, 12, 13, autogrow.FRESH + 100)
+    ]
+
+
+async def test_a_snapshot_with_no_inventory_forgets_no_read(site, server, caplog):
+    """#1319's Codex: the collector's first EC2 read since its start failed, so its rows say
+    `no VM` for every row: no VM is known to run, and none is forgotten. alice's disk read at
+    12:00, a status without the disk's use at 12:28, that snapshot at 12:29, and alice running
+    again at 12:31: the line comes then, from 12:00's read, not 30 minutes later."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, 50)
+    await look(server)
+    site.clock.now += 28 * 60
+    snapshot(site, None)
+    await look(server)
+    site.clock.now += 60
+    path = Path(site.paths.state) / "console" / "snapshot.json"
+    data = json.loads(path.read_text())
+    section = data["workshops"]["harvard-2026"]
+    section["vms"] = [{"slug": "alice", "kind": "participant", "state": "no VM", "status": None}]
+    section["ec2"] = {"at": None, "error": "RequestLimitExceeded"}
+    path.write_text(json.dumps(data))
+    await look(server)
+    site.clock.now += 120
+    snapshot(site, None)
+    await look(server)
+    (warned,) = [r.getMessage() for r in caplog.records]
+    assert warned == stale_line("alice", 1, 1, 31 * 60 + 60)
+
+
+async def test_a_vm_shown_unlisted_keeps_its_clock(site, server, caplog):
+    """#1319's Codex: a collector whose roster read failed after its start lists a running
+    participant's VM as `unlisted`, its EC2 read good. It keeps its clock, and the line names
+    participants alone: alice's disk read at 12:00, a read without the disk's use at 12:28, an
+    `unlisted` row at 12:29, alice's row again at 12:31: the line comes then."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, 50)
+    await look(server)
+    site.clock.now += 28 * 60
+    snapshot(site, None)
+    await look(server)
+    site.clock.now += 60
+    path = Path(site.paths.state) / "console" / "snapshot.json"
+    data = json.loads(path.read_text())
+    (vm,) = data["workshops"]["harvard-2026"]["vms"]
+    vm["kind"], vm["slug"], vm["status"] = "unlisted", "zab-alice", None
+    path.write_text(json.dumps(data))
+    await look(server)
+    assert caplog.records == []  # 12:00's read not FRESH old yet
+    site.clock.now += 120
+    snapshot(site, None)
+    await look(server)
+    (warned,) = [r.getMessage() for r in caplog.records]
+    assert warned == stale_line("alice", 1, 1, 31 * 60 + 60)
+
+
+async def test_no_vm_is_stale_from_a_read_before_its_boot(site, server, caplog):
+    """#1299: a VM whose last disk read is from before a stop, started again, counts from its
+    boot, as `reading` takes no read from before it: no line until FRESH after the boot."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    boot = site.clock.now - 60
+    snapshot(site, 50, read=boot - 4 * 3600, launched=boot)
+    await look(server)
+    site.clock.now += autogrow.FRESH - 60
+    snapshot(site, 50, read=boot - 4 * 3600, launched=boot)
+    await look(server)
+    assert caplog.records == []
+    site.clock.now += 1
+    await look(server)
+    (warned,) = [r.getMessage() for r in caplog.records]
+    assert warned == stale_line("alice", 1, 1, autogrow.FRESH + 1)
+
+
+async def test_a_read_without_the_disk_keeps_the_last_disk_reads_time(site, server, caplog):
+    """Codex round 3 on #1296: a VM read at 12:00, then at 12:29 without the disk's use: the
+    disk read the bots saw is 12:00's, so the stale line comes once that is over FRESH old, not
+    FRESH after 12:29."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    first = site.clock.now - 60
+    snapshot(site, 50, read=first)
+    await look(server)
+    site.clock.now += autogrow.FRESH - 120
+    snapshot(site, None, read=site.clock.now - 60)  # a status without `df`'s line
+    await look(server)
+    assert caplog.records == []
+    site.clock.now += 61
+    await look(server)
+    (warned,) = [r.getMessage() for r in caplog.records]
+    assert warned == stale_line("alice", 1, 1, autogrow.FRESH + 1)
+
+
+async def test_a_vm_that_stops_doesnt_put_the_line_off(site, server, caplog):
+    """Codex round 4 on #1296: alice read at 12:00, bob never with the disk's use; alice stops
+    at 12:59. The line comes again at 13:01, FRESH after the last, naming bob, whose own time
+    without a disk read counts (#1299), not FRESH after 12:59. A running row whose instance
+    isn't a string is no VM's, and crashes nothing."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, 50)
+    with_bob(site, disk_percent=None)
+    await look(server)
+    site.clock.now += autogrow.FRESH + 1
+    snapshot(site, 50, read=site.clock.now - autogrow.FRESH - 61)
+    with_bob(site, disk_percent=None)
+    await look(server)
+    assert [r.getMessage() for r in caplog.records] == [
+        stale_line("alice, bob", 2, 2, autogrow.FRESH + 61)
+    ]
+    site.clock.now += autogrow.FRESH - 120
+    snapshot(site, 50, read=site.clock.now - 60, state="stopped")  # alice stopped
+    with_bob(site, disk_percent=None)
+    await look(server)
+    site.clock.now += 120
+    await look(server)
+    assert caplog.records[-1].getMessage() == stale_line("bob", 1, 1, 2 * autogrow.FRESH + 1)
+    path = Path(site.paths.state) / "console" / "snapshot.json"
+    data = json.loads(path.read_text())
+    data["workshops"]["harvard-2026"]["vms"][1]["instance"] = []
+    path.write_text(json.dumps(data))
+    await look(server)  # no TypeError
+
+
+async def test_a_workshop_with_no_disk_read_left_is_logged(site, server, caplog):
+    """Codex round 2 on #1296: a workshop whose only running VM has had no disk read the bots
+    saw, its reads coming back without the disk's use since their start, is logged once that
+    has lasted over FRESH since they first saw it so, once per FRESH, until a disk read comes."""
+    caplog.set_level("WARNING", logger="zab.admin.autogrow")
+    snapshot(site, None)  # without `df`'s line
+    await look(server)
+    site.clock.now += autogrow.FRESH
+    snapshot(site, None)
+    await look(server)
+    assert caplog.records == []  # FRESH since it was first seen so: not over it yet
+    site.clock.now += 1
+    await look(server)
+    (warned,) = [r.getMessage() for r in caplog.records]
+    assert warned == stale_line("alice", 1, 1, autogrow.FRESH + 1)
+    site.clock.now += autogrow.FRESH
+    snapshot(site, 50)  # a disk read at last: nothing more
+    await look(server)
+    assert len(caplog.records) == 1

@@ -27,7 +27,7 @@ import certifi
 import pytest
 import trust_fix
 import trust_fix_remote
-from admin_common import IDLE_HOLD_OFF_CMD, RunResult
+from admin_common import IDLE_HOLD_OFF_CMD, Host, RunResult
 
 from .test_trust_stores import EMSIGN_ECC_G3, locked
 
@@ -36,13 +36,17 @@ PROBE = trust_fix.PROBE_CMD
 CLEAN = Path(certifi.where()).read_text()
 #: The uv tools of the fixture's VM: the image's two, and one an agent installed without certifi.
 TOOLS = ("lean-lsp-mcp", "ruff", "zulip-agent-bridge")
-#: Claude Code's managed settings as an image before #882 wrote them, and as one since does.
+#: Claude Code's managed settings as an image before #882 wrote them, and as one since #1413 does.
 MANAGED_OLD = {"env": {"DISABLE_AUTOUPDATER": "1"}, "disableClaudeAiConnectors": True}
 MANAGED_NEW = {
-    "env": {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_CERT_STORE": "system"},
+    "env": {
+        "DISABLE_AUTOUPDATER": "1",
+        "DISABLE_UPDATES": "1",
+        "CLAUDE_CODE_CERT_STORE": "system",
+    },
     "disableClaudeAiConnectors": True,
 }
-CLAUDE_OK = "claude: CLAUDE_CODE_CERT_STORE=system, and agent reads {}"
+CLAUDE_OK = "claude: CLAUDE_CODE_CERT_STORE=system, DISABLE_UPDATES=1, and agent reads {}"
 
 
 def certifi_pem(prefix: Path) -> Path:
@@ -188,7 +192,7 @@ def test_a_dry_run_changes_nothing_and_says_what_it_would(remote, tmp_path, monk
     monkeypatch.setattr(mod, "run", vm)
     mod.MANAGED.write_text(json.dumps(MANAGED_OLD))
     before = mod.MANAGED.read_bytes()
-    assert mod.step_claude(False) == "unset: would set system"
+    assert mod.step_claude(False) == "unset: would set system; DISABLE_UPDATES unset: would set 1"
     assert mod.MANAGED.read_bytes() == before
     assert mod.step_system(False) == "20260601~24.04.1: would upgrade"
     assert mod.step_uv(False, system_ok=False) == "0.13.2: would install 0.13.7"
@@ -216,9 +220,9 @@ def test_the_cert_store_is_merged_keeping_every_other_key(remote, tmp_path, monk
     mod.MANAGED.write_text(json.dumps(other))
     mod.MANAGED.chmod(0o600)
     assert not mod.check_claude()[1]
-    assert mod.step_claude(True) == "unset -> system"
+    assert mod.step_claude(True) == "unset -> system; DISABLE_UPDATES unset -> 1"
     merged = json.loads(mod.MANAGED.read_text())
-    assert merged == {**other, "env": {**other["env"], "CLAUDE_CODE_CERT_STORE": "system"}}
+    assert merged == {**other, "env": {**other["env"], **mod.WANTED}}
     assert mod.MANAGED.stat().st_mode & 0o777 == 0o644
     assert sorted(p.name for p in mod.MANAGED.parent.iterdir()) == ["managed-settings.json"]
     assert mod.check_claude() == (CLAUDE_OK.format(mod.SYSTEM_CERTS), True)
@@ -226,7 +230,8 @@ def test_the_cert_store_is_merged_keeping_every_other_key(remote, tmp_path, monk
     assert mod.step_claude(True) == "system, current"  # a rerun leaves the file alone
     after = mod.MANAGED.stat()
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
-    mod.MANAGED.write_text(json.dumps({"env": {"CLAUDE_CODE_CERT_STORE": "bundled,system"}}))
+    env = {"CLAUDE_CODE_CERT_STORE": "bundled,system", "DISABLE_UPDATES": "1"}
+    mod.MANAGED.write_text(json.dumps({"env": env}))  # the updates' key is there: not named
     assert mod.step_claude(False) == "bundled,system: would set system"
     assert mod.step_claude(True) == "bundled,system -> system"
     assert [c for c in vm.calls if c[0][0] != "bash"] == []  # nothing run but the check's read
@@ -240,12 +245,32 @@ def test_an_absent_managed_settings_file_is_created_and_shown_absent(remote, tmp
     mod.MANAGED.unlink()
     mod.MANAGED.parent.rmdir()
     assert mod.check_claude() == (f"FAILED: claude: no {mod.MANAGED}", False)
-    assert mod.step_claude(False) == "absent: would set system"
+    assert mod.step_claude(False) == (
+        "absent: would set system; DISABLE_UPDATES absent: would set 1"
+    )
     assert not mod.MANAGED.parent.exists()
-    assert mod.step_claude(True) == "absent -> system"
-    assert json.loads(mod.MANAGED.read_text()) == {"env": {"CLAUDE_CODE_CERT_STORE": "system"}}
+    assert mod.step_claude(True) == "absent -> system; DISABLE_UPDATES absent -> 1"
+    assert json.loads(mod.MANAGED.read_text()) == {"env": mod.WANTED}
     assert mod.MANAGED.stat().st_mode & 0o777 == 0o644
     assert mod.step_claude(True) == "system, current"
+
+
+def test_updates_are_turned_off_on_a_vm_that_has_the_store_s_key(remote, tmp_path, monkeypatch):
+    """#1413: a VM from an image since #882 lacks only DISABLE_UPDATES. The dry run says so and
+    its check fails; the apply merges it, and another value (`0`) is replaced; then current."""
+    mod, vm = remote.mod, FakeVM(remote.mod, tmp_path)
+    monkeypatch.setattr(mod, "run", vm)
+    for value, shown in ((None, "unset"), ("0", "0"), (True, "true")):
+        env = {k: v for k, v in MANAGED_NEW["env"].items() if k != "DISABLE_UPDATES"}
+        env |= {} if value is None else {"DISABLE_UPDATES": value}
+        mod.MANAGED.write_text(json.dumps({**MANAGED_NEW, "env": env}))
+        said = f"FAILED: claude: DISABLE_UPDATES is {shown} in {mod.MANAGED}"
+        assert mod.check_claude() == (said, False)
+        cell = f"system, current; DISABLE_UPDATES {shown}"
+        assert mod.step_claude(False) == f"{cell}: would set 1"
+        assert mod.step_claude(True) == f"{cell} -> 1"
+        assert json.loads(mod.MANAGED.read_text()) == MANAGED_NEW
+        assert mod.step_claude(True) == "system, current" and mod.check_claude()[1]
 
 
 @pytest.mark.parametrize("leftover", ["link", "dangling link", "file"])
@@ -265,7 +290,7 @@ def test_a_leftover_new_file_is_never_written_through(remote, tmp_path, monkeypa
         new.symlink_to(target)
     else:
         new.write_text("half a run's")
-    assert mod.step_claude(True) == "unset -> system"
+    assert mod.step_claude(True) == "unset -> system; DISABLE_UPDATES unset -> 1"
     assert not mod.MANAGED.is_symlink() and mod.MANAGED.is_file()
     assert json.loads(mod.MANAGED.read_text())["env"]["CLAUDE_CODE_CERT_STORE"] == "system"
     assert mod.MANAGED.stat().st_mode & 0o777 == 0o644
@@ -498,10 +523,11 @@ def test_no_repair_on_a_dry_run_or_where_apt_doesnt_run(remote, tmp_path, monkey
 @pytest.mark.parametrize(
     ("repair", "said"),
     [
-        ((1, "apt: hold failed, so /etc/apt/sources.list.d/macaulay2.sources is kept for the next"
-          " rollout: E: Could not get lock /var/lib/dpkg/lock-frontend\n"),
+        # dpkg's lock (`apt_repair.LATER`): a rollout's note, a failure here, before an update
+        ((75, "apt: hold failed, so /etc/apt/sources.list.d/macaulay2.sources is kept for the next"
+          " rollout: waited 119 s: dpkg frontend lock was locked by another process\n"),
          "FAILED: apt: hold failed, so /etc/apt/sources.list.d/macaulay2.sources is kept for the"
-         " next rollout: E: Could not get lock /var/lib/dpkg/lock-frontend"),
+         " next rollout: waited 119 s: dpkg frontend lock was locked by another process"),
         ((0, "apt: kept /etc/apt/sources.list.d/macaulay2.sources: it names other sources beside"
           " the expired snapshot.ppa.launchpadcontent.net one, so apt still fails there; fix it"
           " by hand\n"),
@@ -1108,6 +1134,23 @@ def test_a_failed_check_doesnt_list_whats_left_twice():
     assert sum(LEFT[0]["file"] in x for x in out) == 1
 
 
+def test_a_vm_named_by_its_instance_stopped_again_has_its_new_address_read(monkeypatch):
+    """#917 (Codex rounds 1 and 2 on #1322): a VM named by its instance that this run stopped
+    again has another address at its start, which `!status` doesn't show: the commands that
+    look into it say where to read it, status.py's `--json` of that row, beside this script,
+    with this run's roster, `known_hosts` and scope."""
+    monkeypatch.setattr(sys, "argv", ["/opt/zab-admin/current/workshop/admin/trust_fix.py"])
+    host = Host("198.51.100.7", alias="i-0123456789abcdef0")
+    got = trust_fix.FixResult("alice", host, {"ok": False}, cut=True)
+    args = SimpleNamespace(known_hosts="kh", roster="r.csv", scope_tag=["workshop=w"])
+    out = trust_fix.recovery(got, args, power=trust_fix.AGAIN)
+    read = [sys.executable, "-E", "-s", "/opt/zab-admin/current/workshop/admin/status.py",
+            "--roster", "r.csv", "--known-hosts", "kh", "--only", "alice", "--json",
+            "--tag", "workshop=w"]  # fmt: skip
+    assert out[1] == "  !start alice" and "in place of 198.51.100.7 below" in out[2]
+    assert out[3] == f"  {shlex.join(read)}"
+
+
 def test_a_connection_lost_after_the_hold_may_still_be_running(tmp_path, monkeypatch, capsys):
     """Codex round 3 on #856: ssh exits 255 when an established connection drops. After the
     hold's connection worked, the run may have begun and still be going: it is cut, with the
@@ -1231,6 +1274,12 @@ def test_the_bots_run_that_may_still_go_on_is_sent_again_later(tmp_path, monkeyp
     upgrade = trust_fix.rerun(pips, ["alice"], pips=True)
     assert upgrade.startswith(f"sudo -u {me} ") and "--admin-bot" not in upgrade
     assert upgrade.endswith("--only alice --apply --upgrade-left-pips")
+    # #917 (Codex on #1322): a run's lookup goes into its reruns, with --start-stopped or not
+    by_hand = SimpleNamespace(**{**vars(pips), "admin_bot": False}, region="us-east-2",
+                              scope_tag=["workshop=w"], start_stopped=None)  # fmt: skip
+    again = trust_fix.rerun(by_hand, ["alice"])
+    assert "--region us-east-2 --scope-tag workshop=w --only alice" in again
+    assert "--start-stopped" not in again
 
 
 #: A run's lifetime, in a process of its own: the remote half loaded from its file, its lock

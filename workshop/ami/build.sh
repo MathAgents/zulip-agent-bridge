@@ -10,7 +10,10 @@
 #   CODEX_VERSION     Codex CLI release to install            (default 0.177.3, src/zab/pins.py, SPEC §8.3)
 #   CODEX_PKG_SHA256  sha256 of that release's package; required with any other CODEX_VERSION
 #                     (default 0.177.3's, pinned below; build_ami.py passes --codex-sha256)
-#   CLAUDE_VERSION    Claude Code version for the installer   (default 2.1.311, src/zab/pins.py)
+#   CLAUDE_VERSION    Claude Code version to install          (default 2.1.311, src/zab/pins.py)
+#   CLAUDE_SHA256     sha256 of that version's linux-x64 binary, which the download and the
+#                     installed one must match; required with any other CLAUDE_VERSION (default
+#                     2.1.311's, src/zab/pins.py's CLAUDE_SHA256; build_ami.py passes --claude-sha256)
 #   ZAB_TAG           zab git tag to install with uv; required without ZAB_WHEEL (DECISIONS D16)
 #   ZAB_WHEEL         path to a zab wheel copied to the builder; used instead of the git URL by
 #                     a private deployment, built from the tag
@@ -40,13 +43,14 @@
 #                     it): the agents' instruction file, the smoke-test sources, the comparator
 #                     wrapper. Default: the files/ directory next to this script.
 #   LEAN_LSP_MCP_VERSION  lean-lsp-mcp from PyPI               (default 0.31.0)
-#   LEAN4_SKILLS_TAG, LEAN4_SKILLS_SHA  the lean4-skills plugin (default v4.11.3 = b6243b8…)
 #   IMAGE_NAME        the image's name in /etc/zab/tools.json (build_ami.py passes --name)
 # Never commit the Magma files: build_ami.py copies them from the build's machine, for the build only.
 set -euo pipefail
+umask 022  # agent reads what this script downloads and unpacks, under a stricter umask too (#1413)
 
 CODEX_VERSION="${CODEX_VERSION:-0.177.3}"   # src/zab/pins.py's, which a test checks (SPEC §8.3)
 CLAUDE_VERSION="${CLAUDE_VERSION:-2.1.311}"
+CLAUDE_SHA256="${CLAUDE_SHA256:-86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada}"
 ZAB_TAG="${ZAB_TAG:-}"
 ZAB_WHEEL="${ZAB_WHEEL:-}"
 ZAB_REPO="${ZAB_REPO:-https://github.com/MathAgents/zulip-agent-bridge}"
@@ -61,8 +65,6 @@ SAGE_PYTHON="${SAGE_PYTHON:-3.12}"
 LMFDB_MCP_URL="${LMFDB_MCP_URL:-https://mcp.lmfdb.org/mcp}"
 AMI_FILES="${AMI_FILES:-$(dirname "$(realpath "$0")")/files}"
 LEAN_LSP_MCP_VERSION="${LEAN_LSP_MCP_VERSION:-0.31.0}"
-LEAN4_SKILLS_TAG="${LEAN4_SKILLS_TAG:-v4.11.3}"
-LEAN4_SKILLS_SHA="${LEAN4_SKILLS_SHA:-b6243b85b9b0a0ddff5bb6773889044daf687f8e}"
 # AMI v3 (Drew, Sun 20:20 on #36): Julia from the official tarball (sha256 from
 # julialang-s3.julialang.org/bin/versions.json), the newest release line Oscar's CI tests (1.10,
 # 1.12; 1.13 only as nightly at Oscar v1.8.2), and Oscar from the committed, pinned Manifest.
@@ -135,15 +137,27 @@ codex_members() {  # Codex package tarball → the members step 5 extracts, one 
 }
 as_agent() { sudo -u "$AGENT" -H env HOME="$AGENT_HOME" PATH="$AGENT_HOME/.local/bin:$PATH" "$@"; }
 fetch_checked() {  # sha256 dest url...: download once (first url that answers), verify, fail loudly
-  local sum=$1 dest=$2 url
+  local sum=$1 dest=$2 url got
   shift 2
   if [ ! -f "$dest" ] || ! echo "$sum  $dest" | sha256sum --check --status; then
     for url in "$@"; do  # the PARI mirror cut a 57 MB transfer short once (curl 18): retry
       if curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 "$url" -o "$dest"; then break; fi
     done
   fi
-  echo "$sum  $dest" | sha256sum --check --status || { echo "checksum mismatch or download failed: $*" >&2; exit 1; }
+  if ! echo "$sum  $dest" | sha256sum --check --status; then  # both digests named (#1413)
+    got=$(sha256sum 2>/dev/null <"$dest") || got=none
+    echo "checksum mismatch or download failed: $*: SHA-256 ${got%% *}, expected $sum" >&2
+    exit 1
+  fi
 }
+
+# Every download of this script, and every tree it unpacks or builds in, goes under one directory,
+# which goes when the script ends, also where a step fails: none is left on a kept builder, or on
+# the image of a later run there (#1413). The trap keeps the script's exit status; the chmod is
+# for Go's module cache, which is read-only.
+SCRATCH=$(mktemp -d /tmp/zab-build.XXXXXX)
+trap 'chmod -R u+w -- "$SCRATCH" 2>/dev/null || :; rm -rf -- "$SCRATCH" || :' EXIT
+chmod 0755 "$SCRATCH"  # agent and apt's _apt read files below it
 
 if [ "$(id -u)" -eq 0 ]; then
   echo "run this as ubuntu (it uses sudo), not as root" >&2
@@ -155,6 +169,12 @@ if ! grep -q 'VERSION_ID="24.04"' /etc/os-release; then
 fi
 if [ -z "$ZAB_WHEEL" ] && [ -z "$ZAB_TAG" ]; then
   echo "ZAB_TAG is required without ZAB_WHEEL: the release to install from $ZAB_REPO" >&2
+  exit 1
+fi
+# Step 6 puts CLAUDE_VERSION in a URL and in paths it removes beside (#1413)
+if ! [[ "$CLAUDE_VERSION" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] \
+  || ! [[ "$CLAUDE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "CLAUDE_VERSION must be a version X.Y.Z and CLAUDE_SHA256 a sha256 (step 6)" >&2
   exit 1
 fi
 if [ -n "$MAGMA_TARBALL" ] && [ -z "$MAGMA_PASSFILE" ]; then
@@ -300,7 +320,7 @@ M2_VERSION=1.26.06+ds-5~ubuntu24.04.1        # macaulay2, macaulay2-common
 M2_GFAN_VERSION=0.8~beta-2~ubuntu24.04.1
 M2_MSOLVE_VERSION=0.9.4-2ppa2~ubuntu24.04.1  # msolve, libmsolve3
 log "Macaulay2 $M2_VERSION (the pinned packages in $M2_DEBS)"
-m2=$(mktemp -d /tmp/m2-debs.XXXXXX)
+m2=$(mktemp -d -p "$SCRATCH" m2-debs.XXXXXX)
 if [ -d "$M2_DEBS" ]; then cp -- "$M2_DEBS"/* "$m2"/; else tar -xf "$M2_DEBS" -C "$m2"; fi
 chmod -R a+rX "$m2"  # apt reads a local .deb as _apt
 if ! bad=$(cd "$m2" && sha256sum --check --strict --quiet "$FILES/apt/macaulay2-debs.sha256" 2>&1); then
@@ -359,7 +379,7 @@ sudo install -d -o "$AGENT" -g "$AGENT" -m 0700 "$AGENT_HOME/.ssh"
 # go to /usr/local/share/pari/<name>/ (the tarballs unpack as data/<name>/).
 log "PARI/GP $PARI_VERSION from source"
 if ! [ -x /usr/local/bin/gp ] || [ "$(/usr/local/bin/gp --version-short 2>/dev/null)" != "$PARI_VERSION" ]; then
-  src=$(mktemp -d /tmp/pari-src.XXXXXX)
+  src=$(mktemp -d -p "$SCRATCH" pari-src.XXXXXX)
   # A current release sits in unix/; a superseded one moves to OLD/<major.minor>/, beside unix/
   # (2.17.0 to 2.17.2 are in OLD/2.17/; there is no unix/OLD/, #945). fetch_checked retries the
   # first URL's 404 for about a minute before it tries the second.
@@ -382,17 +402,17 @@ pari_data=""
 if [ -d "$PARI_DATA" ]; then
   pari_data=$PARI_DATA
 elif [ -n "$PARI_DATA" ]; then
-  pari_data=$(mktemp -d /tmp/pari-data.XXXXXX)
+  pari_data=$(mktemp -d -p "$SCRATCH" pari-data.XXXXXX)
   tar -xf "$PARI_DATA" -C "$pari_data"
 fi
 for name in "${!PARI_DATA_SHA256[@]}"; do
   if [ ! -d "/usr/local/share/pari/$name" ]; then
     if [ -n "$pari_data" ] && [ -f "$pari_data/$name.tgz" ]; then
-      cp -- "$pari_data/$name.tgz" "/tmp/$name.tgz"
+      cp -- "$pari_data/$name.tgz" "$SCRATCH/$name.tgz"
     fi
-    fetch_checked "${PARI_DATA_SHA256[$name]}" "/tmp/$name.tgz" "$PARI_URL/packages/$name.tgz"
-    sudo tar -xzf "/tmp/$name.tgz" -C /usr/local/share/pari --strip-components=1
-    rm -f "/tmp/$name.tgz"
+    fetch_checked "${PARI_DATA_SHA256[$name]}" "$SCRATCH/$name.tgz" "$PARI_URL/packages/$name.tgz"
+    sudo tar -xzf "$SCRATCH/$name.tgz" -C /usr/local/share/pari --strip-components=1
+    rm -f "$SCRATCH/$name.tgz"
   fi
 done
 [ -z "$pari_data" ] || [ "$pari_data" = "$PARI_DATA" ] || rm -rf "$pari_data"  # the tar's only
@@ -409,7 +429,7 @@ ATLAS_COMMIT=0416c2a2c02b8448376ddf3744e340730a5172d4
 ATLAS_SHA256=07508ed9710702c6024eb5b3789d6ee9527307133e0945bbf5d6e83229d77914
 log "atlas ${ATLAS_COMMIT:0:7}"
 if ! [ -x /usr/local/atlas/atlas ] || [ "$(cat /usr/local/atlas/COMMIT 2>/dev/null)" != "$ATLAS_COMMIT" ]; then
-  src=$(mktemp -d /tmp/atlas-src.XXXXXX)
+  src=$(mktemp -d -p "$SCRATCH" atlas-src.XXXXXX)
   fetch_checked "$ATLAS_SHA256" "$src/atlas.tar.gz" \
     "https://github.com/jeffreyadams/atlasofliegroups/archive/$ATLAS_COMMIT.tar.gz"
   tar -xzf "$src/atlas.tar.gz" -C "$src"
@@ -423,14 +443,28 @@ if ! [ -x /usr/local/atlas/atlas ] || [ "$(cat /usr/local/atlas/COMMIT 2>/dev/nu
 fi
 
 # --- 4. uv and the Python environment ---------------------------------------------------------
-log "uv"
-# uv's own roots (#816), through which !rollout's `uv tool install --force` resolves the bridge's
-# dependencies, unhashed: 0.13.4 dropped emSign ECC Root CA - G3 (GHSA-hq85-5cpj-mr62). The
-# installer gives the newest; an older uv, from an earlier run on this builder, is replaced.
-UV_FLOOR_OK='v=$(~/.local/bin/uv --version 2>/dev/null | cut -d" " -f2) && test "$(printf "0.13.4\n%s\n" "$v" | sort -V | head -n1)" = 0.13.4'
-if ! as_agent bash -c "$UV_FLOOR_OK"; then
-  as_agent bash -c 'curl -LsSf https://astral.sh/uv/install.sh | sh -s -- --no-modify-path'
-fi
+# The release's own tarball, checked against its SHA-256 before anything reads it (#1413), at the
+# admin server's pin (deploy.sh's, and trust_fix_remote.py's for a VM; a test holds the three
+# together). Until #1413 uv's unpinned installer was piped to `sh` as agent, who has passwordless
+# sudo. With --no-modify-path that installer placed these two files here too, and otherwise only
+# its receipt, ~/.config/uv/uv-receipt.json, which nothing but `uv self update` was seen to need:
+# without it that command refuses (DECISIONS' verification log, #1413, 2026-12-22). Placed at
+# every run: a rerun, or a builder from an older image (`--base-ami`), gets the pin whatever it
+# had, and no uv found there is run to ask its version.
+# Its built-in roots (#816), through which !rollout's `uv tool install --force` resolves the
+# bridge's dependencies, unhashed, lack emSign ECC Root CA - G3 since 0.13.4 (GHSA-hq85-5cpj-mr62).
+UV_VERSION=0.13.7
+UV_SHA256=c5221ff41b7892bfc223543883600125f6a47fe845093e0f5bdff4f359196d83
+log "uv $UV_VERSION"
+tmp=$(mktemp -d -p "$SCRATCH")
+chmod 0755 "$tmp"
+fetch_checked "$UV_SHA256" "$tmp/uv.tar.gz" \
+  "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-x86_64-unknown-linux-gnu.tar.gz"
+tar -xzf "$tmp/uv.tar.gz" -C "$tmp" --strip-components=1 \
+  uv-x86_64-unknown-linux-gnu/uv uv-x86_64-unknown-linux-gnu/uvx
+as_agent /usr/bin/install -m 0755 -t "$AGENT_HOME/.local/bin" "$tmp/uv" "$tmp/uvx"
+as_agent /usr/bin/rm -f "$AGENT_HOME/.config/uv/uv-receipt.json"  # an older image's installer's
+rm -rf "$tmp"
 log "python venv ~/venv"
 # --allow-existing: current uv refuses an existing venv without it, and build.sh must rerun
 # (review on #481).
@@ -471,22 +505,21 @@ as_agent "$AGENT_HOME/.local/bin/uv" tool install -q --force --exclude-newer 202
 log "codex $CODEX_VERSION"
 CODEX_URL="https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-package-x86_64-unknown-linux-musl.tar.gz"
 CODEX_DIR="$AGENT_HOME/.local/lib/codex-$CODEX_VERSION"
-if ! as_agent test -x "$CODEX_DIR/bin/codex-code-mode-host" \
-  || ! as_agent "$AGENT_HOME/.local/bin/codex" --version 2>/dev/null | grep -q "$CODEX_VERSION"; then
-  tmp=$(mktemp -d)
-  chmod 0755 "$tmp"
-  fetch_checked "$CODEX_PKG_SHA256" "$tmp/codex-package.tar.gz" "$CODEX_URL"
-  sudo install -d -o "$AGENT" -g "$AGENT" -m 0755 "$AGENT_HOME/.local/lib"
-  as_agent rm -rf "$CODEX_DIR"
-  as_agent mkdir "$CODEX_DIR"
-  codex_list=$(codex_members "$tmp/codex-package.tar.gz")  # a failure stops the build (set -e)
-  mapfile -t codex_files <<<"$codex_list"
-  as_agent tar -xzf "$tmp/codex-package.tar.gz" -C "$CODEX_DIR" "${codex_files[@]}"
-  as_agent ln -sfn "$CODEX_DIR/bin/codex" "$AGENT_HOME/.local/bin/codex"
-  # the hash the package was checked against, which build_ami.py's smoke test compares
-  printf '%s\n' "$CODEX_PKG_SHA256" | sudo -u "$AGENT" tee "$CODEX_DIR/codex-package.sha256" >/dev/null
-  rm -rf "$tmp"
-fi
+# The checked package is placed at every run, as step 4 places uv (#1413): no Codex found on a
+# reused builder is run to ask its version, and none stays because it says the right one.
+tmp=$(mktemp -d -p "$SCRATCH")
+chmod 0755 "$tmp"
+fetch_checked "$CODEX_PKG_SHA256" "$tmp/codex-package.tar.gz" "$CODEX_URL"
+sudo install -d -o "$AGENT" -g "$AGENT" -m 0755 "$AGENT_HOME/.local/lib"
+as_agent rm -rf "$CODEX_DIR"
+as_agent mkdir "$CODEX_DIR"
+codex_list=$(codex_members "$tmp/codex-package.tar.gz")  # a failure stops the build (set -e)
+mapfile -t codex_files <<<"$codex_list"
+as_agent tar -xzf "$tmp/codex-package.tar.gz" -C "$CODEX_DIR" "${codex_files[@]}"
+as_agent ln -sfn "$CODEX_DIR/bin/codex" "$AGENT_HOME/.local/bin/codex"
+# the hash the package was checked against, which build_ami.py's smoke test compares
+printf '%s\n' "$CODEX_PKG_SHA256" | sudo -u "$AGENT" tee "$CODEX_DIR/codex-package.sha256" >/dev/null
+rm -rf "$tmp"
 # Codex config (README.md, "What the image holds"): approvals off, full access; the update
 # check off (the VMs are pinned, a Codex upgrade needs a bridge release with the new pin,
 # SPEC §8.3); the LMFDB MCP server.
@@ -512,43 +545,124 @@ as_agent grep -q '^\[mcp_servers\.lmfdb\]' "$codexrc" \
 as_agent grep -q '^\[mcp_servers\.lean-lsp\]' "$codexrc" \
   || printf '\n[mcp_servers.lean-lsp]\ncommand = "%s"\nstartup_timeout_sec = 60\ntool_timeout_sec = 900\n' \
     "$AGENT_HOME/.local/bin/lean-lsp-mcp" | sudo -u "$AGENT" tee -a "$codexrc" >/dev/null
-# The lean4-skills plugin at a pinned commit (`--ref` clones, then checks the commit out; codex-rs
-# at rust-v0.157.1). Not run on the development machine, which doesn't run Codex, so a failure is a
-# warning, and the smoke test reports the plugin without failing on it. Its hooks stay inactive
-# under the app-server until trusted (untrusted hooks are skipped silently); the participant can
-# review and trust them in the TUI's /hooks. The skill itself works without them.
-if ! as_agent bash -c 'timeout 60 codex plugin list </dev/null 2>/dev/null | grep -q "lean4@lean4-skills"'; then
-  if ! as_agent bash -c 'timeout 300 codex plugin marketplace add cameronfreer/lean4-skills --ref "$1" </dev/null \
-      && timeout 300 codex plugin add lean4@lean4-skills </dev/null' _ "$LEAN4_SKILLS_SHA"; then
-    echo "WARNING: the lean4 plugin for Codex did not install (see above); continuing" >&2
-  fi
-fi
+# No plugin for either agent: the lean4 plugin of the images from AMI v2 (D22) through the Nov 18
+# one is off the image since #1302 (Drew, Dec 6; DECISIONS D47). Step 6 stops a builder that
+# still has one.
 
-# --- 6. Claude Code with the native installer -------------------------------------------------
-# The installer takes `stable`, `latest` or a version (checked in https://claude.ai/install.sh on
-# 2026-10-02: `bash -s <version>` runs `claude install <version>`).
+# --- 6. Claude Code, the pinned binary, with no installer (#1413) -----------------------------
+# The pin's own linux-x64 binary, from Anthropic's release bucket, is checked against
+# CLAUDE_SHA256 before anything runs it (fetch_checked), then laid out as the native installer
+# lays it out and as workshop/admin/agent_clis.py places it on a VM: the file
+# ~/.local/share/claude/versions/<version>, and ~/.local/bin/claude an absolute link to it, the
+# managed launcher of Anthropic's setup page ("Restore the managed launcher"). Until #1413 the
+# installer, https://claude.ai/install.sh, ran the newest release, `latest`, as agent (who has
+# passwordless sudo) to install the pin, before any check. What 2.1.311's own `claude install
+# <version>` sets up besides the file and the link (DECISIONS, 2026-12-08): three keys of
+# ~/.claude.json, written below before claude first runs. The rest of it finds nothing to do on a
+# clean builder (old versions, npm's and ~/.claude/local's installs, a `claude` shell alias), and
+# its shell integration only prints advice when ~/.local/bin isn't on PATH.
 log "claude $CLAUDE_VERSION"
-if ! as_agent "$AGENT_HOME/.local/bin/claude" --version 2>/dev/null | grep -q "$CLAUDE_VERSION"; then
-  as_agent bash -c "curl -fsSL https://claude.ai/install.sh | bash -s $CLAUDE_VERSION"
+CLAUDE_URL="https://downloads.claude.ai/claude-code-releases/$CLAUDE_VERSION/linux-x64/claude"
+CLAUDE_VERSIONS="$AGENT_HOME/.local/share/claude/versions"
+# The installed binary is the pin's (#1328): ~/.local/bin/claude must resolve, read whole
+# (`readlink -z`: a name can end in a newline), to exactly versions/<version> under agent's
+# resolved home, a path with no link in it (links before it pass, chained or relative: the file
+# checked is the one claude runs), an executable regular file whose SHA-256 is CLAUDE_SHA256.
+# Exits 1 with the reason on stderr. It decides whether to install, rather than an unchecked
+# binary's `--version`, gates this step, and the smoke tests check it again (Codex rounds 1 to 3
+# on #1393).
+CLAUDE_PINNED='bin=; IFS= read -r -d "" bin < <(readlink -ez ~/.local/bin/claude)
+want=$(readlink -e ~)/.local/share/claude/versions/$1
+[ -n "$bin" ] && [ "$bin" = "$want" ] && [ -f "$bin" ] \
+  || { echo "~/.local/bin/claude is ${bin:-missing}, not versions/$1" >&2; exit 1; }
+[ -x "$bin" ] || { echo "$bin is not executable" >&2; exit 1; }
+sum=$(sha256sum <"$bin") && sum=${sum%% *}
+[ "$sum" = "$2" ] || { echo "$bin: SHA-256 $sum, not the pinned $2" >&2; exit 1; }'
+# As agent, with the system's bash, readlink and sha256sum: as_agent puts ~agent/.local/bin first
+# on PATH, where a reused builder could hold its own (Codex round 4 on #1393). The same for the
+# tools that place the binary (as_agent_sys).
+claude_pinned() {
+  as_agent /usr/bin/env PATH=/usr/bin:/bin /bin/bash -c "$CLAUDE_PINNED" _ "$CLAUDE_VERSION" \
+    "$CLAUDE_SHA256"
+}
+as_agent_sys() { as_agent /usr/bin/env PATH=/usr/bin:/bin "$@"; }
+# Exits 1 unless each of .local/share/claude/versions under agent's resolved home is a directory,
+# not a link, or is missing with all below it: where the probe looks, and the only place the step
+# writes and prunes. A passing probe implies it (Codex rounds 1 and 3 on #1432; `test -L` on each,
+# since `readlink -m` passes a link loop). workshop/admin/agent_clis.py's versions_unlinked too.
+CLAUDE_UNLINKED='p=$(readlink -e ~) || exit 1
+for part in .local share claude versions; do
+  p=$p/$part
+  if [ -L "$p" ] || { [ -e "$p" ] && [ ! -d "$p" ]; }; then
+    echo "$p is a link or not a directory, on the way to versions/" >&2; exit 1
+  fi
+  [ -e "$p" ] || exit 0
+done'
+if ! claude_pinned 2>/dev/null; then
+  tmp=$(mktemp -d -p "$SCRATCH")
+  chmod 0755 "$tmp"
+  fetch_checked "$CLAUDE_SHA256" "$tmp/claude" "$CLAUDE_URL"  # another digest stops the build
+  as_agent_sys /bin/bash -c "$CLAUDE_UNLINKED"
+  as_agent_sys mkdir -p "$CLAUDE_VERSIONS"
+  as_agent_sys install -T -m 0755 "$tmp/claude" "$CLAUDE_VERSIONS/$CLAUDE_VERSION"
+  rm -rf "$tmp"
 fi
-# Auto-updater off through the managed settings file: the participant's own settings cannot
-# override it, and the CLI reads it under zab.service too. Verified on 2.1.285: `claude doctor`
-# then reports "Auto-updates: disabled (set by env: DISABLE_AUTOUPDATER)". Same as the first boot.
+# The launcher, a direct link, in every case: one through another entry of versions/ passes the
+# probe, and the prune below would leave it dangling (Codex round 1 on #1432). Then only the pin
+# is kept: a builder from an older image (`build_ami.py --base-ami`) also has that image's
+# version, unlinked (#1393's review, N4).
+as_agent_sys ln -sfnT "$CLAUDE_VERSIONS/$CLAUDE_VERSION" "$AGENT_HOME/.local/bin/claude"
+as_agent_sys find "$CLAUDE_VERSIONS" -mindepth 1 -maxdepth 1 ! -name "$CLAUDE_VERSION" \
+  -exec rm -rf -- {} +
+if ! claude_pinned; then
+  echo "Claude Code $CLAUDE_VERSION isn't the pinned binary (above): CLAUDE_SHA256 is" \
+    "src/zab/pins.py's, or build_ami.py --claude-sha256's with another --claude-version" >&2
+  exit 1
+fi
+# The keys 2.1.311's `claude install` writes when installMethod isn't "native" (its
+# installLatest): without them `claude doctor` flags the install and advises `claude install`,
+# which DISABLE_UPDATES, below, refuses. None of the three is in the vendor's documentation: at
+# another pin, read its `claude install` again and add its verification row, which a test asks
+# for (tests/workshop/test_ami_installers.py, #1413). Merged into an existing file, every other key kept;
+# one that isn't a JSON object stops the build. They are no update lock: with the third, 2.1.311
+# ignores `autoUpdates: false` (#1432's review). The managed settings below are.
+as_agent /usr/bin/python3 -I - "$AGENT_HOME/.claude.json" <<'PY'
+import json, os, shutil, sys, tempfile
+path = sys.argv[1]
+data = json.load(open(path)) if os.path.exists(path) else {}
+data.update(installMethod="native", autoUpdates=False, autoUpdatesProtectedForNative=True)
+# written beside, 0600 and under a name no link has, then renamed into place whole (#1413)
+with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(path), delete=False) as f:
+    json.dump(data, f)
+if os.path.exists(path):
+    shutil.copymode(path, f.name)
+os.replace(f.name, path)
+PY
+# Updates off through the managed settings file: the participant's own settings cannot override
+# it, and the CLI reads it under zab.service too. DISABLE_AUTOUPDATER stops the background check
+# alone; DISABLE_UPDATES (#1413; DECISIONS, 2026-12-22) also makes `claude update` and `claude
+# install` refuse, so that no agent moves a VM off the release's pin. A rollout still does: its
+# agent_clis.py places the pinned file itself and runs neither. Verified on 2.1.311: `claude
+# doctor` then reports "Auto-updates: disabled (set by env: DISABLE_UPDATES)", which names this
+# key when both are set. DISABLE_AUTOUPDATER stays. Same as the first boot.
 sudo install -d -m 0755 /etc/claude-code
 # claude.ai connectors off as well (Drew, Sun 20:42 on #36; DECISIONS): an interactive `claude`
 # over SSH must not reach the participant's Gmail or Drive either. CLAUDE_CODE_CERT_STORE=system
-# (#882): the requests that take Claude Code's own CA list (the messages API and its settings
-# fetches, as seen on 2.1.283) trust the system store alone, not also its bundled roots, which
-# hold emSign ECC Root CA - G3 in the pinned 2.1.283 (#859). A request without that list, such
-# as a plain `fetch`, still gets the bundled roots: only a pin of 2.1.304, or of a later release
-# byte-searched the same way, takes G3 out. Merged into an existing file, every other key kept;
-# one that isn't a JSON object stops the build. The same lines as the first boot's
-# (aws_common.COMMON_FIRST_BOOT).
+# (#882): the requests that take Claude Code's own CA list trust the system store alone, not
+# also its bundled roots, unless the system store is empty. On 2.1.283, the pin before v0.2.22,
+# those were seen to include the messages API and its settings fetches, and by a reading of its
+# bundle a request without that list, such as a plain `fetch`, got the bundled roots, emSign ECC
+# Root CA - G3 among them (#859). On the pin since, 2.1.311, what the setting does is in
+# DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07); a byte search found none of
+# G3's forms in it (DECISIONS 2026-12-07; its SHA-256 is there, on the CLI's own deny list,
+# #1328). Merged into an existing file, every other key kept; one that isn't a JSON object stops
+# the build. The same lines as the first boot's (aws_common.COMMON_FIRST_BOOT).
 sudo python3 - /etc/claude-code/managed-settings.json <<'PY'
 import json, os, sys
 path = sys.argv[1]
 data = json.load(open(path)) if os.path.exists(path) else {}
 data.setdefault("env", {})["DISABLE_AUTOUPDATER"] = "1"
+data["env"]["DISABLE_UPDATES"] = "1"  # no update but a rollout's (#1413)
 data["env"]["CLAUDE_CODE_CERT_STORE"] = "system"  # Claude Code's own CA list (#882)
 data["disableClaudeAiConnectors"] = True  # claude.ai connectors off (issue #36, DECISIONS)
 with open(path, "w") as f:
@@ -566,25 +680,48 @@ as_agent "$AGENT_HOME/.local/bin/claude" mcp get lmfdb >/dev/null 2>&1 \
 # the server, so it doubles as the smoke check.
 as_agent "$AGENT_HOME/.local/bin/claude" mcp get lean-lsp >/dev/null 2>&1 \
   || as_agent "$AGENT_HOME/.local/bin/claude" mcp add --scope user lean-lsp -- "$AGENT_HOME/.local/bin/lean-lsp-mcp"
-# The lean4-skills plugin (not its lean4-contribute sibling, which files GitHub issues). The
-# marketplace clones with `git clone --branch`, so it takes a tag, not a sha (verified on
-# 2.1.288): pin the tag and check the commit. Its hooks run under `claude -p` with zab's flags
-# and no trust prompt, and its guardrails allow commits and pushes (they block `reset --hard`
-# and force pushes inside Lean projects only); issue #36, AMI v2 item 3.
-if ! as_agent bash -c 'claude plugin list --json </dev/null 2>/dev/null | jq -e ".[] | select(.id == \"lean4@lean4-skills\")" >/dev/null'; then
-  as_agent "$AGENT_HOME/.local/bin/claude" plugin marketplace add \
-    "https://github.com/cameronfreer/lean4-skills.git#$LEAN4_SKILLS_TAG" </dev/null
-  as_agent "$AGENT_HOME/.local/bin/claude" plugin install lean4@lean4-skills </dev/null
+# No plugin installed for either agent (#1302, DECISIONS D47), and none left behind: a builder
+# started from an older workshop image (`build_ami.py --base-ami`) still has the lean4 plugin
+# those images carried, which this build doesn't remove, so it stops here (Codex rounds 1 to 4 on
+# #1306). So does any other plugin: one from a Claude marketplace, or an entry of the `plugins`
+# table of Codex's config.toml, read as TOML. Claude Code's own built-in plugins (`…@builtin`)
+# pass. The pin, 2.1.311, lists none: its list was `[]` on an instance from the Dec 7 check image
+# (#1306). 2.1.337 lists five, enabled by default, so the allow-list is for a later pin (#1328).
+# Claude's list and Codex's config must be readable, or the step stops too. So does a `claude
+# plugin list --json` that exits non-zero, whatever it printed: a list it didn't finish may be
+# partial, and 2.1.311's exited 0 on the clean builder of that check build, which passed this
+# step. The stop names its status and its stderr's last line (#1393's review, N6). The list is
+# read whole (`jq -s`): one JSON array, so that no output fails with any jq (Codex round 5 on
+# #1306, for jq 1.6). `codex plugin list`, whose output can't be checked where
+# Codex doesn't run, only adds its `lean4@` lines. NO_PLUGINS exits 0 when there is none, else 1
+# with the reason on stderr: Python's own, too, for a config.toml it can't read.
+NO_PLUGINS='left() { echo "$1" >&2; exit 1; }
+! test -e ~/.claude/plugins/marketplaces/lean4-skills || left "Claude: the lean4-skills marketplace"
+err=$(mktemp) && trap "rm -f -- \"$err\"" EXIT
+list=$(claude plugin list --json </dev/null 2>"$err") || { s=$?; why=$(tail -n 1 "$err")
+  left "Claude: claude plugin list --json exited $s${why:+: $why}"; }
+jq -se "length == 1 and (.[0] | type == \"array\")" <<<"$list" >/dev/null 2>&1 \
+  || left "Claude: its plugin list is not one JSON array"
+others=$(jq -r ".[].id | select(endswith(\"@builtin\") | not)" <<<"$list" 2>/dev/null) \
+  || left "Claude: its plugin list has an entry without an id"
+[ -z "$others" ] || left "Claude: $(tr "\n" " " <<<"$others")"
+toml="import sys, tomllib; p = tomllib.load(open(sys.argv[1], \"rb\")).get(\"plugins\")
+sys.exit(\"plugins = %r\" % (p,) if p else None)"
+why=$(/usr/bin/python3 -I -c "$toml" ~/.codex/config.toml 2>&1) \
+  || left "Codex: ~/.codex/config.toml: $(tail -n 1 <<<"$why")"
+! timeout 60 codex plugin list </dev/null 2>/dev/null | grep -q lean4@ || left "Codex: codex plugin list names lean4@"'
+if ! as_agent bash -c "$NO_PLUGINS"; then
+  echo "the builder has an agent plugin installed, or can't list them (above; an older workshop" \
+    "image as its base?): build from a clean Ubuntu 24.04 image, build_ami.py's default (#1302)" >&2
+  exit 1
 fi
-got=$(as_agent git -C "$AGENT_HOME/.claude/plugins/marketplaces/lean4-skills" rev-parse HEAD)
-[ "$got" = "$LEAN4_SKILLS_SHA" ] || { echo "lean4-skills is at $got, expected $LEAN4_SKILLS_SHA" >&2; exit 1; }
 
 # --- 7. zab (tools only; the bridge is configured at rollout, ../admin/README.md §2) -----------
 log "zab $ZAB_TAG"
 if [ -n "$ZAB_WHEEL" ]; then
   # The wheel usually sits under /home/ubuntu, which agent cannot traverse (home directories
   # are 0750 on Ubuntu 24.04), so stage an agent-readable copy in a world-searchable directory.
-  staged=$(mktemp -d /tmp/zab-wheel.XXXXXX)
+  staged=$(mktemp -d -p "$SCRATCH" zab-wheel.XXXXXX)
   chmod 0755 "$staged"
   sudo install -o "$AGENT" -g "$AGENT" -m 0644 "$ZAB_WHEEL" "$staged/$(basename "$ZAB_WHEEL")"
   as_agent "$AGENT_HOME/.local/bin/uv" tool install -q --force "$staged/$(basename "$ZAB_WHEEL")"
@@ -658,10 +795,21 @@ fi
 
 # --- 9. SageMath through conda ----------------------------------------------------------------
 # conda-forge has sage 10.9 builds for linux-64 and python 3.12 (api.anaconda.org, 2026-10-02).
+# Miniforge comes as one release's installer, a shell script that carries its packages, checked
+# against its SHA-256 before agent runs it (#1413; until then, whatever `latest` was, unchecked).
+# With -b it installs those packages offline into ~/miniforge and edits no shell file. A
+# ~/miniforge already there, a rerun's or an older image's (`--base-ami`), is kept as it is.
+MINIFORGE_VERSION=26.9.4-2
+MINIFORGE_SHA256=bbaf16b3897da24c4be50315934ba74848f617b4495982841d6a0a60e0edbbdf
 if [ "${WITH_SAGE:-0}" = "1" ]; then
   log "SageMath $SAGE_VERSION via conda"
   if ! as_agent test -x "$AGENT_HOME/miniforge/bin/conda"; then
-    as_agent bash -c 'curl -fsSL https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh -o /tmp/miniforge.sh && bash /tmp/miniforge.sh -b -p ~/miniforge && rm /tmp/miniforge.sh'
+    tmp=$(mktemp -d -p "$SCRATCH")
+    chmod 0755 "$tmp"
+    fetch_checked "$MINIFORGE_SHA256" "$tmp/miniforge.sh" \
+      "https://github.com/conda-forge/miniforge/releases/download/$MINIFORGE_VERSION/Miniforge3-$MINIFORGE_VERSION-Linux-x86_64.sh"
+    as_agent /bin/bash "$tmp/miniforge.sh" -b -p "$AGENT_HOME/miniforge"
+    rm -rf "$tmp"
   fi
   # 10.9's `sage --version` prints just "10.9" (older ones "SageMath version 10.x, …"; #474)
   if ! as_agent bash -c "~/miniforge/envs/sage/bin/sage --version 2>/dev/null | grep -qE '(^| )$SAGE_VERSION(,|\$)'"; then
@@ -670,7 +818,7 @@ if [ "${WITH_SAGE:-0}" = "1" ]; then
   # Both environments' trust stores (#671, #816), none with emSign ECC Root CA - G3 from these
   # versions on: ca-certificates' ssl/cacert.pem; certifi's, which by its build is a cacert.pem
   # of its own or that one; and pip's vendored certifi, which pip loads beside the system's.
-  # The installer is miniforge's latest and may carry older ones. Nothing to do where all three
+  # The pinned installer may carry older ones. Nothing to do where all three
   # are new enough already (the smoke test reads what each environment's certifi returns).
   for env in base sage; do
     as_agent "$AGENT_HOME/miniforge/bin/conda" install -y -q -n "$env" -c conda-forge \
@@ -684,22 +832,25 @@ if [ "${WITH_SAGE:-0}" = "1" ]; then
 fi
 
 # --- 10. Lean 4 and Mathlib (PM's AMI v2 list, item 2) ----------------------------------------
-# elan v4.2.4 (release tarball, sha256 below), Lean v4.34.1 (the latest stable, commit 5045d005)
-# and a Lake project ~/lean/workspace on Mathlib's tag v4.34.1 (d13f23b7). `lake new … math`
-# writes `rev = "v4.34.1"` and fetches the cache itself; `cache get` is retried for mirror
-# failures; `lake build Mathlib` then writes the few trace files the cache lacks, without which
-# comparator's read-only sandboxed build fails with "permission denied" (rehearsed on
-# the development machine: 127 s from scratch, .lake 7.7 GB, ~/.cache/mathlib 449 MB, the
-# archives `cache get` unpacked, which step 12c deletes).
+# elan v4.2.4 (release tarball, sha256 below), Lean v4.36.0 (commit 611c117b, the latest stable
+# on Dec 14), and a Lake project ~/lean/workspace on Mathlib's tag v4.36.0 (fc4f59e5, checked
+# below). `lake new … math` writes `rev = "v4.36.0"`; the fetch, by commit, runs `cache get`
+# itself; `cache get` is retried for mirror failures; `lake build Mathlib` then writes the few
+# trace files the cache lacks, without which comparator's read-only sandboxed build fails with
+# "permission denied"
+# (rehearsed on the development machine for v4.36.0, Dec 14 (#1539): 48 s from scratch, .lake
+# 7.4G by `du -sh`, ~/.cache/mathlib 458 MB, the archives `cache get` unpacked, which step 12c
+# deletes; v4.34.1's were 127 s, 7.7 GB and 449 MB).
 ELAN_VERSION=v4.2.4
 ELAN_SHA256=42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63
-LEAN_TOOLCHAIN=leanprover/lean4:v4.34.1
-LEAN_COMMIT=5045d0056413266e57c625dcd7c365b10e377c52
-MATHLIB_TAG=v4.34.1
+LEAN_TOOLCHAIN=leanprover/lean4:v4.36.0
+LEAN_COMMIT=611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9
+MATHLIB_TAG=v4.36.0
+MATHLIB_COMMIT=fc4f59e577feb1a4956671bc04ac18aaaf8cd842
 as_lean() { as_agent env PATH="$AGENT_HOME/.elan/bin:$AGENT_HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" "$@"; }
 log "Lean $LEAN_TOOLCHAIN, Mathlib $MATHLIB_TAG"
 if ! as_agent test -x "$AGENT_HOME/.elan/bin/lean"; then
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d -p "$SCRATCH")
   chmod 0755 "$tmp"
   fetch_checked "$ELAN_SHA256" "$tmp/elan.tar.gz" \
     "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
@@ -718,17 +869,48 @@ done
 # elan downloads the toolchain without a checksum: check the commit the binary reports instead.
 as_lean lean --version | grep -q "commit $LEAN_COMMIT" \
   || { echo "lean is not $LEAN_TOOLCHAIN ($LEAN_COMMIT)" >&2; exit 1; }
-# `lake new` runs `cache get` itself; if the mirror fails there, the project exists and the retry
-# loop below takes over.
-as_lean bash -c 'mkdir -p ~/lean && cd ~/lean && { [ -d workspace ] || lake "+$1" new workspace math \
-  || [ -f workspace/lakefile.toml ]; }' _ "$LEAN_TOOLCHAIN"
-as_lean bash -c 'cd ~/lean/workspace && grep -q "rev = \"$1\"" lakefile.toml' _ "$MATHLIB_TAG" \
+# The image's projects name Mathlib by its tag, and a tag can move: it must name the pinned commit
+# (Codex round 1 on #1541), the peeled one if the tag is annotated. ls-remote matches a pattern
+# against any tail of a ref (`refs/tags/x/refs/tags/v4.36.0` too), so only the exact names count
+# (round 2).
+as_lean bash -c 'test "$(git ls-remote https://github.com/leanprover-community/mathlib4 \
+  "refs/tags/$1" "refs/tags/$1^{}" | awk -v r="refs/tags/$1" '\''$2 == r { c = $1 }
+  $2 == r "^{}" { p = $1 } END { print (p != "" ? p : c) }'\'')" = "$2"' _ "$MATHLIB_TAG" "$MATHLIB_COMMIT" \
+  || { echo "Mathlib's tag $MATHLIB_TAG is not $MATHLIB_COMMIT" >&2; exit 1; }
+# Lake fetches Mathlib and at once runs its code: its lakefile, and the `cache get` of its
+# post-update hook. So it fetches by the commit, never by the tag, which could have moved since the
+# check above (#1542): `lake new --offline` only writes the project; `rev` is the commit while
+# `lake update` fetches; then the tag goes back in the lakefile and, as `inputRev`, in the
+# manifest, which are then byte for byte what `lake new … math` leaves (compared on the
+# development machine, 2026-12-23). `lake update` writes the manifest before the hook runs: if the
+# cache's mirror fails there, the retry loop below takes over; and a rerun after a build cut off
+# there finds both files naming the commit, and puts the tag back (Codex on #1697).
+as_lean bash -c 'set -e; mkdir -p ~/lean; cd ~/lean
+  if ! [ -d workspace ]; then
+    lake "+$1" new workspace math --offline; cd workspace
+    sed -i "s/^rev = \"$2\"\$/rev = \"$3\"/" lakefile.toml
+    grep -qx "rev = \"$3\"" lakefile.toml || { echo "lake new wrote no rev = \"$2\"" >&2; exit 1; }
+    lake update --keep-toolchain || [ -f lake-manifest.json ]
+  fi
+  cd ~/lean/workspace
+  sed -i "s/^rev = \"$3\"\$/rev = \"$2\"/" lakefile.toml
+  sed -i "s/\"inputRev\": \"$3\"/\"inputRev\": \"$2\"/" lake-manifest.json' \
+  _ "$LEAN_TOOLCHAIN" "$MATHLIB_TAG" "$MATHLIB_COMMIT"
+# Mathlib's own `inputRev` in the manifest: its dependency Cli has the same tag as its own.
+MATHLIB_NAMED='import json, sys
+named = [p.get("inputRev") for p in json.load(open(sys.argv[1]))["packages"] if p["name"] == "mathlib"]
+sys.exit(named != [sys.argv[2]])'
+as_lean bash -c 'cd ~/lean/workspace && grep -qx "rev = \"$1\"" lakefile.toml \
+  && /usr/bin/python3 -I -c "$2" lake-manifest.json "$1"' _ "$MATHLIB_TAG" "$MATHLIB_NAMED" \
   || { echo "~/lean/workspace does not pin Mathlib $MATHLIB_TAG" >&2; exit 1; }
+# And the checkout must be that commit, also in a workspace that was there already.
+as_lean bash -c 'test "$(git -C ~/lean/workspace/.lake/packages/mathlib rev-parse HEAD)" = "$1"' \
+  _ "$MATHLIB_COMMIT" || { echo "Mathlib is not $MATHLIB_TAG ($MATHLIB_COMMIT)" >&2; exit 1; }
 as_lean bash -c 'cd ~/lean/workspace && for i in 1 2 3 4 5; do lake exe cache get >/dev/null && exit 0; echo "cache get failed ($i), retrying" >&2; sleep 20; done; exit 1'
 as_lean bash -c 'cd ~/lean/workspace && lake build >/dev/null && lake build Mathlib >/dev/null'
 # One shared, read-only Mathlib (issue #205): the workspace's packages are renamed to
-# /opt/lean/packages/v4.34.1, still agent's (git refuses another user's repositories, and Lake
-# runs git in each) but with every write bit off, and linked back; /opt/lean/template/v4.34.1
+# /opt/lean/packages/v4.36.0, still agent's (git refuses another user's repositories, and Lake
+# runs git in each) but with every write bit off, and linked back; /opt/lean/template/v4.36.0
 # is written. Every Lean project links to them through lean-project: megabytes and seconds per
 # topic instead of 8 GB and minutes. `push_config.py --lean-shared` does the same on kept VMs.
 sudo install -m 0755 "$FILES/bin/lean-project" /usr/local/bin/lean-project
@@ -736,29 +918,45 @@ sudo /usr/bin/python3 /usr/local/bin/lean-project --install "$AGENT_HOME/lean/wo
 
 # --- 11. comparator, landrun, lean4export, nanoda (PM's AMI v2 list, item 4) -----------------
 # Root-owned binaries in /usr/local/lib/comparator, used through /usr/local/bin/comparator-run
-# (files/bin). Pins: comparator d03acab (its last commit on Lean v4.34.x; master has moved to
-# v4.35.0-rc3), built with lean-toolchain set to the workspace's v4.34.1, and lean4export from
-# its manifest (076e8e5, tag v4.34.0, which builds under v4.34.1): lean4export must match the
-# project's Lean to the patch release, or it fails with "incompatible header". landrun main
-# 811cfff (0.1.18, what comparator's README names), built with Go 1.27.1; nanoda 3a24072, built
-# with Rust 1.92.0 (25 s, 1.3 MB). Go, Rust and the sources are build-only and removed. landrun
-# targets Landlock ABI 9 (Linux 7.1); comparator already passes `--best-effort`, so no wrapper
-# is needed on older kernels. comparator's own suite runs with the real landrun below.
+# (files/bin). Pins: comparator 865edc14, its newest commit (Oct 14), whose only change is a
+# deprecation notice (comparator went into Lean's core as `lake comparator` in v4.35.0), built
+# with lean-toolchain set to the workspace's v4.36.0; lean4export df81913e, its tag v4.36.0-rc1
+# (it has no v4.36.0 tag), in place of the 5a9a355 (v4.35.0) of comparator's manifest, built by
+# Lake with that toolchain: lean4export must match the project's Lean to the patch release, or
+# it fails with "incompatible header" (#1539: on the development machine, Dec 14, both built in
+# 5 s and the suite passed 20/20). landrun main 811cfff (0.1.18, what comparator's README names),
+# built with Go 1.27.1; nanoda 3a24072, built with Rust 1.92.0 (25 s, 1.3 MB). Go, Rust and the
+# sources are build-only and removed. landrun targets Landlock ABI 9 (Linux 7.1); comparator
+# already passes `--best-effort`, so no wrapper is needed on older kernels. comparator's own
+# suite runs with the real landrun below. Lean v4.35 and later ship a `nanoda_bin` of their own,
+# which `lake env` puts first on PATH: comparator-run and the suite name this one
+# (COMPARATOR_NANODA).
 GO_VERSION=1.27.1
 GO_SHA256=63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445
 LANDRUN_COMMIT=811cfff51ceaf3d9843708aa6d22e9b84ccac8b4
-COMPARATOR_COMMIT=d03acab154d269c06e60e4de7e4cc85deebff94b
+COMPARATOR_COMMIT=865edc14486c3388e9225daa971da8e157488c3e
+LEAN4EXPORT_COMMIT=df81913eee5519d5a88ae5b0fd701b5298cc29ab
+# Python: the package $2 of the Lake manifest $1 at the commit $3 (Lake checks out the
+# manifest's `rev`; `lake update` would resolve the lakefile's branch again).
+PIN_PACKAGE='import json, sys
+path, name, rev = sys.argv[1:]
+data = json.load(open(path))
+[entry] = [p for p in data["packages"] if p["name"] == name]
+entry["rev"] = rev
+json.dump(data, open(path, "w"), indent=1)'
 RUSTUP_SHA256=dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71  # rustup-init 1.29.1
 RUST_VERSION=1.92.0
 NANODA_COMMIT=3a2407216ee84a75f9e1aead6803d0578be06ae7
 LIB=/usr/local/lib/comparator
 log "comparator $COMPARATOR_COMMIT"
-# $LIB/COMMIT records the comparator commit built (its version in tools.json), written only
-# after the suite below passed; another pin rebuilds (review on #480).
+# $LIB/COMMIT records the comparator commit built (its version in tools.json), and
+# $LIB/LEAN4EXPORT lean4export's commit and the toolchain both were built with, each written
+# only after the suite below passed; another pin rebuilds (review on #480).
 if ! [ -x "$LIB/comparator" ] || ! [ -x "$LIB/landrun" ] || ! [ -x "$LIB/lean4export" ] || ! [ -x "$LIB/nanoda_bin" ] \
-  || [ "$(cat "$LIB/COMMIT" 2>/dev/null)" != "$COMPARATOR_COMMIT" ]; then
+  || [ "$(cat "$LIB/COMMIT" 2>/dev/null)" != "$COMPARATOR_COMMIT" ] \
+  || [ "$(cat "$LIB/LEAN4EXPORT" 2>/dev/null)" != "$LEAN4EXPORT_COMMIT $LEAN_TOOLCHAIN" ]; then
   sudo install -d -m 0755 "$LIB"
-  work=$(mktemp -d)
+  work=$(mktemp -d -p "$SCRATCH")
   fetch_checked "$GO_SHA256" "$work/go.tar.gz" "https://go.dev/dl/go$GO_VERSION.linux-amd64.tar.gz"
   tar -xzf "$work/go.tar.gz" -C "$work"
   git clone -q https://github.com/Zouuup/landrun "$work/landrun"
@@ -780,18 +978,22 @@ if ! [ -x "$LIB/comparator" ] || ! [ -x "$LIB/landrun" ] || ! [ -x "$LIB/lean4ex
   rm -rf "$work"
   as_lean bash -c 'set -e; src=~/lean/.comparator-src; rm -rf "$src"
     git clone -q https://github.com/leanprover/comparator "$src"; git -C "$src" checkout -q "$1"
-    echo "$2" > "$src/lean-toolchain"; cd "$src" && lake build lean4export comparator >/dev/null' \
-    _ "$COMPARATOR_COMMIT" "$LEAN_TOOLCHAIN"
+    echo "$2" > "$src/lean-toolchain"; /usr/bin/python3 -c "$4" "$src/lake-manifest.json" lean4export "$3"
+    cd "$src" && lake build lean4export comparator >/dev/null
+    test "$(git -C .lake/packages/lean4export rev-parse HEAD)" = "$3"' \
+    _ "$COMPARATOR_COMMIT" "$LEAN_TOOLCHAIN" "$LEAN4EXPORT_COMMIT" "$PIN_PACKAGE"
   sudo install -m 0755 "$AGENT_HOME/lean/.comparator-src/.lake/build/bin/comparator" \
     "$AGENT_HOME/lean/.comparator-src/.lake/packages/lean4export/.lake/build/bin/lean4export" "$LIB/"
   # comparator's own suite with the real landrun, lean4export and nanoda on this kernel (the
-  # fleet's): 20/20 on the development machine (Linux 7.0, Landlock ABI 8) in 38 s.
-  out=$(as_lean env PATH="$LIB:$AGENT_HOME/.elan/bin:/usr/bin:/bin" \
+  # fleet's): 20/20 on the development machine for v4.36.0 (Linux 7.2, Landlock ABI 10) in 29 s,
+  # as for v4.34.1 (Linux 7.0, ABI 8) in 38 s.
+  out=$(as_lean env PATH="$LIB:$AGENT_HOME/.elan/bin:/usr/bin:/bin" COMPARATOR_NANODA="$LIB/nanoda_bin" \
     bash -c 'cd ~/lean/.comparator-src && lean --run runtests.lean' 2>&1) || true
   printf '%s\n' "$out" | tail -n 5
   grep -q "All tests passed" <<<"$out" || { echo "comparator's test suite failed" >&2; exit 1; }
   as_agent rm -rf "$AGENT_HOME/lean/.comparator-src"
   echo "$COMPARATOR_COMMIT" | sudo tee "$LIB/COMMIT" >/dev/null
+  echo "$LEAN4EXPORT_COMMIT $LEAN_TOOLCHAIN" | sudo tee "$LIB/LEAN4EXPORT" >/dev/null
 fi
 sudo install -m 0755 "$FILES/bin/comparator-run" /usr/local/bin/comparator-run
 echo "kernel $(uname -r), Landlock ABI $(python3 -c 'import ctypes; print(ctypes.CDLL(None).syscall(444, None, 0, 1))')"
@@ -809,7 +1011,7 @@ echo "kernel $(uname -r), Landlock ABI $(python3 -c 'import ctypes; print(ctypes
 log "Julia $JULIA_VERSION, Oscar $OSCAR_VERSION, HomotopyContinuation"
 JULIA_DIR=/opt/julia-$JULIA_VERSION
 if [ ! -x "$JULIA_DIR/bin/julia" ]; then
-  tmp=$(mktemp -d)
+  tmp=$(mktemp -d -p "$SCRATCH")
   fetch_checked "$JULIA_SHA256" "$tmp/julia.tar.gz" \
     "https://julialang-s3.julialang.org/bin/linux/x64/${JULIA_VERSION%.*}/julia-$JULIA_VERSION-linux-x86_64.tar.gz"
   sudo tar -xzf "$tmp/julia.tar.gz" -C /opt
@@ -891,7 +1093,6 @@ echo "the root file system holds $(used_mib) MiB"
 log "smoke test"
 fail=0
 check() { if "$@" >/dev/null 2>&1; then echo "ok   $*"; else echo "FAIL $*"; fail=1; fi; }
-warn() { if "$@" >/dev/null 2>&1; then echo "ok   $*"; else echo "WARN $*"; fi; }  # best effort
 # Without -f, so that a gprc (Ubuntu's /etc/gprc, a stray ~/.gprc) shows: a 60x60 identity
 # matrix must come back whole, unwrapped in colour codes, without the `[+++]` cut-off marker.
 GP_PLAIN='out=$(echo "matid(60)" | gp -q 2>/dev/null); n=$(printf "%s\n" "$out" | wc -l)
@@ -911,13 +1112,27 @@ check bash -c 'test "$(gp -q -f <<<"print(type(galoisgetpol(10,1)))" 2>/dev/null
 check bash -c 'test "$(gp -q -f <<<"print(type(nflist(\"A5\",[1,2000])))" 2>/dev/null)" = t_VEC'          # nflistdata
 check bash -c 'test "$(gap -q <<<"Print(Size(SmallGroup(8,3)), \"\\n\");" 2>/dev/null)" = 8'
 check as_agent bash -c "$AGENT_HOME/.local/bin/codex --version | grep -q '$CODEX_VERSION'"
+# Step 6's check again, before claude runs here; a mismatch stops the smoke test, so that no
+# claude below runs a binary it refused (Codex round 2 on #1393)
+if ! claude_pinned; then
+  echo "FAIL claude isn't the pinned binary (above), and no claude check runs"
+  echo "smoke test FAILED" >&2
+  exit 1
+fi
+echo "ok   claude $CLAUDE_VERSION is the pinned binary, SHA-256 $CLAUDE_SHA256"
 check as_agent bash -c "$AGENT_HOME/.local/bin/claude --version | grep -q '$CLAUDE_VERSION'"
 check as_agent "$AGENT_HOME/.local/bin/zab" --version
 check as_agent "$AGENT_HOME/venv/bin/python" -c "import cypari2"
 check sudo -u "$AGENT" sudo -n true
 check as_agent grep -q '^check_for_update_on_startup = false' "$codexrc"
 check as_agent grep -q '^\[mcp_servers\.lmfdb\]' "$codexrc"
-check as_agent bash -c "$AGENT_HOME/.local/bin/claude doctor </dev/null 2>&1 | grep -q 'Auto-updates: disabled'"
+# #1413: updates are off by DISABLE_UPDATES, not DISABLE_AUTOUPDATER alone, and the install
+# configuration step 6 wrote is the one this Claude Code expects of a native install; without it
+# the doctor warns "Running native installation but config install method is 'not set'".
+doctor=$(as_agent "$AGENT_HOME/.local/bin/claude" doctor </dev/null 2>&1) || true
+check grep -qxF 'Auto-updates: disabled (set by env: DISABLE_UPDATES)' <<<"$doctor"
+check grep -qxF 'Config install method: native' <<<"$doctor"
+check bash -c '! grep -i "install method is"' <<<"$doctor"
 check as_agent bash -c "$AGENT_HOME/.local/bin/claude mcp get lmfdb 2>/dev/null | grep -q '$LMFDB_MCP_URL'"
 if [ -n "$MAGMA_TARBALL" ]; then
   if [ -n "$MAGMA_LICENCE_SETUP" ]; then check systemctl is-active magma-licence.service; fi
@@ -944,10 +1159,8 @@ codex_bins="$codex_bins"' test -f "$1/$f" && test -x "$1/$f" || exit 1; n=$((n +
 codex_bins="$codex_bins"'; test "$n" -gt 0; }'
 check as_agent bash -c "$codex_bins" _ "$CODEX_DIR"
 check as_agent grep -q '^\[mcp_servers\.lean-lsp\]' "$codexrc"
-warn as_agent bash -c 'timeout 60 codex plugin list </dev/null 2>/dev/null | grep -q "lean4@lean4-skills"'
-# Claude: lean-lsp connects, the lean4 plugin is installed and enabled.
+# Claude: lean-lsp connects.
 check as_agent bash -c "$AGENT_HOME/.local/bin/claude mcp get lean-lsp 2>/dev/null | grep -q 'Status: .*Connected'"
-check as_agent bash -c "$AGENT_HOME/.local/bin/claude plugin list --json </dev/null 2>/dev/null | jq -e '.[] | select(.id == \"lean4@lean4-skills\" and .enabled)'"
 check as_agent test -s "$AGENT_HOME/.claude/CLAUDE.md"
 check as_agent test -s "$AGENT_HOME/.codex/AGENTS.md"
 # The service PATH push_config renders (item 6): python3 from the venv, lean and lake from elan.
@@ -976,8 +1189,10 @@ check as_lean lean-project --check --comparator --max-seconds 120
 # in a network namespace of its own, so with no network at all: Lake fetched nothing, and
 # ~/.cache/mathlib, deleted in step 12c, didn't come back, so nothing ran Mathlib's cache. The
 # scratch project goes at the exit, passed or not: its link first, never what it points to.
+# The trap's first command stands alone: with bash 5.2, a signal acted on just after a fork
+# gives it the status of the command cut, which would stop a chain there (#1374, #1388).
 LAKE_FRESH='d=$(mktemp -d) || exit 1
-end() { cd / && rm -f "$d/fresh/.lake/packages" && rm -rf "$d"; }; trap end EXIT
+end() { cd / || :; rm -f "$d/fresh/.lake/packages" && rm -rf "$d"; }; trap end EXIT
 lean-project "$d/fresh" && cd "$d/fresh" && timeout 900 lake build && test ! -e ~/.cache/mathlib'
 check sudo unshare --net -- runuser -u "$AGENT" -- env -i HOME="$AGENT_HOME" \
   PATH="$AGENT_HOME/.elan/bin:/usr/local/bin:/usr/bin:/bin" bash -c "$LAKE_FRESH"
@@ -993,7 +1208,7 @@ check as_agent bash -c "$OSCAR_SMOKE"
 HC_SMOKE='out=$(timeout 900 julia -e "using Oscar, HomotopyContinuation; println(Base.get_extension(Oscar, :HomotopyContinuationExt) !== nothing)" 2>&1) && out=$(tr -d "\r" <<<"$out") && test "$(tail -n1 <<<"$out")" = true && ! grep -q Precompiling <<<"$out"'
 check as_agent bash -c "$HC_SMOKE"
 check bash -c "/opt/certbot/bin/certbot --version 2>&1 | grep -q '$CERTBOT_VERSION' && /opt/certbot/bin/certbot --help all | grep -q -- --ip-address"
-check bash -c 'jq -e ".disableClaudeAiConnectors == true and .env.DISABLE_AUTOUPDATER == \"1\"" /etc/claude-code/managed-settings.json'
+check bash -c 'jq -e ".disableClaudeAiConnectors == true and .env.DISABLE_AUTOUPDATER == \"1\" and .env.DISABLE_UPDATES == \"1\"" /etc/claude-code/managed-settings.json'
 # #882: the requests that take Claude Code's own CA list trust the system store alone (step 6),
 # which agent reads: a certificate in its bundle, and hashed ones in the directory. An empty or
 # unreadable store would make Claude Code fall back to its bundled roots.
@@ -1027,8 +1242,11 @@ fi
 if as_agent test -d "$AGENT_HOME/.local/share/uv/python"; then
   TRUST_PATHS+=("$AGENT_HOME/.local/share/uv/python")
 fi
-# uv 0.13.4 or newer (step 4): its roots lack emSign ECC Root CA - G3 (#816).
-check as_agent bash -c "$UV_FLOOR_OK"
+# uv and uvx are step 4's pin, whose roots lack emSign ECC Root CA - G3 (#816, #1413).
+for tool in uv uvx; do
+  check as_agent bash -c 'test "$("$1" --version | cut -d" " -f2)" = "$2"' _ \
+    "$AGENT_HOME/.local/bin/$tool" "$UV_VERSION"
+done
 if trust=$(sudo /usr/bin/python3 -I "$FILES/bin/trust_stores.py" "${TRUST_PATHS[@]}" 2>&1); then
   printf 'ok   trust stores:\n%s\n' "$trust" | sed '2,$s/^/     | /'
 else
@@ -1068,7 +1286,7 @@ sudo rm -f /etc/apt/sources.list.d/macaulay2.sources
 # step 12b, and apt's goes again here.
 $APT clean
 as_agent "$AGENT_HOME/.local/bin/uv" cache clean -q 2>/dev/null || true
-sudo rm -rf /tmp/pari-src.* /tmp/zab-wheel.* "$AGENT_HOME/.cache/pip"
+sudo rm -rf /tmp/zab-build.* "$AGENT_HOME/.cache/pip"  # a killed run's too
 sudo journalctl --rotate --vacuum-time=1s >/dev/null 2>&1 || true
 # The smoke test ran claude as agent, which writes fresh machine/user ids into ~/.claude.json:
 # drop them again (PM review on #56), so that no two VMs share them.

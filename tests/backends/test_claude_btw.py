@@ -13,9 +13,11 @@ import re
 
 import pytest
 
-from backends.claude_backend_helpers import FIXTURES, calls, drain, make_backend
+from backends.claude_backend_helpers import calls, drain, make_backend
+from claude_recordings import FIXTURES, recording
 from zab.backends import claude as cb
 from zab.core.types import GitIdentity, SessionSpec, TurnCompleted, UserInput
+from zab.testing import fake_claude as fc
 
 pytestmark = pytest.mark.contract
 QUESTION = "what was the codeword?"
@@ -47,7 +49,7 @@ def side_calls(home) -> list[dict]:
 
 
 def test_every_flag_of_the_side_question_is_in_the_pinned_help():
-    """`claude --help` as recorded (`fixtures/claude/2.1.283/help.txt`)."""
+    """`claude --help` as recorded (`help.txt`, at `claude_recordings.RECORDED`)."""
     help_text = " ".join((FIXTURES / "help.txt").read_text().split())  # unwrapped
     offered = set(re.findall(r"(?<![\w-])--[a-z][a-zA-Z-]+", help_text))  # --allowedTools too
     config = cb.ClaudeConfig(allowed_tools=["Read"], disallowed_tools=["WebSearch"])
@@ -195,6 +197,7 @@ async def test_a_side_question_answers_from_the_session_and_saves_nothing(home):
     assert call["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"  # connectors off, as a turn
     assert call["env"]["ZAB_BOT"] is None and call["env"]["GIT_AUTHOR_NAME"] is None
     assert call["env"]["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] == "30000"  # as a turn (#1095, #1096)
+    assert call["env"][cb.TODO_TOOLS_ENV] is None  # no task tools, as a turn by default (#1065)
     assert argv[argv.index("--model") + 1] == "haiku"  # the session's model
     assert argv[argv.index("--permission-mode") + 1] == "dontAsk"  # not the session's
     assert read(transcript) == before  # never saved
@@ -205,11 +208,11 @@ async def test_a_side_question_answers_from_the_session_and_saves_nothing(home):
 
 
 async def test_a_side_question_while_a_turn_runs_leaves_it_running(home, monkeypatch):
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_FIXTURE", str(recording("simple")))
     backend = await started(home)
     sid = await session_with_a_turn(backend, home)
     monkeypatch.setenv("ZAB_FAKE_CLAUDE_HANG", "1")  # the next turn runs until stopped
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(recording("simple")))
     await backend.start_turn(sid, UserInput(text="long work", client_id="2"))
     session = backend._sessions[sid]
     async with asyncio.timeout(10):
@@ -256,19 +259,93 @@ async def test_a_side_question_that_times_out_is_stopped(home, monkeypatch):
 
 async def test_the_last_non_empty_result_is_the_answer(home, monkeypatch):
     """Resuming a session whose turn ran a background command: the CLI's task notification
-    and an empty `result` come first, then the answer in a second one (recorded on 2.1.283)."""
+    and an empty `result` come first, then the answer in a second one (recorded on 2.1.311)."""
     backend = await started(home)
     sid = await session_with_a_turn(backend, home)
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(FIXTURES / "background_resume.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(recording("background_resume")))
     answer = await backend.side_question(sid, QUESTION, timeout_s=30)
-    assert answer.startswith("I started a background shell command that sleeps for 4 minutes")
+    assert answer.startswith("I started the background command `sleep 240; echo built")
 
 
 async def test_a_failed_result_is_one_line(home, monkeypatch):
     backend = await started(home)
     sid = await session_with_a_turn(backend, home)
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(FIXTURES / "error.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(recording("error")))
     with pytest.raises(ValueError, match=r"^Claude couldn't answer \(other\): There's an issue"):
+        await backend.side_question(sid, QUESTION, timeout_s=30)
+
+
+LOGIN = r"^This agent isn't connected to your Claude subscription yet: send me !login"
+
+
+def signed_out(home, text: str, error: str = "authentication_failed") -> str:
+    """A side question's stream that fails, by default on sign-in, in the CLI's shape (the
+    `error` fixture up to `init`, then `fake_claude.error_records`): the API-error message with
+    that `error` code, the failed `result`, exit 1. The fixture's path."""
+    records = [json.loads(line) for line in recording("error").read_text().splitlines()]
+    init = next(i for i, r in enumerate(records) if (r.get("data") or {}).get("subtype") == "init")
+    tail = fc.error_records(records[init]["t"], text, error=error)
+    fixture = home["work"].parent / "side-signed-out.jsonl"
+    fixture.write_text("".join(json.dumps(r) + "\n" for r in [*records[: init + 1], *tail]))
+    return str(fixture)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Failed to authenticate: OAuth session expired and could not be refreshed",
+        "Invalid bearer token",
+    ],
+    ids=["failed-to-authenticate", "invalid-bearer-token"],
+)
+async def test_a_side_questions_sign_in_failure_asks_for_login(home, monkeypatch, text):
+    """#1439: the `!login` sentence, never the error's first line. The API-error code says it too
+    (the next test)."""
+    backend = await started(home)
+    sid = await session_with_a_turn(backend, home)
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", signed_out(home, text))
+    with pytest.raises(ValueError, match=LOGIN):
+        await backend.side_question(sid, QUESTION, timeout_s=30)
+
+
+@pytest.mark.parametrize(
+    ("result", "status"),
+    [("Request failed", None), ("", None), ("", 404)],
+    ids=["generic", "empty", "missing-model"],
+)
+async def test_a_side_questions_sign_in_failure_on_stderr_asks_for_login(
+    home, monkeypatch, result, status
+):
+    """Codex rounds 1 and 3 on #1633: the `result` says nothing of a sign-in, only stderr does;
+    also where its status is a missing model's."""
+    backend = await started(home)
+    sid = await session_with_a_turn(backend, home)
+    fixture = home["work"].parent / "side-stderr.jsonl"
+    _message, failed, end = fc.error_records(0.0, result, error="unknown", status=status)
+    stderr = {"kind": "stderr", "t": 0.0, "line": "API Error: 401 Unauthorized"}
+    fixture.write_text("".join(json.dumps(r) + "\n" for r in [failed, stderr, end]))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(fixture))
+    with pytest.raises(ValueError, match=LOGIN):
+        await backend.side_question(sid, QUESTION, timeout_s=30)
+
+
+@pytest.mark.parametrize(
+    ("error", "text", "said"),
+    [
+        # 2.1.283's text with none of `_AUTH_RE`'s words, shown as `other` before #1565
+        ("authentication_failed", "Authentication required · Sign in again to continue", LOGIN),
+        ("rate_limit", "You've hit your monthly spend limit.", r".*answer\. Usage limit reached"),
+        # a model that needs credits is no limit, as for a turn (#1077)
+        ("rate_limit", fc.CREDITS_TEXT, r".*answer \(other\): Fable requires usage credits"),
+    ],
+    ids=["sign-in", "spend-limit", "credits"],
+)
+async def test_a_side_question_reads_the_api_error_code(home, monkeypatch, error, text, said):
+    """#1565: `!btw` classifies a failure as a turn does, by the API error's code too."""
+    backend = await started(home)
+    sid = await session_with_a_turn(backend, home)
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", signed_out(home, text, error))
+    with pytest.raises(ValueError, match=said):
         await backend.side_question(sid, QUESTION, timeout_s=30)
 
 
@@ -287,8 +364,9 @@ async def test_a_fork_whose_first_turn_never_ran_is_asked_from_its_copy(home):
 
 async def test_a_side_question_takes_the_sessions_context_identity_and_connectors(home):
     """#1096: the turn's context prompt and commit attribution, and the turn's claude.ai
-    connectors, which change the tools in the request; the commit identity itself stays out."""
-    backend = make_backend(home, claudeai_connectors=True)
+    connectors and task tools (#1065), which change the tools in the request; the commit
+    identity itself stays out."""
+    backend = make_backend(home, claudeai_connectors=True, task_tools=True)
     await backend.start()
     await backend._events.get()
     who = GitIdentity("Claude · alice", "claude-alice-bot@example.zulipchat.com")
@@ -309,4 +387,5 @@ async def test_a_side_question_takes_the_sessions_context_identity_and_connector
     assert side_settings["autoMemoryDirectory"] == turn_settings["autoMemoryDirectory"]  # #1113
     assert call["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"] is None  # connectors on, as in the turn
     assert turn["env"]["ENABLE_CLAUDEAI_MCP_SERVERS"] is None
+    assert call["env"][cb.TODO_TOOLS_ENV] == turn["env"][cb.TODO_TOOLS_ENV] == "1"
     assert call["env"]["GIT_AUTHOR_NAME"] is None and turn["env"]["GIT_AUTHOR_NAME"] == who.name

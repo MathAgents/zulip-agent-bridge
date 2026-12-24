@@ -4,7 +4,8 @@
 the bot's keys used read-only. Every `INTERVAL` it reads, for each workshop of admin.toml:
 - **EC2,** in the workshop's region, through the role: its VMs as the starter decides a fleet VM
   (`starter.fleet_vm`), their state, launch time and type, every `PROTECT_EVERY` each one's
-  termination protection (`DescribeInstanceAttribute`, §5's Lifecycle statement), and every
+  termination protection (`DescribeInstanceAttribute`, §5's Lifecycle statement; `_protected`
+  spreads them over the passes), and every
   `VOLUME_EVERY` the size of their volumes (`DescribeVolumes`, §5's Read statement, #553), and
   the provisioned rate each was created at, if any (#1007), for the cost; where that read
   fails, the cost takes `launch.py`'s (`costs.VOLUME_GB`); matched to the roster's rows by
@@ -82,16 +83,22 @@ DOWN = frozenset({"unreachable", "stopped", "stopping", "starting"})
 #: The values of `status.py --json`'s VM (schema 1) that the console shows. `disk` is new in
 #: #552: a read kept from before it has none, and the console shows its percentage alone;
 #: `sentinel` in #588: none (null) reads `?`; `instance` in #998, the VM the read reached
-#: (`status.py`'s EC2 lookup), none (null) before it or without the lookup.
+#: (`status.py`'s EC2 lookup), none (null) before it or without the lookup; `settings` in #1163,
+#: the five rollout settings the VM's bridge reports, not shown yet;
+#: `tokens_last_hour` in #1108, which the console shows for an hour (`pages.current`).
 STATUS_KEYS = (
     "slug", "instance", "bridge", "sentinel", "zab_version", "codex_login", "claude_login",
     "git_push", "math_tools", "active_sessions", "running_turns", "last_activity", "load", "memory",
-    "disk_percent", "disk", "strained", "idle_stop", "doctor_failures", "last_error",
+    "disk_percent", "disk", "strained", "idle_stop", "doctor_failures", "last_error", "settings",
+    "tokens_last_hour",
 )  # fmt: skip
 MAX_ITEMS = 20  # list items kept of a VM's values
 MAX_CHARS = 300  # characters kept of a VM's string
 _TYPE = re.compile(r"[a-z0-9][a-z0-9.-]{0,40}", re.ASCII)  # an instance type, as named
 _REGION = re.compile(r"[a-z]{2}(?:-[a-z]+)++-[0-9]{1,2}", re.ASCII)  # an AWS region, as named
+#: The largest number `_loads` takes from a file: every whole number up to it is exact as a
+#: float, and `iso` can write it as a time (`time.gmtime` stops at about 6.8e16).
+LARGEST = 2**53
 _FEED = threading.Lock()
 
 
@@ -135,8 +142,28 @@ def write(path: Path, data: bytes, mode: int) -> None:
         raise
 
 
+def _known(number: float) -> float | str:
+    """`number`, or "?" when it isn't finite or is past `LARGEST`."""
+    return number if -LARGEST <= number <= LARGEST else "?"
+
+
+def _loads(data: str | bytes) -> Any:
+    """`json.loads`, but a number that isn't `_known` (`NaN`, `Infinity`, `1e400`, an int too
+    large for a float), which only a damaged file holds, reads as the text `?`: so no time,
+    value or cost of the snapshot is one, and none ends a pass (#1582). Not as null, which says
+    something in places: an `instance` of null is a read of the row's VM whichever it is (`of`),
+    which would let a handed-over VM's read stand for the new one's (Codex on #1619)."""
+    return json.loads(
+        data,
+        parse_int=lambda text: _known(int(text)),
+        parse_float=lambda text: _known(float(text)),
+        parse_constant=lambda name: _known(float(name)),
+    )
+
+
 def _read_json(path: str | Path, limit: int = 16 * 1024 * 1024) -> Any:
-    """The file's JSON, or None when it is missing, too large or not JSON."""
+    """The file's JSON (`_loads`), or None when it is missing, too large, nested past Python's
+    limit or not JSON."""
     try:
         with Path(path).open("rb") as f:
             data = f.read(limit + 1)
@@ -145,8 +172,8 @@ def _read_json(path: str | Path, limit: int = 16 * 1024 * 1024) -> Any:
     if len(data) > limit:
         return None
     try:
-        return json.loads(data)
-    except ValueError:
+        return _loads(data)
+    except (ValueError, RecursionError):
         return None
 
 
@@ -209,6 +236,11 @@ def note_status(state: str, workshop: str, answer: Any, now: float) -> None:
         write(path, json.dumps({"vms": entries}).encode(), 0o600)
 
 
+def _down(bridge: Any) -> bool:
+    """`DOWN`, for any value: a list, from a damaged file, can't be looked up in a set (#1627)."""
+    return isinstance(bridge, str) and bridge in DOWN
+
+
 def combine(
     old: dict[str, Any] | None, values: dict[str, Any], at: float, **extra: Any
 ) -> dict[str, Any] | None:
@@ -219,11 +251,11 @@ def combine(
     new dict: never one the snapshot is reading."""
     if old is None:
         return {**values, "at": at, **extra}
-    if values["bridge"] in DOWN:
+    if _down(values["bridge"]):
         if _tried(old) > at:
             return None
         return {**old, "tried": {"at": at, "bridge": values["bridge"]}}
-    if old.get("bridge") in DOWN:  # it holds no good read: it is itself a try
+    if _down(old.get("bridge")):  # it holds no good read: it is itself a try
         failed: Any = {"at": _time(old.get("at")), "bridge": old.get("bridge")}
         tried = old.get("tried")
         if isinstance(tried, dict) and _time(tried.get("at")) > failed["at"]:
@@ -239,7 +271,9 @@ def combine(
 
 
 def _time(value: Any) -> float:
-    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0.0
+    """A time in epoch seconds; 0.0, no time, for anything else, as a number not `_known`."""
+    number = isinstance(value, int | float) and not isinstance(value, bool)
+    return float(value) if number and _known(value) == value else 0.0
 
 
 def cost_line(state: str, workshop: str, now: float) -> str | None:
@@ -299,18 +333,11 @@ class Volume(NamedTuple):
 
 
 class Aws:
-    """EC2 through the role, read only: one client per region (`provider.ec2`'s settings)."""
+    """EC2 through the role, read only: one client per region, never one without credentials
+    (`starter.Clients`; `provider.ec2`'s settings)."""
 
     def __init__(self) -> None:
-        self.clients: dict[str, Any] = {}
-
-    def client(self, region: str) -> Any:
-        if region not in self.clients:
-            boto3, config = starter.sdk()
-            retries = {"total_max_attempts": 2}
-            settings = config(connect_timeout=10, read_timeout=20, retries=retries)
-            self.clients[region] = boto3.client("ec2", region_name=region, config=settings)
-        return self.clients[region]
+        self.client = starter.Clients(attempts=2).client
 
     def describe(self, region: str, filters: list[dict]) -> list[dict]:
         return starter.Ec2(self.client(region)).describe(filters)
@@ -346,20 +373,35 @@ def _epoch(value: Any) -> float | None:
     return None
 
 
+def _elastic(raw: dict) -> bool:
+    """Whether the instance holds an Elastic IP: a public address that EC2 doesn't show as
+    `amazon`'s, as one AWS assigned for this run is (`IpOwnerId`; an Elastic IP's is an account).
+    One whose owner isn't shown counts, so that the estimate is never too low for it (#1408)."""
+    held = [n for n in raw.get("NetworkInterfaces") or [] if isinstance(n, dict)]
+    held += [p for n in held for p in n.get("PrivateIpAddresses") or [] if isinstance(p, dict)]
+    links = [h.get("Association") or {} for h in held]
+    return bool(
+        provider._ips(raw) - {a.get("PublicIp") for a in links if a.get("IpOwnerId") == "amazon"}
+    )
+
+
 def ec2_vm(raw: dict) -> dict[str, Any]:
     """What the collector keeps of DescribeInstances' instance (a `starter.fleet_vm`)."""
     tags = {t.get("Key"): t.get("Value") for t in raw.get("Tags") or [] if isinstance(t, dict)}
+    tag = str(tags.get("participant", ""))
     mappings = [m for m in raw.get("BlockDeviceMappings") or [] if isinstance(m, dict)]
     attached = [_epoch((m.get("Ebs") or {}).get("AttachTime")) for m in mappings]
     volumes = [(m.get("Ebs") or {}).get("VolumeId") for m in mappings]
     return {
         "instance": str(raw.get("InstanceId")),
-        "tag": str(tags.get("participant", "")).strip(),
+        "tag": tag.strip(),
+        "raw_tag": tag,  # as `owner_problem` reads it
         "state": str((raw.get("State") or {}).get("Name")),
         "type": str(raw.get("InstanceType") or "?"),
         "launched": _epoch(raw.get("LaunchTime")),
         "created": min((t for t in attached if t is not None), default=None),
         "ips": sorted(provider._ips(raw)),
+        "elastic": _elastic(raw),
         "volumes": sorted(v for v in volumes if isinstance(v, str) and v),
     }
 
@@ -450,6 +492,7 @@ class Collector:
         self.rows: dict[str, list[dict[str, str]]] = {}  # per workshop: its roster's rows
         self.vms: dict[str, list[dict[str, Any]]] = {}  # per workshop: the last EC2 read
         self.ec2: dict[str, dict[str, Any]] = {}
+        #: each VM's termination protection as last read, and its turn before that read
         self.protection: dict[str, tuple[float, bool | None]] = {}
         #: per workshop: when its volumes were last read, the IDs asked, and the sizes then
         self.sizes: dict[str, tuple[float, frozenset[str], dict[str, Volume]]] = {}
@@ -488,6 +531,8 @@ class Collector:
         return snapshot
 
     def _secrets(self) -> None:
+        """The registry read again when a secret's file changes: added to, never replaced, as
+        the bot's is, so a replaced secret's old value stays redacted until the restart (#1300)."""
         zuliprcs, files = secret_files(self.config, self.paths)
         seen = []
         for path in [*zuliprcs, *files]:
@@ -497,7 +542,7 @@ class Collector:
             except OSError:
                 seen.append((str(path),))
         if tuple(seen) != self._signature:
-            self.scrubber.set_secrets(read_secrets(zuliprcs=zuliprcs, files=files))
+            self.scrubber.add_secrets(read_secrets(zuliprcs=zuliprcs, files=files))
             self._signature = tuple(seen)
 
     def _ec2(self, ws: Workshop, now: float) -> None:
@@ -520,16 +565,39 @@ class Collector:
             self.ec2.setdefault(ws.name, {"at": None})["error"] = starter.aws_code(exc)
             LOG.warning("%s: EC2 not read (%s)", ws.name, starter.aws_code(exc))
             return
-        by_ip = {r["ip"]: r["slug"] for r in rows if r.get("ip")}
-        slugs = {r["slug"] for r in rows}
-        by_spare_ip = {ip: name for name, ip in spares.items()}
+        # a row named by its instance has that VM alone (#917; Codex on #1311): first, and its
+        # slug's tag on another VM never makes that one its; the others by the tag, then the
+        # Elastic IP, but where that is on a VM no other such row's tag claims, it alone is
+        # theirs, and an old VM that still has their tag is not (Codex on #1654). A row's
+        # `instance`, and in a roster that has one a row's address too, finds only a VM whose tag
+        # `_takes` accepts: the row's slug in any case, a spare's name or the tag in the row's
+        # `host` (#1627)
+        hosts = {r["ip"]: r for r in rows if r.get("ip") and not r.get("instance")}
+        slugs = {r["slug"] for r in rows if not r.get("instance")}
+        by_spare = {iid or ip: name for name, (iid, ip) in spares.items()}
         vms = [ec2_vm(raw) for raw in listed if starter.fleet_vm(raw, ws)]
         sizes = self._sizes(ws, vms, now)
-        for vm in vms:
-            tag = vm["tag"].lower()
-            row = tag if tag in slugs else next(filter(None, map(by_ip.get, vm["ips"])), None)
+        tags = {vm["instance"]: vm["raw_tag"] for vm in vms}
+        cells = [r for r in rows if r.get("instance")]
+        by_id = {
+            r["instance"]: r["slug"] for r in cells
+            if r["instance"] in tags and _takes(r, tags[r["instance"]])
+        }  # fmt: skip
+        ats = [
+            next((row["slug"] for row in filter(None, map(hosts.get, vm["ips"]))
+                  if not cells or _takes(row, vm["tag"])), None)
+            for vm in vms
+        ]  # fmt: skip
+        placed = {
+            at for vm, at in zip(vms, ats, strict=True)
+            if vm["instance"] not in by_id and vm["tag"].lower() not in slugs - {at}
+        }  # fmt: skip
+        for vm, at in zip(vms, ats, strict=True):
+            tag, named = vm["tag"].lower(), [vm["instance"], *vm["ips"]]
+            row = at if tag not in slugs else tag if tag == at or tag not in placed else None
+            row = by_id.get(vm["instance"]) or row
             spare = tag if SPARE_RE.fullmatch(tag) else None
-            spare = spare or next(filter(None, map(by_spare_ip.get, vm["ips"])), None)
+            spare = spare or next(filter(None, map(by_spare.get, named)), None)
             vm["kind"] = "participant" if row else "spare" if spare else "unlisted"
             vm["slug"] = row or spare or vm["tag"]
             vm["protected"] = self._protected(ws, vm["instance"], now)
@@ -560,7 +628,12 @@ class Collector:
         return sizes
 
     def _protected(self, ws: Workshop, instance: str, now: float) -> bool | None:
-        at, value = self.protection.get(instance, (-PROTECT_EVERY, None))
+        """Its termination protection, read when it is first seen, then every `PROTECT_EVERY`, a
+        call each. The VMs take turns, one pass after another, so that the pass which first sees
+        a fleet is the only one that reads it all (#918). A VM's turn is fixed, and `at` is the
+        last one before its read, so its next read comes no later for it."""
+        turn = len(self.protection) * INTERVAL % PROTECT_EVERY
+        at, value = self.protection.get(instance, (turn, None))
         if now - at < PROTECT_EVERY:
             return value
         try:
@@ -569,7 +642,7 @@ class Collector:
             code = starter.aws_code(exc)
             LOG.warning("%s: protection of %s not read (%s)", ws.name, instance, code)
             value = None
-        self.protection[instance] = (now, value)
+        self.protection[instance] = (now - (now - at) % PROTECT_EVERY, value)
         return value
 
     def _feeds(self) -> None:
@@ -589,7 +662,7 @@ class Collector:
                 if isinstance(entry, dict) and _time(entry.get("at")):
                     self._merge(ws.name, [entry], _time(entry["at"]), "!status")
                     tried = entry.get("tried")  # a later read that found the VM down
-                    if isinstance(tried, dict) and tried.get("bridge") in DOWN:
+                    if isinstance(tried, dict) and _down(tried.get("bridge")):
                         down = {"slug": entry.get("slug"), "bridge": tried["bridge"]}
                         self._merge(ws.name, [down], _time(tried.get("at")), "!status")
 
@@ -691,7 +764,7 @@ class Collector:
                 LOG.warning("%s: the sweep failed (%s)", ws.name, type(exc).__name__)
             vms = vms if isinstance(vms, list) else []
             self._merge(ws.name, vms, at, "sweep")
-            answered = {vm.get("slug") for vm in vms if isinstance(vm, dict)}
+            answered = [vm.get("slug") for vm in vms if isinstance(vm, dict)]
             with self.lock:
                 for slug in slugs if not user else ():  # left out: it may lack the read user
                     old = self.status.get(f"{ws.name}/{slug}")
@@ -714,7 +787,7 @@ class Collector:
             env = {"PATH": "/usr/bin:/bin", "HOME": self.paths.state, "LANG": "C.UTF-8"}
             out = self.run(argv, env | {"TMPDIR": tmp}, tmp)
         try:
-            answer = json.loads(out)
+            answer = _loads(out)
         except ValueError:
             return []
         return answer.get("vms") if isinstance(answer, dict) else []
@@ -728,7 +801,7 @@ class Collector:
         written = written if isinstance(written, int | float) else None
         entries = {
             e["name"]: e
-            for e in waker.get("workshops") or []
+            for e in _items(waker.get("workshops"))
             if isinstance(e, dict) and isinstance(e.get("name"), str)
         }
         workshops = {}
@@ -737,7 +810,8 @@ class Collector:
             opted = None if written is None else _opted(entries.get(ws.name) or {})
             workshops[ws.name] = self._workshop(ws, opted, now)
             kind, since = wakerdown.state(self.paths.waker, config, ws.name, now)
-            workshops[ws.name]["waker_down"] = iso(since) if kind == wakerdown.DOWN else None
+            down = iso(since) or "?"  # "?": down, and nothing says since when
+            workshops[ws.name]["waker_down"] = down if kind == wakerdown.DOWN else None
         self.history.prune(now)
         return {
             "schema": 1,
@@ -820,6 +894,26 @@ class Collector:
             self.sweeps.shutdown(wait=False, cancel_futures=True)
 
 
+def _items(value: Any) -> list[Any]:
+    """A list of the waker's status file; none for any other value, from a damaged file (#1627)."""
+    return value if isinstance(value, list) else []
+
+
+def _owns(row: dict[str, str], tag: str) -> bool:
+    """Whether a VM tagged `participant=<tag>` may be the roster row's: the row's slug, a spare's
+    name (a VM handed over by hand) or the tag recorded in the row's `host`; any other tag means
+    that the roster names the wrong VM. `aws_common.owner_problem`'s rule, which `!status`
+    applies; a test compares the two over a table of tags and hosts."""
+    return tag == row["slug"] or bool(SPARE_RE.fullmatch(tag)) or row.get("host") == f"ws-{tag}"
+
+
+def _takes(row: dict[str, str], tag: str) -> bool:
+    """`_owns`, or the row's own slug in another case, a tag from before slugs: hers as the
+    match by the tag alone has it, though `!status` refuses that VM.
+    Refused here too, an old VM with her tag would be shown in its place (Codex on #1700)."""
+    return _owns(row, tag) or tag.lower() == row["slug"]
+
+
 def of(values: dict[str, Any] | None, instance: str) -> bool:
     """Whether a VM's values were read from `instance`, or from a VM unknown (`instance` null:
     a read before #998, or without status.py's EC2 lookup): not when they name another (Codex
@@ -832,7 +926,7 @@ def _tried(values: dict[str, Any]) -> float:
     """When a VM's values were last read, or a read of them last tried."""
     tried = values.get("tried")
     at = tried.get("at") if isinstance(tried, dict) else None
-    return max(float(values.get("at") or 0), float(at or 0))
+    return max(_time(values.get("at")), _time(at))
 
 
 def _opted(waker: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -840,7 +934,7 @@ def _opted(waker: dict[str, Any]) -> dict[str, dict[str, Any]]:
     last, its last wake attempt, and when it checked."""
     out: dict[str, dict[str, Any]] = {}
     checked = waker.get("checked_at")
-    for bot in waker.get("bots") or []:
+    for bot in _items(waker.get("bots")):
         if not isinstance(bot, dict) or not isinstance(bot.get("instance"), str):
             continue
         entry = out.setdefault(bot["instance"], {"opted_in": True, "last_wake": None})

@@ -4,7 +4,9 @@ Every remote command is an argument vector, joined with `shlex.join` for the VM'
 text reaches that shell unquoted. A few steps need a pipeline or a loop: those are fixed
 literals in this repository (`Vm.script`), and their inputs travel as positional arguments
 (`bash -c LITERAL bash ARG…`), never spliced into the script. The connection is pinned to the
-host key in the rig's `known_hosts`, with the rig's own key, and forwards nothing.
+host key in the rig's `known_hosts`, with the rig's own key, and forwards nothing. A VM the
+roster names by its instance (#917) has its key recorded under the instance (`alias`), as the
+admin scripts pin it (`admin_common.ssh_options`), whatever address it has at this start.
 
 A command whose connection failed before it ran is tried again (#517 item 4: connections from
 the development machine that never reached the VM, most likely packet loss on its path, behind a
@@ -179,13 +181,22 @@ class Vm:
         log: Callable[[str], None] = say,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        alias: str = "",
     ) -> None:
         self.host = str(ipaddress.ip_address(host))  # an address, never a name to resolve
         if any(c in str(known_hosts) for c in '"\r\n'):
             raise ValueError("known_hosts path must not contain quotes or newlines")
+        if alias and not re.fullmatch(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})", alias):
+            raise ValueError(f"not an instance ID to pin the host key under: {alias[:40]!r}")
+        self.alias = alias  # the instance its key is recorded under (#917), or "": the address
         self.key, self.known_hosts, self.user, self.runner = key, known_hosts, user, runner
         self.log, self.sleep, self.clock = log, sleep, clock
         self._uid: int | None = None
+
+    def at(self, address: str) -> None:
+        """The VM answers at `address` now: the one AWS gave it at its latest start, without an
+        Elastic IP (#917). Its key stays pinned as before (`alias`)."""
+        self.host = str(ipaddress.ip_address(address))
 
     def ssh_argv(self, remote: Sequence[str]) -> list[str]:
         """`ssh … user@host -- <remote joined>`; `remote` must be a list or a tuple."""
@@ -197,6 +208,8 @@ class Vm:
             *("-o", f"ConnectTimeout={CONNECT_TIMEOUT_S}", "-o", "StrictHostKeyChecking=yes"),
             *("-o", f'UserKnownHostsFile="{self.known_hosts}"'),
             *("-o", "GlobalKnownHostsFile=/dev/null"),
+            *(("-o", f"HostKeyAlias={self.alias}") if self.alias else ()),
+            *("-o", "CheckHostIP=no", "-o", "UpdateHostKeys=no"),  # as admin_common's
             *("-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes"),
             f"{self.user}@{self.host}",
             "--",

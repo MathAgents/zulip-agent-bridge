@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""`roster_import.py --roster R --input U [--dry-run] [--zuliprc PROV] [--org ORG] --tag K=V…
---region RG [--retired FILE] [--workshop-roster WS=ROSTER…]` (ADMIN §3.1).
+"""`roster_import.py --roster R --input U --out-dir OUT [--dry-run] [--zuliprc PROV] [--org ORG]
+--tag K=V… --region RG [--retired FILE] [--workshop-roster WS=ROSTER…]` (ADMIN §3.1).
 
 Replaces the roster's participant rows (README.md §4) with an organizer's upload, the CSV of
 `!roster import`, and prints the diff the plan shows: rows added, changed column by column, and
@@ -13,12 +13,18 @@ new e-mail clears `zulip_invite`, the old address's record. ADMIN §3.1 has the 
 as a keyword (`RESERVED_SLUGS`) included; a new row taking a slug that another workshop on the
 server uses or a retired one (`--workshop-roster`, `--retired`, ADMIN §2.1); a region that is not
 the workshop's (`--region`, ADMIN §2.6); a duplicate in the result; removing or renaming a row
-that has a VM (in the roster or in EC2), a participant on Zulip (a `zulip_user_id`,
-`zulip_invite = joined`, or a user with its address), an open invitation, a provisioned
-repository or a recorded login holding anything on it, since its slug, re-added for someone
-else, would get `<slug>-sandbox` and `<org>/<slug>`; changing a VM's region; and a rebind (ADMIN
-§2.5), until stage 3: a new `email` for a row on Zulip, a new `github` whose recorded login has
-access to `<org>/<slug>` or an open invitation to it, or is malformed.
+that has or had a VM (in the roster, whose `host` a teardown keeps, or in EC2), a participant on
+Zulip (a `zulip_user_id`, `zulip_invite = joined`, or a user with its address), bots or a
+sandbox that its own records show (a key in `--out-dir`, a `zulip_channel_id`: `on_zulip`,
+#1561), an open invitation, a provisioned repository or a recorded login holding anything on
+it, since its slug, re-added for someone else, could get its bots, `<slug>-sandbox` and
+`<org>/<slug>`; changing the region of a row that has or had a VM; and a rebind (ADMIN §2.5),
+until stage 3: a new `email` for a row on Zulip, a new `github` whose recorded login has access
+to `<org>/<slug>` or an open invitation to it, or is malformed. A row taken out or renamed
+whose slug a bot or a sandbox is named after, with nothing recorded for the row, gets a
+`warning:` line and no refusal (`leftovers`, #1561), and so does a new row whose slug a bot, a
+sandbox or a key in `--out-dir` is still named after, which `!provision zulip` may give it, by
+the same rule (#1545, #1561, ADMIN §3.1).
 
 An e-mail change of a row not on Zulip is accepted while an invitation to the old address is
 open, if `GET /invites` lists it (the invitations the key controls: its own, or every one for an
@@ -29,10 +35,12 @@ server's, so when another workshop's row has the old address (`--workshop-roster
 invitation it is can't be told: refused, for a deployer (`elsewhere_check`).
 
 The live checks: `GET /users` and `GET /invites` with `--zuliprc` (an address hidden from the
-key makes "nobody has it" unprovable, so it refuses), the old login's permission and
-invitations with `GH_TOKEN` (a 404 counts only when it proves nothing is held), and EC2 for an
-instance with the `--tag` scope and `participant=<slug>` in the row's region (or `--region`).
-They run for the rows they concern, again on apply, and a check that cannot be made refuses.
+key makes "nobody has it" unprovable, so it refuses), the bots' keys in `--out-dir`, the old
+login's permission and invitations with `GH_TOKEN` (a 404 counts only when it proves nothing is
+held), and EC2 for an instance with the `--tag` scope and `participant=<slug>` in the row's
+region (or `--region`). They run for the rows they concern, again on apply, and a check that
+cannot be made refuses. Then, when nothing is refused, `GET /bots` and `GET /streams` with
+`--zuliprc` for the warnings, whose failure is one warning more (#1561).
 The roster is written atomically with a `.bak` (`write_roster`), and only if it is still the
 file this run read. It is personal data: never committed, and nothing here prints a key. An
 upload that changes no row writes nothing; its dry run exits 3 (`NOTHING`), which the admin bot
@@ -52,7 +60,7 @@ import re
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -61,7 +69,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from admin_common import (
     ROSTER_COLUMNS,
     check_duplicates,
+    found,
     keep_until_value,
+    keys_dir,
     load_roster,
     load_zuliprc,
     read_roster,
@@ -70,7 +80,7 @@ from admin_common import (
     validate_row,
     write_roster,
 )
-from aws_common import Ec2, add_tag_argument, parse_tags
+from aws_common import Ec2, add_tag_argument, parse_tags, roster_locked
 from launch import legacy_tags
 from provision_repos import (
     _LOGIN_RE,
@@ -81,7 +91,16 @@ from provision_repos import (
     github_token,
     normalize_login,
 )
-from zulip_provision import ZulipAdmin, _user_email, open_invitations, recorded_id
+from zulip_provision import (
+    BOT_KINDS,
+    ZulipAdmin,
+    _user_email,
+    bot_full_name,
+    channel_name,
+    find_channel,
+    open_invitations,
+    recorded_id,
+)
 
 #: What an organizer supplies (ORGANIZERS §3.1, ADMIN §3.1); `slug` is the key. `keep_until`, a
 #: kept VM's end (ADMIN §11.5, #570), is `!keep-until`'s too.
@@ -95,7 +114,7 @@ SHARED_COLUMNS = frozenset({"region", "repo", "github", "keep_until"})
 CASELESS_COLUMNS = frozenset({"email", "github"})
 #: Filled by the scripts (README.md §4): always the current roster's.
 SCRIPT_COLUMNS = frozenset(
-    {"host", "ip", "host_keys", "zulip_user_id", "zulip_invite", "zulip_channel_id"}
+    {"host", "ip", "instance", "host_keys", "zulip_user_id", "zulip_invite", "zulip_channel_id"}
     | {"repo_status", "github_invite"}
     | {"name", "excluded"}  # roster_sync.py's (#627): kept from the current roster
 )
@@ -104,7 +123,7 @@ SCRIPT_COLUMNS = frozenset(
 #: command, and `!rollout v0.2.3 alice steer` must not sweep in a participant named `steer`.
 #: Copied, since the `workshop/` scripts do not import `zab.admin`; a test keeps the two equal.
 RESERVED_SLUGS = frozenset(
-    {"all", "spares", "hold", "protect", "lean-shared", "restart-codex"}
+    {"all", "spares", "hold", "protect", "lean-shared", "restart-codex", "if-idle"}
     | {"invites-only", "no-invite", "unsynced", "steer", "idle-stop", "multi-party", "raw-log"}
     | {"unmentioned", "claude-effort"}  # !rollout's (#1098)
     | {"export"}  # !retire's (#559)
@@ -133,6 +152,43 @@ SANDBOX = (
 REPOSITORY = (
     "removing or renaming it is refused (a new row with its slug would inherit its repository "
     "and the work in it); remove it by hand after teardown"
+)
+#: A row with a `host`, which `launch.py` writes once its VM runs: its teardown keeps it, so the
+#: refusal stands after it, and the row stays, as a retired one does (ADMIN §3.3, #1545). A row
+#: with an `ip` and no `host` (a hand edit) is told to tear its VM down, as before: its teardown
+#: releases the address and clears the `ip`, and nothing of it is left (Codex on #1554).
+STAYS = (
+    "removing or renaming it is refused, after a teardown too, so that its slug goes to nobody "
+    "else; keep it in the CSV, under its slug, and send !roster import again"
+)
+#: A row whose own records show bots or a sandbox (`on_zulip`'s records: a key in `out/`, a
+#: `zulip_channel_id`; #1561), which this workshop's `!provision zulip` made for its slug and
+#: may give, by name, to a new row with it (`ensure_bot` reuses the provisioner's own bots,
+#: `GET /bots`, and `find_channel` a channel it sees); no bot verb deletes either. The row
+#: stays, as `!roster remove` and the sync keep it (`roster_sync.holds`).
+ON_ZULIP = (
+    "removing or renaming it is refused, so that no new row with its slug may get its bots and "
+    "sandbox; keep it in the CSV, under its slug, and send !roster import again"
+)
+#: A bot or a sandbox named after a slug with nothing recorded for its row (#1561): a leftover of
+#: the slug's earlier life, which the row doesn't hold and which exists with or without it, so a
+#: warning, never a refusal (`leftover`), for a row taken out or renamed and for a row added
+#: alike: one rule. `!roster remove` and the sync keep such a row (`roster_sync.holds`): they
+#: act on rows nobody named (decision 7852642936 on #1583). A roster made again under the same
+#: slugs can get its own back, as the admin suite's fixed rows do at each run (ADMIN §3.1).
+LEFTOVER = "!provision zulip may give it to a row with the slug"
+#: Why a row taken out or renamed is refused when a check can't be made (fail closed).
+UNREAD = "removing it: cannot check its bots' keys, VM, address and login"
+#: Its tail for a row taken out or renamed.
+TAKEN_OUT = (
+    "nothing recorded for the row holds it, so the CSV takes the row out or renames it all the same"
+)
+#: Its tail for a row added (#1561, item 2).
+ADDED = "if it is not theirs, reject this plan and give the row another slug"
+#: Its region, the record of where its VM is or was (workshop/aws/README.md, "Regions").
+REGION_KEPT = (
+    "its recorded region never changes (workshop/aws/README.md); leave its region empty in the "
+    "CSV, which keeps it, and send !roster import again"
 )
 #: Every state but `terminated`: a stopped or half-launched VM still belongs to its slug.
 VM_STATES = ("pending", "running", "shutting-down", "stopping", "stopped")
@@ -166,6 +222,11 @@ class Checks(Protocol):
     def github_hold(self, slug: str, login: str) -> str:
         """What `login` holds on the row's repository `<org>/<slug>`: `access`, `invited` (an
         open invitation) or ""; `NoRepository` when the token sees no such repository."""
+        ...
+
+    def names(self) -> tuple[frozenset[str], list[dict[str, Any]]]:
+        """What the key sees named after slugs, for the warnings (#1561): every bot's full name,
+        casefolded (`bot_names`), and the channels (`GET /streams`)."""
         ...
 
 
@@ -207,23 +268,23 @@ class LiveChecks:
         self.zuliprc, self.org, self.scope, self.env = zuliprc, org, dict(scope), env
         self.make_ec2 = make_ec2
         self._zulip: tuple[frozenset[str], dict[str, list[Any]], int] | None = None
+        self._users: list[dict[str, Any]] | Exception | None = None  # `GET /users`, once
+        self._reads: dict[str, Any] = {}  # each Zulip read's answer, or its failure (`_once`)
         self._github: StrictGitHub | None = None
         self._ec2: dict[str, Any] = {}
 
     def _admin(self) -> ZulipAdmin:
         if not self.zuliprc:
-            raise LookupError("no --zuliprc to look addresses up in Zulip")
+            raise LookupError("no --zuliprc to look anything up in Zulip")
         return ZulipAdmin(*load_zuliprc(self.zuliprc))
 
     def _view(self) -> tuple[frozenset[str], dict[str, list[Any]], int]:
         """(every address the key sees, the open invitations' ids by address, how many humans'
         addresses are hidden)."""
         if self._zulip is None:
-            admin = self._admin()
-            try:
-                users, invited = admin.users(), open_invitations(admin, time.time())
-            finally:
-                admin.close()
+            users, invited = self._once(
+                "view", lambda admin: (self._listing(admin), open_invitations(admin, time.time()))
+            )
             # a null `delivery_email` is an address the key cannot see, and `email` then a
             # synthetic one (DECISIONS, 2026-10-04); before feature level 163 there is no such
             # key, and `email` is the address
@@ -235,6 +296,40 @@ class LiveChecks:
             emails = frozenset(_user_email(u) for u in users) - {""}
             self._zulip = emails, invited, hidden
         return self._zulip
+
+    def _once(self, name: str, read: Callable[[ZulipAdmin], Any]) -> Any:
+        """`read` with a client of its own, closed, made once a run: its answer, or the failure
+        it raises again for every row after, so that a read that fails makes no more requests,
+        each row refused, and never runs into Zulip's rate limit (Codex round 3 on #1583)."""
+        if name not in self._reads:
+            try:
+                admin = self._admin()
+                try:
+                    self._reads[name] = read(admin)
+                finally:
+                    admin.close()
+            except Exception as exc:  # fail closed, each time asked
+                self._reads[name] = exc
+        if isinstance(self._reads[name], Exception):
+            raise self._reads[name]
+        return self._reads[name]
+
+    def _listing(self, admin: ZulipAdmin) -> list[dict[str, Any]]:
+        """`GET /users`, once a run, its failure too, as `_once` keeps a read's (Codex round 4
+        on #1583): the address checks and the names share it."""
+        if self._users is None:
+            try:
+                self._users = admin.users()
+            except Exception as exc:  # fail closed, each time asked
+                self._users = exc
+        if isinstance(self._users, Exception):
+            raise self._users
+        return self._users
+
+    def names(self) -> tuple[frozenset[str], list[dict[str, Any]]]:
+        return self._once(
+            "names", lambda admin: (bot_names(admin, self._listing(admin)), admin.streams())
+        )
 
     def zulip_user(self, email: str) -> bool:
         emails, _, hidden = self._view()
@@ -273,6 +368,47 @@ class LiveChecks:
         return self._github.hold(self.org, slug, login)
 
 
+def bot_names(admin: ZulipAdmin, users: list[dict[str, Any]]) -> frozenset[str]:
+    """Every bot's full name the key sees, casefolded: the listing's (`GET /users`), and its own
+    bots' (`GET /bots`), which the listing may leave out (#396)."""
+    bots = {str(u.get("full_name", "")).casefold() for u in users if u.get("is_bot")}
+    bots |= {str(b.get("full_name", "")).casefold() for b in admin.bots()}
+    return frozenset(bots - {""})
+
+
+def on_zulip(
+    row: Mapping[str, str],
+    out_dir: pathlib.Path,
+    names: tuple[frozenset[str], list[dict[str, Any]]] | None = None,
+) -> Iterator[tuple[bool, str]]:
+    """What holds the row on Zulip's side, in words, in `roster_sync.holds`' order, each with
+    whether the row's own records show it (True: a bot's key in `out/`, its `zulip_channel_id`)
+    or a name alone (False: a bot or a channel of its names among `names`, the key's bots, any
+    owner's, and its channels; looked for only when `names` is given). Lazy, so that `holds`
+    reads no more than its first, as before #1561; each caller decides on what it finds
+    (`removal`, `leftovers`). `!provision zulip` made them, or may reuse them for a row with the
+    slug, its own bots alone. Raises when a path of `out/` that it reads can't be read: any
+    error but a missing path (`found`, through `keys_dir`'s choice too; #1587)."""
+    slug = slug_of(dict(row))
+    path, _ = keys_dir(out_dir, row, strict=True)
+    bots, streams = names or (frozenset(), [])
+    for kind in BOT_KINDS:
+        if found(path / f"{kind}.zuliprc"):
+            yield True, f"its {kind} bot's key is in out/{path.name}/"
+        elif names is not None and bot_full_name(kind, slug).casefold() in bots:
+            yield False, f"a bot named {bot_full_name(kind, slug)} exists"
+    if (row.get("zulip_channel_id") or "").strip():
+        yield True, f"its sandbox is recorded (zulip_channel_id {row['zulip_channel_id']})"
+    elif names is not None and find_channel(streams, slug, "") is not None:
+        yield False, f"#{channel_name(slug)} exists"
+
+
+def leftover(slug: str, what: str, then: str) -> str:
+    """A `warning:` line's words for a bot or a sandbox named after `slug` that nothing
+    recorded for its row holds (`LEFTOVER`), with what follows for the row (`then`)."""
+    return f"{slug}: {what}: {LEFTOVER}; {then}"
+
+
 # ------------------------------------------------------------------------------------ upload
 
 
@@ -293,7 +429,9 @@ def read_upload(path: str) -> tuple[list[dict[str, str]], frozenset[str], list[s
     # an uploaded `slug_given` too (reviewer on #317)
     at = names.index("slug")
     cells = [line[at].strip() if at < len(line) else "" for line in lines[1:]]
-    parsed = read_roster(path)
+    # its `instance`, a script column, is the current roster's whatever the upload holds
+    # (SCRIPT_COLUMNS): never checked here, as the e-mail is (Codex round 8 on #1322)
+    parsed = read_roster(path, instances=False)
     if len(parsed) != len(cells):
         raise ValueError("the rows do not parse consistently")
     rows: list[dict[str, str]] = []
@@ -365,9 +503,35 @@ class Import:
     revoke: list[tuple[str, str]] = field(default_factory=list)  # (slug, old e-mail), #322
 
 
+def records_vm(row: Mapping[str, str]) -> bool:
+    """Whether the row records a VM now: an `ip` or an `instance`, `actions.Row.launched`'s test
+    (#917)."""
+    return bool((row.get("ip") or "").strip() or (row.get("instance") or "").strip())
+
+
 def launched(row: Mapping[str, str]) -> bool:
-    """Whether the row has a VM: `launch.py` records its `host` and `ip`."""
-    return bool(row.get("host") or row.get("ip"))
+    """Whether the roster records a VM for the row, now or before: its `host` (`ws-<slug>`),
+    which a teardown, `!retire`'s too, keeps (#604), so that `launch.py` leaves the row alone
+    (ADMIN §3.3), or its `ip`. No import, sync or rename frees such a row's slug while it is
+    true. A row with an `instance` alone, from a launch that failed before `launch.py` wrote
+    the `host`, is EC2's to decide by its tag in its region, as before #1545: a teardown can't
+    clear an instance EC2 no longer lists, so a refusal without the lookup could last for good
+    (Codex on #1554)."""
+    return bool((row.get("host") or "").strip() or (row.get("ip") or "").strip())
+
+
+def vm_words(row: Mapping[str, str], hint: str = "") -> str:
+    """`launched` in words (#1545): `has a VM (<host or ip><hint>)` while the row
+    records one, else `keeps its host (<host><hint>), with no VM in the roster`, what the
+    roster records and no more: a teardown keeps the host, and so do `launch.py` and
+    `adopt_spare.py` on a row named by its address alone that another VM has now
+    (`_forget_stale`), whose own VM may still be there (Codex on #1554); "" for neither."""
+    if not launched(row):
+        return ""
+    host, ip = (row.get("host") or "").strip(), (row.get("ip") or "").strip()
+    if records_vm(row):
+        return f"has a VM ({host or ip}{hint})"
+    return f"keeps its host ({host}{hint}), with no VM in the roster"
 
 
 def same(column: str, old: str, new: str) -> bool:
@@ -479,11 +643,8 @@ def check_change(
 ) -> Verdict:
     if change.column == "region":
         where = change.old or region
-        if launched(old):
-            return (
-                change,
-                f"{slug}: has a VM: its recorded region never changes (workshop/aws/README.md)",
-            )
+        if said := vm_words(old):  # a teardown keeps the host, and the region with it (#1545)
+            return change, f"{slug}: {said}: {REGION_KEPT}"
         try:
             tag = vm_check(slug, old, where, checks)
         except Exception as exc:  # fail closed
@@ -500,24 +661,34 @@ def check_change(
 
 
 def removal(
-    slug: str, row: Mapping[str, str], to: str | None, checks: Checks, region: str
+    slug: str,
+    row: Mapping[str, str],
+    to: str | None,
+    checks: Checks,
+    region: str,
+    out_dir: pathlib.Path,
 ) -> str | None:
     """Why removing or renaming the row is refused, or None.
 
     A row stays while it has a VM (in the roster, or in EC2 after a launch that failed half-way),
-    a participant on Zulip, an open invitation, a provisioned repository, or a login holding
-    anything on it: its slug, re-added for someone else, would get `<slug>-sandbox` or
-    `<org>/<slug>` and what is in them (79b78ba; codex rounds 4 and 6, reviewer on #317)."""
+    a participant on Zulip, bots or a sandbox its own records show (`on_zulip` without the
+    names, so no Zulip read: #1561), an open invitation, a provisioned repository, or a login
+    holding anything on it: its
+    slug, re-added for someone else, could get its bots, `<slug>-sandbox` or `<org>/<slug>` and
+    what is in them (79b78ba; codex rounds 4 and 6, reviewer on #317). A row with a `host` stays
+    after its teardown too, which keeps it (#1545, `STAYS`)."""
     hint = f", renamed to {to}?" if to else ""
     teardown = "removing or renaming it is refused; tear it down first"
-    if launched(row):
-        return f"{slug}: has a VM ({row.get('host') or row.get('ip')}{hint}): {teardown}"
+    if said := vm_words(row, hint):
+        return f"{slug}: {said}: {STAYS if (row.get('host') or '').strip() else teardown}"
     where = row.get("region") or region
     try:
         if why := bound(row):
             return f"{slug}: {why}{hint}: {SANDBOX.format(slug=slug)}"
         if provisioned(row):
             return f"{slug}: provision_repos.py ran for it{hint}: {REPOSITORY}"
+        if record := next(on_zulip(row, out_dir), None):  # its records: no Zulip read
+            return f"{slug}: {record[1]}{hint}: {ON_ZULIP}"
         if tag := vm_check(slug, row, where, checks):
             return f"{slug}: a VM tagged participant={tag} is in {where}{hint}: {teardown}"
         held = address_check(row["email"], checks) if row.get("email") else ""
@@ -526,7 +697,7 @@ def removal(
             held = f"login {holds}"
     except Exception as exc:  # fail closed
         why = redact(str(exc))
-        return f"{slug}: removing it: cannot check its VM, address and login: {why}"
+        return f"{slug}: {UNREAD}: {why}"
     if held == "user":
         return f"{slug}: a Zulip user has its address{hint}: {SANDBOX.format(slug=slug)}"
     if held == "invited":
@@ -550,7 +721,7 @@ def taken_slugs(retired: str | None, workshops: list[str]) -> dict[str, str]:
         ws, _, path = spec.partition("=")
         if not _WORKSHOP_RE.match(ws) or not path:
             raise ValueError(f"--workshop-roster {spec!r}: expected WS=ROSTER")
-        for row in read_roster(path):
+        for row in read_roster(path, ips=False):
             if slug := slug_of(row):
                 taken.setdefault(slug, ws)
     return taken
@@ -566,7 +737,7 @@ def taken_addresses(workshops: list[str]) -> dict[str, str]:
         ws, _, path = spec.partition("=")
         if not _WORKSHOP_RE.match(ws) or not path:
             raise ValueError(f"--workshop-roster {spec!r}: expected WS=ROSTER")
-        for row in read_roster(path):
+        for row in read_roster(path, ips=False):
             if email := (row.get("email") or "").strip().casefold():
                 found.setdefault(email, ws)
     return found
@@ -599,19 +770,80 @@ def taken_refusal(slug: str, ws: str) -> str:
     return f"{slug} is in {ws}; a slug is never shared between workshops (ADMIN §2.1)"
 
 
+def names_or_none(
+    checks: Checks, rows: Iterator[Mapping[str, str]], out_dir: pathlib.Path
+) -> tuple[frozenset[str], list[dict[str, Any]]] | None:
+    """`checks.names()`, for `leftovers`. When that read fails: None if one of `rows` now has
+    records that `removal` didn't find (a key written since) or that can't be read, so that
+    `leftovers` refuses it with no names, as `removal` would; else the failure again, its one
+    warning (Codex on #1583)."""
+    try:
+        return checks.names()
+    except Exception:
+        for row in rows:
+            try:
+                if next(on_zulip(row, out_dir), None):
+                    return None
+            except Exception:  # records that can't be read: `leftovers` refuses the row
+                return None
+        raise
+
+
+def leftovers(
+    rows: list[tuple[str, Mapping[str, str], str, str]], checks: Checks, out_dir: pathlib.Path
+) -> tuple[list[str], list[str]]:
+    """The warnings and the refusals of the rows added, taken out or renamed (each its slug, the
+    row, a rename's hint, and what follows for it: `ADDED` or `TAKEN_OUT`), read only when
+    nothing is refused, the one case whose warnings are shown, with one read of the names
+    whatever the rows (#1561, ADMIN §3.1):
+    - a bot, a sandbox or, for a row added, a key in `out/` named after its slug: a `warning:`
+      line, by one rule (`leftover`);
+    - for a row taken out, a record after all (a key written since `removal` read none), or
+      records that can't be read now: refused, as `removal` refuses them (Codex on #1583);
+    - names that can't be read, or the `out/` of a row added: a `warning:` line, no refusal."""
+    taken_out = (row for _, row, _, then in rows if then == TAKEN_OUT)  # what refuses
+    try:
+        names = names_or_none(checks, taken_out, out_dir)
+    except Exception as exc:  # a warning: a failed read of the names refuses nothing
+        why = "checked: " + redact(str(exc))
+        return [
+            f"what is named after the slugs of the rows it adds or takes out can't be {why}"
+        ], []
+    lines, refused = [], []
+    for slug, row, hint, then in rows:
+        try:
+            held = list(on_zulip(row, out_dir, names))  # all: a record after a name counts
+        except Exception as exc:
+            why = redact(str(exc))
+            if then == TAKEN_OUT:  # fail closed, as `removal`
+                refused.append(f"{slug}: {UNREAD}: {why}")
+            else:  # a row added, of which main read nothing
+                lines.append(f"{slug}: what is named after its slug can't be checked: {why}")
+            continue
+        record = next((what for recorded, what in held if recorded), None)
+        if record and then == TAKEN_OUT:
+            refused.append(f"{slug}: {record}{hint}: {ON_ZULIP}")
+        elif held:  # a row added: its key first, which refuses it once imported
+            lines.append(leftover(slug, (record or held[0][1]) + hint, then))
+    return lines, refused
+
+
 def plan_import(
     current: list[dict[str, str]],
     upload: list[dict[str, str]],
     columns: frozenset[str],
     checks: Checks,
     region: str,
+    out_dir: pathlib.Path,
     taken: Mapping[str, str] | None = None,
     elsewhere: Mapping[str, str] | None = None,
 ) -> Import:
     """The new roster and its diff: the upload's rows in its order, each keeping the current
     row's other columns, then the current rows without a slug; refusals collected, not raised.
-    `elsewhere`: the other workshops' addresses (`taken_addresses`)."""
+    `elsewhere`: the other workshops' addresses (`taken_addresses`). The rows added, taken out
+    or renamed get their `leftovers` only when nothing is refused."""
     imp = Import()
+    warn: list[tuple[str, Mapping[str, str], str, str]] = []  # added, taken out or renamed
     present = {slug_of(r): r for r in current if slug_of(r)}
     for up in upload:
         slug = slug_of(up)
@@ -626,6 +858,7 @@ def plan_import(
             added = [Change(c, "", row[c]) for c in INPUT_COLUMNS[1:] if row.get(c)]
             imp.added.append((slug, added))
             imp.rows.append(row)
+            warn.append((slug, row, "", ADDED))
             continue
         row = dict(old)
         changes = []
@@ -663,8 +896,10 @@ def plan_import(
         elif slug not in kept:
             imp.removed.append(slug)
             to = new_slugs.get(row.get("email", "").casefold())
-            if refusal := removal(slug, row, to, checks, region):
+            if refusal := removal(slug, row, to, checks, region, out_dir):
                 imp.refusals.append(refusal)
+            else:
+                warn.append((slug, row, f", renamed to {to}?" if to else "", TAKEN_OUT))
     try:
         for row in imp.rows:
             if slug_of(row):
@@ -672,6 +907,10 @@ def plan_import(
         check_duplicates(imp.rows)
     except ValueError as exc:
         imp.refusals.append(str(exc))
+    if warn and not imp.refusals:
+        warned, refused = leftovers(warn, checks, out_dir)
+        imp.warnings += warned
+        imp.refusals += refused
     return imp
 
 
@@ -766,6 +1005,7 @@ def main(argv: list[str] | None = None, *, checks: Checks | None = None) -> int:
     )
     parser.add_argument("--roster", required=True)
     parser.add_argument("--input", required=True, help="the organizer's CSV")
+    parser.add_argument("--out-dir", required=True, help="the bots' keys, out/<slug>/ (#1561)")
     parser.add_argument("--dry-run", action="store_true", help="print the diff, write nothing")
     parser.add_argument("--zuliprc", help="provisioner zuliprc, to check an e-mail change")
     parser.add_argument(
@@ -808,7 +1048,8 @@ def main(argv: list[str] | None = None, *, checks: Checks | None = None) -> int:
         print(f"roster: {exc}", file=sys.stderr)
         return 2
     checks = checks or LiveChecks(args.zuliprc, args.org, scope)
-    imp = plan_import(current, upload, columns, checks, args.region, taken, elsewhere)
+    out_dir = pathlib.Path(args.out_dir)
+    imp = plan_import(current, upload, columns, checks, args.region, out_dir, taken, elsewhere)
     imp.warnings[:0] = warnings
     if imp.refusals:
         for refusal in imp.refusals:
@@ -823,12 +1064,17 @@ def main(argv: list[str] | None = None, *, checks: Checks | None = None) -> int:
         print("dry run: nothing written")
         return 0
     try:
-        if digest(args.roster) != before:
-            print("refused: the roster changed during the import; nothing written", file=sys.stderr)
+        changed = "refused: the roster changed during the import; nothing written"
+        if digest(args.roster) != before:  # before a revocation, which can't be undone
+            print(changed, file=sys.stderr)
             return 1
         if not revoke(imp, checks):
             return 1
-        write_roster(args.roster, imp.rows)
+        with roster_locked(args.roster):  # never over Zulip's calls above: so, checked again
+            if digest(args.roster) != before:
+                print(changed, file=sys.stderr)
+                return 1
+            write_roster(args.roster, imp.rows)
     except OSError as exc:
         print(f"roster NOT written: {exc}", file=sys.stderr)
         return 1

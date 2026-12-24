@@ -680,7 +680,7 @@ async def test_an_age_that_fails_fails_the_backup(site, how):
     assert record["outcome"] == "failed" and re.match(said, record["reason"])
     assert site.realm.uploads == {} and dms(site) == []
     new = {p.relative_to(site.tmp).as_posix() for p in site.tmp.rglob("*")} - before
-    ours = r"state/(runs|tmp|audit\.jsonl|state\.db)\b"  # the bot's own
+    ours = r"state/(runs|tmp|audit\.jsonl|state\.db|hold-answer|hold\.capable)\b"  # (#1298)
     left = {n for n in new if not re.match(ours, n)}
     assert left == {"ws/harvard-2026/out/known_hosts", "calls.jsonl"}
     assert not [t for t in threading.enumerate() if isinstance(t, backup._Drain)]  # all read

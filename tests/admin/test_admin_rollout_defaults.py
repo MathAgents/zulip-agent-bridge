@@ -10,6 +10,7 @@ import pytest
 from zab.admin.actions import (
     IDLE_STOP_DEFAULT,
     STARTS_STOPPED,
+    ActionError,
     Live,
     build,
     digests,
@@ -18,6 +19,7 @@ from zab.admin.actions import (
 )
 from zab.admin.fleet import ApplyEnd, Ledger
 
+from .botkit import fake_wheel
 from .test_admin_actions import FLEET, OUT, ROLL, START, WHL, command
 
 #: The plan's notes on the five settings a rollout writes (#1147, `kept.notes`), which come
@@ -91,7 +93,7 @@ def layout(tmp_path):
 
     wheels = tmp_path / "wheels"
     wheels.mkdir()
-    (wheels / "zulip_agent_bridge-0.2.2-py3-none-any.whl").write_bytes(b"wheel")
+    fake_wheel(wheels / "zulip_agent_bridge-0.2.2-py3-none-any.whl")
     (tmp_path / "waker").mkdir()
     return Layout(
         wheels=str(wheels), retired=str(tmp_path / "r.txt"), waker=str(tmp_path / "waker")
@@ -138,6 +140,11 @@ def test_the_rows_whose_waker_is_on_are_read_from_its_config(layout, tmp_path):
     assert waker_rows(str(tmp_path / "id.toml"), "harvard-2026") == {"dave": D}
     (tmp_path / "list.toml").write_text(CONFIG.replace(f'"{A}"', f'["{A}"]', 1))
     assert waker_rows(str(tmp_path / "list.toml"), "harvard-2026") == {"dave": D}
+    # nested past Python's limit; a bot named by a number of 5000 digits, which `str` refuses
+    (tmp_path / "deep.toml").write_text(f"x = {'[' * 5000}{']' * 5000}\n")
+    assert waker_rows(str(tmp_path / "deep.toml"), "harvard-2026") is None
+    (tmp_path / "digits.toml").write_text(CONFIG.replace('"codex-alice"', f"0x{'f' * 5000}"))
+    assert waker_rows(str(tmp_path / "digits.toml"), "harvard-2026") == {"dave": D}
     # a config past the bound is never read in part, whatever its first MiB says
     big = CONFIG + "\n".join(f"# {'x' * 100}" for _ in range(11000)) + "\n"
     assert len(big.encode()) > 1024 * 1024
@@ -153,19 +160,42 @@ def test_a_rollout_without_the_words_applies_both_defaults(layout):
     names, which push_config.py checks on the VM; the plan says it all."""
     waker(layout)
     action = make("!rollout v0.2.2 all", layout)
-    every = "--only alice --only bob --only carol --only dave"
+    every = "--only alice --only bob --only dave"  # carol has no VM (#1559)
     woken = f"--has-waker alice={A} --has-waker dave={D}"
-    assert action.steps[0].argv == push(layout, f"{DEFAULTS} {woken} {every}")
+    assert action.steps[1].argv == push(layout, f"{DEFAULTS} {woken} {every}")
     assert others(action) == (
         "**Shared Mathlib (default):** set up as `lean-shared` does on each VM whose Mathlib "
         "isn't shared yet; a VM that has it is only probed, one with no Lean workspace noted.",
         IDLE_NOTE,
-        "Not on bob, carol: the waker isn't on there. The waker first: `!waker on bob carol`, "
-        "then this rollout again, or `!idle-stop 60 bob carol`, which turns it on even where "
-        "it was off on purpose.",
+        "Not on bob: the waker isn't on there. The waker first: `!waker on bob`, then this "
+        "rollout again, or `!idle-stop 60 bob`, which turns it on even where it was off on "
+        "purpose.",
         "The dry run shows every step the defaults may take, as on a new VM.",
         STARTS_STOPPED,  # #995
     )
+
+
+def test_a_rollout_first_refreshes_the_wakers_copies_of_the_keys(layout):
+    """#1489: push_waker.py --refresh, before the VMs, for its rows whose waker is on, whatever
+    its words; its dry run is the list without `--apply`. It names no alerts channel: it opts
+    nobody in. No step where no row's waker is on, or the config can't be read, which is said."""
+    assert len(make("!rollout v0.2.2 all", layout).steps) == 2  # no config: no waker
+    waker(layout)
+    for words in ("", " idle-stop=60 lean-shared", " if-idle"):
+        steps = make(f"!rollout v0.2.2 all{words}", layout).steps
+        assert [next(w for w in s.argv if w.endswith(".py")).rsplit("/", 1)[1] for s in steps] == [
+            "push_waker.py", "push_config.py", "status.py",
+        ]  # fmt: skip
+        argv = steps[0].argv
+        assert argv == (*steps[0].dry_run, "--apply") and "--refresh" in argv
+        assert argv[-5:] == ("--only", "alice", "--only", "dave", "--apply")
+        assert "--organizers-channel" not in argv and "--region" in argv and "--tag" in argv
+        assert not steps[0].tolerated
+    assert len(make("!rollout v0.2.2 bob", layout).steps) == 2  # his waker isn't on
+    waker(layout, "[[workshop]\n")
+    action = make("!rollout v0.2.2 all idle-stop=60", layout)
+    assert len(action.steps) == 2
+    assert any("aren't refreshed: its config can't be read" in note for note in action.notes)
 
 
 @pytest.mark.parametrize(
@@ -184,7 +214,7 @@ def test_a_rollout_without_the_words_applies_both_defaults(layout):
 def test_explicit_words_keep_their_meaning(layout, words, middle, notes):
     waker(layout)
     action = make(f"!rollout v0.2.2 bob dave {words}", layout)
-    assert action.steps[0].argv == push(layout, f"{middle} --only bob --only dave")
+    assert action.steps[1].argv == push(layout, f"{middle} --only bob --only dave")
     assert len(others(action)) == notes + 1  # and the stopped VMs' (#995)
 
 
@@ -194,8 +224,8 @@ def test_without_any_waker_the_note_names_the_rows(layout):
     action = make("!rollout v0.2.2 all", layout)
     assert "--has-waker" not in action.steps[0].argv
     assert (
-        "Not on alice, bob, carol, dave: the waker isn't on there. The waker first: "
-        "`!waker on all`, then this rollout again, or `!idle-stop 60 alice bob carol dave`, "
+        "Not on alice, bob, dave: the waker isn't on there. The waker first: "
+        "`!waker on all`, then this rollout again, or `!idle-stop 60 alice bob dave`, "
         "which turns it on even where it was off on purpose."
     ) in action.notes
     many = dataclasses.replace(FLEET, rows=FLEET.rows + tuple(
@@ -254,6 +284,24 @@ def test_a_late_joiner_gets_the_defaults_after_the_waker(layout):
                                         start=False)  # fmt: skip
     assert action.steps[6].argv == push(layout, f"{tail} --only carol", start=False)
     assert len(others(action)) == 2 and "Not on" not in " ".join(action.notes)
+
+
+def test_a_row_opted_in_alone_keeps_its_waker_on_its_new_vm(layout):
+    """#1407, item 11: the fleet's waker isn't on, carol's is, and her entry names the VM that the
+    spare replaces: the chain opts the new one in, as with the whole fleet's."""
+    fleet = dataclasses.replace(FLEET, waker=False, settings=())
+    whole = adopt(layout, dataclasses.replace(fleet, waker=True))
+    waker(layout, CONFIG.replace(X, C))  # both her bots, one VM
+    assert [s.argv for s in adopt(layout, fleet).steps] == [s.argv for s in whole.steps]
+    quiet = dataclasses.replace(
+        fleet, workshop=dataclasses.replace(FLEET.workshop, alerts_channel=None)
+    )
+    with pytest.raises(ActionError, match=r"^the row's waker is on, and this workshop has no "):
+        adopt(layout, quiet)
+    waker(layout, "not = [toml")  # unreadable: as without it, and said (the review of #1750, N2)
+    unread = adopt(layout, fleet)
+    assert len(unread.steps) == len(whole.steps) - 1
+    assert unread.notes[-1].startswith("Not on carol: the waker's config can't be read. The waker ")
 
 
 def test_a_late_joiner_without_the_fleets_waker_gets_no_idle_stop(layout):

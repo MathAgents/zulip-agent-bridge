@@ -14,6 +14,7 @@ COMMANDS = {
     "doctor": "zab.commands.doctor",
     "run": "zab.commands.run",
     "status": "zab.commands.status",
+    "gate": "zab.commands.gate",
     "service": "zab.commands.service",
     "setup-repo": "zab.tools.setup_repo",
     "preflight": "zab.tools.preflight",

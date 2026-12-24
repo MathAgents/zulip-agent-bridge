@@ -304,8 +304,89 @@ def test_wait_ssh_has_one_deadline():
     def sleep(s):
         clock[0] += s
 
-    up = sis.wait_ssh(["a", "b"], probe=lambda ips: set(), clock=lambda: clock[0], sleep=sleep)
-    assert up == set() and sis.WAIT_S <= clock[0] < sis.WAIT_S + 6
+    up = sis.wait_ssh(
+        ["i-a", "i-b"], read=lambda: {"i-a": ONE}, probe=lambda ips: set(),
+        clock=lambda: clock[0], sleep=sleep,
+    )  # fmt: skip
+    assert up == {} and sis.WAIT_S <= clock[0] < sis.WAIT_S + 6
+
+
+def test_wait_ssh_tries_the_address_each_round_reads():
+    """#917: an address AWS assigns comes with the start and changes at each: a spare without
+    one yet is read again, and tried at the address the latest read shows."""
+    reads = iter([{}, {"i-a": ONE}, RuntimeError("Throttling"), {"i-a": TWO, "i-b": THREE}])
+    tried: list[list[str]] = []
+
+    def read():
+        answer = next(reads)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def probe(ips):
+        tried.append(sorted(ips))
+        return {TWO, THREE} & set(ips)
+
+    up = sis.wait_ssh(["i-a", "i-b"], read=read, probe=probe, sleep=lambda s: None)
+    assert up == {"i-a": TWO, "i-b": THREE} and tried == [[ONE], [TWO, THREE]]
+
+
+def test_a_spare_with_an_instance_id_is_found_by_it_at_its_new_address():
+    """#917: the entry's `instance_id` names the spare's VM, which AWS gave another address at
+    its start than the one recorded (THREE, here, another VM's now); one whose instance a roster
+    row names is a participant's VM (handed over by hand), whatever its address."""
+    spares = {
+        "nt-agents-2026/us-west-2/zab-spare-1": {**SPARES["nt-agents-2026/us-west-2/zab-spare-1"],
+                                                 "ip": THREE, "instance_id": "i-0aaa"},
+        "nt-agents-2026/us-west-2/zab-spare-2": {"name": "zab-spare-2", "ip": TWO,
+                                                 "instance_id": "i-0bbb", "host_keys": "x"},
+    }  # fmt: skip
+    rows = roster_rows(ROSTER.replace("ip,region", "ip,region,instance") + "bob,,,9,,i-0bbb\n")
+    ec2 = FakeEc2(("i-0aaa", ONE, "running", "zab-spare-1"), ("i-0ccc", THREE, "running", "x"))
+    ssh, lines = FakeSsh(), []
+    code = sis.give(
+        ec2, rows, spares, ["zab-spare-1", "zab-spare-2"], minutes=10, scope=SCOPE,
+        region="us-west-2", runner=ssh, probe=set, log=lines.append, sleep=lambda s: None,
+    )  # fmt: skip
+    assert code == 0 and lines == [
+        "skip zab-spare-2: its instance is bob's (handed over): a participant's VM",
+        "zab-spare-1 i-0aaa: idle stop after 10 min (a spare's), installed",
+        "installed 1, skipped 1, failed 0",
+    ]
+    assert ssh.remotes(ONE) and not ssh.remotes(THREE)
+    # an entry from before #154, found at its address: its instance is bob's (Codex on #1311)
+    rows = roster_rows(ROSTER.replace("ip,region", "ip,region,instance") + "bob,,,9,,i-0aaa\n")
+    lines.clear()
+    sis.give(
+        ec2, rows, SPARES, ["zab-spare-1"], minutes=10, scope=SCOPE, region="us-west-2",
+        runner=ssh, probe=set, log=lines.append, sleep=lambda s: None,
+    )  # fmt: skip
+    assert lines[0] == "skip zab-spare-1: its instance is bob's (handed over): a participant's VM"
+
+
+def test_a_spare_whose_host_keys_a_row_holds_and_one_without_an_address():
+    """#1406, items 2 and 3: a spare whose fingerprints alice's row holds, at whatever address,
+    was handed to her by hand and never marked: her VM gets no spare's idle stop. One recorded
+    stopped, without an address, is found by its instance."""
+    key = "nt-agents-2026/us-west-2/zab-spare-1"
+    spares = {key: {**SPARES[key], "ip": "", "instance_id": "i-0aaa"}}
+    ec2 = FakeEc2(RUNNING)
+
+    def give(keys: str) -> tuple[int, str]:
+        rows, lines = [{**roster_rows(ROSTER)[0], "host_keys": keys}], []
+        code = sis.give(
+            ec2, rows, spares, ["zab-spare-1"], minutes=10, scope=SCOPE, region="us-west-2",
+            runner=FakeSsh(), probe=set, log=lines.append, sleep=lambda s: None,
+        )  # fmt: skip
+        return code, lines[0]
+
+    held = "its host keys are alice's (handed over): a participant's VM"
+    assert give(FINGERPRINT) == (0, f"skip zab-spare-1: {held}")
+    installed = "zab-spare-1 i-0aaa: idle stop after 10 min (a spare's), installed"
+    assert give("SHA256:alices") == (0, installed)
+    del spares[key]["instance_id"]
+    neither = "no instance or address in spares.json: rerun launch.py"
+    assert give("") == (0, f"skip zab-spare-1: {neither}")
 
 
 def test_the_vm_at_the_address_must_be_the_spares():

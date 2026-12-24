@@ -84,7 +84,8 @@ class FakeHost:
     systemctl, the journal and HTTP answered by a fake staged server and a fake service. The
     staged server serves the probe's share from `bare`, the scratch repository, until a recheck
     finds its ref gone. `fail` breaks a part: of the staged server, `start`, `serve`, `css`,
-    `inactive`, `selftest`, `gone`, `gone-kept` (says it removed the probe, and leaves it),
+    `days` (stops for its number of days), `inactive`, `selftest`, `gone`, `gone-kept` (says it
+    removed the probe, and leaves it),
     `listing`, `recheck`, `served` (serves a revoked share); of the service after the switch,
     `restart`, `inactive-new`, `css-new`, `rendering`, `selftest-new`, `unknown`; and
     `rollback`, its restart after a rollback. The selftest runs `after_selftest(work)` when it
@@ -164,6 +165,10 @@ class FakeHost:
     def restart_staged(self) -> bool:
         if "start" in self.fail:
             return False
+        if "days" in self.fail:  # as the server does, status 78
+            said = "not a number of days: ZAB_FILES_SNAPSHOT_DAYS='0': give 1 " + "x" * 700
+            self.log(staged.STAGED, said)
+            return True
         self.active[staged.STAGED] = True
         if "serve" not in self.fail:
             self.log(staged.STAGED, f"serving the repositories of {ORG}")

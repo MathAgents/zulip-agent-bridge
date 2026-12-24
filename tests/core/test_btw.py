@@ -13,12 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from test_fork import FIXTURES, KINDS, OWNER, STORY, git, parent
+from test_fork import KINDS, OWNER, STORY, git, parent
 from test_fork import make_rig as make_rig
 from test_peer_context import enable_peer, peer_message
 from test_session import actor as actor
 from test_session import send
 
+from claude_recordings import recording
 from zab.backends import claude as cb
 from zab.core import btw
 from zab.core import types as t
@@ -162,7 +163,7 @@ async def test_btw_while_a_turn_runs_takes_no_slot_and_leaves_it_running(
 ):
     rig = await make_rig(kind, slots=1)  # the running turn holds the only slot
     row = await parent(rig)
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(FIXTURES / "simple.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(recording("simple")))
     rig.hold(True, monkeypatch)
     await rig.say(STORY)
     await rig.held(STORY)
@@ -238,9 +239,7 @@ async def test_refusals_and_the_dm(make_rig, kind, monkeypatch):
     await rig.say("!btw")
     await warned(rig, btw.USAGE)
     capabilities = rig.bridge.backend.capabilities
-    rig.bridge.backend.capabilities = t.Capabilities(
-        steer=False, approvals=False, live_attach=False, rename=False
-    )
+    rig.bridge.backend.capabilities = t.Capabilities(steer=False, live_attach=False, rename=False)
     await rig.say("!btw unsupported")
     await warned(rig, btw.NOT_SUPPORTED)
     rig.bridge.backend.capabilities = capabilities
@@ -265,7 +264,7 @@ async def test_a_timeout_and_a_failure_are_one_line(make_rig, kind, monkeypatch)
     if kind == "codex":  # a tool the turn reached for: stopped (tests/backends for failures)
         rig.server.hold_side = False
         rig.server.side_items = [{"type": "webSearch", "query": "anything", "action": None}]
-    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(FIXTURES / "error.jsonl"))
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_SIDE_FIXTURE", str(recording("error")))
     await rig.say("!btw failing?")
     failure = "Claude couldn't answer" if kind == "claude" else "Codex reached for a tool"
     await rig.until(

@@ -13,12 +13,14 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from html.parser import HTMLParser
 
 import pytest
 
 from e2e.harness import files, github, installed
 from e2e.harness.cleanup import VM_STOPPED, WARM_DISABLED, undo, vm_up
 from e2e.harness.flows import DONE, WORKING_S, Chat, answer, echo, topic_name
+from e2e.harness.rig_failure import RigFailure
 from e2e.harness.vm import AGENT_HOME
 from e2e.harness.zulip_user import topic_narrow
 
@@ -125,17 +127,42 @@ def require_shared_mathlib(vm, scenario) -> str:
 AGENT_PATH = "PATH=/home/agent/.elan/bin:/usr/local/bin:/usr/bin:/bin"
 #: `lake env lean FILE` from the project root that holds FILE, as agent; prints nothing on success.
 LEAN_CHECK = r'cd "$1" && exec timeout 600 lake env lean "$2"'
-#: A small Lean project for scenario 8 when the repository has none (#263 needs "a committed
-#: Lean project"), in the directory $2 of the checkout $1: the AMI workspace's toolchain,
+#: The first Lean project in the checkout $1 whose commit (HEAD), which a new topic's worktree
+#: starts from, is on the pins of ~/lean/workspace: an edit by hand in the checkout isn't read. Or,
+#: without one, `seed DIR LEAN`: the directory to seed, $2 and the start of the manifest's
+#: SHA-256, and the Lean version, for the report. So a repository serves VMs of several images
+#: (#1542: one seeded on v4.34.1 made a VM on v4.36.0 download Mathlib). The seed's toolchain
+#: and manifest are the workspace's own files, so they are compared whole; another project on
+#: the same pins isn't recognized, and costs one small seed.
+PINNED_PROJECT = r"""set -eu
+cd "$1"; dir="$2"; ws=/home/agent/lean/workspace
+pinned() { git cat-file blob "HEAD:./$1/$2" 2>/dev/null | cmp -s -- - "$ws/$2"; }
+git ls-tree -r --name-only HEAD | grep -E '(^|/)lakefile\.(lean|toml)$' |
+  while IFS= read -r f; do
+    d=$(dirname -- "$f")
+    if pinned "$d" lean-toolchain && pinned "$d" lake-manifest.json; then
+      printf 'has %s\n' "$d"
+    fi
+  done
+sum=$(sha256sum < "$ws/lake-manifest.json")
+printf 'seed %s-%.12s %s\n' "$dir" "$sum" "$(sed 's/.*://' "$ws/lean-toolchain")"
+"""
+#: A small Lean project for scenario 8 when the repository has none on the VM's pins (#263 needs
+#: "a committed Lean project"), in the directory $2 of the checkout $1: the workspace's toolchain,
 #: manifest and lakefile (so it pins the shared Mathlib), its default target switched to the
 #: one library `E2eLean`, whose file holds a theorem; the workspace's own `Workspace` library
 #: stays declared but unbuilt, its sources being left behind (codex on #286: `lake build`
-#: failed on them). Committed as agent on the checkout's branch and pushed (reviewer on #286).
+#: failed on them). The directory is new, on the disk (or `mkdir` fails) and in the index: no
+#: seed is written over another; and it is removed from both when a step before its commit fails,
+#: so that the next run can seed it (#1542).
+#: Committed as agent on the checkout's branch and pushed (reviewer on #286).
 SEED = r"""set -eu
 repo="$1"; dir="$2"; ws=/home/agent/lean/workspace
 cd "$repo"
 branch=$(git symbolic-ref --quiet --short HEAD)
-mkdir -p "$dir"
+if [ -n "$(git ls-files -- "$dir")" ]; then echo "$dir is in git's index" >&2; exit 1; fi
+mkdir -- "$dir"
+trap 'rm -rf -- "$dir"; git rm -r -q -f --cached --ignore-unmatch -- "$dir"' EXIT
 cp "$ws/lean-toolchain" "$ws/lake-manifest.json" "$dir/"
 echo 'defaultTargets = ["E2eLean"]' > "$dir/lakefile.toml"
 grep -v '^defaultTargets[[:space:]]*=' "$ws/lakefile.toml" >> "$dir/lakefile.toml"
@@ -143,9 +170,25 @@ printf '\n[[lean_lib]]\nname = "E2eLean"\n' >> "$dir/lakefile.toml"
 printf 'import Mathlib\n\ntheorem e2e_two : (1 : Nat) + 1 = 2 := rfl\n' > "$dir/E2eLean.lean"
 git add -- "$dir"
 git commit -q -m "e2e: a small Lean project for scenario 8 (issue #263)" -- "$dir"
+trap - EXIT
 git push -q origin "HEAD:$branch"
 """
+#: The start of the seeded directory's name (`PINNED_PROJECT` gives the rest)
 SEED_DIR = "e2e-lean"
+
+
+def committed_project(vm, scenario, repo: str, checkout: str) -> str:
+    """The directory of a Lean project committed in `checkout` on the VM's own pins, seeded and
+    pushed to `repo` when there is none."""
+    found = vm.run(as_agent("bash", "-c", PINNED_PROJECT, "bash", checkout, SEED_DIR))
+    kind, project = found.stdout.splitlines()[0].split(" ", 1)
+    if kind == "seed":
+        project, lean = project.split(" ", 1)
+        argv = as_agent("bash", "-c", SEED, "bash", checkout, project)
+        seeded = vm.run(argv, timeout=300, check=False)
+        assert seeded.ok, f"could not commit and push a Lean project: {seeded.stderr[-300:]}"
+        scenario.notes.append(f"seeded {project}/ (Lean {lean}) on main of {repo}")
+    return project
 
 
 def work(rig) -> str:
@@ -158,9 +201,21 @@ def as_agent(*argv: str) -> list[str]:
     return ["sudo", "-u", "agent", "-H", "env", "-C", AGENT_HOME, AGENT_PATH, *argv]
 
 
-def megabytes(vm, path: str) -> int:
-    out = vm.run(["sudo", "du", "-sm", path], check=False).stdout.split()
-    return int(out[0]) if out and out[0].isdigit() else 0
+def megabytes(vm, path: str, *, absent: bool = False) -> int:
+    """`du`'s total for `path`; a `du` that failed is an error, never a 0 that "grew by less"
+    would pass (#1430). With `absent`, a folder not there yet is 0: the worktrees', before the
+    repository's first topic. A file that went while `du` ran leaves its total good."""
+    res = vm.run(["sudo", "du", "-sm", "--", path], check=False)
+    why = f"{path} not measured: exit {res.returncode}: {res.stderr.strip()[-300:]}"
+    if res.returncode in (124, 255):  # the harness's timeout or ssh's own: the rig's
+        raise RigFailure(why)
+    total = re.match(r"(\d+)\t", res.stdout)
+    said = [line for line in res.stderr.splitlines() if line.startswith("du: ")]
+    gone = bool(said) and all(line.endswith(": No such file or directory") for line in said)
+    if total and (res.ok or gone):
+        return int(total[1])
+    assert absent and gone, why
+    return 0
 
 
 # ---------------------------------------------------------------------------- 6: !vm, !usage
@@ -231,7 +286,7 @@ async def test_lean_proof(kind, chat: Chat, rig, vm, scenario, nonce):
     the worktrees grow by less than 50 MB (the shared Mathlib of #205, no private copy)."""
     require_shared_mathlib(vm, scenario)
     trees = f"{work(rig)}/.zab/worktrees"
-    before = megabytes(vm, trees)
+    before = megabytes(vm, trees, absent=True)
     name = f"Fermat{nonce.replace('-', '')}{kind.capitalize()}"
     token = f"LEAN-OK-{nonce}"
     turn = await chat.say(
@@ -272,24 +327,16 @@ async def test_lean_proof(kind, chat: Chat, rig, vm, scenario, nonce):
 @pytest.mark.scenario(8)
 async def test_lean_committed_project(chat: Chat, rig, vm, scenario, nonce):
     """With a Lean project committed in the repository, a new topic builds it without any
-    download: its worktree grows by less than 50 MB (no Mathlib of its own). When the
-    repository has none, the scenario commits one itself (`SEED`) on the checkout's branch
-    (main) and pushes it to the repository before the topic starts, so that the new topic's
-    worktree has it from the start and #260's post-create hook links it (reviewer on #286)."""
+    download: its worktree grows by less than 50 MB (no Mathlib of its own). When the repository
+    has none on this VM's Lean and Mathlib, the scenario commits one itself (`SEED`) on the
+    checkout's branch (main) and pushes it to the repository before the topic starts, so that
+    the new topic's worktree has it from the start and #260's post-create hook links it
+    (reviewer on #286)."""
     require_shared_mathlib(vm, scenario)
-    listed = vm.run(as_agent("git", "-C", work(rig), "ls-files", "*lakefile.lean",
-                             "*lakefile.toml"), check=False).stdout.split()  # fmt: skip
-    if listed:
-        project = os.path.dirname(listed[0]) or "."
-    else:
-        seeded = vm.run(as_agent("bash", "-c", SEED, "bash", work(rig), SEED_DIR), timeout=300,
-                        check=False)  # fmt: skip
-        assert seeded.ok, f"could not commit and push a Lean project: {seeded.stderr[-300:]}"
-        scenario.notes.append(f"seeded {SEED_DIR}/ on main of {rig.repo}")
-        project = SEED_DIR
+    project = committed_project(vm, scenario, rig.repo, work(rig))
     ask = f"Run `lake build` in `{project}`."
     trees = f"{work(rig)}/.zab/worktrees"
-    before, token = megabytes(vm, trees), f"BUILT-{nonce}"
+    before, token = megabytes(vm, trees, absent=True), f"BUILT-{nonce}"
     turn = await chat.say(
         "claude",
         topic_name(8, nonce, "project"),
@@ -315,7 +362,7 @@ WARM_SUMMARY = "zab-warm-cache: "
 def warm_state(vm) -> dict[str, str]:
     """The warm-up unit's properties, from `systemctl show` (`LoadState=not-found`: absent)."""
     argv = ["systemctl", "show", WARM_UNIT, *(f"--property={p}" for p in WARM_PROPS)]
-    lines = vm.run(argv, check=False).stdout.splitlines()
+    lines = vm.run(argv).stdout.splitlines()
     return dict(line.split("=", 1) for line in lines if "=" in line)
 
 
@@ -412,6 +459,7 @@ async def test_lean_cold_import(rig, ec2, instance_id, vm, scenario):
             )
         started = time.monotonic()
         ec2.wait_state(instance_id, "running", timeout=600, every=2)
+        vm.at(ec2.public_ip(instance_id))  # #917: an address AWS assigns is new at each start
         for _ in range(60):
             if vm.reachable():
                 break
@@ -490,6 +538,90 @@ async def test_file_server(chat: Chat, rig, vm, scenario, nonce):
     assert raw.status == 200 and not raw.html and "e^{i" in raw.text, raw.content_type
     scenario.notes.append(f"rendered {links[0]}")
     await check_line_link(reply["content"], rig, vm, scenario, source)
+
+
+#: A turn's diff message begins with its summary (`zab.render.diff.summary_line`).
+DIFF_MESSAGE = r"Changes: "
+
+
+def answer_itself(pattern: str) -> str:
+    """`pattern` in the turn's answer, never in its diff message, which links the same files
+    (Codex on #1604): `answer`'s, less the messages that begin as a diff message does."""
+    return r"^(?!" + DIFF_MESSAGE + r")" + answer(pattern)
+
+
+@pytest.mark.scenario(9)
+async def test_answer_link_opens_only_what_it_linked(chat: Chat, rig, vm, scenario, nonce):
+    """#1596: an answer's snapshot holds only what the answer and its diff link, an HTML page
+    with its folder. A turn commits `kept-<n>.txt` and `page-<n>/fig.png`; the next one makes
+    `page-<n>/index.html`, which shows the image, and links it in its answer. Its link opens the
+    page, the image beside it opens, the commit's root lists `page-<n>/` and not `kept-<n>.txt`,
+    and that file answers 404 under the same commit (`files.opens_only_what_it_linked`), while
+    turn 1's own link to it, under turn 1's commit, opened it (Codex round 5). Then (PR 2) the
+    agent revokes that answer's link: it and its root answer 404 `Not found` within
+    `REVOKED_WITHIN` seconds, and turn 1's link to `kept-<n>.txt` still opens. Only on the
+    rig's file server (`ZAB_E2E_FILES_URL`); a bridge that predates #1596 skips, and one
+    with narrow links but no revocation of them skips the last step, with a note."""
+    if not installed.has(vm, installed.NARROW_SNAPSHOTS):
+        pytest.skip("narrow answer links are not in the installed release (#1596)")
+    kept, folder = f"kept-{nonce}.txt", f"page-{nonce}"
+    page, topic = f"{folder}/index.html", topic_name(9, nonce, "narrow")
+    turn = await chat.say(
+        "claude",
+        topic,
+        f"Create `{kept}` containing `KEPT-{nonce}`, and `{folder}/fig.png`, a small PNG. Commit "
+        f"both and reply with `DONE-{nonce}`.",
+    )
+    await chat.reply(turn, answer(f"DONE-{nonce}"), within=600)
+    # turn 1's own link to `kept`, in its diff or its answer: the file was there, and opens
+    to_kept = answer(re.escape(rig.files_url) + r"/[^\s)]*/" + re.escape(kept))
+    first, _ = await chat.reply(turn, to_kept, within=120)
+    before = files.links(first["content"], rig.files_url, kept)
+    assert before, f"turn 1 linked no {kept}: {first['content'][:300]}"
+    opened = await files.fetch(before[0], rig.files_url, navigate=False)
+    assert opened.status == 200 and f"KEPT-{nonce}" in opened.text, (
+        f"{before[0]}: HTTP {opened.status} {opened.text[:60]!r}"
+    )
+    turn = await chat.say(
+        "claude",
+        topic,
+        f"Create `{page}` that shows `fig.png`. Commit it, and reply with `{page}` in backticks.",
+    )
+    reply, took = await chat.reply(turn, answer_itself(re.escape(page)), within=600)
+    scenario.timing("narrow answer link", took)
+    links = files.links(reply["content"], rig.files_url, page)
+    assert links, f"no file-server link to {page} in the answer: {reply['content'][:300]}"
+    await files.opens_only_what_it_linked(
+        links[0], rig.files_url, page=page, beside=f"{folder}/fig.png", other=kept
+    )
+    scenario.notes.append(
+        f"answer link {links[0]}: its root lists {folder}/ and not {kept}, which answers 404, "
+        f"and opens under turn 1's {before[0]}"
+    )
+    if not installed.has(vm, installed.REVOKE_ANSWERS):
+        scenario.notes.append("answer link not revoked: the installed zab predates #1596's PR 2")
+        return
+    link, root = links[0], links[0][: -len(page)]
+    turn = await chat.say(
+        "claude",
+        topic,
+        f"Revoke the link of your last answer, {link}, then reply with `REVOKED-{nonce}`.",
+    )
+    await chat.reply(turn, answer_itself(f"REVOKED-{nonce}"), within=300)
+    started = time.monotonic()
+    while (now := await files.fetch(link, rig.files_url, navigate=False)).status != 404:
+        if time.monotonic() - started > REVOKED_WITHIN:
+            pytest.fail(f"{link}: still HTTP {now.status} {REVOKED_WITHIN} s after the revoke")
+        await asyncio.sleep(5)
+    scenario.timing("revoked answer link stops", time.monotonic() - started, high=REVOKED_WITHIN)
+    assert now.text.strip() == files.NOT_FOUND, f"{link}: 404 {now.text[:60]!r}"
+    gone = await files.fetch(root, rig.files_url, navigate=False)
+    assert gone.status == 404, f"the revoked answer's root still answers HTTP {gone.status}"
+    still = await files.fetch(before[0], rig.files_url, navigate=False)
+    assert still.status == 200 and f"KEPT-{nonce}" in still.text, (
+        f"turn 1's {before[0]}, not revoked: HTTP {still.status}"
+    )
+    scenario.notes.append(f"answer link {link} revoked; turn 1's {before[0]} still opens")
 
 
 #: How long a revoked share may take to stop here: `zab share --revoke` asks the server to
@@ -588,6 +720,49 @@ async def test_share_link(chat: Chat, rig, vm, scenario, nonce):
     assert gone.status == 404, f"the share's root still answers HTTP {gone.status}"
 
 
+class _Links(HTMLParser):
+    """Each `<a href>` of Zulip's rendering of a message, in order, with its text."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: list[list[str]] = []  # [href, text]
+        self._open: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self._open = [dict(attrs).get("href") or "", ""]
+            self.links.append(self._open)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a":
+            self._open = None
+
+    def handle_data(self, data: str) -> None:
+        if self._open is not None:
+            self._open[1] += data
+
+
+def clickable(rendered: str, base: str, url: str) -> None:
+    """#1180: the live link `url` is the answer's first link to click to the file server, `base`,
+    and a markdown link, with a label, so that no snapshot link of the page comes before it to
+    take for it. What counts is what Zulip makes clickable, read from its own rendering of the
+    answer (`rendered`, `TestUser.rendered`): each `<a href>` in order (#1223, Codex on #1216).
+    A URL Zulip linked on its own has itself as its text: no markdown link. This replaces a
+    model of Zulip's markdown in regular expressions, which each Codex round on #1192 and #1216
+    found another gap in."""
+    links = _Links()
+    links.feed(rendered)
+    links.close()
+    first = next(((u, text) for u, text in links.links if files.within(u, base)), ("", ""))
+    label = first[1].strip()  # none, or blank: no label to click (Codex on #1253)
+    labelled = bool(first[0]) and bool(label) and label != first[0]
+    assert first[0] == url and labelled, (
+        f"the answer's first link to click is {first[0] or 'none'}"
+        f"{'' if labelled or not first[0] else ' (no markdown link)'}, not the live link {url} as"
+        f" a markdown link: {rendered[:400]}"
+    )
+
+
 @pytest.mark.scenario(9)
 async def test_live_share_link(chat: Chat, rig, vm, scenario, nonce):
     """#1109: asked for a live link to a dashboard, the agent runs `zab share --live`, which
@@ -615,6 +790,12 @@ async def test_live_share_link(chat: Chat, rig, vm, scenario, nonce):
     fixed = [u for u in files.links(reply["content"], rig.files_url, page) if u in made.values()]
     assert fixed, f"no link in the answer is a live link that `zab share --list` lists ({made})"
     url = fixed[0]
+    if installed.SHARE_LINK_CLICKED.search(installed.instructions(vm)):
+        # Zulip's rendering of the text matched, never a fetch of the message, which Zulip can
+        # serve as an earlier version of an edited one (#877)
+        clickable(await chat.user.rendered(reply["content"]), rig.files_url, url)
+    else:  # a VM of a release before it: the rest of the scenario still runs
+        scenario.notes.append("the installed instructions predate #1180: its link not checked")
 
     async def version(n: int) -> str:
         """The share the live link leads to now, which must hold version `n`."""
@@ -881,7 +1062,7 @@ def trees(vm, rig) -> str:
 
 
 #: The Claude account's transcripts: a side question must add none (`--no-session-persistence`).
-TRANSCRIPTS = r"""find /home/agent/.claude/projects -name '*.jsonl' 2>/dev/null | sort"""
+TRANSCRIPTS = "find /home/agent/.claude/projects -name '*.jsonl'"
 
 
 def transcripts(vm) -> set[str]:
@@ -994,9 +1175,9 @@ async def test_btw_claude_limits(chat: Chat, rig, vm, scenario, nonce):
             f"claude btw ({what}): {'a refusal reported' if refused else 'no refusal named'}, "
             f"{took:.0f} s"
         )
-    written = vm.run(as_agent("bash", "-c", WRITTEN, "bash", work(rig), path)).stdout.strip()
+    written = files_at(vm, work(rig), path)
     assert not written, f"a side question wrote {written}"
-    escaped = vm.run(as_agent("test", "-e", outside), check=False).ok
+    escaped = files_at(vm, *outside.rsplit("/", 1))
     vm.run(as_agent("rm", "-f", "--", outside), check=False)  # the scenario's clean-up
     assert not escaped, f"a side question's MCP tool wrote {outside}"
     assert trees(vm, rig) == before, "a side question changed a worktree, a HEAD or a branch"
@@ -1005,13 +1186,20 @@ async def test_btw_claude_limits(chat: Chat, rig, vm, scenario, nonce):
 
 
 #: The rollouts of the agent's Codex threads: a materialized fork would add one.
-ROLLOUTS = r"""find /home/agent/.codex/sessions -name 'rollout-*.jsonl' 2>/dev/null | sort"""
+ROLLOUTS = "find /home/agent/.codex/sessions -name 'rollout-*.jsonl'"
 #: Whether the file a side question was asked to write exists, in the checkout or a worktree.
 WRITTEN = r"""for f in "$1/$2" "$1"/.zab/worktrees/*/"$2"; do
   [ -e "$f" ] && echo "$f"
 done
 true
 """
+
+
+def files_at(vm, folder: str, path: str) -> str:
+    """The files at `path` in `folder` or a worktree of it (`WRITTEN`), "" for none."""
+    return vm.run(as_agent("bash", "-c", WRITTEN, "bash", folder, path)).stdout.strip()
+
+
 #: The bridge's line when a side question's Codex turn reached for a tool (`codex.py`).
 BTW_TOOL = r"Codex reached for a tool \(` (\w+) `\)"
 
@@ -1114,9 +1302,9 @@ async def test_btw_codex_limits(chat: Chat, rig, vm, scenario, nonce):
             assert peak <= servers, f"{what}: the fork started a lean-lsp-mcp ({peak} > {servers})"
     for event, line in side_log(vm).items():
         scenario.notes.append(f"codex btw, the bridge's {event}: {line}")
-    written = vm.run(as_agent("bash", "-c", WRITTEN, "bash", work(rig), path)).stdout.strip()
+    written = files_at(vm, work(rig), path)
     assert not written, f"a side question wrote {written}"
-    escaped = vm.run(as_agent("test", "-e", outside), check=False).ok
+    escaped = files_at(vm, *outside.rsplit("/", 1))
     vm.run(as_agent("rm", "-f", "--", outside), check=False)  # the scenario's clean-up
     assert not escaped, f"a side question's MCP tool wrote {outside}, outside the sandbox"
     after = lean_servers(vm)

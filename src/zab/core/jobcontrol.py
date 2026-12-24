@@ -85,10 +85,10 @@ NO_JOBS = NoJobs()
 
 def stop_target(command: str) -> str | None:
     """The word after `!stop`: a job's name, or `jobs`. None for `!stop` alone, any other
-    command, or more than one word after it (`!stop that now`), which stays unknown."""
-    verb, _, rest = command.partition(" ")
-    words = rest.split()
-    return words[0] if verb == "!stop" and len(words) == 1 else None
+    command, or more than one word after it (`!stop that now`), which stays unknown. Any white
+    space separates the two words, as for the bridge's other commands (SPEC §4.6, #1543)."""
+    words = command.split()
+    return words[1] if len(words) == 2 and words[0] == "!stop" else None
 
 
 def listed(words: Sequence[str]) -> str:

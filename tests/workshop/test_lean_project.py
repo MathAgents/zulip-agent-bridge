@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -127,6 +128,9 @@ def test_install_moves_the_packages_makes_them_read_only_and_links_them_back(tmp
     assert 'name = "@NAME@"' in text and '"@LIB@"' in text and "Workspace" not in text
     assert json.loads((template / "lake-manifest.json").read_text())["name"] == "@NAME@"
     assert (template / "lean-toolchain").read_text().strip() == TOOLCHAIN
+    assert text.index('"@NAME@"\nallowNonModules = true\n') < text.index("[")  # top level: #1542
+    assert "allowNonModules" not in (ws / "lakefile.toml").read_text()
+    assert lp.template_lakefile("allowNonModules = false\n" + LAKEFILE).count("allowNon") == 1
     assert lp.install(ws).startswith("already shared")  # idempotent, and rewrites the template
 
 
@@ -221,7 +225,7 @@ def test_a_new_project_is_linked_and_never_downloads(tmp_path, shared, root):
     assert "fermat-little" in out and "nothing to download" in out
     assert 'name = "fermat-little"' in (project / "lakefile.toml").read_text()
     assert '"FermatLittle"' in (project / "lakefile.toml").read_text()
-    assert json.loads((project / "lake-manifest.json").read_text())["name"] == "fermat-little"
+    assert lp.manifest(project)["name"] == "«fermat-little»"  # as Lake writes it (#1676)
     assert (project / "FermatLittle.lean").read_text() == "import FermatLittle.Basic\n"
     assert (project / "FermatLittle" / "Basic.lean").read_text() == "import Mathlib.Tactic\n"
     assert (project / ".gitignore").read_text() == "/.lake\n"
@@ -232,6 +236,117 @@ def test_a_new_project_is_linked_and_never_downloads(tmp_path, shared, root):
     assert writable(project / "lakefile.toml")  # the project is the agent's, not read-only
     with pytest.raises(lp.Refused, match="already a Lean project"):
         lp.new(project, None)
+
+
+@pytest.mark.parametrize(
+    ("directory", "name", "package", "written"),
+    [
+        ("fermat-little", None, "fermat-little", "«fermat-little»"),
+        ("9lines", None, "9lines", "«9lines»"),
+        ("a.b c", None, "a-b-c", "«a-b-c»"),
+        ("line_9", None, "line_9", "line_9"),
+        ("2026", None, "2026", "2026"),  # a number is a name of its own
+        ("mathlib", None, "mathlib-project", "«mathlib-project»"),  # a dependency's name
+        ("dir", "batteries", "batteries-project", "«batteries-project»"),
+        ("«Théorie»", None, "Th-orie", "«Th-orie»"),
+        ("π", "", "project", "project"),  # an empty --name is none, and π leaves nothing
+        ("dir", 'x"; $(id)', "x-id", "«x-id»"),
+        ("cache", None, "cache", "cache"),  # Mathlib's library Cache: the library's name changes
+    ],
+)
+def test_the_manifests_name_is_in_the_form_lake_reads(
+    tmp_path, shared, directory, name, package, written
+):
+    """#1676: Lake reads the manifest's name as an identifier, and refused `fermat-little`;
+    the lakefile's is any string. The real-Lake test below builds one."""
+    project = tmp_path / "repo" / directory
+    lp.new(project, name)
+    assert (project / "lakefile.toml").read_text().startswith(f'name = "{package}"\n')
+    assert lp.manifest(project)["name"] == written
+
+
+def test_repair_writes_the_name_an_earlier_lean_project_left_unreadable(tmp_path, shared, capsys):
+    """#1676: `--repair` writes it as Lake reads it and says so; `--repair-all`, which the
+    bridge runs in each new worktree, changes no tracked file and names the command."""
+    project = tmp_path / "wt" / "fermat-little"
+    lp.new(project, None)
+    path = project / "lake-manifest.json"
+    good = path.read_text(encoding="utf-8")
+    bad = good.replace("«fermat-little»", "fermat-little")
+    path.write_text(bad)
+    assert lp.main(["--repair-all", str(tmp_path / "wt")]) == 0
+    assert "Lake refuses its manifest's name: lean-project --repair" in capsys.readouterr().out
+    assert path.read_text() == bad
+    assert lp.main(["--repair", str(project)]) == 0
+    said = capsys.readouterr().out
+    assert "already linked" in said and "it now says «fermat-little» (commit that)" in said
+    assert path.read_text(encoding="utf-8") == good  # nothing else changed
+    for argv in (["--repair", str(project)], ["--repair-all", str(tmp_path / "wt")]):
+        assert lp.main(argv) == 0
+        assert capsys.readouterr().out.endswith("already linked to the shared Mathlib (v4.34.1)\n")
+    # a link isn't followed: what it names may be outside the project
+    path.unlink()
+    (tmp_path / "outside.json").write_text(bad)
+    path.symlink_to(tmp_path / "outside.json")
+    assert lp.main(["--repair", str(project)]) == 0
+    assert "is a link: write its name as «fermat-little» there" in capsys.readouterr().out
+    assert (tmp_path / "outside.json").read_text() == bad
+
+
+def test_a_url_is_no_directory(tmp_path, shared, capsys, monkeypatch):
+    """#1676: it made a project under ./https:/…, and downloaded nothing."""
+    monkeypatch.chdir(tmp_path)
+    before = sorted(tmp_path.iterdir())
+    assert lp.main(["https://github.com/someone/my-repo"]) == 1
+    assert "is a URL, and lean-project takes a directory" in capsys.readouterr().err
+    # Lean's search path is split at colons: `lake env lean` found no module of such a project
+    for colon in ("git@github.com:someone/my-repo", "a:b"):
+        assert lp.main([colon]) == 1
+        assert f"{colon} has a colon, where Lean ends a path, and" in capsys.readouterr().err
+    assert sorted(tmp_path.iterdir()) == before
+
+
+def test_a_name_repair_whose_rename_fails_leaves_the_manifest(tmp_path, shared, monkeypatch):
+    project = tmp_path / "my-project"
+    lp.new(project, None)
+    path = project / "lake-manifest.json"
+    bad = path.read_text(encoding="utf-8").replace("«my-project»", "my-project")
+    path.write_text(bad)
+
+    def refuse(src, dst):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(lp.os, "replace", refuse)
+    assert lp.main(["--repair", str(project)]) == 1
+    assert path.read_text() == bad and not list(project.glob(".lake-manifest*"))
+
+
+def test_a_name_repair_writes_through_no_link(tmp_path, shared, capsys):
+    """Codex round 4 on #1683: a link in the checkout under the new file's name."""
+    project = tmp_path / "my-project"
+    lp.new(project, None)
+    path = project / "lake-manifest.json"
+    bad = path.read_text(encoding="utf-8").replace("«my-project»", "my-project")
+    path.write_text(bad)
+    (tmp_path / "outside").write_text("theirs")
+    link = project / f".lake-manifest.json.{os.getpid()}"
+    link.symlink_to(tmp_path / "outside")
+    assert lp.main(["--repair", str(project)]) == 1 and "File exists" in capsys.readouterr().err
+    assert (tmp_path / "outside").read_text() == "theirs" and link.is_symlink()
+    assert path.read_text() == bad and not path.is_symlink()
+
+
+def test_a_name_repair_that_can_not_write_leaves_the_manifest(tmp_path, shared, capsys):
+    """Codex round 3 on #1683: JSON may hold a lone surrogate, which UTF-8 can't; the manifest,
+    the participant's pins, was emptied before the write failed, as on a full disk."""
+    project = tmp_path / "my-project"
+    lp.new(project, None)
+    path = project / "lake-manifest.json"
+    bad = json.dumps(lp.manifest(project) | {"name": "my-project", "note": "\ud800"})
+    path.write_text(bad)
+    assert lp.main(["--repair", str(project)]) == 1 and "surrogates" in capsys.readouterr().err
+    assert path.read_text() == bad
+    assert not list(project.glob(".lake-manifest*"))
 
 
 def test_a_new_project_keeps_the_participants_files(tmp_path, shared):
@@ -254,17 +369,22 @@ def committed(at: Path, rev: str = MATHLIB, url: str = UPSTREAM) -> Path:
     return at
 
 
-def test_a_fork_at_the_same_commit_is_linked_another_directory_is_not(tmp_path, shared):
-    """Codex round 4 on #258 compared URLs too, but Lake v4.34.1 compares them only when a
-    checkout isn't at the manifest's revision, so a fork at the same commit loads the shared
-    files (review on #262; the real-Lake test below builds one). Another kind or directory
-    of a package is still refused, and the note says what differs."""
+def test_a_fork_at_the_same_commit_is_not_linked_nor_another_directory(tmp_path, shared):
+    """Codex round 4 on #258 compared URLs too; the review on #262 stopped, since Lake v4.34.1
+    compared them only when a checkout wasn't at the manifest's revision. Lake v4.35.0 and
+    later compare them there too and set the shared checkout's remote, which its write bits
+    refuse, so Lake fails (#1539; the real-Lake test below): another URL, kind or directory of
+    a package is refused again, on any toolchain, and the note says what differs."""
     fork = committed(tmp_path / "fork", url="https://github.com/someone/")
-    assert lp.repair(fork).startswith("linked")
+    note = lp.repair(fork)
+    assert note.startswith("not linked") and "another source for mathlib (kind, URL or" in note
+    assert not (fork / ".lake").exists()
     project = tmp_path / "new"
     project.mkdir()
     (project / "lake-manifest.json").write_text((fork / "lake-manifest.json").read_text())
-    assert "nothing to download" in lp.new(project, None)
+    with pytest.raises(lp.Refused, match=r"already has lake-manifest\.json for other pins"):
+        lp.new(project, None)
+    (project / "lake-manifest.json").unlink()
     data = manifest("proof")
     data["packages"][0]["subDir"] = "src"  # another directory of the same repository
     other = committed(tmp_path / "other")
@@ -280,7 +400,81 @@ def test_a_fork_at_the_same_commit_is_linked_another_directory_is_not(tmp_path, 
 def test_repair_links_a_committed_project_on_the_shared_pins(tmp_path, shared, root):
     project = committed(tmp_path / "wt" / "research" / "lean")
     assert lp.repair(project).startswith("linked")
-    assert lp.repair(project) == "already linked to the shared Mathlib"
+    assert lp.repair(project) == "already linked to the shared Mathlib (v4.34.1)"
+
+
+def tagged(tmp_path: Path, tag: str) -> None:
+    """The shared copy, installed for the Lean release `tag`."""
+    ws = workspace(tmp_path)
+    (ws / "lean-toolchain").write_text(f"leanprover/lean4:{tag}\n")
+    lp.install(ws)
+
+
+SPELLED = "https://github.com/leanprover-community/mathlib4"
+
+
+@pytest.mark.parametrize(
+    ("tag", "works"),
+    [("v4.34.1", True), ("v4.35.0-rc1", False), ("v4.36.0", False), ("nightly-2026-12-01", False)],
+)
+def test_a_checkout_linked_under_another_url_is_called_linked_where_lake_loads_it(
+    tmp_path, root, tag, works
+):
+    """#1542: a checkout linked before the URL rule keeps its link. Lake before v4.35.0 loads
+    it, so `--repair` says it is linked; a later one fails there, so it doesn't."""
+    tagged(tmp_path, tag)
+    old = committed(tmp_path / "old", url="git@github.com:leanprover-community/")
+    (old / "lean-toolchain").write_text(f"leanprover/lean4:{tag}\n")
+    (old / ".lake").mkdir()
+    (old / ".lake" / "packages").symlink_to(root / "packages" / tag)
+    said = lp.repair(old)
+    assert said.startswith(
+        f"already linked to the shared Mathlib ({tag}). Its manifest names another URL for "
+        "mathlib: " if works else "not linked: "
+    )  # fmt: skip
+    assert ("ask the participant" in said) is not works
+    assert os.path.realpath(old / ".lake" / "packages") == str(root / "packages" / tag)
+    # a new checkout of the same project is linked on no toolchain, whatever Lake accepts
+    data = (old / "lake-manifest.json").read_text()
+    fresh = committed(tmp_path / "fresh")
+    (fresh / "lean-toolchain").write_text(f"leanprover/lean4:{tag}\n")
+    (fresh / "lake-manifest.json").write_text(data)
+    assert lp.repair(fresh).startswith("not linked: ") and not (fresh / ".lake").exists()
+    # another revision or package under the same link is no working link (the pins moved)
+    more = manifest("proof", url="https://github.com/someone/")
+    more["packages"].append(more["packages"][1] | {"name": "extra"})
+    for moved in (manifest("proof", rev="5ed29652"), more):
+        (old / "lake-manifest.json").write_text(json.dumps(moved))
+        assert lp.repair(old).startswith("not linked: ")
+
+
+def test_a_url_only_difference_names_the_edit_that_links_the_project(tmp_path, shared):
+    """#1542: the shared copy's URL written in the project links it, in megabytes."""
+    project = committed(tmp_path / "p", url="ssh://git@github.com/leanprover-community/")
+    note = lp.repair(project)
+    assert f"in megabytes (mathlib: {SPELLED}). Otherwise, a private copy takes" in note
+    path = project / "lake-manifest.json"
+    ssh = path.read_text()
+    path.write_text(ssh.replace("ssh://git@github.com/", "https://github.com/"))  # as it says
+    assert lp.repair(project) == "linked to the shared Mathlib (v4.34.1)"
+
+
+@pytest.mark.parametrize("other", ["rev", "subDir", "type", "packagesDir", "package", "copy"])
+def test_the_url_hint_is_given_only_where_the_edit_would_link_the_project(tmp_path, shared, other):
+    project = committed(tmp_path / "p")
+    data = manifest("proof", url="https://github.com/someone/")
+    if other == "packagesDir":
+        data["packagesDir"] = "vendor"
+    elif other == "package":
+        data["packages"].append(data["packages"][1] | {"name": "extra"})
+    elif other == "copy":
+        (project / ".lake" / "packages").mkdir(parents=True)
+    else:
+        data["packages"][1][other] = "other"
+    (project / "lake-manifest.json").write_text(json.dumps(data))
+    note = lp.repair(project)
+    assert note.startswith("not linked: ") and "in megabytes" not in note
+    assert ". A private copy takes about 8 GB" in note
 
 
 def test_repair_leaves_other_pins_and_private_copies_alone(tmp_path, shared):
@@ -314,6 +508,20 @@ def test_repair_all_finds_projects_three_levels_deep_and_skips_tool_directories(
     assert lp.main(["--repair-all", str(wt)]) == 0
     out = capsys.readouterr().out
     assert out.count("linked to the shared Mathlib") == 2 and "too-deep" not in out
+
+
+@pytest.mark.parametrize("kind", ["missing", "a device"])
+def test_a_manifest_that_is_no_file_is_never_read(tmp_path, shared, capsys, monkeypatch, kind):
+    """Codex round 1 on #1683: `--repair-all` read it for its name after `repair` had said there
+    is none; a committed link to /dev/zero would never end (here /dev/null, and no read)."""
+    project = committed(tmp_path / "wt" / "p")
+    (project / "lake-manifest.json").unlink()
+    if kind == "a device":
+        (project / "lake-manifest.json").symlink_to("/dev/null")
+    monkeypatch.setattr(lp, "manifest", lambda p: pytest.fail("read"))
+    for argv in (["--repair-all", str(tmp_path / "wt")], ["--repair", str(project)]):
+        assert lp.main(argv) == 0
+        assert "not linked: there is no lake-manifest.json, so" in capsys.readouterr().out
 
 
 def test_repair_all_never_fails_the_caller(tmp_path, shared, capsys):
@@ -791,6 +999,11 @@ def test_a_project_named_lean_gets_a_library_that_leaves_leans_modules_alone(tmp
         "Lean4",
         "MyLean",
     ]
+    # the packages' other libraries: with the real Mathlib, `lake build` failed on "no such file
+    # or directory" for each (v4.34.1 and v4.36.0; ImportGraphLake is v4.36.0's alone)
+    others = "cache wanted import-graph-lake mathlib-test batteries-test aesop-test qq-test"
+    others += " plausible-test import-graph-test lean-search-client-test cli-test"
+    assert [n for n in others.split() if not lp.lib_name(n).endswith("Project")] == []
 
 
 def test_tags_sort_as_versions(tmp_path, root):
@@ -914,24 +1127,38 @@ def test_reclaim_links_nothing_to_a_shared_copy_git_refuses(tmp_path, root, plai
 
 
 TOOLCHAINS = Path(os.environ.get("ELAN_HOME", Path.home() / ".elan")) / "toolchains"
+#: The images' toolchains: v4.34.1 until #1539, then build.sh's pin
+BUILD_SH = Path(__file__).parents[2] / "workshop" / "ami" / "build.sh"
+IMAGE_TOOLCHAIN = re.search(r"^LEAN_TOOLCHAIN=(\S+)$", BUILD_SH.read_text(), re.M).group(1)
 
 
-@pytest.mark.skipif(
-    shutil.which("lake") is None
-    or shutil.which("git") is None
-    or not (TOOLCHAINS / "leanprover--lean4---v4.34.1").is_dir(),
-    reason="needs Lake with Lean v4.34.1 already installed (never downloads it)",
-)
-def test_real_lake_builds_a_new_project_through_the_shared_packages(tmp_path, root, plain_git):
+def installed_toolchain(toolchain: str) -> bool:
+    """elan's directory: `leanprover/lean4:v4.36.0` -> `leanprover--lean4---v4.36.0`."""
+    return (TOOLCHAINS / toolchain.replace("/", "--").replace(":", "---")).is_dir()
+
+
+@pytest.mark.parametrize("toolchain", sorted({TOOLCHAIN, IMAGE_TOOLCHAIN}))
+def test_real_lake_builds_a_new_project_through_the_shared_packages(
+    tmp_path, root, plain_git, toolchain
+):
     """The #246 VERIFY with Lake itself and a small stand-in for Mathlib: a project made by
     lean-project builds against the installed shared copy and writes nothing in it. Seen as
-    another user's, the copy makes git refuse and Lake fail, as on a VM before the fix."""
+    another user's, the copy makes git refuse and Lake fail, as on a VM before the fix. With
+    each image's Lake (#1539) that is installed here; it is never downloaded."""
+    if shutil.which("lake") is None or shutil.which("git") is None:
+        pytest.skip("needs Lake and git")
+    if not installed_toolchain(toolchain):
+        pytest.skip(f"needs Lake with {toolchain} already installed (never downloads it)")
+    TOOLCHAIN = toolchain  # the module's name, for this toolchain
+    tag = toolchain.rsplit(":", 1)[1]
     dep = tmp_path / "mathlib-src"
     (dep / "Mathlib").mkdir(parents=True)
-    (dep / "lakefile.toml").write_text('name = "mathlib"\n\n[[lean_lib]]\nname = "Mathlib"\n')
+    (dep / "lakefile.toml").write_text(
+        'name = "mathlib"\nrequiresModuleSystem = true\n\n[[lean_lib]]\nname = "Mathlib"\n'
+    )
     (dep / "lean-toolchain").write_text(TOOLCHAIN + "\n")
-    (dep / "Mathlib.lean").write_text("import Mathlib.Tactic\n")
-    (dep / "Mathlib" / "Tactic.lean").write_text("def two : Nat := 2\n")
+    (dep / "Mathlib.lean").write_text("module\n\npublic import Mathlib.Tactic\n")
+    (dep / "Mathlib" / "Tactic.lean").write_text("module\n\npublic def two : Nat := 2\n")
     git(dep, "init", "-q")
     git(dep, "add", "-A")
     git(dep, "commit", "-q", "-m", "stand-in")
@@ -956,20 +1183,35 @@ def test_real_lake_builds_a_new_project_through_the_shared_packages(tmp_path, ro
         )
 
     assert lake(ws, "update").returncode == 0
-    assert lake(ws, "build").returncode == 0
+    first = lake(ws, "build")  # as Mathlib v4.36.0 is: Lake warns about plain importers
+    assert first.returncode == 0 and "adding `module` to the start" in first.stdout
     lp.install(ws)
-    shared = root / "packages" / "v4.34.1"
+    shared = root / "packages" / tag
     before = {str(p): p.lstat().st_mtime_ns for p in shared.rglob("*")}
-    project = tmp_path / "topic" / "lean"
+    project = tmp_path / "topic" / "fermat-little"
     lp.new(project, None)
     (project / "Use.lean").write_text("import Mathlib.Tactic\n\n#eval two + 2\n")
     built = lake(project, "build")
     assert built.returncode == 0, built.stderr + built.stdout
+    assert "warning" not in built.stdout + built.stderr  # the template's allowNonModules (#1542)
     used = lake(project, "env", "lean", "Use.lean")
     assert used.returncode == 0 and "4" in used.stdout, used.stderr + used.stdout
+    # the manifest an earlier lean-project wrote: Lake refuses its name, `--repair` ends it (#1676)
+    path = project / "lake-manifest.json"
+    path.write_text(path.read_text(encoding="utf-8").replace("«fermat-little»", "fermat-little"))
+    unread = lake(project, "build")
+    assert unread.returncode != 0 and "expected a `Name`" in unread.stderr + unread.stdout
+    assert lp.main(["--repair", str(project)]) == 0
+    assert lake(project, "build").returncode == 0
     refused = lake(project, "env", "lean", "Use.lean", GIT_TEST_ASSUME_DIFFERENT_OWNER="1")
-    assert refused.returncode != 0 and "permission denied" in refused.stderr + refused.stdout
-    # a fork at the same commit: Lake compares no URL then, and loads the shared files
+    # Lake v4.34.1 tried to replace the package ("permission denied"); v4.36.0 stops at git's
+    # own refusal (#1539). Either way Lake fails.
+    said = refused.stderr + refused.stdout
+    assert refused.returncode != 0
+    assert "permission denied" in said or "detected dubious ownership" in said, said
+    # a fork at the same commit: lean-project links it to nothing (#1539). Linked by hand, Lake
+    # v4.34.1 compares no URL there and loads the shared files; v4.35.0 and later compare it
+    # and try to set the shared checkout's remote, which the write bits refuse
     fork = tmp_path / "topic" / "fork"
     fork.mkdir()
     for f in ("lean-toolchain", "lakefile.toml", "Use.lean"):
@@ -977,8 +1219,16 @@ def test_real_lake_builds_a_new_project_through_the_shared_packages(tmp_path, ro
     data = json.loads((project / "lake-manifest.json").read_text())
     data["packages"][0]["url"] = "https://example.invalid/someone/mathlib4"
     (fork / "lake-manifest.json").write_text(json.dumps(data))
-    assert lp.repair(fork).startswith("linked")
+    assert lp.repair(fork).startswith("not linked")
+    (fork / ".lake").mkdir()
+    (fork / ".lake" / "packages").symlink_to(shared)
     used = lake(fork, "env", "lean", "Use.lean")
-    assert used.returncode == 0 and "4" in used.stdout, used.stderr + used.stdout
+    said = used.stderr + used.stdout
+    if lp.version_key(tag) < lp.version_key("v4.35.0"):
+        assert used.returncode == 0 and "4" in used.stdout, said
+        assert lp.repair(fork).startswith("already linked")  # and lean-project says so (#1542)
+    else:
+        assert used.returncode != 0 and "remote URL changed" in said, said
+        assert lp.repair(fork).startswith("not linked")
     assert before == {str(p): p.lstat().st_mtime_ns for p in shared.rglob("*")}  # untouched
     assert lp.git_problem(lp.manifest(project), project / ".lake" / "packages") is None

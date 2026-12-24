@@ -14,7 +14,7 @@ from test_session import actor as actor
 
 from zab.core import types as t
 from zab.core.peer_context import FOOTER
-from zab.core.session import Delivery
+from zab.core.session import GATED, Delivery
 
 pytestmark = pytest.mark.integration
 
@@ -113,6 +113,8 @@ async def test_context_labels_all_senders_and_drops_controls_own_output_asides(a
         (1, "OWN OUTPUT"),
         (40, "**zab session** CONTROL"),
         (30, "⚠️ **Bridge** (not Claude): BRIDGE NOTE"),  # issue #677
+        (30, GATED),  # the other agent's gate note, and struck out (Codex round 7 on #1060)
+        (30, f"~~{GATED}~~"),
         (21, "// ASIDE"),
         (21, "@codex // TYPED ASIDE"),  # a typed address before an aside or a command (#713)
         (20, "@Claude: !status TYPED COMMAND"),
@@ -127,7 +129,7 @@ async def test_context_labels_all_senders_and_drops_controls_own_output_asides(a
         "Other Agent (another participant's agent)",
     ]:
         assert label in prepared.text
-    excluded = ["OWN OUTPUT", "CONTROL", "BRIDGE NOTE", "ASIDE", "TYPED COMMAND"]
+    excluded = ["OWN OUTPUT", "CONTROL", "BRIDGE NOTE", "ASIDE", "TYPED COMMAND", "being updated"]
     assert all(word not in prepared.text for word in excluded)
     assert "You act only for Owner" in prepared.text and prepared.text.endswith("question")
     a.accept_input([trigger])

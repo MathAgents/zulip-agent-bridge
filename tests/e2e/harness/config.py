@@ -26,6 +26,7 @@ file's contents are read where they are used, and never printed.
 
 from __future__ import annotations
 
+import csv
 import os
 import re
 from collections.abc import Mapping
@@ -35,12 +36,25 @@ from pathlib import Path
 #: Every resource the harness touches carries this tag: test infrastructure only.
 TEST_ROLE = ("zab-role", "test")
 CHECKOUT = Path(__file__).resolve().parents[3]
+#: Production's files host: a run with another `files_url` uses the test files host (`run.main`).
+FILES_URL = "https://files.mathagents.org"
 _SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$")
 _REGION_RE = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-[0-9]$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _TAG_RE = re.compile(r"^[A-Za-z0-9 _.:/=+@-]{1,128}$")
 #: The rig posts in the zab-dev* channels and the test participant's (zab-test*) only
 _CHANNEL_RE = re.compile(r"^zab-(test|dev)[A-Za-z0-9_.-]{0,50}$")
+
+
+def reads_instances(admin: Path | None) -> bool:
+    """Whether the build whose `workshop/admin` is `admin` reaches a row named by its
+    `instance` where EC2 says (#917's connections, `admin_common.add_lookup`). An older build
+    connects to the row's `ip`, whatever its `instance`; an unknown one (None) is taken for
+    one."""
+    common = admin / "admin_common.py" if admin is not None else None
+    return bool(common and common.is_file()) and "\ndef add_lookup(" in common.read_text(
+        encoding="utf-8"
+    )
 
 
 @dataclass(frozen=True)
@@ -74,6 +88,43 @@ class RigConfig:
     def bots(self) -> dict[str, str]:
         """Backend kind → the bot's full name."""
         return {"claude": self.claude_bot, "codex": self.codex_bot}
+
+    def roster_row(self) -> dict[str, str]:
+        """The rig participant's roster row, its columns as the scripts read them (names lower
+        case, values stripped); {} without one. Its `instance` (#917), when it has one, is how
+        the scripts find and pin the VM; else its `ip`, an Elastic IP. {} without a roster."""
+        if not self.roster.is_file():
+            return {}
+        with open(self.roster, newline="", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                clean = {str(k).strip().lower(): (v or "").strip() for k, v in row.items() if k}
+                if (clean.get("slug") or clean.get("github", "").lower()) == self.slug:
+                    return clean
+        return {}
+
+    def lookup_flags(self, admin: Path) -> list[str]:
+        """`--region` and `--scope-tag` for a script of the build whose `workshop/admin` is
+        `admin` (#917, `admin_common.add_lookup`), whichever row the rig's is: such a build
+        needs them as soon as any row of the roster names its VM by its instance, and reads no
+        EC2 for a roster that names none. None for a build from before #917, which takes neither
+        flag and reaches the VM at the roster's `ip`, so that it is run as it was (Codex rounds
+        6 and 7 on #1322)."""
+        if not reads_instances(admin):
+            return []
+        scope = (a for k, v in self.scope for a in ("--scope-tag", f"{k}={v}"))
+        return ["--region", self.region, *scope]
+
+    def elsewhere(self, admin: Path, ip: str) -> str:
+        """Why `push_config` of the build whose `workshop/admin` is `admin` wouldn't reach the
+        test VM at `ip`, its address now, or "" (#1411). A build since #917 finds a row that
+        names an `instance` where EC2 says; an older one, or a row without one, is reached at the
+        roster's `ip`, which a VM without an Elastic IP has lost since a scenario stopped and
+        started it: another VM may be there."""
+        row = self.roster_row()
+        listed = row.get("ip", "")
+        if listed == ip or (row.get("instance") and reads_instances(admin)):
+            return ""
+        return f"it connects to the roster's `ip`, {listed or 'none'}, and the VM is at {ip} now"
 
     def missing(self) -> list[str]:
         """The input files that are not there (paths only), for one clear error up front."""
@@ -132,7 +183,7 @@ def load(env: Mapping[str, str] | None = None) -> RigConfig:
         claude_bot=text("ZAB_E2E_CLAUDE_BOT", "Claude · zab-test"),
         codex_bot=text("ZAB_E2E_CODEX_BOT", "Codex · zab-test"),
         repo=text("ZAB_E2E_REPO", "MathAgents/zab-test"),
-        files_url=text("ZAB_E2E_FILES_URL", "https://files.mathagents.org").rstrip("/"),
+        files_url=text("ZAB_E2E_FILES_URL", FILES_URL).rstrip("/"),
         report_dir=path("ZAB_E2E_REPORT_DIR", home / ".local" / "state" / "zab-e2e"),
     )
     if not _SLUG_RE.match(cfg.slug):

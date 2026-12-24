@@ -25,6 +25,10 @@ what has been applied (docs/ADMIN.md §2.1, §2.6, §2.8; §3, action 7).
   - per workshop, each row's record of the five settings a rollout writes, and what a rollout
     from before #1147 put back to its default (`kept`; #1147): from the `apply_start` of every
     `!rollout` and `!adopt-spare`, of any rows, and confirmed by its successful `apply_end`;
+    dropped by the `apply_start` of a `!launch` that gives the row a new VM (`new_vms`, #1559);
+    and per workshop, the values its rollouts of `all` asked for (`Recorded.asked`), from their
+    `apply_start`: where `all` left a row out (`left_out`, #1559), a value the others merely
+    share is the workshop's only if it is one of these;
   - per workshop, each row's end of the workshop (`Ending`; §3, action 7; the
     decision on #367): its last successful `!uninstall` and `!final-sync`. The sync counts,
     and `!teardown` takes the row without `unsynced`, only if it came after the uninstall, so
@@ -82,7 +86,7 @@ from pathlib import Path
 from typing import Any
 
 from zab.admin import kept
-from zab.admin.actions import ActionError, Ending, Fleet, Protection, Row
+from zab.admin.actions import _INSTANCE, ActionError, Ending, Fleet, Protection, Row
 from zab.admin.config import SCOPE_KEY, AdminConfig, Workshop
 from zab.admin.grammar import SPARE_RE
 from zab.admin.kept import Lost, Setting
@@ -142,7 +146,9 @@ def _rows(text: str) -> list[dict[str, str]]:
     rows = []
     for raw in csv.DictReader(io.StringIO(text, newline="")):
         row = {str(k).strip().lower(): (v or "").strip() for k, v in raw.items() if k is not None}
-        row["slug"] = row.get("slug") or row.get("github", "").lower()
+        if not row.get("slug"):  # its login as written, a tag of its VM's too (`Row.login`)
+            row["slug_login"] = row.get("github", "")
+            row["slug"] = row["slug_login"].lower()
         if row["slug"]:
             rows.append(row)
     return rows
@@ -167,7 +173,14 @@ def scope_label(ws: Workshop) -> str:
 
 def read_spares(ws: Workshop, rows: list[dict[str, str]]) -> tuple[str, ...]:
     """The workshop's available spares in `spares.json`, as `power.py --spares` selects them:
-    this scope and region, not adopted, with an address that no roster row has taken."""
+    this scope and region, not adopted, with an instance or an address, whose instance no row names
+    (#917), nor its address a row named by it (launched before #917). An entry without an
+    `instance_id` (from before #154) is hidden at any row's address, one named by its instance
+    included: rather hidden than another's offered (Codex round 3 on #1311). An entry with one
+    isn't, at the address a row named by its instance kept: AWS gives a stopped spare's former
+    address to new VMs (Codex round 4 on #1327). Nor is one whose `host_keys` share a
+    fingerprint with a row's, at whatever address: handed to that row by hand (ORGANIZERS §7.2),
+    maybe before #917 at an Elastic IP it has lost since (Codex round 8 on #1327)."""
     text = _text(f"{ws.out_dir}/spares.json")
     if text is None:
         return ()
@@ -178,16 +191,29 @@ def read_spares(ws: Workshop, rows: list[dict[str, str]]) -> tuple[str, ...]:
     if not isinstance(data, dict):
         raise FleetError("spares.json is not a JSON object")
     prefix = f"{scope_label(ws)}/{ws.aws.region}/"
-    taken = {row["ip"] for row in rows if row.get("ip")}
+    cells = [((r.get("instance") or "").strip(), (r.get("ip") or "").strip()) for r in rows]
+    named = {iid for iid, _ in cells} - {""}
+    addressed = {ip for iid, ip in cells if not iid} - {""}  # rows named by their addresses
+    every = {ip for _, ip in cells} - {""}
+    held = {fp for r in rows for fp in (r.get("host_keys") or "").split()}
     names = []
     for key, entry in data.items():
         if not (isinstance(entry, dict) and key.startswith(prefix)):
             continue
         name = entry.get("name") or key[len(prefix) :]
-        ip = entry.get("ip")
+        cells = (entry.get("ip"), entry.get("instance_id"))
+        ip, iid = (v if isinstance(v, str) else "" for v in cells)
         if not isinstance(name, str) or not SPARE_RE.fullmatch(name):
             continue
-        if entry.get("adopted_by") or not isinstance(ip, str) or not ip or ip in taken:
+        if entry.get("adopted_by") or not (ip or iid):  # a stopped one's `ip` may be "" (#1406)
+            continue
+        if iid:  # handed over by hand: by its instance, or its address
+            if iid in named or ip in addressed:
+                continue
+        elif ip in every:
+            continue
+        printed = entry.get("host_keys")
+        if isinstance(printed, str) and held & set(printed.split()):
             continue
         names.append(name)
     return tuple(sorted(set(names), key=lambda n: int(n.rsplit("-", 1)[1])))
@@ -198,7 +224,7 @@ def read_fleet(
 ) -> Fleet:
     """`ws` as `actions.build` takes it, read `now` (the bot's clock). What the ledger recorded
     for `!adopt-spare` is added only when it reads back as a valid `Fleet`; otherwise it stays
-    unrecorded."""
+    unrecorded. A roster with an `instance` that is no instance ID is refused (#1408)."""
     rows = read_roster(ws.roster)
     others = tuple(other for other in config.workshops if other.name != ws.name)
     base = {
@@ -211,6 +237,8 @@ def read_fleet(
                 r.get("host", ""),
                 excluded=is_excluded(r),
                 keep_until=r.get("keep_until", ""),  # a kept VM's end (#570)
+                instance=r.get("instance", ""),  # its VM's ID (#917)
+                login=r.get("slug_login", ""),  # #1559
             )
             for r in rows
         ),
@@ -227,10 +255,22 @@ def read_fleet(
         base["kept"] = {row: dict(values) for row, values in state.kept.items()}  # #1147
         base["lost"] = {row: dict(values) for row, values in state.lost.items()}
         base["ws_kept"] = kept.named(state.rollout or ())
+        base["asked"] = dict(state.asked)  # #1559
+        base["releases"] = dict(state.releases)  # #1221
     try:
         fleet = Fleet(**base)
     except ActionError as exc:
         raise FleetError(f"the roster of {ws.name}: {exc}") from None
+    # as every script refuses such a roster whole (`aws_common.validate_row`), before the cell
+    # goes into a plan (#1408); the cell isn't quoted: it could be anything, pasted by mistake
+    if bad := [
+        row.slug for row in fleet.rows if row.instance and not _INSTANCE.fullmatch(row.instance)
+    ]:
+        raise FleetError(
+            f"the roster of {ws.name}: the instance of {', '.join(bad)} is no EC2 instance ID "
+            "(i- and 8 or 17 hex digits), so every script refuses the roster: a deployer corrects "
+            "it in roster.csv"
+        )
     if state is None or not state.recorded():
         return fleet
     try:
@@ -385,10 +425,16 @@ class Recorded:
     """One workshop's fleet as its last successful applies left it; None: not recorded yet."""
 
     held: bool | None = None  # its last `!provision zulip` had `hold`
-    release: str | None = None  # its last `!rollout`'s version
+    release: str | None = None  # its last successful `!rollout` of `all`'s version
+    #: each row's release as its last rollout or `!adopt-spare` gave it, from its `apply_start`
+    #: as `kept` counts (#1221): the release whose plan checked the row's own settings
+    releases: dict[str, str] = field(default_factory=dict)
     #: the five settings' named words (`kept.KEYS`) as its rollouts of `all` left them: each one
     #: until such a rollout names it again (#1147), or, before #1147, its last one's alone
     rollout: tuple[str, ...] | None = None
+    #: the five's values as its last rollout of `all` to name each asked for it, from its
+    #: `apply_start`, however it ended (#1559, `Ledger._applied`)
+    asked: dict[str, str] = field(default_factory=dict)
     #: those of its last one alone, what an `!adopt-spare` from before #1147 replayed, a server
     #: run back to such a release's included (Codex round 1 on #1153)
     last_all: tuple[str, ...] = ()
@@ -403,6 +449,9 @@ class Recorded:
     synced: dict[str, tuple[str, str]] = field(default_factory=dict)
     protection: Protection | None = None  # its last apply that changes termination protection
     waker: bool = False  # its last `!waker` was `on` (#440)
+    #: the rows whose last successful `!waker`, of any selection, was `on`, until a `!teardown`
+    #: or a `!retire` may remove their VMs: what the waker's config should name (#1178)
+    woken: set[str] = field(default_factory=set)
     retired: dict[str, str] = field(default_factory=dict)  # row → the `!retire` that ended it
 
     def ending(self) -> dict[str, Ending]:
@@ -425,7 +474,8 @@ class Recorded:
         """A copy with dicts of its own, for `read_fleet` in a thread while the event loop's
         `Ledger.observe` changes this one (the review of #344); the rest is immutable."""
         mine = {"sticky": dict(self.sticky), "down": dict(self.down), "synced": dict(self.synced),
-                "retired": dict(self.retired),
+                "retired": dict(self.retired), "woken": set(self.woken),
+                "releases": dict(self.releases), "asked": dict(self.asked),
                 "kept": {row: dict(v) for row, v in self.kept.items()},
                 "lost": {row: dict(v) for row, v in self.lost.items()}}  # fmt: skip
         return replace(self, **mine)
@@ -507,6 +557,9 @@ class Ledger:
             and isinstance(plan, str)
         ):
             self._kept(plan, record)
+            self._asked(record)
+        if event == "apply_start" and verb == "launch":
+            self._launched(record)
         if event == "apply_start" and verb in ("teardown", "retire"):
             # their VMs may be gone from here on, whatever the apply's exit: a teardown can
             # remove a row's VM and fail after, or keep one and exit 0 (Codex round 4 on #1157)
@@ -514,8 +567,11 @@ class Ledger:
             if isinstance(ws, str) and targets is not None:
                 self._gone(ws, targets)
         if event == "apply_end" and (end := ApplyEnd.read(record)) and end.done:
-            self._applied(end, record.get("settings"))
+            # no field, as before #1559: none left out; one that doesn't read back: some were
+            self._applied(end, record.get("settings"), partly=record.get("left_out", []) != [])
             self._confirmed(end)
+            # `script`'s value in one of its steps (`runner._step_record`), whole, with its quotes
+            self._woke(end, "'admin/push_waker.py'" in str(record.get("steps")))
         if event == "month_end" and record.get("what") == "retired":
             self._recovered(record)
         if event == "apply_start" and record.get("verb") == "retire" and isinstance(plan, str):
@@ -684,9 +740,13 @@ class Ledger:
         (`kept.defaults_of`), a named value so put back kept as `Lost` until a rollout names it
         again, or the plan of a new one has shown it (`kept.notes`); an `!adopt-spare`'s, the
         words of the last successful rollout of `all` alone, as its code replayed them
-        (`Recorded.last_all`). An `!adopt-spare`'s row is a new VM:
-        nothing of the old one's stays. A record whose words don't read back forgets its rows'
-        records."""
+        (`Recorded.last_all`). An `!adopt-spare`'s row is a new VM: nothing of the old one's
+        stays. A record whose words don't read back, a rollout's version included (a release
+        tag's shape, `_VERSION`), forgets its rows' records. With each row's record goes its
+        release (`Recorded.releases`, #1221): the rollout's version, or the fleet's, which an
+        `!adopt-spare` installs; the release whose plan checked those values, so that the two are
+        forgotten together (Codex on #1242), and a row without a record takes the workshop's
+        values at the workshop's release."""
         ws, targets = record.get("workshop"), _words(record.get("targets"))
         if not isinstance(ws, str) or targets is None:
             return
@@ -694,8 +754,11 @@ class Ledger:
         rows = [t for t in targets if not SPARE_RE.fullmatch(t)]
         adopt = record.get("verb") == "adopt-spare"
         legacy = "settings" not in record
+        version = state.release if adopt else (_words(record.get("args")) or (None,))[0]
         shown: frozenset[str] = frozenset()  # the rows whose `Lost` its plan showed
         try:
+            if not (version or adopt) or (version and not _VERSION.fullmatch(version)):
+                raise ValueError("a version that doesn't read back")  # Codex round 2, #1242
             if not legacy:
                 defaults, given, shown = kept.read(record["settings"], rows)
             else:
@@ -710,8 +773,13 @@ class Ledger:
             for row in rows:
                 state.kept.pop(row, None)
                 state.lost.pop(row, None)
+                state.releases.pop(row, None)
             return
         for row in rows:
+            if version:
+                state.releases[row] = version
+            else:  # an adoption before any rollout of `all`: none to name
+                state.releases.pop(row, None)
             prev = None if adopt else state.kept.get(row)
             # a new rollout's plan showed the row's `Lost` (`kept.notes`), as its record says:
             # once is enough (a record without `lost` showed none: Codex round 1 on #1157)
@@ -728,6 +796,35 @@ class Ledger:
             else:
                 state.lost.pop(row, None)
 
+    def _asked(self, record: Mapping[str, Any]) -> None:
+        """What a rollout of `all` asks for (`Recorded.asked`, #1559), from its `apply_start`,
+        whatever its end: each value named, since the plan of a record with `settings` refused
+        any that its release can't give, and took `steer=off` for one without steering (Codex
+        round 2 on #1703); from before #1147, those its release acted on (`kept.effective`).
+        Words that don't read back, its version's included, as `_kept` reads it, leave nothing
+        asked for: no value is then the workshop's for having been asked."""
+        ws, words = record.get("workshop"), _words(record.get("args"))
+        if record.get("verb") != "rollout" or not isinstance(ws, str) or "all" not in (words or ()):
+            return
+        assert words is not None
+        state = self.workshops.setdefault(ws, Recorded())
+        named = kept.named(words) if _VERSION.fullmatch(words[0]) else None
+        others = {} if named is None else {k: v for k, v in state.asked.items() if k not in named}
+        if named and "settings" not in record:
+            named = kept.effective(named, words[0])
+        state.asked = others | (named or {})
+
+    def _launched(self, record: Mapping[str, Any]) -> None:
+        """A `!launch`'s rows that get a new VM (`new_vms`, #1559), from its `apply_start`,
+        whatever its end: what the row's earlier VM had goes, the release that gave it too, and
+        its next rollout gives it the workshop's (`kept.resolve`), as a row never rolled out. A
+        record from before #1559 names none, and leaves every row its own."""
+        state = self.workshops.get(ws) if isinstance(ws := record.get("workshop"), str) else None
+        for row in _words(record.get("new_vms")) or () if state is not None else ():
+            state.kept.pop(row, None)
+            state.lost.pop(row, None)
+            state.releases.pop(row, None)
+
     def _gone(self, ws: str, rows: Sequence[str]) -> None:
         """Rows whose VMs a `!teardown` or `!retire` may remove, from its `apply_start` (#1147;
         Codex rounds 3 and 4 on #1157), a month-end run's too:
@@ -736,17 +833,43 @@ class Ledger:
         for row in rows if state is not None else ():
             if row in state.kept:
                 state.kept[row] = kept.unconfirmed(state.kept[row])
+            state.woken.discard(row)  # its waker entry may go with it (#1178)
+
+    def _woke(self, end: ApplyEnd, opted: bool) -> None:
+        """A `!waker` that ended done, of any selection: its rows' waker on, or off (#1178); and
+        an `!adopt-spare` that ended done while the fleet's waker is on, or that opted its row in
+        alone (`opted`: push_waker.py is among its steps; #1407), as `actions._build_adopt_spare`
+        does (Codex on #1189 and #1750). One with no targets on record names no rows."""
+        if end.verb not in ("waker", "adopt-spare") or end.targets is None:
+            return
+        rows = {t for t in end.targets if t != "all" and not SPARE_RE.fullmatch(t)}
+        if end.verb == "adopt-spare":
+            known = self.workshops.get(end.workshop)
+            if known is not None and (known.waker or opted):
+                known.woken |= rows
+            return
+        if not end.args:
+            return
+        state = self.workshops.setdefault(end.workshop, Recorded())
+        if end.args[0] == "on":
+            state.woken |= rows
+        elif end.args[0] == "off":
+            state.woken -= rows
 
     def _confirmed(self, end: ApplyEnd) -> None:
-        """A rollout's or `!adopt-spare`'s rows' records, once it ended done (#1147): sure."""
+        """A rollout's or `!adopt-spare`'s rows' records, once it ended done (#1147): sure. Not an
+        `if-idle` rollout's (#996): it may have skipped a row, whose VM kept its values, and ended
+        done all the same, so what it changed stays unconfirmed (Codex round 5 on #1059)."""
         state = self.workshops.get(end.workshop)
         if end.verb not in KEPT or state is None or end.targets is None:
+            return
+        if end.verb == "rollout" and "if-idle" in end.args:
             return
         for row in end.targets:
             if row in state.kept:
                 state.kept[row] = kept.confirmed(state.kept[row])
 
-    def _applied(self, end: ApplyEnd, settings: object = None) -> None:
+    def _applied(self, end: ApplyEnd, settings: object = None, *, partly: bool = False) -> None:
         """The whole fleet's successful applies (module doc). `settings`: a rollout's record's
         (#1147). With them, each of the five its words leave out takes the value every target
         row was given, where they all agree (a retry of a failed `all multi-party=off` without
@@ -754,7 +877,11 @@ class Ledger:
         default (Codex round 14), and otherwise stays as the workshop had it; a record from
         before #1147 put every one back to its default. A value its release didn't act on is
         none of the workshop's (`kept.effective`, Codex round 14), but `last_all` keeps it, as
-        an `!adopt-spare` from before #1147 replayed it."""
+        an `!adopt-spare` from before #1147 replayed it. `partly`: `all` left out a row still in
+        the workshop (`Action.left_out`, #1559). A value the others share is then the workshop's
+        only where the last rollout of `all` to name that setting asked for it (`asked`: the
+        retry again); any other, the default too, leaves the workshop's as it was, never cleared:
+        one row's own value, named while it alone had a VM, would be every later VM's."""
         keeps = isinstance(settings, dict)
         if "all" not in end.args:  # `all` is reserved: no slug can be it
             return  # a subset of the fleet: what a spare gets stays as the fleet has it
@@ -763,7 +890,7 @@ class Ledger:
             state.held = "hold" in end.args
         elif end.verb == "rollout" and end.args:
             # the words `actions._replay` maps: `key=value` settings and `lean-shared`, never the
-            # version, the selection or `restart-codex`
+            # version, the selection, `restart-codex` or `if-idle`
             given = [w for w in end.args[1:] if "=" in w or w == "lean-shared"]
             state.release = end.args[0]
             state.last_all = tuple(w for w in given if _key(w) not in STICKY)
@@ -772,6 +899,9 @@ class Ledger:
             twice = len(named) != len(words)
             # before `was`, so never a key twice: None, every row at the default
             agreed = self._agreed(settings, end.targets or (), named) if keeps and not twice else {}
+            if partly:
+                asked = {key: f"{key}={value}" for key, value in state.asked.items()}
+                agreed = {k: w for k, w in agreed.items() if w is not None and w == asked.get(k)}
             named |= {key: word for key, word in agreed.items() if word is not None}
             # what it leaves out stays as the workshop had it, word for word: a setting given
             # twice, here or before, stays so and doesn't read back (`actions._replay`,

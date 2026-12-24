@@ -534,13 +534,16 @@ def test_the_route_by_hand_on_a_bootstrapped_host_is_break_glass_behind_two_chec
         "not bootstrapped, step 8 from its start.",
         "After a route that changed nothing (a stop at step 1, a failed step 4 or 5, a switch's "
         "cut undone), the status stays as it is",
-        # 8.2: no `active` is no answer; 9.1: no approval during a paste
+        # 8.2: no `active` is no answer; 9.1: no approval during a paste, now kept out by the
+        # block itself, with nothing to check or hold back by hand (#1164, item 1)
         "No `active` (a lost connection, say): the timer may be on or off. Before any further "
         "change by hand, the chain of *On a host bootstrapped already* again; at the route's "
         "end, this block again.",
-        "And no `!upgrade-files` is approved while the block is pasted on a host bootstrapped "
-        "already: one approved between that check and the paste's steps 5 and 6 would start "
-        "such an update under it.",
+        "From that stop on, no run of the timer's starts before step 7's own, so a request "
+        "approved just before the paste, or during it, is taken at step 7 (*Requests are read "
+        "from step 7 on*, above), never under steps 4 to 6, which could rewrite the files it "
+        "verifies with, or install the new release's Caddyfile under a check that then rolls the "
+        "release back. Nothing is to be checked, or held back, by hand before a paste.",
         # Codex's reviews 6 and 7 of this PR: a switch cut by a reboot left nothing running;
         # the release step 7 installed asked about too; no paste during an in-band update; a
         # request served before the state is moved after a failed first install
@@ -549,8 +552,9 @@ def test_the_route_by_hand_on_a_bootstrapped_host_is_break_glass_behind_two_chec
         "After step 7, as after *Rollback*, root says first whether the release that runs now "
         "has the helper, by *Rollback*'s question (*After a first install*): at `no helper`, its "
         "`no helper` path, and none of the blocks below in A",
-        "So paste only while none runs: `systemctl show -p ActiveState --value "
-        "zab-files-update.service` says `inactive` or `failed`; while it says `activating`, wait",
+        "On a host bootstrapped already it stops the timer before step 3 too, and on any host it "
+        "waits there for a run under way or queued, so that no update reads step 4's files as "
+        "they are rewritten, or switches the release that steps 5 and 6 read (#1164).",
         # 9.2: the 404 asked only where a request could be replayed, so that recovery needs
         # no admin server where the helper took none
         "- `none taken`: no request can be replayed, whether the admin server answers or not. "
@@ -561,10 +565,10 @@ def test_the_route_by_hand_on_a_bootstrapped_host_is_break_glass_behind_two_chec
         # item 15 and N3: step 1's listing on a host the helper installed, and after a rollback
         "and FILES_TREE first, then # REVISION, on a host the update helper installed; and "
         "zab-files.service.installed last in # a tree a rollback put back",
-        # item 16, in Codex round 5's (P2b) wording
-        "between the helper's two renames the block stops at once; at any other point it writes "
-        "the same values, and the running release's units (the new release's, after its "
-        "switch), and stops at step 7, a minute later, if that update still runs.",
+        # item 16, in Codex round 5's (P2b) wording, the wait before step 3 since #1164
+        "between the helper's two renames the block stops at once; at any other point it stops "
+        "the timer and waits up to a minute for that update to end, before step 3 writes "
+        "anything, and stops there if it still runs, with nothing from step 3 on changed (#1164)",
         # *Rollback*'s own way in, which a reader who starts there follows (Codex round 2, P1)
         "then log in, in A, as step 1 begins, and on a host bootstrapped already, the chain of "
         "*On a host bootstrapped already* (above), which must say `idle` and `none`. Not the "
@@ -582,9 +586,12 @@ def test_the_route_by_hand_on_a_bootstrapped_host_is_break_glass_behind_two_chec
         everything.index("Then, once it said `it has the helper`, or on a host not bootstrapped")
     )
     assert f"sudo sh -c 'test ! -e {state}/status/status.json || mv -f " in aside
-    assert (
-        aside.startswith("U=$(sudo sed -n 's/^request = ") and "/etc/zab-files/update.toml" in aside
+    # the ledger asked first (#1164, item 2), then the request's URL from update.toml
+    ledger = (
+        f"LEDGER=$(sudo sh -c 'if test -s {state}/taken.jsonl; then echo \"requests "
+        'taken"; else echo "none taken"; fi\') &&\n  U=$(sudo sed -n \'s/^request = '
     )
+    assert aside.startswith(ledger) and "/etc/zab-files/update.toml" in aside
     # the status written by the timer's own run, in the helper's unit (#1159's second Codex
     # review: no update.py run as root outside its sandbox)
     assert f"sudo cat {state}/status/status.json" in wait
@@ -605,13 +612,27 @@ def test_the_route_by_hand_on_a_bootstrapped_host_is_break_glass_behind_two_chec
                  "- `stopped: a request is served at …`: nothing was moved; **not** the timer's "
                  "block below, which stays off.", "Then this block again, on the files host, "
                  "until it says `moved aside`.", "- No line of the block's: nothing was moved "
-                 "(`update.toml` couldn't be read, has no `request` line, or sudo failed: the "
-                 "line above says which, or there is no line at all). The timer stays off",
-                 # moved only at a 404 (#1159's fourth Codex review)
-                 "the status is moved only when the request's URL, from `update.toml`, answers "
-                 "`404`, none served; at any other answer, nothing is moved",
-                 "- `stopped: … answered …, neither a request nor none`: nothing was moved, and "
-                 "the timer stays off",
+                 "(root couldn't say whether the helper took a request, `update.toml` couldn't "
+                 "be read or has no `request` line, or sudo failed: the line above says which, "
+                 "or there is no line at all). The timer stays off",
+                 # moved only at a 404 (#1159's fourth Codex review), where a request could be
+                 # replayed: one the helper took before (#1164, item 2)
+                 # a 2xx other than 200 is a body the helper takes for a request (Codex's
+                 # review of #1252): nothing moved at any 2xx
+                 "Where it took none, the status is moved at any answer of the request's URL, "
+                 "from `update.toml`, but a `2xx`: with no request read, the helper's next run "
+                 "writes `ready` all the same, while any `2xx` is a body it takes for a request. "
+                 "Where it took one, only at `404`, none served; at any other answer, nothing is "
+                 "moved, and the timer stays off.",
+                 "- `stopped: … answered …, neither a request nor none`: on a host whose helper "
+                 "took requests before, or at a `2xx` other than `200`, nothing was moved, and the "
+                 "timer stays off",
+                 # a request may stay served up to its `expires` after a killed apply (#1164)
+                 "`expires` not past: an apply at work, which withdraws it at its end, within 20 "
+                 "minutes; or one that was killed after it published the request (a `kill -9` "
+                 "withdraws nothing), which stays served. Either way, wait until `expires`, at "
+                 "most 25 minutes after the request was published, then run this block again "
+                 "until it says `moved aside`",
                  "Its `running` names the release that runs now"):  # fmt: skip
         assert said in head, said
     assert "rm -f /var/lib/zab-files-request" not in head  # by its nonce alone (below)
@@ -635,14 +656,14 @@ def test_a_request_a_killed_apply_left_is_withdrawn_by_its_nonce_alone(tmp_path)
     command = block.splitlines()[0].strip()
     where = "/var/lib/zab-files-request"
     assert command.startswith(f"sudo -u zab-admin flock {where}/.lock /usr/bin/python3 -I -c ")
-    assert command.endswith(" <its nonce>")
+    assert command.endswith(" <the nonce you noted>")
     script = (ROOT / "workshop/admin/upgrade_files.py").read_text()
     assert 'target.with_name(".lock")' in script and 'f.get("nonce") == ' in command
     actions = (ROOT / "src/zab/admin/actions.py").read_text()
     assert f'files_request: str = "{where}"' in actions
     request = tmp_path / "request.json"
     body = 'sudo() { shift 2; "$@"; }\n' + command.replace(where, str(tmp_path)).replace(
-        "<its nonce>", "a" * 32)  # fmt: skip
+        "<the nonce you noted>", "a" * 32)  # fmt: skip
     for served, answer, said in (
         ("b" * 32, "", "another request, kept\n"), ("a" * 32, "withdrawn\n", ""),
         (None, "", "none served: withdrawn already\n"),  # gone since (#1159's review, N8)
@@ -654,5 +675,111 @@ def test_a_request_a_killed_apply_left_is_withdrawn_by_its_nonce_alone(tmp_path)
         assert (done.returncode, done.stdout, done.stderr) == (int(bool(said)), answer, said)
         assert request.exists() == (served == "b" * 32)  # another's kept, its own withdrawn
         request.unlink(missing_ok=True)
-    assert "`none served: withdrawn already`: an apply has withdrawn it since." in (
-        " ".join(step8.split()))  # fmt: skip
+    words = " ".join(step8.split())
+    assert "`none served: withdrawn already`: an apply has withdrawn it since." in words
+    # Codex on #1297, folded into #1295: a 200 after the wait may be a new apply's request, so
+    # the nonce is the one read first, and a later one only once its own `expires` is past
+    for said in ("prints it, with its `expires` and `nonce`. Note both.",
+                 "A request still served then is the one a killed apply left only where `curl` "
+                 "prints the nonce you noted; another nonce is a new apply's, at work (Codex on "
+                 "#1297): note its own, and wait for its `expires` in turn. Past, with the nonce "
+                 "you noted:", "by the nonce you noted, whose `expires` is past,",
+                 "`another request, kept`: the one served now is a new apply's, and nothing was "
+                 "withdrawn: note its nonce, and wait for its `expires` as above."):  # fmt: skip
+        assert said in words, said
+    assert "a request still served then is one a killed apply left" not in words
+
+
+def test_a_first_paste_is_never_promised_a_timer_and_a_re_exec_is_said():
+    """#1348 (Codex round 6 on #1305, its trials): the step-1 stop's entry promises the helper's
+    run by its timer only where one runs, and sends a first paste, whose timer was never enabled,
+    to start it; *Paste again first* sends a first paste whose step 7 met the disk back to *The
+    timer, after a cut*'s block once the disk is put right, where a paste would stop at step 1,
+    and one whose `first.py` did, before step 5 installs the unit that block starts, to paste
+    again (Codex on #1358); the listing says what a paste prints while systemd re-executes; and
+    the block says its reads take systemd's order."""
+    flat = " ".join(TEXT.split())
+    for said in (
+        # where no timer runs, a check the reader can make (#1369 item 2)
+        "within a minute by its timer where one runs. Where `systemctl is-active "
+        "zab-files-update.timer` says anything but `active`, no timer starts it, as after a "
+        "first paste cut in its step 7 before the timer was started (a power loss, say): start "
+        "that run as the line says",
+        "**`first.py`'s, before step 5** (`sudo ls /var/lib/zab-files-update` lists "
+        "`first-install`, the first install's mark): just paste again.",
+        "**step 7's** (no `first-install` there): go back to *The timer, after a cut*'s block "
+        "instead",
+        # step 1 names the run's command only where /opt/zab-files is missing (Codex round 2)
+        "only where `/opt/zab-files` itself is missing, a switch cut between its renames",
+        # a rollback's first rename refused leaves a release whose helper passes step 1 (#1369
+        # item 4)
+        "or where the rollback's first rename was refused, so that `/opt/zab-files` still holds "
+        "the release that failed, its helper whole (#1369), the paste goes on",
+        "start the run first either way.",
+        "`Failed to get properties: Message recipient disconnected from message bus without "
+        "replying`",
+        "# systemd prints the two in its own order, ActiveState then Job, whatever the order",
+    ):
+        assert said in flat, said
+    assert "a queued start that began between two reads would be in" not in TEXT
+
+
+def test_the_re_exec_sentence_says_each_read_and_quotes_the_blocks_own_stops():
+    """#1369 items 1 and 3 (#1358's review, N1 and N3): systemd's re-exec can fail any of the
+    bootstrap block's `systemctl show` reads, not the two the listing named; each read's stop
+    that the sentence quotes is the one the block makes after that read, so that a quote of
+    another stop (the review's mutant M7) fails here. A read added to the block fails the count
+    until the sentence says it."""
+    flat = " ".join(TEXT.split())
+    [bootstrap] = [b for b in BLOCKS if "first.py" in b and "idle()" in b]
+    assert bootstrap.count("$(systemctl show ") == 9  # six places: the sentence's six
+
+    def stop_after(anchor: str) -> str:
+        assert bootstrap.count(anchor) == 1, anchor
+        return re.search(r'stop "([^"]*)"', bootstrap[bootstrap.index(anchor) :]).group(1)
+
+    for where, anchor in (
+        ("step 1's, ", "LoadState --value zab-files-first-install.service) ||"),
+        ("the timer's before step 3, ", "TIMER=$(systemctl show"),
+        ("step 7's, ", "BEFORE=$(systemctl show"),
+        ("or, after a run of the helper's that failed, ", "RUN=$(systemctl show"),
+    ):
+        assert f"{where}`{stop_after(anchor)}`" in flat, where
+    assert "NOW=$(systemctl show -p ActiveState -p Job zab-files-update.service) || NOW=" in (
+        bootstrap
+    )
+    assert "LoadState --value zab-files-first-install.service) &&" in bootstrap  # after first.py
+    for said in (
+        "from any of the block's `systemctl show` reads (#1305's trials)",
+        "In the wait for a run of the helper's, the read counts as failed, so the wait goes on",
+        "The read after `first.py` only leaves needrestart's drop-in as it is, which step 5, or "
+        "a later paste, settles.",
+    ):
+        assert said in flat, said
+
+
+def test_the_readme_says_how_a_version_is_removed_for_good_and_which_link_a_rollback_opens():
+    """#1386 items 2 and 5: the steps and their order, each of whose claims
+    `test_a_version_removed_for_good_in_the_readmes_order` runs; "a minute later" was no bound.
+    #1599 item 4: weeks after an update, step 0.1's link may answer 410."""
+    text = " ".join(TEXT.split())
+    section = text[text.index("**Removing a version for good,**") :]
+    section = section[: section.index("**Upgrading to live links.**")]
+    steps = [
+        "1. **On GitHub, delete every ref at the version's commit,** which `git ls-remote` of the "
+        "repository lists: each `refs/zab/shares/*` (a version pushed under a second name has two",
+        "and each `refs/zab/turns/*`",
+        "2. **On the host, `sudo systemctl restart zab-files`**",
+        "3. **Have the host fetch the repository, which drops those refs from its mirror:**",
+        "for-each-ref --points-at <the version's commit>` must print nothing.",
+        "4. **`shares <repo>`,** on the host, until no line of it names the version's commit.",
+        "run `unshare <repo> '<the live link>'`",
+        "If a share's line does, run `unshare <repo> '<its link>'`",
+        "That answer alone, without these steps, is a spot check",
+    ]
+    at = [section.find(step) for step in steps]
+    assert -1 not in at and at == sorted(at), at
+    live = text[text.index("## Live links") : text.index("**Upgrading to live links.**")]
+    assert "on the host a minute later" not in live
+    rollback = text[text.index("### Rollback (A, then B)") :]
+    assert "give `URL=` a link from the last 29 days, as 0.1 says" in rollback

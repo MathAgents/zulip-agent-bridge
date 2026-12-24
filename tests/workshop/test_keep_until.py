@@ -11,6 +11,8 @@ import admin_common
 import keep_until as ku
 import pytest
 
+from .rosterlock import writes_locked
+
 ROSTER = """\
 slug,first_name,last_name,email,host,ip,notes
 alice,Alice,Example,alice@example.org,ws-alice,203.0.113.10,
@@ -120,6 +122,13 @@ def test_a_roster_changed_while_it_ran_is_not_overwritten(roster, capsys, monkey
     assert run(roster, "bob=2026-11-30") == 1
     assert "the roster changed while this ran" in capsys.readouterr().err
     assert "keep_until" not in rows(roster)["bob"] and "dave" in rows(roster)
+
+
+def test_the_write_is_under_the_rosters_lock(roster, monkeypatch):
+    """#1406: from the check that the file is the one read to the write, to its end."""
+    seen = writes_locked(monkeypatch, ku)
+    assert run(roster, "bob=2026-11-30") == 0
+    assert seen == [True] and rows(roster)["bob"]["keep_until"]
 
 
 def test_the_bots_grammar_reads_keep_until_as_the_scripts_do():

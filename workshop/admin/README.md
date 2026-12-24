@@ -98,20 +98,51 @@ through its commands (ORGANIZERS §3):
   bot's owner change to anyone else, the bot's owner included (#758). Bots made in Zulip's web UI
   are reused only if the key's user owns them.
 - **SSH as `ubuntu`** to every VM, with the key `launch.py` gave them (`--key-name`, `--admin-key`),
-  loaded in `ssh-agent`, and named by `ZAB_SSH_IDENTITY` to use it alone. A key file without a
+  loaded in an `ssh-agent` of this terminal's own that holds no other key, never your session's
+  (BOOTSTRAP §2.1), and named by `ZAB_SSH_IDENTITY` to use it alone. A key file without a
   passphrase may be named by `ZAB_SSH_IDENTITY` alone.
 
 **Either way:**
 
 - `roster.csv` in the §4 format, with `ip` filled in by `workshop/aws/launch.py`. The scripts
-  connect to the `ip` column only (the `host` alias `ws-<slug>` resolves only through your own
-  `~/.ssh/config`), and they refuse a roster in which two rows share a login, e-mail, host, IP or
-  Zulip id, since that would put one person's keys on another's VM.
+  connect to the row's address, never its `host` (the alias `ws-<slug>` resolves only through your own
+  `~/.ssh/config`), and they refuse a roster in which two rows share a login, e-mail, host,
+  instance, IP or Zulip id, since that would put one person's keys on another's VM; only rows
+  that both have an `instance` (below) may share an IP, the address their VMs once had.
+- **A row with an `instance`** (#917), as every row launched since has: every command below that
+  connects to the VMs needs `--region` and `--scope-tag` added, and `uv run --with boto3`, or it
+  is refused before it reaches one; `status.py` alone takes neither option, but the scope as
+  `--tag` and the regions from the roster (§3). Its VM has no Elastic IP, and AWS gives it another
+  address at each start. Each script that connects reads that address from EC2 before it
+  connects (`DescribeInstances` of the workshop's scope: `--region` and `--scope-tag
+  KEY=VALUE`, repeatable, which the admin bot passes, with boto3 and a credential, as for
+  `status.py`), checks that the VM there carries the row's `participant` tag (or a spare's),
+  and pins its host key under the instance ID (`HostKeyAlias`, `CheckHostIP=no`), never under
+  the address. `push_config.py`, `final_sync.py`, `trust_fix.py`, `provision_repos.py`,
+  `collect_exports.py`, `join_server.py` and `scan_hosts.py` read EC2 again when a VM is needed and
+  the latest read is over a minute old (#1410). The first four do so too when a VM they haven't
+  logged in to yet refuses the connection or shows another key: one stopped and started since is
+  then tried at its new address, after the same checks, with a note saying
+  `ssh: its VM is at … now, no longer at …`. `status.py` reads the addresses once, before it
+  connects: a VM restarted since is tried at the address it lost. A row without one, launched before, is
+  reached at its `ip`, its Elastic IP, and
+  needs none of this. A dry run of `push_config.py` or `collect_exports.py` connects to nothing,
+  and reads no address.
 - The scripts run `ssh` and `scp` non-interactively (`BatchMode=yes`), so a key with a passphrase
   must be in `ssh-agent`. Agent forwarding is always off, and so is X11 forwarding
-  (`ForwardAgent=no`, `ForwardX11=no`), whatever `~/.ssh/config` says.
+  (`ForwardAgent=no`, `ForwardX11=no`). They read no ssh config file, neither `~/.ssh/config`
+  nor the system's (`-F /dev/null`, #1445): a proxy, a key or an agent set there doesn't apply.
+  The key is `ZAB_SSH_IDENTITY`'s, or else the agent's (`SSH_AUTH_SOCK`; for an agent named by
+  `IdentityAgent` in your file, set that variable to its socket, but only where it holds no other
+  key, BOOTSTRAP §2.1) and your default key files (`~/.ssh/id_ed25519` and the like).
+  While a command is silent, ssh asks the VM for an answer every 30 s, so that no NAT or firewall
+  drops the session, and ends it when the VM has given none for 5 minutes (`ServerAliveInterval`,
+  `ServerAliveCountMax`; #1445).
 - The VMs' host keys recorded once with `scan_hosts.py` (§0): every later connection pins them
-  (`StrictHostKeyChecking=yes` against that `known_hosts` alone).
+  (`StrictHostKeyChecking=yes` against that `known_hosts` alone). An
+  `ssh` by hand to a VM takes the same options: `-F /dev/null`, and
+  `-o GlobalKnownHostsFile=/dev/null` beside that file, since ssh would else take a key from
+  `/etc/ssh/ssh_known_hosts` too.
 - **A failed connect is tried again, to a VM that answered earlier in the run** (#1009).
   `push_config.py`, `final_sync.py`, `trust_fix.py` and `provision_repos.py` try an `ssh` or
   `scp` whose TCP connect failed (exit 255 with ssh's `ssh: connect to host … port 22:
@@ -144,12 +175,37 @@ look). A row without `host_keys` (a VM launched before the column, or one stoppe
 `launch.py` read its console: cloud-init prints the block once per instance, so after a stop and
 start it is gone for good) is recorded with a warning and reads `unverified`. A VM that holds no
 work yet is best relaunched, in the region its row records and with that region's credential:
-`teardown.py --region <its region> --only <slug>`, clear the row's `host`, `ip` and `host_keys`
-(keep `region`), `launch.py --only <slug>` with the launch's flags, then scan again. Otherwise
+`teardown.py --region <its region> --tag workshop=<ws> --tag zab-scope=<SCOPE> --roster roster.csv
+--spares-file out/spares.json --only <slug>` (`workshop/aws/README.md`), with one `--tag` more for
+each other tag of the server's `[global] tags`, whose `--roster` refuses
+the run, nothing ended, when another row names that VM, and clears the row's `ip` and `instance`;
+then clear its `host` and `host_keys` (keep `region`), `launch.py --only <slug>` with the launch's
+flags, and scan again. Otherwise
 compare the key with `aws ec2 get-console-output --latest --instance-id … --output text`,
 between the `BEGIN SSH HOST KEY FINGERPRINTS` markers, or accept it knowingly: it was trusted on
 first use. A key that differs from the one already in `known_hosts` is refused unless
 `--replace` is given (a reinstalled VM; anything else is a reason to stop and look).
+
+A row with an `instance` (#917) is scanned at the address EC2 shows for its VM, and its key
+recorded under the instance ID; add `--region R --scope-tag KEY=VALUE …` (and `uv run --with
+boto3`). **`--rekey`**, for a fleet launched before #917, names each row's VM by its instance
+with no new trust: for each row without an `instance`, the live VM of the scope at its `ip` (its
+Elastic IP, tagged as the row's participant) gives the row its `instance`, and the key pinned at
+that address is recorded under the instance too; nothing is scanned. A row whose address has no
+such VM is refused and left as it was, and so is a row whose address a spare holds, a row
+recorded in another region than `--region` (#1411), a row whose `ip`, `instance`, `region` or
+`host_keys` changed in the file while it ran (a hand-over, a launch.py run),
+or whose pin the console's fingerprints contradict (`MISMATCH`). A spare's address may be a
+stale `ip`, one AWS gave the spare since (#1484): a spare handed over by hand before #917 is
+named as ORGANIZERS §7.2 names one now (its `instance` and `host_keys` from `out/spares.json`),
+then scanned without `--rekey`. It is for a VM that is to lose its Elastic IP, before it does: a
+row named by that address couldn't be reached afterwards. The VMs launched before #917 keep theirs
+until they end (decided Dec 23), so they don't need it. `known_hosts` is written first, then the
+roster. When that first write fails, a scan's or `--rekey`'s, or the file's lock can't be taken (one
+that another run holds is waited for), the run says `known_hosts NOT written` and why, records no
+key, leaves the roster as it is and exits 1. After the roster's save, `--rekey` takes back the pins
+of the rows that save left out; when it can't, it names each such row with the command that removes
+its pin (`sed -i.bak …`): run it, as SSH would use that pin for a row that names the instance.
 
 ## 1. `zulip_provision.py`
 
@@ -169,13 +225,15 @@ without the flag the run clears the ID, so the participant's bots no longer reco
 **Prerequisite, before any invitation goes out:** the organization's default for *Who can
 access user's email address* is *Admins, moderators and members*; *Everyone* works too
 (BOOTSTRAP §5.2; SPEC §5.2).
-Each bot recognizes its participant by `allow_emails`, matched against the address Zulip shows
-the bot, which is a member, and the provisioner, a Moderator, binds each row by that address.
-Under a stricter default a participant who joins later shows the bot a synthetic address, and
-their own bots ignore their `!login`. The setting is the default for accounts created
-afterwards; users who joined earlier keep their own, but this script records their
-`zulip_user_id`, which `push_config.py` renders into `allow_user_ids`, so they are covered
-unless their address is hidden from the provisioning key (ORGANIZERS §3.3).
+Until a row has a `zulip_user_id`, each bot recognizes its participant by `allow_emails`,
+matched against the address Zulip shows the bot, which is a member, and the provisioner, a
+Moderator, binds each row by that address. Under a stricter default a participant who joins
+later shows the bot a synthetic address, and their own bots ignore their `!login`. The setting
+is the default for accounts created afterwards; users who joined earlier keep their own, but
+this script records their `zulip_user_id`, which `push_config.py` renders into `allow_user_ids`,
+so they are covered unless their address is hidden from the provisioning key (ORGANIZERS §3.3).
+From then on `push_config.py` writes the ID alone, and `push_waker.py` too: the address finds
+the participant once, and from the first push after the ID is recorded it admits nobody (#1459).
 
 **With `--hold`** the script does steps 1 and 2 below and creates each sandbox with **only the
 two bots** subscribed and a neutral description ("Your workshop sandbox. Instructions will be
@@ -200,8 +258,8 @@ so a `--hold` run after a full one takes nothing back.
    `out/<slug>/codex.zuliprc` and `out/<slug>/claude.zuliprc` (0600, in a 0700 directory).
    Slugs keep bot names unique, so mentions stay unambiguous (SPEC §4.5). The bots are owned by
    their creator, the provisioning account; each VM's config allows only the participant
-   (`allow_emails`, then `allow_user_ids`; SPEC §5.2), so nobody else, the organizers included,
-   spends the participant's subscriptions;
+   (`allow_emails`, then `allow_user_ids` alone; SPEC §5.2, #1459), so nobody else, the
+   organizers included, spends the participant's subscriptions;
 3. creates the private channel `<slug>-sandbox`, with shared history, with both bots, and the
    participant if they are already a user, subscribed. **The key's user is not subscribed**, but the
    channel lets it add subscribers (`can_add_subscribers_group` = that user), which Zulip requires
@@ -233,8 +291,12 @@ so a `--hold` run after a full one takes nothing back.
 
 It fills `zulip_user_id`, `zulip_invite` (`joined`) and `zulip_channel_id` in the roster. `--only
 SLUG` limits the run; `--regenerate-keys` rotates the keys of the existing bots of every row
-it takes, the whole roster without `--only`. Rows marked `warning:` in the
-table succeeded; read the warning anyway. Rerun it any time: everything is idempotent, and a
+it takes, the whole roster without `--only`, and of no other bot. After a compromise, or a
+suspected deployer key, `regenerate_bots.py` gives every bot the provisioner owns a new key
+instead, the admin bots aside, with no roster; then a run without `--regenerate-keys`, the bot's
+`!provision zulip all`, writes the rows' new keys to `out/` (BOOTSTRAP §13.3 step 6, §17 step 7;
+#1489). `check_keys.py`, on the server, then says which rows' copies of a key (in `out/`, the
+waker's, the VM's) aren't the one Zulip gives now; it changes nothing and prints no key. Rows marked `warning:` in the table succeeded; read the warning anyway. Rerun it any time: everything is idempotent, and a
 participant who joined meanwhile is reported as `joined`. For a late joiner, rerun it with `--only
 <slug>`, then `provision_repos.py --only <slug>`. Zulip's API rate limit (HTTP 429) is retried
 automatically, here and in `provision_repos.py`: a run may pause for up to a minute or so (`zulip:
@@ -276,7 +338,15 @@ It then:
    half on the repository with write access (unless it is already there);
 4. runs `zab setup-repo <org>/<slug> --yes` on the VM, as `agent`. That sets up the SSH
    alias, clones to `~/work/<slug>`, records the checkout for `zab preflight`, and test-pushes a
-   branch, which it deletes again;
+   branch, which it deletes again. A clone or a test push that GitHub refuses, as it may while it
+   doesn't know the new key yet, is tried again for about half a minute (#1718), if the VM's zab
+   has the change: before a workshop's first rollout, that is the image's zab. A row that fails
+   quotes the line in which git, ssh or GitHub says why: `FAILED: setup-repo: zab setup-repo: git
+   clone failed (6 tries in 31 s): git@github.com: Permission denied (publickey).` One that says
+   `… has no git index (an unfinished clone, or nothing added yet)` names a directory on the VM. An
+   earlier clone, cut short, may have left it, or someone may have begun to work there (`git init`,
+   `git clone --no-checkout`). The script removes nothing there: look at it,
+   move it away, or remove it if nothing in it is needed, and run the script again;
 5. invites the participant to **their own repository** as its **admin** (#714: they add
    collaborators, and may transfer or delete it), unless the login is already an admin (an
    organization owner is one too) or has an open invitation. A collaborator with less is
@@ -308,11 +378,21 @@ joiners; the next `zulip_provision.py` run records the id.
 **`--no-rebind`** (both scripts; the admin bot always passes it, docs/ADMIN.md §2.4): identity never
 moves on its own. `zulip_provision.py` never replaces or clears a recorded `zulip_user_id`; a row
 whose e-mail now matches another user, or none, is left untouched and reported (`binding changed:
-refused`, exit 1). `provision_repos.py` never removes a previous login that has access: it withdraws
+refused`, exit 1; with the bot's `--refused FILE`, a dry run doesn't fail for refused rows while
+another row is left, and the apply skips them all; any other note still fails it, #1489). For a
+row whose e-mail another user has now, a line after `zulip_provision.py`'s table names the row,
+its recorded ID and the other user's; and an apply names the rows it bound that have a VM. Until
+each such row's next rollout and next `!waker on`, its bots and waker may still admit whoever
+holds its e-mail (#1459; ORGANIZERS §3.3 gives the sequence that writes the ID).
+`provision_repos.py` never removes a previous login that has access: it withdraws
 only that login's pending invitations, checks its permission again, and reports a row whose old
 login has access (`login changed: refused`), keeping it in the roster. A rebind is done by hand.
 With or without the flag, `zulip_provision.py --only` never binds a user whose id another row of the
 roster records, and a `zulip_user_id` that is not ASCII digits refuses the run (`0101` is user 101).
+With or without it, too, a recorded id that `GET /users` leaves out is read from `GET /users/{id}`
+(#1093, #1449), the other rows' too under `--only`. With the flag, a row is then decided as a whole
+run would decide it (#1218); without it, `--only` refuses a row whose e-mail is now that of a user
+another row records, whom a whole run binds to it.
 `zulip_provision.py --repo-owner ORG` names the owner of a roster `repo` given without one in "Start
 here": pass your organization (the box at the top).
 
@@ -375,7 +455,46 @@ uv run python workshop/admin/push_config.py --roster roster.csv --refserve-url <
 uv run python workshop/admin/push_config.py --roster roster.csv --refserve-url <refserve_url> --refserve-owner <github_org> --mention-after-s <mention_after_s> --tag v<version>   # from the public repository
 ```
 
-Over SSH as `ubuntu` to the roster's `ip`, for each VM, in parallel (`--parallel 8`) and
+First, before any VM, it reads the release's `zab/config.py` and `zab/pins.py` from the wheel
+or the tag. A wheel in the admin server's directory (`/var/lib/zab-admin/releases/wheels/`, the
+bot's `--wheel`) is first checked against the SHA-256 that `deploy.sh` recorded as it placed it
+(the last `wheel` line of `/opt/zab-admin/deploys.jsonl` naming it, #1364): other bytes are a
+damaged copy, refused before any member is read, with the server's remedy, whatever the damage,
+one that would read as a release without pins included. A wheel there that no line names, such as
+one copied by hand, is refused unopened (`… can't be checked: …, doesn't name it`, #1462), as is
+one whose line holds no SHA-256 (`… holds no SHA-256`); a file over 64 MiB is refused unread.
+Each refusal ends with the one command that has `deploy.sh` place and record the wheel again
+(BOOTSTRAP §11). Since 0.2.27 `deploy.sh`
+records a wheel before it places it, so no run of it, cut or failed, leaves such a wheel; an
+earlier release's run cut between its rename and its record, or whose record failed, could
+(CHANGELOG.md, 0.2.27's upgrade notes). A record that is there but can't be read, and a
+recorded wheel whose read fails, are refused too. A hand run's wheel from anywhere else, such as
+`dist/`, has no record to compare, and is read as below and no more.
+A wheel's are read as the admin bot reads them (#1258, #1273): each stored or deflated, at most
+1 MiB by the size the wheel lists, checked before it is opened. Anything else
+stops it with exit 2 and a `refusing:` line that names the remedy: another copy of the wheel,
+or, for a file that long in the release itself, another release. So does a member that doesn't
+read back, such as an encrypted one, a deflate stream that doesn't inflate (#1286), or one that
+zipfile itself finds damaged (`BadZipFile`), whose CRC or local header doesn't match (#1299),
+or whose local header claims a UTF-8 name that isn't (#1335), as the admin bot refuses the same
+wheel. Until #1299 and #1335 push_config read those last two as unknown: for `zab/pins.py`, a
+release without pins, whose rollout left the agent CLIs as they were. A wheel that doesn't open
+at all (not a zip, or a damaged central directory) is refused the same way, as damaged, with
+another copy as the remedy. Both files, a wheel's or a tag's (`git show`'s bytes), are parsed as
+Python compiles them, as an import of the release would (#1364): a UTF-8 BOM and a coding
+declaration count. What Python takes, a declared latin-1 file included, is taken; what it
+refuses stops it as the release's own file, which another copy doesn't change, in the bot's
+words: a syntax error, the compiler's own (a `return` outside a function), a null byte, bytes
+the file's encoding doesn't decode, a BOM with another declared encoding, nesting too deep for
+the parser (`the release's zab/config.py: doesn't parse:
+…: give the fleet a release whose zab/config.py parses`, and the same for `zab/pins.py`). So
+does a wheel that opens but lists no `zab/config.py`, or whose `zab/config.py` this user can't
+read: `cannot read zab/config.py of the wheel <name>`, with another copy as the remedy, as the
+bot says it. The bot refuses a `!rollout` of each of these when it is planned, but for a
+`zab/pins.py` or a file it can't read, which its dry run, push_config's, refuses. A `--wheel`
+with no file at that path is still `cannot read zab/config.py …`, with the tag's remedy.
+
+Over SSH as `ubuntu` to each VM's address (§0), for each VM, in parallel (`--parallel 8`) and
 independently:
 
 0. **The owner check.** It reads the VM's own record of its owner (`/etc/zab-participant.json`
@@ -387,12 +506,42 @@ independently:
    Once the release and its `config.toml` (step 3) are in, and before the services and the
    doctor (step 4), it brings the agents' CLIs to the pins of the release it installs (SPEC §8.3), its `src/zab/pins.py`, read from the wheel or the tag (a
    release before v0.2.22 has none, and the CLIs stay as they are). As `agent`,
-   `agent_clis.py` downloads each CLI whose `--version` isn't its pin, checks its SHA-256
-   and its `--version`, and only then switches: Codex's package into
+   `agent_clis.py` downloads each CLI not at its pin (Codex when what `~/.local/bin/codex`
+   links to isn't the pinned package's `bin/codex`, by its SHA-256; Claude Code when
+   `~/.local/bin/claude` doesn't resolve to `versions/<pin>` with the pin's SHA-256; nothing
+   run, #1413, but for Codex's `--version` where the release, one before v0.2.27, names
+   no such hash; a `versions/` reached through a link fails the row, nothing changed),
+   checks its SHA-256 and its `--version`, and only then switches: Codex's package into
    `~/.local/lib/codex-<version>` (build.sh's members, and every `bin/` program its
    `codex-package.json` lists, each an executable), Claude Code's binary into
    `~/.local/share/claude/versions/<version>`, as the native installer keeps it, each link in
-   `~/.local/bin` replaced in one rename. The previous version stays; older ones are removed.
+   `~/.local/bin` replaced in one rename. The previous version stays; older ones are removed,
+   but never one a process of agent's still executes (#1072), and none where the link named the
+   pin's version already, on other bytes (#1413). A version's directory that is
+   already there and that a running program uses, such as the Codex package a daemon still
+   runs after a rollout cut off before its service install, stays and is linked again,
+   where it holds the release's package as checked; where it doesn't, the row fails with
+   nothing changed. Roll out the release the link names first: its service install
+   rewrites the daemon's unit to that release's package and restarts the daemon off the
+   directory, where `!restart codex` alone would start it from the same one again. That
+   moves only zab's daemon, so also close any other Codex client running from the directory,
+   such as an editor's app-server or a `codex` session started before the cut-off, which
+   would fail the rollout again with nothing changed (#1232). Then send the rollout again
+   (#1228). Where the link names that version already, or is npm's or a wrapper, which the rollout
+   replaces, the row says `stop the Codex daemon first` instead (#1413), as the package's files were
+   changed in place: on the VM, `sudo -u agent XDG_RUNTIME_DIR=/run/user/$(id -u agent) systemctl
+   --user stop 'codex-app-server*.service'`, which ends the Codex turns running, and what they left
+   running outside `zab job`: look at `!status` first. The row can wait, as the VM's Codex works as
+   before. The rollout sent again replaces the package, and its service install starts the daemon.
+   One run at a time changes them (`~/.local/state/zab/agent-clis.lock`), every run, at the pins
+   too: a second, say of a rollout or a rollback sent while a run cut off by a deadline still goes
+   on, waits two minutes, then fails the row with `agent CLIs: failed: another agent_clis.py run
+   holds …; nothing changed`. The run that holds it stops downloading within 12 minutes of its start
+   (`--deadline-s`, 720 s), and lets go of the lock about a minute later, where a
+   CLI's `--version` check hangs to its own 60 s limit (#1228). So send that row's rollout
+   again once 12 minutes have passed since the earlier one was cut off (its `⏱`, or a
+   cancel), not at once: the resend's own two-minute wait for the lock covers that minute.
+   If it fails the same way, send it once more before calling it stuck.
    Sign-ins, `~/.codex/config.toml` and Claude's managed settings are not touched. The row
    notes `agent CLIs: codex 0.157.1 → 0.169.1, claude 2.1.283 → 2.1.311`, and nothing when both
    are current; a failed download or checksum fails the row with `agent CLIs: failed: …;
@@ -404,14 +553,17 @@ independently:
    turn running then ends, and `--restart-codex`'s own restart, which would run the old package,
    is left out. Such a row notes `codex 0.169.1 installed: the daemon,
    on 0.157.1, restarts onto it at the service install, …`.
-2. It installs the two zuliprc files into `/home/agent/.config/zab/` (0600, owner `agent`).
+2. It installs the two zuliprc files into `/home/agent/.config/zab/` (0600, owner `agent`). A row
+   with one that no client can use is refused before any file goes to its VM:
+   `…/out/alice/codex.zuliprc: the key in [api] is blank, or holds a space`.
+   `zulip_provision.py --hold --only <slug>` writes the file again.
 3. It writes `config.toml` from the workshop profile (SPEC §5.3): `machine = <slug>`,
    `default_project = ~/work/<repo>`, `default_workspace = "worktree"` (each topic works on its
    own branch in a worktree of the checkout), `max_concurrent_turns = 10` (per agent, SPEC
    §7.10), `mention_after_s` (`--mention-after-s`, §2.4), both bots allowed only for the
-   participant (`allow_emails` set
-   to the roster e-mail, and `allow_user_ids` to the participant's id once `zulip_provision.py`
-   has recorded it), Codex `never` +
+   participant (`allow_user_ids` set to the participant's id once `zulip_provision.py` or
+   `roster_sync.py` has recorded it, and nothing else; until then `allow_emails` set to the
+   roster e-mail, #1459), Codex `never` +
    `danger-full-access` at effort `high`, Claude `bypassPermissions` at effort `medium` (#1098;
    `--claude-effort`, §2.4), `bridge.unmentioned = "last"` (#1098; `--unmentioned`, §2.4), with
    the default
@@ -441,9 +593,9 @@ independently:
      bash -lc 'zab service install && zab doctor --service-env --json'
    ```
 
-   `zab service install` restarts a unit whose text changed. One exception (#664): a Codex
-   daemon whose unit gained only its open-file limit, `LimitNOFILE=`, keeps running with its
-   turns, and gets the limit at once with `prlimit`. If that
+   `zab service install` restarts a unit whose text changed. One exception (#664, #997): a
+   Codex daemon whose unit changed only in its open-file limit, `LimitNOFILE=`, or `OOMPolicy=`
+   keeps running with its turns, and gets the limit at once with `prlimit`. If that
    fails, the row says so in a note, `codex-app-server.service: its open-file limit (65536)
    applies at its next start`: the daemon keeps its old limit until the VM boots or the
    participant sends `!restart codex`.
@@ -464,7 +616,7 @@ rollout holds idle stop off the VM while it runs (§8).
 files it would send (a bot key with the `out/` directory it comes from), then the table:
 `dry-run alice (203.0.113.5): owner check; staging dir; idle-stop hold; scp config.toml
 alice/codex.zuliprc …; keys; zab installed; config installed; scp agent_clis.py; agent CLIs;
-service install + doctor; …`, after a line with the release's pins, `agent CLIs: codex 0.169.1,
+service install + doctor; …`, after a line with the release's pins, `agent CLIs: codex 0.177.3,
 claude 2.1.311, …`: the dry run can't know each VM's versions, which its row gives once it runs.
 That line
 is what an admin bot's plan shows and hashes (docs/ADMIN.md §2.4, #361). `--dry-run --verbose`
@@ -485,8 +637,9 @@ the address to be visible to members. Otherwise both bots' allowlist checks fail
 user yet: …"). On such an **unbound** row these are pending too: the row reads `ok (owner+sign-in
 pending)`, or `ok (owner pending)`, with exit 0, and a line under the table counts these VMs:
 the next `zulip_provision.py` records the participant's ID once they have joined, and the rollout
-after it writes the ID. On a **bound** row the rollout writes the ID, so the check passes; a
-failing allowlist check there stays a `FAIL`, and so does the doctor's "nobody allowed: …" on
+after it writes the ID in place of the e-mail, which decides until then (#1459). On a **bound**
+row the rollout writes the ID, so the check passes; a failing allowlist check there stays a
+`FAIL`, and so does the doctor's "nobody allowed: …" on
 any row. The rule is in the admin checkout (`admin_common.allowlist_pending`), so it covers VMs
 on older releases too.
 
@@ -514,8 +667,11 @@ In step 5, in this order:
   `!tools` (`workshop/ami/README.md`, "What the image holds"). As root, `tools_list.py install`
   gives an image built without one the list that the release carries, the first image's
   (`tools-nt-agents-2026-v3.json`), less each tool whose paths that VM lacks, marked as the
-  rollout's own so that a later rollout may replace it. An image's own list is never replaced. A
-  failure is `tools list: …` in the failures column, and holds nothing up.
+  rollout's own so that a later rollout may replace it. An image's own list is never
+  replaced, and an image that writes one, every image since #474, never gets the first image's
+  instead, even after its own is gone (it keeps `/usr/local/share/workshop/tools.toml`, the
+  source it wrote it from): that list's versions are the first image's, Lean v4.34.1 among them
+  (#1539). A failure is `tools list: …` in the failures column, and holds nothing up.
 - **The apt source** (#947): an image built with Macaulay2's PPA pinned to a Launchpad snapshot,
   the Oct 19 image's among them, leaves `/etc/apt/sources.list.d/macaulay2.sources` naming
   `snapshot.ppa.launchpadcontent.net`, which Launchpad has since expired, so every
@@ -523,20 +679,29 @@ In step 5, in this order:
   (deb822: comments, other fields and stanzas with `Enabled: no` don't count), and acts only when
   it is a regular file whose sources are such a snapshot and nothing else: it holds the installed
   macaulay2, macaulay2-common, gfan, msolve and libmsolve3 (`apt-mark hold`), so that a source
-  added later can't change them unasked, then removes the file. A hold that fails, on dpkg's
-  lock say, or a `dpkg-query` that can't read dpkg's database keeps the file, so the next
-  rollout tries both again. It does nothing where the file
+  added later can't change them unasked, then removes the file. While another program holds
+  dpkg's lock, as Ubuntu's daily package job may soon after a start, it tries again every 2 s for
+  up to 2 minutes, and says so when it waited more than 5 s (`…; waited 40 s for dpkg's lock`,
+  #1779). A lock held for longer, another failure of the holds, or a `dpkg-query` that can't read
+  dpkg's database keeps the file, so the next rollout tries both again; until then
+  `apt-get update` on that VM fails as before. The lock alone doesn't fail the row, since nothing
+  else in a rollout needs the repair: a note has dpkg's own words, `apt: hold failed, so … is kept
+  for the next rollout: waited 119 s: dpkg frontend lock was locked by another process with pid
+  1234 (apt-get)`, say, and an `!adopt-spare` goes on to its second `push_config.py`, which
+  tries again. It does nothing where the file
   is gone or apt reads no snapshot in it (the PPA itself, say), so a rerun changes nothing. It
   leaves alone a file naming the snapshot beside other sources, a link or another kind of file,
   but says so (`apt: kept …`), since apt may still fail there: look at the file and fix it by
-  hand. The row notes `apt: removed …; held …` and `apt: kept …`; a failure is `apt source: …`
-  in the failures column, and holds nothing up. Newer images carry no such source
+  hand. The row notes `apt: removed …; held …` and `apt: kept …`; any other failure is
+  `apt source: …` in the failures column, and holds nothing up. Newer images carry no such source
   (`workshop/ami/build.sh` removes it at the end of the build). `trust_fix.py` runs the same
   script first where its `--apply` will run `apt-get update` (§10).
 - **The instructions:** `~/.codex/AGENTS.md` gets a managed block, between
   `<!-- zab:managed:start -->` and `<!-- zab:managed:end -->`, from
   `workshop/ami/files/agent-instructions.md`, whose line `<!-- zab:tools -->` becomes the tools
-  section, made from that list, so that the instructions never name a tool the VM lacks. Below
+  section, made from that list, so that the instructions never name a tool the VM lacks. The
+  text itself names no Lean or Mathlib version, since every VM gets it whatever its image: it
+  sends the agents to the Lean entry of that section and to `lean --version` (#1539). Below
   the block is the participant's own section, *About me and standing instructions*, where the
   agents note facts about the participant and standing instructions for every topic (#1113: a
   topic's notes stay in the topic). A rerun replaces only the block, and the section's intro
@@ -593,15 +758,18 @@ and its limits; `--uninstall` removes it.
   `default efforts: codex high, claude medium (…)`.
 - `--mention-after-s SECONDS` (#711), 0 to 86400, default 120, writes `[bridge] mention_after_s`
   (SPEC §4.8): a turn that ends after running SECONDS or more mentions its owner, as a failed
-  turn and an approval do, so the topic shows **@** in Zulip's left sidebar; at 0, every turn
-  that completes or fails does. A turn that a bridge restart ended, and a failed sign-in, never
-  mention (ADMIN §2.1). Pass the workshop's, `admin.toml`'s `mention_after_s`, as the
+  turn does, so the topic shows **@** in Zulip's left sidebar; at 0, every turn
+  that completes or fails does. A turn that a bridge restart ended never does, and a failed
+  sign-in's `!login` line does only after an answer, whatever the value (#1329; ADMIN §2.1). Pass the workshop's, `admin.toml`'s `mention_after_s`, as the
   admin bot does: a run without it writes 120. One line says the value: `mention after: 120 s
   (…)`. It needs a release, since only a release rollout writes `config.toml`.
 - `--claude-raw-log meta` records each later Claude turn's raw stream, line types, block kinds and
   lengths, no content, in `/home/agent/.local/state/zab/raw/<turn>.jsonl`, for a lost answer
-  ("(no final message)"); `content` records the lines themselves, the participant's work, so
-  only with their consent. It restarts that bridge; a rerun without the flag turns it off. One
+  ("(no final message)"); `content` also records the text of every stdout line that is a JSON
+  object and no error: the participant's work (the agent's texts, its tool inputs and outputs),
+  so only with their consent. Since #1439 it keeps only the shape, as `meta` does, of stderr's
+  lines, of a line that isn't JSON, of an API-error message and of a failed result, whose text
+  can hold what a sign-in gives. It restarts that bridge; a rerun without the flag turns it off. One
   line says the mode: `claude raw log: off (…)`, or `meta` or `content`.
 - `--row-setting SLUG:KEY=VALUE` (#1147; repeatable) gives one selected row its own value of one
   of the five settings above, in place of its flag's: KEY is `steer`, `multi-party`, `raw-log`,
@@ -619,6 +787,153 @@ and its limits; `--uninstall` removes it.
   loaded before an upgrade keep their old environment until the daemon restarts, and the bridge
   refuses to reopen them until then: a release that changes that environment needs it, as the
   per-bot commit identity did (#214). It needs a release.
+- `--if-idle MINUTES` (#996; the bot's `!rollout … if-idle` passes 10) rolls out only an idle VM
+  (`idle_stop.not_idle`): no turn, background job or SSH login open (its own session and the
+  status reads aside), no message taken in and no turn started or ended within MINUTES, a
+  5-minute load under 0.5, and no other rollout's or final sync's hold (§8). `idle_stop.py
+  --in-use` reads it after the owner check, sent on stdin as `--start-stopped`'s. Then, under
+  the rollout's hold, it
+  closes the VM's admission gate (`zab gate close`, SPEC §7.4.1), once its bridge reads `active`
+  (a bridge still starting is skipped: `not idle (its bridge is activating, not active)`). The
+  bridge then starts no new turn, and the gate's answer, read under its lock, holds every turn
+  admitted before it. Only if that still shows none, and no activity within MINUTES, does the
+  run stop the bridge, upload and install. Its service step starts the bridge it stopped once,
+  with no restart after (`SERVICE_INSTALL_IDLE_CMD`), and the new bridge keeps a gate that isn't
+  stale through its start (past a 5-minute install it opens a stale one, and queued messages
+  run from then). The run opens the gate (`zab gate open`) then, and starts the bridge again
+  however the row ends; a message sent meanwhile is held, then answered. A participant's
+  `!login` sign-in under way is in the gate's answer (`sign_in`), and skips the row: `not idle
+  once the gate closed (a !login sign-in under way)`; an answer without it, from a build of the
+  gate before it, can't say, and skips the row as `sign-ins unknown` (#1223). A `!login` sent
+  while the gate is closed waits for it to open, and is told to be sent again if the bridge
+  stops first (#1196). A side question (`!btw`) isn't checked: the stop cuts it, and it is
+  asked again.
+  - **Skips.** Another VM is skipped, unchanged: `skipped` under `install`, and `skipped: not
+    idle (…)`, or `not idle once the gate closed (…)`, under `failures`, counted under the
+    table. A release before 0.2.27 has no `zab gate`: `skipped: no admission gate (zab <
+    0.2.27): use !rollout without if-idle`, never the check and stop without it, and so is a
+    VM whose zab has it while its running bridge is older (a rollout that installed the
+    release, not its config): `skipped: its running bridge has no admission gate (an older
+    release still runs): use !rollout without if-idle`. A skip isn't a failure: with no row
+    failed, the run exits 0.
+  - **A gate never stays closed.** Each row's `finally` opens the gate and starts the bridge,
+    and checks that start. A run that dies (SIGTERM at the admin bot's deadline, then SIGKILL
+    30 s later) catches SIGTERM: its rows under way fail fast, their `finally` starting the
+    bridge without waiting for its READY (`--no-block`), each step sent once more if the
+    signal cut its own `ssh`, and a row not begun starts no stopped VM. A run killed outright
+    between its stop and its start (SIGKILL, a restart of the admin bots) leaves the timer it
+    armed before the stop, `zab-rollout-heal`, which starts the bridge an hour later; the run
+    removes it once it has started the bridge, and a removal that fails is a note on the row,
+    `restart timer NOT removed: zab-rollout-heal.timer may start the bridge within the hour,
+    after a stop made meanwhile` (#1203). A gate left all the same is opened by the
+    bridge once it is older than 5 minutes, at its start or while it runs. A rollback to a
+    release before 0.2.27, which has no `zab gate`, closes none: `--if-idle` refuses such a
+    release before any VM (below).
+  - A row whose idle-stop hold, or whose restart timer, can't be set fails before its bridge
+    stops: idle stop could power the VM off under the run, and a run killed after the stop
+    would leave the bridge down.
+  - **No Codex daemon is restarted** (#1350). A Codex sub-agent can run there with no turn of
+    zab's, which no check reads (SPEC §8.4), and a restart would end it. So `--if-idle` refuses
+    `--restart-codex`, and `--codex-binary` with another path than the default, whose Codex its
+    check doesn't read (#1203). Its service step is the release's own `zab service install
+    --keep-codex`: where that install would restart a Codex daemon (its unit changed in more
+    than the lines a reload takes) or stop one (a managed `codex-app-server*.service` it no
+    longer writes), it leaves every daemon's unit as it was, unwritten, unremoved and not
+    restarted, installs the rest and says so. That decision is the install's, made on the VM
+    after every earlier step of the row, from the lists it then acts on, whatever the login
+    shell's PATH, its profile or a link did meanwhile. Such a row is installed but for its
+    daemon: `ok` under `install`, the bridge on the new release and its Codex daemon on its old
+    unit, `note: codex daemon kept: the bridge is on the new release, but its Codex daemon runs
+    on under its old unit, which this install would have restarted or stopped: roll this row out
+    without if-idle at a break, which applies the Codex units' changes`; a line under the table
+    counts those rows apart from the skipped ones, `1 VM(s) updated but for the Codex daemon,
+    which runs on under its old unit: roll them out without if-idle at a break, which applies
+    the Codex units' changes`. A service step that fails after keeping it, or whose `ssh` is cut
+    before its doctor answers, fails the row, as any, isn't counted there, and has `note: codex
+    daemon kept: the service install left its Codex daemon's unit as it was, …, and the service
+    step then failed or was cut off: …`. A managed `codex-app-server*.service` the release no
+    longer writes, beside the daemon's own, is seen by the install alone, not by the checks
+    before the gate: with one there, every `--if-idle` rollout keeps the units and restarts the
+    bridge, until a rollout without it removes that unit. A daemon is taken as stopped only where
+    `systemctl is-active` says `inactive` or `failed` (#1435).
+  - **A release no VM can take so is refused whole** (#1435): exit 2, its dry run too, so that
+    the bot offers no plan, with no VM reached, none started by `--start-stopped`, and no line of
+    `--auto-result`. That is a release whose service install has no `--keep-codex`, `refusing:
+    this release's service install can't keep the Codex daemon (it has no --keep-codex: a
+    release before 0.2.27, or an early candidate of it): use !rollout without if-idle`; and one
+    that renders the daemon's unit otherwise than this push_config predicts (`RENDERING`, below),
+    `refusing: this release renders its Codex daemon's unit as rendering …, this push_config
+    predicts …, so it can't tell which VMs' daemons the service install would restart: use
+    !rollout without if-idle`.
+  - **The checks before the gate are a pre-filter.** They skip a row untouched where the
+    daemon's change can be known before anything is installed, so that it isn't left updated but
+    for its daemon. A row whose Codex the release's pins would move (its daemon restarts at the
+    service install) is skipped before its gate: `skipped: Codex 0.168.0, and this release's
+    0.169.1 would restart its daemon: use !rollout without if-idle`. So is one whose daemon's
+    unit the service install would rewrite (#996; one read, `daemon_read_cmd`): its `ExecStart`
+    names another package than the link (an earlier rollout moved the link, then failed before
+    its service step), `skipped: its Codex daemon runs Codex 0.157.1, its link Codex 0.169.1:
+    …`; or the config this run installs changes what the unit takes from it, as the VM's install
+    would render it: its socket, its PATH whole (the config's directories, then those where
+    agent's login shell finds codex, claude, uv, git and gp outside the four PATH always ends
+    with), `service_env` such as `--claude-raw-log`'s `ZAB_CLAUDE_RAW_LOG`, in order, and
+    `CODEX_HOME` (the config's, else the login shell's, else `~/.codex`), each of the config's
+    paths resolved on the VM as zab's loader resolves it: `skipped: its Codex daemon's unit
+    would change (ZAB_CLAUDE_RAW_LOG): …`, or the same values spelled otherwise than zab writes
+    them (`the spelling of its values`); or the unit isn't what the release's code writes,
+    by its `zab/pins.py`'s `CODEX_DAEMON_REVISION` (`unit_revision`: the unit without the
+    values a config gives it and the lines a reload takes), as for a release that changes it,
+    or a unit edited by hand: `skipped: its Codex daemon's unit is of revision …, this
+    release's …: …`. The prediction is push_config's own: a release whose renderer gives the
+    fixed config's unit otherwise than push_config's `RENDERING` (`CODEX_DAEMON_RENDERING`,
+    PATH included) is refused, until the admin server runs that release's (above). Everything
+    is read as agent, who installs the units, the login shell's answers in the environment the
+    install starts it in (`_SERVICE_ENV`), the programs looked up as it looks them up
+    (`shutil.which`), the unit where it writes it (`$XDG_CONFIG_HOME`). Zab never reads an
+    agent's credential file, and the unit's path is the VM user's to plant, so the VM's own
+    Python reads the unit (`UNIT_READ`): opened with `O_NOFOLLOW` (a link there opens nothing)
+    and `O_NONBLOCK` (a FIFO can't hang it), and sent only if it is a regular file with one
+    link, of at most 64 KiB, that begins with zab's `# Managed by zab service install`; else
+    nothing, which skips the row as unread. A parent directory that is a link is followed, as
+    the install follows it; the marker is what holds there: no credential file begins with it.
+    The read's other parts send paths (the link's target, the lookups, the config's paths
+    resolved), three named environment values and `zab --version`'s version, never a file's
+    contents. With a release's pins, a row whose login shell finds codex or claude outside
+    the standard directories, after `~/.local/bin` on its PATH, is skipped too where that
+    would change the PATH: the release links them there before the install, which would then
+    find them there. So is a row whose login shell sets `ZAB_CONFIG` to another file than
+    `~/.config/zab/config.toml`, or to a path with `..`: the install, run without `--config`,
+    would read that one. A row whose link, unit, paths or login shell's answers can't be read
+    is skipped too, the skip naming which (`its login shell's answers unread …`), as is one
+    whose answer repeats a section's marker, which only a section's own text can do. A row
+    skipped for its daemon goes out without `--if-idle`. What these checks see is what the VM's
+    own login shell shows them, before the release and the agent CLIs' step; whether the
+    daemon restarts is the install's own decision, above.
+  - `--auto-result` (#996) is for an automatic update of idle VMs by the admin server, which
+    isn't built (decided Dec 23: not now), so nothing there passes it. It prints last one line per
+    row, `auto result: ` and JSON: its `outcome` (`updated`; `skipped`, in use or `unread`;
+    `refused`, which trying again won't change: no gate, a bridge without it, sign-ins unknown,
+    `codex-restart`, `codex-kept` (installed but for its Codex daemon's unit, `installed`
+    true), or `roster`; `failed`) with its `kind` (for a failure, its step:
+    `before-release`, `release`, `config`, `agent-clis`, `service`, `doctor`, `reopen`) and
+    `reason`; `installed`; `active`, the bridge's state at the end of a run that stopped it;
+    the doctor's failing checks; `before`, the zab read before the gate; and `later`, the later
+    steps' failures, which the update doesn't count. Every text is cut and redacted. It needs
+    `--if-idle`.
+    - **A row refused before any connection** (#917, §4's "One VM, one row"; it is a failure
+      in the run's table and exit code, as before) is, in its line, `skipped` with kind
+      `unread` when its VM can't be told now: EC2's read failed, or its region's, or the VM is
+      stopped, pending, or running with no address (try again later; so an EC2 outage never
+      reads as a failed install on every row); and `refused` with kind `roster` when the
+      roster names it wrongly: another row names its VM too, or it is in another region, not
+      a live VM of the scope, or another participant's (the roster's to fix). Any other
+      refusal of its address stays `failed`, `before-release`.
+    - **A run refused before any row** (a roster with an `instance` but no `--region` or
+      `--scope-tag`, no boto3, or the roster not reading again) exits 2 with no `auto result:`
+      line at all: a reader counts each row it named as unread, and quotes the run's last
+      line on stderr.
+  - It needs a release, and neither `--adopt-spare` nor `--lean-reclaim apply`, whose own
+    check and stop of the bridge would come after the gate is open again.
 - `--lean-shared` (#205) makes `~/lean/workspace`'s Mathlib the VM's one shared, read-only copy
   that Lean projects link to; harmless where it is shared already. `--lean-reclaim report|apply`
   lists, or replaces with the shared link, the private Mathlib copies in the participant's
@@ -662,10 +977,10 @@ and its limits; `--uninstall` removes it.
   background job or a login still open when it reads. A VM it can't read is left running too,
   and after 3 of them in a row the run starts no more, and exits 3, or 4 if a row wasn't done
   either; `--halted-in WORKSHOP`, which the admin bot gives the later workshops' runs of a plan
-  of every workshop after such an exit (#1031), starts none from the first row. A VM left running stays up for its idle
-  stop where that is on, and otherwise until someone stops it. At most N VMs that the run
-  started are being started, rolled out or checked at once; one left running gives its slot
-  back. A VM running, or started meanwhile by the waker, is left running; one stopping is
+  of every workshop after such an exit (#1031), starts none from the first row. A VM left running
+  stays up for its idle stop where that is on, and otherwise until someone stops it. At most N VMs
+  that the run started are being started, rolled out or checked at once; one left running gives its
+  slot back. A VM running, or started meanwhile by the waker, is left running; one stopping is
   waited for, 5 minutes at most. A start that fails fails its row alone, and is never taken for
   this run's: a VM EC2 then shows up (someone else's start, or this one's whose answer was lost)
   is left running, its cell `start failed (…), VM up: left running`; one still stopped reads
@@ -673,9 +988,14 @@ and its limits; `--uninstall` removes it.
   a server error (HTTP 5xx, such as `InternalError`) is no such answer, unless it says that the
   VM had no capacity (`Insufficient…Capacity`) or the request was throttled
   (`RequestLimitExceeded`, `EC2ThrottledException`; #1031).
-  A VM that lets no login in within 5 minutes of its start is stopped again. A line says each start and stop as
-  it happens; the table gets a `power` column, and a line under it counts the VMs started. Its
-  dry run reads no EC2 and prints one fixed line. It needs boto3 and the role's (or a
+  A VM that lets no login in within 5 minutes of its start is stopped again; one whose new
+  address another row keeps is too, at once, its row naming that row (#1410). Just
+  before a stop the run reads EC2's `LaunchTime` again, which each start of a stopped VM changes,
+  and leaves the VM running when it isn't its start's (someone else, the waker say, stopped and
+  started the VM since) or can't be read, which counts towards the 3 above; the row says which, and
+  `!stop <slug>` for when nobody uses it (#1410). A row recorded for another region than the run's is refused with
+  no start. A line says each start and stop as it happens; the table gets a `power` column, and a line under it counts the VMs
+  started. Its dry run reads no EC2 and prints one fixed line. It needs boto3 and the role's (or a
   profile's) EC2 permissions, as `power.py`. **A run killed** (the admin bot's deadline, say)
   leaves the VMs it started and hadn't stopped yet running, under the rollout's one-hour
   idle-stop hold: read `status.py` (`!status all`), and stop those that shouldn't run.
@@ -714,18 +1034,26 @@ FAIL`. Unreachable hosts are rows. Run it every 30 minutes during the workshop.
   agent.
 - **Stopped VMs** (idle stop, §8): EC2 is read first, by the scope tags, once per region in the
   roster's `region` column (us-west-2 when empty, for a row launched before `launch.py` recorded
-  it). The match is the instance at the row's `ip`,
+  it), those of every row, with `--only` too, so that a row reads the same either way (#1408). The
+  match is the instance the row's `instance` names, or for a row without one (#917) the
+  instance at the row's `ip`,
   never the `participant` tag, which after a hand-over still names the old VM. A VM that EC2 says
   is stopped, stopping or starting is not tried over SSH (#439): its bridge reads `stopped`,
   `stopping` or `starting`. A running VM that SSH can't reach is looked up again, and otherwise
   stays `unreachable`: a real problem. The lookup needs boto3 and a credential with
   `ec2:DescribeInstances` (`AWS_PROFILE=<your profile> uv run --with boto3 python
-  workshop/admin/status.py …`); without them every VM is tried over SSH. `--no-ec2` skips it.
+  workshop/admin/status.py …`). Without them, or with `--no-ec2`, the VMs are tried over SSH only
+  where no row has an `instance`; otherwise every row reads `unreachable` (§4).
 
 `--json` prints the same rows as JSON for the admin server (docs/ADMIN.md §4.1), plus per VM the
 zab version, idle stop (timer enabled and active, its minutes, the last verdict in
-`/var/log/zab-idle-stop.log`) and the last activity. The
-table is unchanged. `--tag KEY=VALUE` (repeatable) scopes the EC2 lookup, as in `workshop/aws/`.
+`/var/log/zab-idle-stop.log`) and the last activity, and from zab 0.2.27 on the five rollout
+settings its bridge reports (`settings`, #1163: `running`, the defaults `zab run` recorded once
+ready, and when, `ready_at`; `chosen`, the participant's own `!unmentioned` over the default;
+`file`, the config's now; a value not of `!rollout`'s shape is null), and the tokens recorded for
+the turns that ended in the hour before the read (`tokens_last_hour`,
+#1108). The table is unchanged. `--tag KEY=VALUE` (repeatable) scopes the EC2 lookup, as in
+`workshop/aws/`.
 `--read-user-only` (#998) reads as `zab-monitor` alone, never as `ubuntu`, so that no read is a
 login idle stop counts, and leaves out a VM that user can't read: the admin server's collector
 sweeps the VMs whose idle stop may be on so (docs/ADMIN.md §4.1).
@@ -733,7 +1061,7 @@ sweeps the VMs whose idle stop may be on so (docs/ADMIN.md §4.1).
 ## 4. The roster: `roster.csv`
 
 ```
-slug,github,first_name,last_name,email,repo,host,ip,region,host_keys,zulip_user_id,zulip_invite,zulip_channel_id,notes
+slug,github,first_name,last_name,email,repo,host,ip,instance,region,host_keys,zulip_user_id,zulip_invite,zulip_channel_id,notes
 ```
 
 Those are the columns every roster has. The scripts add five more, `repo_status`,
@@ -747,14 +1075,15 @@ start, with their Zulip name in `name`.
   `#<slug>-sandbox`, the repository `<org>/<slug>` and `~/work/<slug>`. Lower-case letters,
   digits and inner hyphens, 1 to 32 characters. **Reserved**, since the admin commands read
   them as keywords or settings (`RESERVED_SLUGS` in `roster_import.py`, which `roster_sync.py`
-  shares): `all`, `spares`, `hold`, `protect`, `lean-shared`, `restart-codex`, `invites-only`,
-  `no-invite`, `unsynced`, `export`, `steer`, `idle-stop`, `multi-party`, `raw-log`,
+  shares): `all`, `spares`, `every-workshop`, `hold`, `protect`, `lean-shared`, `restart-codex`, `if-idle`,
+  `invites-only`, `no-invite`, `unsynced`, `export`, `steer`, `idle-stop`, `multi-party`, `raw-log`,
   `unmentioned` and `claude-effort`; and
   `zab-spare-N`, the spares' names.
 - the names, `first_name` and `last_name`, and `email` (required): the address the organizers
-  invite to Zulip (ORGANIZERS §1.5), which the bots also allow (`allow_emails`), and git's
-  `user.email` on the VM. A row of `roster_sync.py` has the address the provisioner sees, or
-  Zulip's placeholder for one hidden from it, and its `zulip_user_id` binds it either way.
+  invite to Zulip (ORGANIZERS §1.5), which the bots allow (`allow_emails`) until the row has a
+  `zulip_user_id`, and git's `user.email` on the VM. A row of `roster_sync.py` has the address
+  the provisioner sees, or Zulip's placeholder for one hidden from it, and its `zulip_user_id`
+  binds it either way.
 - `repo` (optional): another checkout name under `~/work/` instead of the slug, or `owner/name`.
 - `region` (optional): assigns a row to a region before its first launch
   ([`workshop/aws/README.md`](../aws/README.md), "Regions").
@@ -770,10 +1099,50 @@ Slugs and e-mails must be unique, compared case-insensitively. The scripts fill 
 | Column | Filled in by |
 |---|---|
 | `host`, `ip`, `region`, `host_keys` | `launch.py`, or `adopt_spare.py` for a spare handed over (`host_keys` holds the console's host-key fingerprints, which `scan_hosts.py` checks) |
+| `instance` | the VM's instance ID (#917), by which every script finds it; a row with one keeps in `ip` only the address its VM had. A row without one, launched before, is found at its `ip`, its Elastic IP |
 | `zulip_user_id`, `zulip_invite`, `zulip_channel_id` (the sandbox) | `zulip_provision.py` |
 | `repo`, `repo_status`, `github`, `github_invite` | `provision_repos.py` |
 | `name`, `excluded` | `roster_sync.py` (`excluded` = `yes` for a row `!roster remove` took out) |
 | `keep_until` | `keep_until.py` (`!keep-until`) |
+
+**One VM, one row (#917).** Each row names its VM one way: by its `instance`, or, for a VM launched
+before #917 that `scan_hosts.py --rekey` hasn't named yet, by its `ip`, its Elastic IP. No two rows
+may share an `instance`, and no two may share an `ip` unless both have an `instance`, whose `ip` is
+then only an address their VMs once had: every script that reads the roster before it acts refuses
+such a roster whole (`duplicate instance …`, `duplicate ip …`). Only `launch.py` takes two rows at
+one `ip`, and clears the stale one (#1406). `workshop/aws/README.md` says which runs of
+`teardown.py` and `protect.py --off` don't read it. Nor may two rows reach one VM, one by
+its instance and the other at an address EC2 shows on that VM now, which the roster's cells can't
+show. So whenever the roster names any VM by its instance, every script that connects to the VMs (the
+rollout, `!status`, the trust fix, the final sync, the exports, the repositories, `scan_hosts.py`,
+`join_server.py`) first reads the workshop's VMs from EC2, with `--region` and `--scope-tag`, which
+the bot passes (by hand: add them, with boto3). It then refuses both rows, whichever its run takes,
+before connecting to either, and goes on with the other rows. Each of the two rows' results says
+`alice's VM i-… is also bob's in the roster: fix the roster`; `!status` shows them `unreachable`,
+with that as their last error, even when that VM is stopped, as it does a row whose `instance`
+names a VM tagged as another participant's (`alice's VM i-… is tagged participant=bob, not alice:
+fix the roster's instance`; #1408), and `--start-stopped` neither starts
+that VM nor works on it. A row whose VM a script can't tell is refused the same way, with the
+reason, and never reached at a stored address: when EC2's read fails (for `status.py`, its region's
+read) or isn't made (`status.py --no-ec2`), or, for a row named by its address, when EC2 shows its
+VM in another region, shows no VM of the workshop's scope at that address, or shows another
+participant's VM there. A roster that names no VM by its instance is run as before #917, at the
+rows' addresses, with no EC2 read, but for two checks: `--start-stopped` reads EC2 anyway and
+refuses a VM that two rows reach at two of its Elastic IPs, and `status.py`, which reads EC2 for
+every row, flags such a VM too. `!start` and `!stop` (power.py) refuse a VM that two rows name for
+a row whose other row isn't named too, and act on it once when both are. The fix is the roster's:
+give each row its own VM. Usually the row named by its address is stale, because its Elastic IP was
+released with its own VM and AWS gave that address to another: clear its `ip`, or relaunch it with
+`launch.py --only <that row>`. Or a hand-over by hand left one row naming the spare it was given
+and another still at the spare's address.
+
+A row's `host` names a VM too, by its `participant` tag, where that is a login from before slugs
+(`ws-<Login>`). If bob's login is `alice`, another row's slug, letter for letter (`Alice` isn't), a
+VM tagged so is refused for alice's row, as one that two rows name, and neither row is launched or
+given a spare: until that is corrected, `!launch all` is refused too, so name the other rows. A
+deployer finds out whose the VM is, and corrects the wrong cell or tag (docs/ADMIN.md §3.3, step 2;
+#1760). Where no VM of bob's has that tag any more, his `host` is the wrong cell, since a row keeps
+it when its VM ends: `ws-bob` is right.
 
 Each script writes the roster back atomically, only its own columns' changes, keeping
 `roster.csv.bak`, every row and column. The roster contains personal data: keep it out of git
@@ -781,9 +1150,9 @@ Each script writes the roster back atomically, only its own columns' changes, ke
 
 ## 4a. The roster from the participants' channel: `roster_sync.py` (ADMIN §3.1a)
 
-The admin bot runs it for `!roster sync`, `!roster remove`, `!roster restore` and `!roster
-rename` (ORGANIZERS §3.1). By hand, with the provisioner's key, which must be subscribed to the
-channel, the fleet account's AWS profile for its EC2 check, and the channel's ID, `channel` in
+The admin bot runs it for `!roster sync`, `!roster add`, `!roster remove`, `!roster restore` and
+`!roster rename` (ORGANIZERS §3.1). By hand, with the provisioner's key, which must be subscribed
+to the channel, the fleet account's AWS profile for its EC2 check, and the channel's ID, `channel` in
 the workshop's entry in `admin.toml`:
 
 ```bash
@@ -793,22 +1162,28 @@ AWS_PROFILE=<profile> uv run --with boto3 python workshop/admin/roster_sync.py \
     --sync <channel ID> --changes sync-changes.txt --dry-run
 ```
 
-The dry run lists every change, one line each (`+` a row added, `~` a name changed, `-` a row
-removed, `=` one left alone, `x` one excluded), and writes that list to `--changes`. Then the
-same command without `--dry-run` writes the roster, only if the changes it finds are still the
-listed ones; otherwise it refuses, and writes nothing. Each subscriber without a row gets one,
-with a slug made from their Zulip name; a row matched by no subscriber is removed only while
-nothing is provisioned for it. `--remove SLUG`, `--restore SLUG` and `--rename SLUG NEW` take the
-place of `--sync` and `--changes`, for one row each. On the server, pass the other workshops'
-rosters (`--workshop-roster WS=ROSTER`, repeatable) and `--retired`, as for `roster_import.py`
-(§5), so that no slug is shared between workshops. The module docstring has every rule.
+The dry run lists every change, one line each (`+` a row added, `~` a name or an
+e-mail changed, `-` a row removed, `=` one left alone, `x` one excluded), and writes that list
+to `--changes`. Then the same command without `--dry-run` writes the roster, only if the changes
+it finds are still the listed ones; otherwise it refuses, and writes nothing. Each subscriber
+without a row gets one, with a slug made from their Zulip name, unless their Zulip user ID is on a
+row of another workshop (`--workshop-roster`) that is not excluded and records a VM (an `ip` or an
+`instance`): such a subscriber gets no row, and the dry run names them on an `o` line (#1534). A row
+matched by no subscriber is removed only while nothing is provisioned for it. `--remove SLUG…`,
+`--restore SLUG…` and `--rename SLUG NEW` take the place of `--sync` and `--changes`: `--remove` and
+`--restore` for one row or more (`--remove alice bob`), all or none, every row refused named on a
+`refused:` line of its own (#1428); `--rename` for one. `--add SLUG CHANNEL` (#1534) takes the place
+of `--sync`, with `--changes` as for it: a row for the subscriber that a sync leaves out by the row
+`SLUG` of another workshop. On the server, pass the other workshops' rosters (`--workshop-roster
+WS=ROSTER`, repeatable) and `--retired`, as for `roster_import.py` (§5), so that no slug is shared
+between workshops. The module docstring has every rule.
 
 ## 5. Roster corrections: `roster_import.py` (ADMIN §3.1)
 
 ```bash
 AWS_PROFILE=<profile> GH_TOKEN=… uv run --with boto3 python workshop/admin/roster_import.py \
-    --roster roster.csv --input upload.csv --zuliprc provisioner.zuliprc --org <org> \
-    --tag workshop=<ws> --tag zab-scope=<SCOPE> --region <region> --dry-run
+    --roster roster.csv --input upload.csv --out-dir out --zuliprc provisioner.zuliprc \
+    --org <org> --tag workshop=<ws> --tag zab-scope=<SCOPE> --region <region> --dry-run
 ```
 
 The admin bot runs it for `!roster import`; it works the same by hand. It replaces the roster's
@@ -820,11 +1195,14 @@ participant rows with the upload's input columns (`slug`, names, `email`, `repo`
 - a new row taking a slug another workshop on the server uses (`--workshop-roster WS=ROSTER`,
   repeatable) or a retired one (`--retired retired-slugs.txt`);
 - a `region` other than the workshop's (`--region`);
-- removing or renaming a row that has a VM (in the roster, or in EC2), a participant on Zulip
-  (`zulip_user_id`, `zulip_invite = joined`, or a user with its address), an open invitation, a
-  provisioned repository, or a recorded login with access or an invitation to it: remove such
-  a row by hand after teardown;
-- changing the region of a row whose VM exists;
+- removing or renaming a row that has or had a VM (in the roster, whose `host` a teardown keeps,
+  or in EC2), a participant on Zulip (`zulip_user_id`, `zulip_invite = joined`, or a user with
+  its address), bots or a sandbox that its records show (a key in `--out-dir`, or a
+  `zulip_channel_id`; #1561), an open invitation, a provisioned repository, or a recorded login
+  with access or an invitation to it: remove such a row by hand after teardown. A bot or a
+  `#<slug>-sandbox` found by name alone, with nothing recorded for the row, gets a `warning:`
+  line and no refusal, where `roster_sync.py` keeps the row;
+- changing the region of a row that has or had a VM;
 - an e-mail change while an invitation to the old address is open that the provisioner's key
   lists, when the apply can't revoke it, or when another workshop's row has the address. The
   organizers' own invitations are not among them: the key sees only its own, and it sends none
@@ -844,21 +1222,53 @@ uv run python workshop/admin/push_config.py --roster roster.csv --uninstall
 
 Runs `zab service uninstall` on every VM, with the environment of §2 step 4: it removes zab's
 units, the bridge, the Codex daemon and the sentinel of `!vm` and `!restart` in DMs (#204). It
-then removes the page-cache warm-up (§2.3). The bots remain but do nothing; CLI use is
-unaffected. The VM's list of its software and the `sage` wrapper that a rollout gave a VM from
-an image built before the wrapper (#482) stay, so Sage keeps working as the agents'
-instructions describe it.
+then removes the page-cache warm-up (§2.3). Where a unit's file is a link, or has another
+link, `zab service uninstall` refuses and the bridge runs on (#1435), though the warm-up is
+removed all the same, and the sentinel too unless what stands under its own unit's name isn't
+zab's, the linked file or one that zab didn't write (#1648): as `agent`, stop the unit the row
+names, remove its file, and run this again. Where anything else that zab didn't write stands under a
+unit's name, a FIFO or your own file, it is left, and the row is `ok` with a note that names it
+(#1648): its unit, if it was running, may run on. Stop it as `agent`, with the note's unit, here
+`zab.service`. A row with an `instance` (#917) has its host key pinned under that ID, and its VM another
+address at each start: give the one EC2 shows now. ORGANIZERS §7.1, *Over SSH by hand*, reads both, and
+says where the key and the `known_hosts` of a workshop on the admin server are:
+
+```bash
+IP=<the VM's address>
+A='-o HostKeyAlias=<its instance> -o CheckHostIP=no'   # A= alone for a row without an instance
+PIN="-F /dev/null -o StrictHostKeyChecking=yes -o UserKnownHostsFile=workshop/admin/out/known_hosts"
+PIN="$PIN -o GlobalKnownHostsFile=/dev/null $A"   # a key neither the agent's nor a default one: add -i <its file>
+SSH="ssh $PIN -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes"
+$SSH ubuntu@$IP 'uid=$(id -u agent) && sudo -u agent -H XDG_RUNTIME_DIR=/run/user/$uid systemctl --user stop zab.service'
+# prints nothing; or `Failed to stop zab.service: Unit zab.service not loaded.`: it wasn't running
+```
+
+On a VM of a release before 0.2.27 only the sentinel's unit gives a note; `status.py` then shows
+whether the bridge runs.
+
+What a refused uninstall has done by then, through the bot (`!uninstall`, `!retire`) as by hand
+with `push_config.py --uninstall`:
+
+| On the VM | After a refused `uninstall` |
+|---|---|
+| the sentinel (`!vm` and `!restart` in DMs) | stopped and removed: `push_config.py` does it before `zab service uninstall`; as it was, still answering if it ran, where what stands under its unit's name isn't zab's: the linked file, or one that zab didn't write |
+| the bridge, the Codex daemon, the jobs' slice, and running jobs | as they were |
+| the page-cache warm-up (§2.3) | removed: `push_config.py` does it after, whatever came of the uninstall |
+
+`zab service uninstall` run by itself on the VM changes nothing when it refuses. Once the linked
+file is removed, a rollout brings the sentinel and the warm-up back.
+
+The bots remain but do nothing; CLI use is unaffected. The VM's list of its
+software and the `sage` wrapper that a rollout gave a VM from an image built before the wrapper
+(#482) stay, so Sage keeps working as the agents' instructions describe it.
 
 Should the wrapper itself break Sage on such a VM, this puts the image's link
 back where a rollout replaced it (a newer image's own wrapper has no record, and is left alone);
 fix the wrapper in the repository before the next rollout, which installs it again. As the
 rollout does it: a fresh directory of `ubuntu`'s, readable by `agent`, the script run with `-I`,
-and the directory removed:
+and the directory removed, with `IP`, `A`, `PIN` and `SSH` set as in the block above:
 
 ```bash
-IP=<the VM's address>
-PIN='-o StrictHostKeyChecking=yes -o UserKnownHostsFile=workshop/admin/out/known_hosts'
-SSH="ssh $PIN -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes"
 d=$($SSH ubuntu@$IP 'd=$(mktemp -d /tmp/zab-sage.XXXXXX) && chmod 0755 "$d" && echo "$d"')
 scp $PIN workshop/admin/sage_wrapper.py "ubuntu@$IP:$d/sage_wrapper.py"
 $SSH ubuntu@$IP "cd / && chmod 0644 $d/sage_wrapper.py && sudo -u agent -H /usr/bin/python3 -I $d/sage_wrapper.py remove; rm -rf -- $d"
@@ -884,9 +1294,12 @@ one has succeeded: a row whose sync fails is not torn down.
 4. **Uninstall:** `push_config.py --uninstall` (§6): the agents stop, so no new work comes.
 5. **Final sync** (§7.1).
 6. **Export,** for a participant who asked for an archive (§7.2).
-7. **Protection off,** for a kept VM at its month's end: `protect.py --off`, until EC2 shows it
-   (`workshop/aws/README.md`).
-8. **Teardown:** `teardown.py` (§7.3).
+7. **Protection off,** for a kept VM at its month's end: `protect.py --off --roster roster.csv
+   --only <slug>`, with the scope tags and the region, until EC2 shows it
+   (`workshop/aws/README.md`): `--roster` refuses, nothing lifted, a VM a row outside `--only`
+   names; without `--only`, `--off` would lift every VM's protection.
+8. **Teardown:** `teardown.py --roster roster.csv --spares-file out/spares.json --only <slug>`,
+   with the scope tags and the region (§7.3).
 9. **The bots:** `zulip_provision.py --deactivate` (§7.3).
 
 ### 7.1 Final sync
@@ -952,13 +1365,16 @@ module docstring has the limits.
   with the CLIs' own `codex logout` and `claude auth logout` (an agent can run them for them).
   The teardown deletes the local tokens with the volume anyway, and the participants revoke the
   sessions themselves in their ChatGPT and Claude account settings afterwards.
-- **The VMs:** `workshop/aws/teardown.py` terminates them, once per region, and releases their
-  Elastic IPs; kept VMs are protected first (`protect.py`), and the teardown waits until EC2
-  shows it (`workshop/aws/README.md`).
+- **The VMs:** `workshop/aws/teardown.py` terminates them, once per region, with `--roster` and
+  `--spares-file`, and releases the Elastic IPs of those launched before #917; kept VMs are
+  protected first (`protect.py`), and the teardown waits until EC2 shows it
+  (`workshop/aws/README.md`). `--roster` refuses a VM that a row outside its `--only` names.
 - **The bots:** `zulip_provision.py --roster roster.csv --zuliprc provisioner.zuliprc --deactivate`
   deactivates them, and their keys stop working. Each bot is the one whose e-mail its
   `out/<slug>/<kind>.zuliprc` holds (`--out-dir`), and it must carry the row's name; a mismatch
-  or a missing file is reported and left alone. Only a bot's owner, here the provisioner, or an
+  or a missing file is reported and left alone, and so is a file that doesn't read: `--hold --only
+  <slug>` in place of `--deactivate` writes it again, once the provisioner owns the bot (BOOTSTRAP
+  §5.3); if the bot is deactivated already, delete the file. Only a bot's owner, here the provisioner, or an
   organization administrator can reactivate it, and it comes back with the same key: every copy
   of that key works again, the backups' and the old VM's included. When that isn't wanted, give new keys to the bots of each
   row that was reactivated, and to no other: `zulip_provision.py --only <slug> --no-rebind
@@ -990,19 +1406,31 @@ stop's log, `/var/log/zab-idle-stop.log`: `--idle-stop-default` reads a VM with 
 timer as turned off on purpose too.
 
 Once a minute it checks, and keeps the VM up while any of these holds: the VM has been up for
-less than the timeout; a turn is running, at any age; a background job runs, whatever its load
+less than the timeout; a turn is running, at any age (a Codex
+turn's row stays running until the store is mended and the bridge restarted, where its session,
+detached, has settings that can't be read, #1628); a background job runs, whatever its load
 (below); zab took a message in for its agents, or a turn started or ended, within the timeout; the 5-minute load average is 0.5 or more; someone is
 logged in, or was within the timeout; a `push_config.py` or `final_sync.py` run holds it. Every
 rollout writes `/run/zab-idle-stop.hold`, with an expiry an hour ahead, before its first change,
 and removes it at the end, so no tick between its SSH connections can stop the VM; `final_sync.py`
-holds each VM the same way around its sync (#370). Anything it can't read keeps the VM up.
-Otherwise it runs `systemctl poweroff`, and the instance stops (`launch.py` and `protect.py` set
-`InstanceInitiatedShutdownBehavior=stop`): the disk, the Elastic IP and the agents' sign-ins
-survive. `idle_stop.py`'s module docstring has every rule.
+holds each VM the same way around its sync (#370). A hold whose expiry can't be read counts for an
+hour from the file's mtime, and none counts for more than a day from it (#1387). Anything else it can't
+read keeps the VM up. Otherwise it runs `systemctl poweroff`, and the instance stops (`launch.py` and `protect.py` set
+`InstanceInitiatedShutdownBehavior=stop`): the disk and the agents' sign-ins survive, and
+the Elastic IP of a VM that has one. `idle_stop.py`'s module docstring has every rule.
 
 - `journalctl -u zab-idle-stop` has one verdict a minute, and `/var/log/zab-idle-stop.log` a line
   when the verdict changes, for example from "stay up: zab active 3 min ago" to "power off: idle
-  for 15 min (…)".
+  for 15 min (…)". "stay up: zab's newest activity is dated 42 min in the future", or "more than a
+  day", means that the VM's clock was set back, or zab's store edited, since: idle stop doesn't stop
+  the VM until the timeout after that date (#1387; ORGANIZERS §4.2).
+- **A session whose settings in the bridge's store can't be read** (#1628), which takes a hand edit
+  of the store: its topic says that `!detach`, then a mention, starts a new session. To keep the
+  conversation in the topic, mend the row before the `!detach`, then restart the bridge
+  (`!restart` in a DM to either bot, which interrupts running turns): the session goes on, with
+  the messages held there. Without the restart `!status` fails as before, since the bridge goes by
+  the row as it read it. After the `!detach`, `!attach` of it fails until the row is mended, and
+  only a terminal goes on with it.
 - To try it without stopping anything: `sudo /usr/bin/python3 /usr/local/lib/zab/idle_stop.py
   --minutes 15 --dry-run` on the VM. Over SSH it always says "stay up", with your login among
   its reasons ("logged in: ubuntu@notty" for a command sent over SSH, "ubuntu@pts/0" or the like
@@ -1067,13 +1495,23 @@ sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -E -s \
   --workshop <ws> --region <region> --tag workshop=<ws> --tag zab-scope=<SCOPE> \
   --roster /var/lib/zab-admin/ws/<ws>/roster.csv --keys /var/lib/zab-admin/ws/<ws>/out \
   --organizers-channel <alerts_channel> --only <slug>
-# the dry run prints the workshop's entry as it will be written; then the same with --apply
+# the dry run prints a line for each row's VM, its bots and its allowlist's counts, then the
+# workshop's totals, never an address (#1088); --show-entry adds the whole entry as written.
+# Then the same with --apply
 ```
 
 - `--organizers-channel` takes the ID of the workshop's `#<ws>-fleet-alerts`, `alerts_channel` in
   `admin.toml`: the channel where a failed wake is posted.
 - `--remove --only <slug>`, with `--workshop`, `--roster` and `--config-dir`, opts a VM out, with
   no AWS call.
+- An opt-in is refused whole, nothing written, when a row's zuliprc in `--keys` is missing or is
+  one no client can use (#1489): with its copy that bot would wake nothing, and a copy that
+  doesn't parse would stop its workshop's waker. The refusal names
+  the row or its file, and what is wrong; `zulip_provision.py --hold --only <slug>` writes the
+  file again.
+- `--refresh --only <slug>`, with the options above but `--organizers-channel`, copies a row's two
+  keys again from `--keys` if its waker is on, and changes no entry; the waker then restarts:
+  `!rollout`'s first step (#1489; ADMIN §3, action 4). A row with such a zuliprc keeps its copies.
 - The waker knows a row's Zulip ID only from the last run that named the row: run it again for
   the rows that `zulip_provision.py` has bound since (ORGANIZERS §3.5).
 - The waker restarts itself on the new config.
@@ -1089,8 +1527,8 @@ A VM keeps the trust stores of the image it was launched from. On an image built
 such as the one of Oct 19, these hold emSign ECC Root CA - G3, whose intermediates' keys are
 compromised (#671):
 
-- **its uv,** through which every `!rollout` installs the bridge's dependencies, unhashed. An
-  image takes the newest uv at its build, so one built before 2026-10-20 has one older than
+- **its uv,** through which every `!rollout` installs the bridge's dependencies, unhashed. Until
+  #1413 an image took the newest uv at its build, so one built before 2026-10-20 has one older than
   0.13.4 (the Oct 19 image has 0.13.1 or 0.13.2);
 - **certifi 2026.7.22** in `~/venv`, `/opt/certbot` and lean-lsp-mcp's environment, and in the
   bridge's until its next `!rollout`;
@@ -1101,7 +1539,13 @@ compromised (#671):
 On an image built before #882, **Claude Code's managed settings**,
 `/etc/claude-code/managed-settings.json`, lack `CLAUDE_CODE_CERT_STORE=system`. The requests
 that take Claude Code's own CA list then trust its bundled roots as well as the system store.
-The pinned 2.1.283's bundled roots include G3 (#859).
+Those images' Claude Code, 2.1.283, has G3 among its bundled roots (#859), until a rollout of
+v0.2.22 or later brings it to the pin, 2.1.311, in which a byte search found none of G3's forms
+(DECISIONS, 2026-12-07).
+
+On an image built before #1413, those settings also lack `DISABLE_UPDATES=1`, by which `claude
+update` and `claude install` refuse: there an agent can move the VM's Claude Code off the
+release's pin, until the next rollout brings it back.
 
 A VM from a newer image has none of these problems. `trust_fix.py` gives an older VM the newer
 image's versions. On each VM it runs `trust_fix_remote.py` as root, over SSH with the host key
@@ -1112,7 +1556,8 @@ pinned:
    `apt-get update`, and the rollout that removes it comes after this fix. Its line comes under
    the table, after `<slug>: the apt source, before ca-certificates' apt-get update:`, but
    for `apt: nothing to repair`. A repair that failed reads `FAILED: apt: …` there, or
-   `FAILED: TimeoutExpired: …` when it was cut off after 900 s, and asks for a rerun. Whatever
+   `FAILED: TimeoutExpired: …` when it was cut off after 900 s, and asks for a rerun. It waits
+   for dpkg's lock as in a rollout, 2 minutes at most, before apt's own waits. Whatever
    it says, the update runs, and one that still fails is `FAILED: apt-get update: …` as before;
 2. uv, which becomes deploy.sh's pin, checked against its SHA-256;
 3. certifi, by uv.lock's hashes, in `~/venv`, `/opt/certbot` and each uv tool's environment that
@@ -1121,10 +1566,10 @@ pinned:
 4. conda's two environments, by their prefixes, with conda trusting the system store. conda
    also updates openssl (its `aggressive_update_packages`), and its solver may move other
    packages in the `sage` environment;
-5. Claude Code's managed settings: `CLAUDE_CODE_CERT_STORE=system` merged into their `env`, as
-   the image and the first boot write it. Every other key stays (`DISABLE_AUTOUPDATER`,
+5. Claude Code's managed settings: `CLAUDE_CODE_CERT_STORE=system` and, since #1413,
+   `DISABLE_UPDATES=1` merged into their `env`, as the image and the first boot write them. Every other key stays (`DISABLE_AUTOUPDATER`,
    `disableClaudeAiConnectors`), and the file is replaced whole, mode 0644;
-6. then the image's smoke-test check. It also reads that key, and checks that `agent` can read
+6. then the image's smoke-test check. It also reads those two keys, and checks that `agent` can read
    a certificate from `/etc/ssl/certs`: with the store empty or unreadable, Claude Code falls
    back to its bundled roots.
 
@@ -1133,12 +1578,17 @@ nothing. A dry run unless `--apply`.
 
 **What step 5 covers** (#882): only the requests that take Claude Code's own CA list. On
 2.1.283 these were seen to include the messages API and its settings fetches, all to
-`api.anthropic.com`. Those requests then trust the system store alone. A request that doesn't
-take the list, such as a plain `fetch`, still gets the bundled roots, G3 among them. Which of
-Claude Code's requests those are wasn't established. Only a pin of 2.1.304, or of a later
-release byte-searched the same way, removes G3 from them (#859). The step doesn't touch Codex,
-which, as the image configures it, used the system store alone for the API connections probed
-(#859). Claude Code processes started after the step read the setting, the bridge's turns and
+`api.anthropic.com`. Those requests then trust the system store alone, unless it is empty (step
+6). By a reading of 2.1.283's bundle, a request that doesn't take the list, such as a plain
+`fetch`, gets the bundled roots, G3 among them; which of its requests those are wasn't
+established. The rollout moves Claude Code to the pin, 2.1.311 since v0.2.22, in whose binary a
+byte search found none of G3's forms (#859; DECISIONS, 2026-12-07). What the setting does on
+2.1.311 is in DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07). The step doesn't
+touch Codex: with no CA variable set, as on the image, each of its API connections probed reached
+its host only through the system store, on 0.157.1 (#859), on 0.169.1 (the same T1 and T2 row)
+and on 0.177.3, the pin since v0.2.26 (DECISIONS, #1532's row of 2026-12-24), in whose package
+none of G3's forms searched was found (#1517's G3 row of 2026-12-12). Claude Code processes
+started after the step read the setting, the bridge's turns and
 interactive sessions alike (seen on 2.1.283). It isn't known whether a `claude` already running
 picks it up, so restart one.
 
@@ -1155,7 +1605,8 @@ why, for its idle stop where that is on (a VM never rolled out has none) and oth
 is stopped; a `power` column and a line under the table say what became of each. A VM whose
 other commands under the table look into it over SSH (conda's transactions, the managed
 settings) is stopped again all the same, and those commands then begin with `!start <slug>`
-(#1031), so that a conda-forge outage, say, leaves no VM up. The reruns it prints are
+(#1031), so that a conda-forge outage, say, leaves no VM up; where that stop failed, they say
+so, and begin with `!start <slug>` all the same: the stop may have reached EC2. The reruns it prints are
 `!trust-fix <slugs>`, and the other commands it prints, a deployer's,
 start `sudo -u zab-admin`, for a shell on the server. With `--apply`, it prints a line per VM as
 it ends, `done: <slug> (<address>): <check> (<cells>)`, before the table: the bot's progress
@@ -1185,20 +1636,24 @@ lock goes. No other run of this script touches it. A run killed leaves it, and i
 ignores it from its expiry, an hour on.
 
 **By hand on the admin server,** in a shell there (BOOTSTRAP §3.6), once per workshop, when the
-bot can't: the same runs, without `--admin-bot`. The dry run:
+bot can't: the same runs, without `--admin-bot`. `--region` and a `--scope-tag` per scope tag
+(`workshop=<ws>`, `zab-scope=<SCOPE>` and each of `[global] tags`, as the bot passes them) read
+the VMs from EC2, which a roster that names any VM by its instance needs (§4, #917); the
+server's venv has boto3. The dry run:
 
 ```bash
 WS=<the workshop>
 sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -E -s \
   /opt/zab-admin/current/workshop/admin/trust_fix.py --roster /var/lib/zab-admin/ws/$WS/roster.csv \
-  --known-hosts /var/lib/zab-admin/ws/$WS/out/known_hosts
+  --known-hosts /var/lib/zab-admin/ws/$WS/out/known_hosts \
+  --region <region> --scope-tag workshop=$WS --scope-tag zab-scope=<SCOPE>
 ```
 
 It prints one row per VM. A VM of the Oct 19 image with Sage reads like this (the table is wide):
 
 ```
 participant  host          ca-certificates                   uv                            venv                                 certbot                              uv tools                                                                                  conda                                                                                                                     claude store             check
-alice        203.0.113.10  20260816ubuntu0.24.04.1, current  0.13.2: would install 0.13.7  2026.7.22: would install 2026.10.23  2026.7.22: would install 2026.10.23  lean-lsp-mcp 2026.7.22: would install 2026.10.23; zulip-agent-bridge 2026.10.23, current  base would update ca-certificates, certifi, pip and openssl; sage would update ca-certificates, certifi, pip and openssl  unset: would set system  FAILED
+alice        203.0.113.10  20260816ubuntu0.24.04.1, current  0.13.2: would install 0.13.7  2026.7.22: would install 2026.10.23  2026.7.22: would install 2026.10.23  lean-lsp-mcp 2026.7.22: would install 2026.10.23; zulip-agent-bridge 2026.10.23, current  base would update ca-certificates, certifi, pip and openssl; sage would update ca-certificates, certifi, pip and openssl  unset: would set system; DISABLE_UPDATES unset: would set 1  FAILED
 ```
 
 - **`ca-certificates`** reads `20260601~24.04.1: would upgrade` where unattended upgrades haven't
@@ -1207,26 +1662,35 @@ alice        203.0.113.10  20260816ubuntu0.24.04.1, current  0.13.2: would insta
 - **Under `uv tools`,** the bridge's reads `zulip-agent-bridge 2026.7.22: would install 2026.10.23`
   on a VM with no rollout since its launch. A tool an agent installed without certifi reads
   `<name> no certifi`.
-- **`claude store`** reads `system, current` on a VM from an image built since #882, or once
-  step 5 has run. Where the key holds another value, it reads that value, as in
+- **`claude store`** reads `system, current` on a VM from an image built since #1413, or once
+  step 5 has run. Where `DISABLE_UPDATES` isn't `1`, the cell goes on with it: a VM from an image
+  built since #882 but before #1413 reads `system, current; DISABLE_UPDATES unset: would set 1`,
+  then `system, current; DISABLE_UPDATES unset -> 1`, and one from an older image, as above,
+  `unset: would set system; DISABLE_UPDATES unset: would set 1`. Where the key holds another value, it reads that value, as in
   `bundled,system: would set system`. Where there is no file at all, it reads
-  `absent: would set system`, then `absent -> system`: the file step 5 creates holds only that
-  key, and the image's other two, `DISABLE_AUTOUPDATER` and `disableClaudeAiConnectors`, are
+  `absent: would set system; DISABLE_UPDATES absent: would set 1`, then `absent -> system;
+  DISABLE_UPDATES absent -> 1`: the file step 5 creates holds only those two keys, and the image's other two, `DISABLE_AUTOUPDATER` and `disableClaudeAiConnectors`, are
   still missing. The image always writes the file, so it was removed on that VM. Under the
   table, `<slug>: Claude Code's managed settings were missing` gives the command, over the same
   pinned SSH, that puts the image's file in its place; then the dry run.
-- **A VM that can't be reached** reads `not reached: ssh: …` under `check`.
+- **A VM that can't be reached** reads `not reached: ` and why under `check`: what EC2
+  says when its address couldn't be read (#917), such as `not reached: alice's VM i-… is
+  stopped: it has an address only while it runs` for a stopped VM named by its instance, or
+  EC2's read that failed; ssh's error when an address was read but the connection to it
+  failed (`not reached: ssh: …`), such as a stopped VM at its Elastic IP. A row the roster
+  names wrongly reads its refusal instead (§4, "One VM, one row"), such as `alice's VM i-… is
+  also bob's in the roster: fix the roster`: never `not reached`, as no start cures it.
 
 Under the table, each failed VM's check lists the bundles that hold the root, such as
 `DISTRUSTED emSign ECC Root CA - G3: /home/agent/venv/lib/python3.12/site-packages/certifi/cacert.pem`,
 and `FAILED: claude: CLAUDE_CODE_CERT_STORE is unset in /etc/claude-code/managed-settings.json`
-until step 5 has run.
+(or `DISABLE_UPDATES is unset …`, where only that key is missing) until step 5 has run.
 The last line reads `<n> VM(s) reached (dry run: nothing changed)`, with `; not done: <slugs>` for
 those not reached. Then the same command with `--apply` at the end. A VM takes a minute or a
 few, most of it in conda's two installs; six at a time (`--parallel`). Its row then reads:
 
 ```
-alice        203.0.113.10  20260816ubuntu0.24.04.1, current  0.13.2 -> 0.13.7  2026.7.22 -> 2026.10.23  2026.7.22 -> 2026.10.23  lean-lsp-mcp 2026.7.22 -> 2026.10.23; zulip-agent-bridge 2026.10.23, current  base updated; sage updated  unset -> system  ok
+alice        203.0.113.10  20260816ubuntu0.24.04.1, current  0.13.2 -> 0.13.7  2026.7.22 -> 2026.10.23  2026.7.22 -> 2026.10.23  lean-lsp-mcp 2026.7.22 -> 2026.10.23; zulip-agent-bridge 2026.10.23, current  base updated; sage updated  unset -> system; DISABLE_UPDATES unset -> 1  ok
 ```
 
 The last line reads `<n> VM(s) fixed and checked`, and the exit status is 0.
@@ -1270,8 +1734,8 @@ The last line reads `<n> VM(s) fixed and checked`, and the exit status is 0.
   never writes such a file. Under the table, `<slug>: Claude Code's managed settings, which
   step 5 left as they are:` gives two commands over the same pinned SSH:
   - the look, `sudo cat /etc/claude-code/managed-settings.json`, which prints the file;
-  - the one that puts the image's file in its place, with its three keys:
-    `DISABLE_AUTOUPDATER`, `CLAUDE_CODE_CERT_STORE` and `disableClaudeAiConnectors`. Run it only
+  - the one that puts the image's file in its place, with its four keys:
+    `DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`, `CLAUDE_CODE_CERT_STORE` and `disableClaudeAiConnectors`. Run it only
     once you know what the file held: anything else in it goes.
 
   Then the dry run, whose `claude store` reads `system, current`.
@@ -1316,9 +1780,16 @@ A dry run afterwards reads `…, current` in every cell and exits 0. Under `chec
 or `ok, <n> left` where an agent's software was left. The next `!rollout` then installs the
 bridge through uv 0.13.7.
 
-**For a fleet run without a server:** from a checkout,
-`uv run python workshop/admin/trust_fix.py --roster roster.csv`, then the same with `--apply`. It
-uses the pinned `out/known_hosts` of §0.
+**For a fleet run without a server:** from a checkout, the dry run, then the same with `--apply`:
+
+```bash
+AWS_PROFILE=<profile> uv run --with boto3 python workshop/admin/trust_fix.py --roster roster.csv \
+  --region <region> --scope-tag workshop=<ws> --scope-tag zab-scope=<SCOPE>
+```
+
+with a `--scope-tag` for each of the fleet's scope tags, as `status.py`'s `--tag` (§3). It uses the
+pinned `out/known_hosts` of §0. A roster that names no VM by its instance (§4) needs only
+`uv run python workshop/admin/trust_fix.py --roster roster.csv`.
 
 ## See also
 

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from typing import TYPE_CHECKING, Any
 
+from zab.core import admission
 from zab.core import types as t
 from zab.core.addressing import without_typed_address
 from zab.core.command_text import as_command
@@ -20,6 +21,15 @@ TIMEOUT = 600
 READY_WAIT = 60
 READY_POLL = 2
 NAMES = {"codex": "Codex", "claude": "Claude"}
+#: A `!login` while the admission gate is closed (SPEC §7.4.1, #1196): it waits for the gate.
+GATED = (
+    "⏳ Waiting: zab is being updated on this VM. Your sign-in begins once it's back, in a minute "
+    "or so."
+)
+#: ... and the bridge stopped for the update before the sign-in began
+RESTARTED = "zab restarted for its update before your sign-in began: send !login again."
+#: An owner's command while the gate holds the sign-in back: no code to paste yet
+WAITING = "Your sign-in waits for zab's update on this VM: send !login cancel to stop it."
 
 
 class Login:
@@ -27,15 +37,25 @@ class Login:
         self.bridge = bridge
         self.owner: int | None = None
         self.task: asyncio.Task | None = None
-        self.inbox: asyncio.Queue[str] = asyncio.Queue()
+        #: the owner's replies, each with its message ID (`receive`)
+        self.inbox: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
+        #: the ID of the bot's last DM of the sign-in, its prompt: a code is a reply newer than
+        #: it (#1223, Codex on #1214); Zulip's message IDs only grow. A DM of the backend's whose
+        #: answer has no ID fails the sign-in, never lets every reply count (Codex on #1254)
+        self.floor = 0
         self.seen: set[int] = set()
+        self.began = False  # the sign-in passed the admission gate (`admitted`)
+        self.stopping = False  # the bridge stops (`close(stopping=True)`)
 
-    async def send(self, uid: int, text: str) -> None:
-        await self.bridge.poster.call(
+    async def send(self, uid: int, text: str) -> int | None:
+        """The DM, and its message ID where Zulip gives one."""
+        sent = await self.bridge.poster.call(
             lambda: self.bridge.client.request(
                 "POST", "messages", type="private", to=[uid], content=text
             )
         )
+        mid = sent.get("id") if isinstance(sent, dict) else None
+        return mid if type(mid) is int else None
 
     async def handle(self, message: dict[str, Any]) -> bool:
         uid = message["sender_id"]
@@ -62,10 +82,12 @@ class Login:
                     if not self.bridge.sentinel_answers(message):  # `!vm`, `!restart` (#204)
                         await self.send(
                             uid,
-                            "A login is in progress: paste the code here, or send !login cancel.",
+                            "A login is in progress: paste the code here, or send !login cancel."
+                            if self.began
+                            else WAITING,  # behind the gate (review of #1214, N4)
                         )
-                else:
-                    self.inbox.put_nowait(command)  # `@claude CODE` passes on `CODE`
+                else:  # `@claude CODE` passes on `CODE`
+                    self.inbox.put_nowait((message["id"], command))
             return True
         if not parts or parts[0] != "!login":
             return False
@@ -82,10 +104,18 @@ class Login:
         return True
 
     async def receive(self, timeout_s: float) -> str | None:
-        try:
-            return await asyncio.wait_for(self.inbox.get(), timeout_s)
-        except TimeoutError:
-            return None
+        """The owner's next reply sent after the bot's prompt (`floor`), within `timeout_s`: one
+        sent before it, an "ok" to the gate's note handled late while the listener lagged, say,
+        can't be its code (#1223, Codex on #1214)."""
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while True:
+            left = deadline - asyncio.get_running_loop().time()
+            try:
+                mid, text = await asyncio.wait_for(self.inbox.get(), max(left, 0))
+            except TimeoutError:
+                return None
+            if mid > self.floor:
+                return text
 
     def agent(self) -> str:
         backend = self.bridge.bot.backend
@@ -99,7 +129,10 @@ class Login:
         async def send(text: str) -> None:
             nonlocal sent
             sent = True
-            await self.send(uid, text)
+            mid = await self.send(uid, text)
+            if mid is None:  # no floor to tell a code by: the attempt fails (Codex on #1254)
+                raise RuntimeError("the sign-in's message has no ID")
+            self.floor = max(self.floor, mid)
 
         try:
             # bool: None is reserved for "not connected"; a backend that returned None after
@@ -131,15 +164,43 @@ class Login:
                 self.inbox.get_nowait()
         return ok
 
+    async def admitted(self, uid: int, account: str | None) -> bool | None:
+        """`login`, under the admission gate's mark for a sign-in (SPEC §7.4.1, #1196), which
+        `zab gate close` reads, so that a rollout of idle VMs skips this one. While the gate is
+        closed: one note, then a look every `admission.POLL_S`, and the sign-in begins once it
+        opens (or goes stale)."""
+        gate = admission.Gate(self.bridge.store.state_dir)
+        told = False
+        while True:
+            async with gate.signing_in() as open_:
+                if open_:
+                    self.began = True
+                    # what the owner sent while the gate held it back can't be its code, such as
+                    # an "ok" to the note (Codex and the review of #1214, B1), as `login`'s own
+                    # wait for the backend drops it
+                    while not self.inbox.empty():
+                        self.inbox.get_nowait()
+                    return await self.login(uid, account)
+            if not told:
+                told = True
+                await self.send(uid, GATED)
+            await asyncio.sleep(admission.POLL_S)
+
     async def run(self, uid: int, account: str | None) -> None:
         ok: bool | None = False
+        restarted = False
         try:
             async with asyncio.timeout(TIMEOUT):
-                ok = await self.login(uid, account)
-        except (Exception, asyncio.CancelledError):
+                ok = await self.admitted(uid, account)
+        except asyncio.CancelledError:
+            # the bridge stopped while the gate held the sign-in back: a rollout's stop
+            restarted, ok = self.stopping and not self.began, False
+        except Exception:
             # Backend failures may contain the pasted authorization code. Never log them.
             ok = False
-        if ok is None:
+        if restarted:
+            reply = RESTARTED
+        elif ok is None:
             reply = (
                 f"⏳ {self.agent()} still isn't connected, so the sign-in didn't start. "
                 "Send !login again in a minute."
@@ -157,10 +218,16 @@ class Login:
                 self.bridge.forget_sign_in()  # its routing asks again (#713)
                 self.owner = self.task = None
                 self.inbox = asyncio.Queue()
+                self.floor = 0
                 self.seen.clear()
+                self.began = self.stopping = False
 
-    async def close(self) -> None:
+    async def close(self, *, stopping: bool = False) -> None:
+        """End the sign-in under way. `stopping`: the bridge stops (`BotBridge.close`), and a
+        sign-in the gate still holds back is told to send `!login` again; not when its owner
+        left the allowlist (Codex on #1214)."""
         if self.task:
+            self.stopping = stopping
             if not self.task.cancelling():
                 self.task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

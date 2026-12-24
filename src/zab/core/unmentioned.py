@@ -45,9 +45,13 @@ EXPLAIN = {
 
 
 def rule(store: Store, default: str) -> str:
-    """The rule in force: the one `!unmentioned` set, or `default` (`bridge.unmentioned`)."""
-    value = store.get(RULE_KEY)
-    return value if value in RULES else default
+    """The rule in force: the one `!unmentioned` set, or `default` (`bridge.unmentioned`). A
+    stored value that isn't a rule, a JSON `null` too, which only a hand edit of the store puts
+    there, reads as absent like any that doesn't read, logged once (`Store.get`; #1370, #1628),
+    and `default` applies. It failed this read before: the bridge then skipped every message in a
+    topic without a mention (`BotBridge.last`, with `bridge.multi_party` on), `!session` there,
+    and the DM `!status` and `!unmentioned`."""
+    return store.get(RULE_KEY, default, valid=lambda value: value in RULES)
 
 
 #: Either rule's place with `bridge.multi_party` off, whose own rule then applies (§4.5).

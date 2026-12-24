@@ -30,6 +30,7 @@ import posixpath
 import re
 import secrets
 import stat as statmod
+from collections.abc import Collection
 from typing import Literal
 
 from zab.core.types import (
@@ -318,11 +319,12 @@ class LocalWorkspaceManager:
     # ---------------------------------------------------------------- upload checks (§11.4)
 
     async def publish_snapshot(
-        self, ws: Workspace, name: str, *, github_owner: str
+        self, ws: Workspace, name: str, *, github_owner: str, linked: Collection[str]
     ) -> SnapshotRef | None:
-        """See :func:`zab.workspace.git.publish_snapshot` (§10.7); pins the workspace first."""
+        """See :func:`zab.workspace.git.publish_snapshot` (§10.7, #1596); pins the workspace
+        first."""
         await _pin_quietly(ws)
-        return await g.publish_snapshot(ws, name, github_owner=github_owner)
+        return await g.publish_snapshot(ws, name, github_owner=github_owner, linked=linked)
 
     async def check_upload(self, ws: Workspace, path: str, *, explicit: bool) -> Upload:
         """Root check, denylist, existence, extension and size limit (§11.4).

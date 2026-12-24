@@ -131,17 +131,20 @@ class Fleet:
             return OWNER0 + k // 2
         return BOT0 + (k // 2 + self.foreign) % self.vms * 2
 
+    def sent(self, k: int, i: int) -> float:
+        if i < self.messages - self.new:  # an old one
+            return self.now - 3600 + 10 * i
+        step = 2 if self.recent else 5  # 5 s apart: the oldest new ones past the 5 minutes
+        return self.now - 60 + step * (i - self.messages)
+
     def message(self, k: int, i: int) -> bytes:
         vm, sender = k // 2, self.sender(k, i)
-        old = i < self.messages - self.new
-        step = 2 if self.recent else 5  # 5 s apart: the oldest new ones past the 5 minutes
-        sent = self.now - 3600 + 10 * i if old else self.now - 60 + step * (i - self.messages)
         mentioned = sender < BOT0 and k % 2 == 0 and i == self.messages - 3
         status = sender >= BOT0 and (self.messages - 1 - i) % 3 == 1
         head = {
             "id": self.mid(vm, i), "sender_id": sender, "recipient_id": 5000 + vm,
-            "timestamp": int(sent), "client": "website", "subject": "work", "topic_links": [],
-            "is_me_message": False, "reactions": [], "submessages": [],
+            "timestamp": int(self.sent(k, i)), "client": "website", "subject": "work",
+            "topic_links": [], "is_me_message": False, "reactions": [], "submessages": [],
             "flags": ["read", "mentioned"] if mentioned else ["read"],
             "sender_full_name": f"User {sender}", "sender_email": f"user{sender}@example.test",
             "sender_realm_str": "example", "display_recipient": f"ws-vm{vm}", "type": "stream",
@@ -226,6 +229,7 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, method: str, path: str, params: dict[str, str]) -> None:
         fleet, k = self.fleet, self.bot()
         name = "messages/*/reactions" if path.endswith("/reactions") else path
+        name = "users/*" if name.startswith("users/") and name != "users/me" else name
         with fleet.lock:
             fleet.requests[f"{method} {name}"] += 1
         ok: dict[str, Any] = {"result": "success", "msg": ""}
@@ -248,6 +252,9 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(ok | Fleet.user(BOT0 + k, f"bot{k}@example.test", f"Bot {k}", owner(k)))
         elif path == "users":
             self.answer(fleet.users)
+        elif path.startswith("users/"):  # an owner, whose ID the bot's entry holds
+            uid = int(path.removeprefix("users/"))
+            self.answer(ok | {"user": Fleet.user(uid, f"p{uid}@example.test", f"P {uid}")})
         elif name == "messages/*/reactions":
             self.answer(ok)
         else:
@@ -318,7 +325,7 @@ class EC2:
         ]
         return {"Reservations": [{"Instances": instances}]}
 
-    def start_instances(self, *, InstanceIds: list[str]) -> dict:
+    def start_instances(self, *, InstanceIds: list[str], participant: str) -> dict:
         (instance,) = InstanceIds
         self.states[instance] = "pending"
         self.starts += 1

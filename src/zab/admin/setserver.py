@@ -30,7 +30,7 @@ from pathlib import Path
 from zab.admin.actions import DRY_RUN, Action, ActionError, Layout, Step, _value
 from zab.admin.config import AdminConfig, AdminConfigError, _files_host_url, _Table
 from zab.admin.grammar import Command
-from zab.admin.newworkshop import run
+from zab.admin.newworkshop import line_ends, run
 
 SCRIPT = "admin/set_server.py"
 KEYS = ("files_host_url",)  # confighelper.SERVER_SETTABLE's
@@ -53,6 +53,7 @@ def build(
     key, value = "files_host_url", command.files_host_url
     if command.verb != "set-server" or value is None:
         raise ActionError("not a whole !set-server command: refused")
+    line_ends(config_path)  # the helper's refusal, before any step (#1218)
     was = config.files_host_url or ("" if _empty(config_path) else None)  # None: no key at all
     if value:
         try:  # the loader's own rule, with this server's `release` (never the value: #1129)

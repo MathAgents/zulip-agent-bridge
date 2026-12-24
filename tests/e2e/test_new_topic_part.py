@@ -96,7 +96,7 @@ class Kv:
     def __init__(self, values: dict[str, str]) -> None:
         self.values = values
 
-    def get(self, key: str, default: object = None) -> object:
+    def get(self, key: str, default: object = None, *, valid: object = None) -> object:
         return self.values.get(key, default)
 
     def set(self, key: str, value: str) -> None:

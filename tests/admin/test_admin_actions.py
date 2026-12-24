@@ -40,6 +40,8 @@ from zab.admin.actions import (
 from zab.admin.config import RELEASE_PATTERNS, parse_admin_config
 from zab.admin.grammar import SPECS, Command, Context, Roster, Selection, parse
 
+from .botkit import fake_wheel
+
 CONFIG = parse_admin_config(
     """\
 provider = "aws"
@@ -124,11 +126,14 @@ OUT = "/var/lib/zab-admin/ws/harvard-2026/out"
 KH = f"--known-hosts {OUT}/known_hosts"
 PROV = "--zuliprc /etc/zab-admin/secrets/provisioner.zuliprc"
 TAG = "--tag workshop=harvard-2026 --tag zab-scope=mathagents"  # #422: the fleet's too
+#: Where a script that connects reads the address of a VM named by its instance (#917)
+LOOKUP = "--region us-west-2 --scope-tag workshop=harvard-2026 --scope-tag zab-scope=mathagents"
+REACH = f"{KH} {LOOKUP}"
 WHL = "--wheel {W}/zulip_agent_bridge-0.2.2-py3-none-any.whl"
 EVERYONE = "--only alice --only bob --only carol --only dave"
 CLEAR_ALL = "--set alice=none --set bob=none --set carol=none --set dave=none"
 STATUS = f"{PY}/admin/status.py {R} {KH} {TAG} --json"
-PUSH = f"{PY}/admin/push_config.py {R} {{release}} --out-dir {OUT} {KH} "
+PUSH = f"{PY}/admin/push_config.py {R} {{release}} --out-dir {OUT} {REACH} "
 PUSH += "--refserve-url https://files.mathagents.org"
 #: push_config.py with a release, which writes config.toml: the workshop's github_org as the
 #: file server's owner (#693) and its mention_after_s,
@@ -136,7 +141,7 @@ PUSH += "--refserve-url https://files.mathagents.org"
 ROLL = PUSH + " --refserve-owner MathAgents --mention-after-s 120"
 ZULIP = f"{PY}/admin/zulip_provision.py {R} {PROV} --out-dir {OUT} --repo-owner MathAgents "
 ZULIP += "--no-rebind --refserve-url https://files.mathagents.org"  # "Start here"'s host (#709)
-REPOS = f"{PY}/admin/provision_repos.py {R} {PROV} --org MathAgents {KH} --no-rebind"
+REPOS = f"{PY}/admin/provision_repos.py {R} {PROV} --org MathAgents {REACH} --no-rebind"
 ROSTER_SYNC = f"{PY}/admin/roster_sync.py {R} {PROV} --out-dir {OUT} --region us-west-2 {TAG}"
 LAUNCH = f"{PY}/aws/launch.py {R} --ami ami-0123456789abcdef0 --security-group-id "
 LAUNCH += "sg-0123456789abcdef0 --key-name zab-admin-harvard-2026 --instance-type m7a.2xlarge "
@@ -156,9 +161,8 @@ WAKER = (
 NO_APPLY = "(the list without --apply)"  # push_waker.py's dry run is its run without --apply
 DEFAULTS = "--lean-shared-default --idle-stop-default 60"  # a rollout's, without the words (#704)
 #: A rollout's: a stopped VM started for its row and stopped again (#995), 8 at a time
-START = "--start-stopped 8 --region us-west-2 --scope-tag workshop=harvard-2026 --scope-tag "
-START += "zab-scope=mathagents"
-TRUST_START = START.replace("--start-stopped 8", "--start-stopped 6")  # #995: the trust fix's 6
+START = "--start-stopped 8"  # with the workshop's region and scope (`LOOKUP`, in `PUSH`)
+TRUST_START = f"--start-stopped 6 {LOOKUP}"  # #995: the trust fix's 6
 
 #: (message, [(apply, dry run or None, env)]). Each string is split on spaces.
 EXACT = [
@@ -168,7 +172,8 @@ EXACT = [
         "!roster import [roster.csv](/user_uploads/2/ab/xyz/roster.csv)",
         [
             (
-                f"{PY}/admin/roster_import.py {R} --input {UPLOAD} {PROV} --org MathAgents {TAG} "
+                f"{PY}/admin/roster_import.py {R} --input {UPLOAD} --out-dir {OUT} {PROV} "
+                f"--org MathAgents {TAG} "
                 "--region us-west-2",
                 DRY,
                 ("GH_TOKEN",),
@@ -179,6 +184,17 @@ EXACT = [
     # row (tests/admin/test_admin_roster_sync.py)
     ("!roster remove carol", [(f"{ROSTER_SYNC} --remove carol", DRY, ())]),
     ("!roster rename carol carol-2", [(f"{ROSTER_SYNC} --rename carol carol-2", DRY, ())]),
+    (  # #1522: the row's VM found, checked and tagged by the one script, never by the bot
+        "!roster retag alice",
+        [
+            (
+                f"{PY}/aws/adopt_spare.py --retag {R} --slug alice --region us-west-2 {TAG} "
+                f"--spares-file {OUT}/spares.json",
+                DRY,
+                (),
+            )
+        ],
+    ),
     ("!provision zulip hold all", [(f"{ZULIP} --hold {EVERYONE}", DRY, ())]),
     ("!provision zulip carol", [(f"{ZULIP} --only carol", DRY, ())]),
     (
@@ -200,22 +216,23 @@ EXACT = [
             # #715: the spares' own idle stop, with admin.toml's spare_idle_stop (10 here),
             # right after the launch: never after a scan_hosts.py that may fail (review of #729)
             (f"{SPARE_IDLE} --minutes 10 --only zab-spare-1 --only zab-spare-2", None, ()),
-            (f"{PY}/admin/scan_hosts.py {R} {KH} --only carol", None, ()),
+            (f"{PY}/admin/scan_hosts.py {R} {REACH} --only carol", None, ()),
         ],
     ),
     (
         "!launch all",
         [
             (f"{LAUNCH} {EVERYONE}", DRY, ()),
-            (f"{PY}/admin/scan_hosts.py {R} {KH} {EVERYONE}", None, ()),
+            (f"{PY}/admin/scan_hosts.py {R} {REACH} {EVERYONE}", None, ()),
         ],
     ),
-    # protect.py refuses a named slug without a VM: `all` is the rows that have one
+    # protect.py refuses a named slug without a VM: `all` is the rows that have one; off with
+    # the roster, which refuses a VM a row outside the plan names (#1404)
     (
         "!protect off all",
         [
             (
-                f"{PY}/aws/protect.py {TAG} --region us-west-2 --off --only alice --only bob "
+                f"{PY}/aws/protect.py {TAG} --region us-west-2 --off {R} --only alice --only bob "
                 "--only dave",
                 DRY,
                 (),
@@ -229,11 +246,11 @@ EXACT = [
         [
             (
                 ROLL.format(release=WHL) + " --lean-shared --restart-codex --no-claude-steer "
-                f"--idle-stop 15 --no-multi-party --claude-raw-log meta {START} {EVERYONE}",
+                f"--idle-stop 15 --no-multi-party --claude-raw-log meta {START} {LAUNCHED}",
                 PARALLEL_DRY,
                 (),
             ),
-            (f"{STATUS} {EVERYONE}", None, ()),
+            (f"{STATUS} {LAUNCHED}", None, ()),
         ],
     ),
     # steering is on by default (#318): no steer= passes neither flag; no lean-shared or
@@ -251,6 +268,18 @@ EXACT = [
             (
                 ROLL.format(release=WHL)
                 + f" --unmentioned all --claude-effort xhigh {DEFAULTS} {START} --only bob",
+                PARALLEL_DRY,
+                (),
+            ),
+            (f"{STATUS} --only bob", None, ()),
+        ],
+    ),
+    # #996: only the idle VMs, through push_config.py's `--if-idle 10`
+    (
+        "!rollout v0.2.2 bob if-idle",
+        [
+            (
+                ROLL.format(release=WHL) + f" --if-idle 10 {DEFAULTS} {START} --only bob",
                 PARALLEL_DRY,
                 (),
             ),
@@ -275,11 +304,12 @@ EXACT = [
         [(PUSH.format(release="") + " --idle-stop 0 --only alice --only dave", PARALLEL_DRY, ())],
     ),
     ("!start all", [(f"{POWER} --start --all", DRY, ())]),
-    # #715: a start of spares gives each its own idle stop, a stop nothing more
+    # #715: a start of spares gives each its own idle stop, a stop nothing more; the spares the
+    # plan names, never power.py's own `--spares` (Codex round 4 on #1311)
     (
         "!start all spares",
         [
-            (f"{POWER} --start --all --spares", DRY, ()),
+            (f"{POWER} --start {LAUNCHED} --only zab-spare-1 --only zab-spare-2", DRY, ()),
             # --started: a spare EC2 still reads as stopped is waited for (Codex on #729)
             (
                 f"{SPARE_IDLE} --minutes 10 --started --only zab-spare-1 --only zab-spare-2",
@@ -295,8 +325,11 @@ EXACT = [
             (f"{SPARE_IDLE} --minutes 10 --started --only zab-spare-2", None, ()),
         ],
     ),
-    ("!stop spares", [(f"{POWER} --stop --spares", DRY, ())]),
-    ("!stop all spares", [(f"{POWER} --stop --all --spares", DRY, ())]),
+    ("!stop spares", [(f"{POWER} --stop --only zab-spare-1 --only zab-spare-2", DRY, ())]),
+    (
+        "!stop all spares",
+        [(f"{POWER} --stop {LAUNCHED} --only zab-spare-1 --only zab-spare-2", DRY, ())],
+    ),
     ("!stop dave zab-spare-2", [(f"{POWER} --stop --only dave --only zab-spare-2", DRY, ())]),
     (
         "!adopt-spare carol zab-spare-1",
@@ -307,7 +340,7 @@ EXACT = [
                 DRY,
                 (),
             ),
-            (f"{PY}/admin/scan_hosts.py {R} {KH} --only carol", None, ()),
+            (f"{PY}/admin/scan_hosts.py {R} {REACH} --only carol", None, ()),
             (f"{ZULIP} --only carol", None, ()),
             (ROLL.format(release=WHL) + f" {DEFAULTS} --adopt-spare carol --only carol", None, ()),
             (f"{REPOS} --only carol", None, ("GH_TOKEN",)),
@@ -354,7 +387,7 @@ EXACT = [
         "!export all",
         [
             (
-                f"{PY}/admin/collect_exports.py {R} {KH} --out-dir {OUT}/exports --only alice "
+                f"{PY}/admin/collect_exports.py {R} {REACH} --out-dir {OUT}/exports --only alice "
                 "--only bob --only dave",
                 DRY,
                 (),
@@ -363,7 +396,13 @@ EXACT = [
     ),
     (
         "!export bob",
-        [(f"{PY}/admin/collect_exports.py {R} {KH} --out-dir {OUT}/exports --only bob", DRY, ())],
+        [
+            (
+                f"{PY}/admin/collect_exports.py {R} {REACH} --out-dir {OUT}/exports --only bob",
+                DRY,
+                (),
+            )
+        ],
     ),
     # stage 3 (§3, action 7)
     (
@@ -371,7 +410,7 @@ EXACT = [
         [
             # the token: each row's repository is looked up first (#714)
             (
-                f"{PY}/admin/final_sync.py {R} {KH} --out-dir {OUT} --strict {LAUNCHED}",
+                f"{PY}/admin/final_sync.py {R} {REACH} --out-dir {OUT} --strict {LAUNCHED}",
                 DRY,
                 ("GH_TOKEN",),
             ),
@@ -381,7 +420,7 @@ EXACT = [
         "!final-sync dave bob",
         [
             (
-                f"{PY}/admin/final_sync.py {R} {KH} --out-dir {OUT} --strict --only bob "
+                f"{PY}/admin/final_sync.py {R} {REACH} --out-dir {OUT} --strict --only bob "
                 "--only dave",
                 DRY,
                 ("GH_TOKEN",),
@@ -467,7 +506,7 @@ def command(message: str, fleet: Fleet = FLEET) -> Command:
 def layout(tmp_path):
     wheels = tmp_path / "wheels"
     wheels.mkdir()
-    (wheels / "zulip_agent_bridge-0.2.2-py3-none-any.whl").write_bytes(b"wheel")
+    fake_wheel(wheels / "zulip_agent_bridge-0.2.2-py3-none-any.whl")
     return Layout(wheels=str(wheels), retired=str(tmp_path / "retired-slugs.txt"))
 
 
@@ -500,13 +539,22 @@ def test_every_verb_maps_to_exact_argument_lists(message, steps, layout):
     assert action.args == command(message).tokens()
 
 
+def test_if_idle_never_goes_with_restart_codex(layout):
+    """Codex round 7 on #1059: a Codex sub-agent can run in the daemon with no turn of zab's,
+    which the idle checks can't see, and `restart-codex` would end it."""
+    with pytest.raises(ActionError, match="`if-idle` can't go with `restart-codex`"):
+        make("!rollout v0.2.2 bob if-idle restart-codex", layout)
+
+
 def test_the_table_covers_every_mapped_verb():
     covered = {command(message).verb for message, _ in EXACT}
     # !new-workshop, !set-workshop and !upgrade-server are the [global] bot's, built by
     # zab.admin.newworkshop, setworkshop (#1043) and upgradeserver (#569); !retire's steps
     # carry their rows (#559); !roster sync and restore need another fleet (#627), and
-    # !month-end schedule rows with an end (#570): each has its own tests
+    # !month-end schedule rows with an end (#570), and !roster add a channel (#1534): each has
+    # its own tests
     left = {"new-workshop", "upgrade-server", "retire", "roster sync", "roster restore"}
+    left.add("roster add")
     left |= {"month-end schedule", "set-workshop", "upgrade-files"}  # upgradefiles (#993)
     left.add("set-server")  # zab.admin.setserver (#1142)
     assert covered == set(VERBS) - left
@@ -614,10 +662,12 @@ def test_an_empty_selection_is_refused_for_every_verb(verb, layout):
     nobody = dataclasses.replace(FLEET, rows=(), spares=())
     with pytest.raises(ActionError, match="selects nothing"):
         build(minimal(verb, Selection(all=True)), nobody, layout=layout)
-    if SPECS[verb].named:  # !retire names its rows, never `all` (#559)
+    if SPECS[verb].named:  # !retire names its rows, never `all` (#559); !roster remove (#1428)
         with pytest.raises(ActionError, match="never `all`"):
             build(minimal(verb, Selection(all=True)), FLEET, layout=layout)
-        build(minimal(verb, Selection(slugs=("bob",))), FLEET, layout=layout)  # the control
+        excluded = tuple(dataclasses.replace(r, excluded=r.slug == "bob") for r in FLEET.rows)
+        fleet = dataclasses.replace(FLEET, rows=excluded) if verb == "roster restore" else FLEET
+        build(minimal(verb, Selection(slugs=("bob",))), fleet, layout=layout)  # the control
         return
     build(minimal(verb, Selection(all=True)), FLEET, layout=layout)  # the control
 
@@ -631,8 +681,14 @@ def test_empty_targets_are_refused_where_a_keyword_selects_nothing(layout):
     with pytest.raises(ActionError, match="selects nothing"):
         build(Command("stop", selection=Selection(all=True, spares=True)), nobody, layout=layout)
     no_vms = dataclasses.replace(FLEET, rows=(Row("carol"),))
-    with pytest.raises(ActionError, match=r"^!protect: nothing selected"):
-        build(minimal("protect", Selection(all=True)), no_vms, layout=layout)
+    # #1550, #1559: `all` is the rows with a VM, said so
+    for verb in ("protect", "stop", "start", "rollout", "idle-stop"):
+        with pytest.raises(ActionError) as refused:
+            build(minimal(verb, Selection(all=True)), no_vms, layout=layout)
+        assert str(refused.value) == (
+            f"!{verb}: `all` names no row with a VM (an ip or instance in the roster), so "
+            "nothing runs"
+        )
     with pytest.raises(ActionError):
         build(Command("adopt-spare"), FLEET, layout=layout)
     with pytest.raises(ActionError, match="nothing selected"):
@@ -689,8 +745,12 @@ def test_a_row_recorded_in_another_region_is_refused(layout):
         "!waker on dave",
         "!teardown dave unsynced",
     ):
-        with pytest.raises(ActionError, match="outside this workshop's region us-west-2"):
+        with pytest.raises(ActionError) as refused:
             make(message, layout, moved)
+        # word for word, since #1559 gives a row without a VM others
+        assert str(refused.value) == (
+            "a selected row's VM is outside this workshop's region us-west-2"
+        )
     make("!stop alice", layout, moved)  # rows elsewhere aren't named
     make("!rollout v0.2.2 dave", layout, moved)  # works by address, not by region
     # a VM's row without a region cell reads as us-west-2, as power.py and status.py read it;
@@ -702,6 +762,56 @@ def test_a_row_recorded_in_another_region_is_refused(layout):
         make("!stop bob", layout, east)
     assert "--region us-east-2" in " ".join(make("!launch carol", layout, east).steps[0].argv)
     make("!stop bob", layout, dataclasses.replace(FLEET, rows=(Row("bob", "198.51.100.2"),)))
+
+
+NO_VM = "no VM in the roster (no ip or instance), recorded for"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "!stop erin",
+        "!start erin",
+        "!launch erin",
+        "!launch all",  # `all` of a launch is every row in service
+        "!protect on erin",
+        "!waker on erin",
+        "!waker off all",  # every row too (review of #362)
+        "!teardown erin unsynced",
+        "!teardown all unsynced",
+        "!retire erin unsynced",
+        "!adopt-spare erin zab-spare-1",
+        "!grow-disk erin 300GB",
+        "!roster retag erin",
+    ],
+)
+def test_a_row_with_no_vm_recorded_in_another_region_is_said_so(message, layout):
+    """#1559: such a row has no VM to be outside the region, so the refusal says that it has
+    none, and which region its row names."""
+    erin = Row("erin", region="us-east-2", host="ws-erin")  # a teardown kept host and region
+    with pytest.raises(ActionError) as refused:
+        make(message, layout, dataclasses.replace(FLEET, rows=(*ROWS, erin)))
+    assert str(refused.value) == (
+        f"erin: {NO_VM} us-east-2, outside this workshop's region us-west-2"
+    )
+
+
+def test_the_region_refusal_names_every_such_row_unless_a_vm_is_outside(layout):
+    rows = (*ROWS, Row("erin", region="us-east-2"), Row("frank", region="eu-west-1"))
+    fleet = dataclasses.replace(FLEET, rows=rows)
+    with pytest.raises(ActionError) as refused:
+        make("!launch all", layout, fleet)
+    assert str(refused.value) == (
+        f"erin, frank: {NO_VM} us-east-2, eu-west-1, outside this workshop's region us-west-2"
+    )
+    # beside a VM elsewhere, by its address or its instance: the VM's own words
+    for grace in (Row("grace", "198.51.100.7", "us-east-2"),
+                  Row("grace", region="us-east-2", instance="i-0123456789abcdef0")):  # fmt: skip
+        with pytest.raises(ActionError, match=r"^a selected row's VM is outside"):
+            make("!launch all", layout, dataclasses.replace(fleet, rows=(*rows, grace)))
+    # a month-end run's rows, resumed past a teardown that cleared their ip (#604)
+    with pytest.raises(ActionError, match=f"^erin: {re.escape(NO_VM)} us-east-2, outside"):
+        actions.build_run(fleet, ("erin",), layout=layout)
 
 
 def test_waker_on_needs_the_workshops_alerts_channel(layout):
@@ -720,6 +830,48 @@ def test_power_does_not_mix_keywords_and_names(layout):
     for message in ("!stop all zab-spare-1", "!start alice spares"):
         with pytest.raises(ActionError, match="not both"):
             make(message, layout)
+
+
+def test_stop_and_start_all_are_the_rows_with_a_vm(layout):
+    """#1550: `all` of `!stop` and `!start` is the rows with a VM (`Row.launched`), as power.py
+    serves them: carol, with none, is no target, so not in `stop <n>`, and `--all` still lists
+    her as `skip`. A row with no VM recorded for another region no longer refuses the plan,
+    since power.py reads no region for it (#1536); named, it is refused as before, and carol,
+    named, still goes to power.py, whose dry run refuses her."""
+    torn = Row("erin", region="us-east-2", host="ws-erin")  # a teardown kept host and region
+    fleet = dataclasses.replace(FLEET, rows=(*ROWS, torn))
+    for verb in ("stop", "start"):
+        action = make(f"!{verb} all", layout, fleet)
+        assert action.targets == ("alice", "bob", "dave")
+        assert action.steps[0].argv[-2:] == (f"--{verb}", "--all")
+        assert action.status == tuple(f"{STATUS} {LAUNCHED}".split())
+        with pytest.raises(ActionError, match="outside this workshop's region us-west-2"):
+            make(f"!{verb} erin", layout, fleet)
+        named = make(f"!{verb} carol", layout, fleet)
+        assert named.targets == ("carol",) and named.steps[0].argv[-2:] == ("--only", "carol")
+    spares = make("!stop all spares", layout, dataclasses.replace(FLEET, rows=(Row("carol"),)))
+    assert spares.targets == SPARES  # the spares alone: power.py gets their names
+
+
+def test_rollout_and_idle_stop_all_are_the_rows_with_a_vm(layout):
+    """#1559: as `!stop all` (#1550). push_config.py fails a row without a VM, so a plan of `all`
+    that named one failed its dry run. Left out: carol, never launched; erin, torn down (her
+    host kept); frank, excluded; grace, retired, whose row still has an ip. Named by its instance
+    alone (#917), or recorded in another region (push_config.py works by address), a row with a
+    VM is named. A row named goes to push_config.py as before, whose dry run refuses it."""
+    rows = (*ROWS, Row("erin", host="ws-erin"), Row("frank", "198.51.100.6", excluded=True),
+            Row("grace", "198.51.100.7"), Row("heidi", instance="i-0123456789abcdef0"),
+            Row("ivan", "198.51.100.9", "us-east-2"))  # fmt: skip
+    fleet = dataclasses.replace(FLEET, rows=rows, retired={"grace": "P-9 at 2026-11-01"})
+    vms = ("alice", "bob", "dave", "heidi", "ivan")
+    only = tuple(w for slug in vms for w in ("--only", slug))
+    for message in ("!rollout v0.2.2 all", "!idle-stop 30 all", "!idle-stop 0 all"):
+        action = make(message, layout, fleet)
+        assert action.targets == vms, message
+        assert action.steps[0].argv[-len(only) :] == only
+        assert action.status == (*STATUS.split(), *only)
+        named = make(message.replace("all", "carol"), layout, fleet)
+        assert named.targets == ("carol",) and named.steps[0].argv[-2:] == ("--only", "carol")
 
 
 def test_unmapped_verbs_keywords_and_settings_are_refused(layout, monkeypatch):
@@ -837,6 +989,19 @@ def test_the_workshops_gift_step_reaches_zulip_provision_in_the_alphabet(layout)
         )
 
 
+def test_a_provision_zulip_plan_keeps_its_refused_rows(layout):
+    """#1489: the plan's own file, the same word in its dry run and its apply; no other name
+    than a plan's, and none for `!adopt-spare`'s step, which a refused row stops."""
+    (step,) = make("!provision zulip all", layout, plan="P-7").steps
+    file = f"{layout.runs}/P-7/zulip-refused.json"
+    for argv in (step.argv, step.dry_run):
+        assert argv[argv.index("--refused") + 1] == file
+    with pytest.raises(ActionError, match="its plan's name"):
+        make("!provision zulip all", layout, plan="P-7/..")
+    steps = make("!adopt-spare carol zab-spare-1", layout, plan="P-7").steps
+    assert not any("--refused" in s.argv for s in steps)
+
+
 def test_adopt_spare_needs_the_recorded_release_hold_and_settings(layout):
     for unknown in ({"held": None}, {"release": None}, {"settings": None}):
         with pytest.raises(ActionError, match="recorded here yet"):
@@ -847,7 +1012,7 @@ def test_adopt_spare_needs_the_recorded_release_hold_and_settings(layout):
 
 def test_the_plans_status_read_covers_the_named_rows(layout):
     assert make("!rollout v0.2.2 bob", layout).status == tuple(f"{STATUS} --only bob".split())
-    assert make("!stop all", layout).status == tuple(f"{STATUS} {EVERYONE}".split())
+    assert make("!stop all", layout).status == tuple(f"{STATUS} {LAUNCHED}".split())  # #1550
     assert make("!stop spares", layout).status is None  # spares have no roster row
     assert make("!launch all", layout).status is None
     assert make("!provision zulip all", layout).status is None
@@ -865,7 +1030,7 @@ def test_inputs_and_targets(layout):
         layout.retired,
         TEST.roster,
     )
-    assert make("!stop all spares", layout).targets == ("alice", "bob", "carol", "dave", *SPARES)
+    assert make("!stop all spares", layout).targets == ("alice", "bob", "dave", *SPARES)
     assert make("!launch bob alice spares=1", layout).targets == ("alice", "bob", "zab-spare-1")
     assert make("!adopt-spare carol zab-spare-2", layout).targets == ("carol", "zab-spare-2")
     assert make("!grow-disk dave 300GB", layout).targets == ("dave",)
@@ -890,6 +1055,28 @@ def test_grow_disk_takes_one_row_of_this_workshop_and_a_size_in_range(layout):
     with pytest.raises(ActionError, match="takes no spare"):
         build(Command("grow-disk", slug="alice", size=300, spare="zab-spare-1"), FLEET,
               layout=layout)  # fmt: skip
+
+
+def test_a_retag_takes_one_row_and_hashes_every_tag_it_shows(layout):
+    """#1522: one row of this workshop, never an excluded one or a spare; the plan is its dry
+    run's text, exact, with the roster and spares.json among its inputs, so a tag, a VM or a
+    row that changes before the apply makes it stale."""
+    action = make("!roster retag alice", layout, plan="P-7")
+    assert (action.targets, action.hashed, action.status) == (("alice",), DRY_RUN, None)
+    (step,) = action.steps  # the plan's own file of its approved changes, in both lists
+    assert step.argv[-2:] == ("--changes", f"{layout.runs}/P-7/roster-retag.txt")
+    assert step.dry_run == (*step.argv, "--dry-run")
+    with pytest.raises(ActionError, match="needs its plan's name"):
+        make("!roster retag alice", layout, plan="P-7/..")
+    assert {HARVARD.roster, f"{OUT}/spares.json"} <= set(action.inputs)
+    before = Live(dry_run="tag i-0a: participant='AliceL' → alice\n")
+    after = Live(dry_run="tag i-0b: participant='AliceL' → alice\n")
+    assert hashed(action, before) != hashed(action, after)
+    with pytest.raises(ActionError, match="not in this workshop's roster"):
+        build(Command("roster retag", slug="erin"), FLEET, layout=layout)
+    excluded = tuple(dataclasses.replace(r, excluded=r.slug == "alice") for r in ROWS)
+    with pytest.raises(ActionError, match="excluded"):
+        make("!roster retag alice", layout, dataclasses.replace(FLEET, rows=excluded))
 
 
 # ---------------------------------------------------------------------------------- hashes
@@ -925,6 +1112,16 @@ def test_two_dry_runs_on_identical_inputs_hash_identically(message, layout):
     assert hashed(one, first) == hashed(two, second)
     changed = Live(dry_run=first.dry_run.replace("198.51.100.1", "198.51.100.9"), tmpdir=tmp(12))
     assert hashed(one, changed) != hashed(one, first)
+
+
+def test_the_spacing_typed_never_reaches_a_plans_hash(layout):
+    """#1533: a run of spaces is read as one, so that the action, and the hash of its plan, are
+    the single-spaced command's."""
+    live = Live(dry_run=dry_output(12, "k3j2l1x_", "2026-10-31T14:02:11Z"), tmpdir=tmp(12))
+    spaced = make("!rollout  v0.2.2   all  steer=off ", layout)
+    single = make("!rollout v0.2.2 all steer=off", layout)
+    assert (spaced.args, spaced.steps) == (single.args, single.steps)
+    assert hashed(spaced, live) == hashed(single, live)
 
 
 def tmp(plan: int) -> str:
@@ -1011,8 +1208,9 @@ def test_the_target_material_names_the_workshop_and_its_bot(layout):
     for message in ("!stop all", "!provision zulip all", "!idle-stop 0 all"):
         material = target_material(make(message, layout), Live(tmpdir=tmp(1)))
         assert (material["workshop"], material["bot"]) == ("harvard-2026", 901)
-    one = make("!stop all", layout, dataclasses.replace(OTHER, rows=(Row("erin"),)))
-    two = make("!stop all", layout, dataclasses.replace(FLEET, rows=(Row("erin"),)))
+    one = make("!stop all", layout, dataclasses.replace(OTHER, rows=ERIN))
+    here = dataclasses.replace(ERIN[0], region="us-west-2")  # a VM in each one's region (#1550)
+    two = make("!stop all", layout, dataclasses.replace(FLEET, rows=(here,)))
     assert target_material(one, Live()) != target_material(two, Live())
 
 
@@ -1039,7 +1237,8 @@ def test_digests_read_the_files(tmp_path, layout):
     workshop = dataclasses.replace(HARVARD, roster=str(roster))
     action = make("!rollout v0.2.2 bob", layout, dataclasses.replace(FLEET, workshop=workshop))
     wheel = action.inputs[1]
-    assert digests(action) == {str(roster): "", wheel: hashlib.sha256(b"wheel").hexdigest()}
+    whole = hashlib.sha256(Path(wheel).read_bytes()).hexdigest()
+    assert digests(action) == {str(roster): "", wheel: whole}
     roster.parent.mkdir()
     roster.write_text("slug\nbob\n")
     assert digests(action)[str(roster)] == hashlib.sha256(b"slug\nbob\n").hexdigest()
@@ -1107,6 +1306,17 @@ def test_the_spares_idle_stop_follows_their_launch_or_start(layout):
         assert not any("spares' idle stop" in n for n in action.notes), message
 
 
+def test_if_idle_is_named_in_the_plan_and_only_with_the_word(layout):
+    """#996: the plan says what `if-idle` does, and that a skip still ends ✅; without the word
+    no step passes `--if-idle`, so a rollout is as before."""
+    notes = make("!rollout v0.2.2 all if-idle", layout).notes
+    assert actions.IF_IDLE in notes and "minutes" in actions.IF_IDLE and "✅" in actions.IF_IDLE
+    action = make("!rollout v0.2.2 all", layout)
+    assert actions.IF_IDLE not in action.notes
+    argvs = [argv for step in action.steps for argv in (step.argv, step.dry_run) if argv]
+    assert all("--if-idle" not in argv for argv in argvs)
+
+
 def test_adopt_spare_replays_the_fleets_settings(layout):
     """push_config.py's defaults (multi-party and steering on, idle stop left as it is) would
     lift the kill switch on the new VM (ORGANIZERS §4.1): both push_config steps replay them."""
@@ -1138,7 +1348,7 @@ def test_adopt_spare_replays_the_fleets_settings(layout):
     # #1098's two: a fleet rolled out with them gives the new VM the same, at a release that has
     # `bridge.unmentioned` (#1147: one before v0.2.19 is refused, Codex round 7 on #1153)
     words = ("unmentioned=all", "claude-effort=high")
-    (Path(layout.wheels) / "zulip_agent_bridge-0.2.23-py3-none-any.whl").write_bytes(b"wheel")
+    fake_wheel(Path(layout.wheels) / "zulip_agent_bridge-0.2.23-py3-none-any.whl")
     later = dataclasses.replace(FLEET, settings=words, release="v0.2.23")
     both = make("!adopt-spare carol zab-spare-1", layout, later)
     assert all(
@@ -1219,6 +1429,7 @@ def test_the_workshops_organization_owns_its_file_links(layout):
     "settings",
     [
         ("restart-codex",),
+        ("if-idle",),  # #996: one run's, never the fleet's
         ("steer=maybe",),
         ("steer",),
         ("multi-party",),

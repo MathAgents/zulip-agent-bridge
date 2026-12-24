@@ -235,11 +235,19 @@ os.execv({git!r}, [{git!r}, *sys.argv[1:]])
 def test_only_the_signing_gets_the_drivers_own_agent(machine):
     """What reaches origin authenticates as it would without the driver: with this terminal's
     agent (here, one holding another key too), never the driver's, which holds the dedicated
-    key alone and would be all an SSH origin is offered."""
+    key alone and would be all an SSH origin is offered.
+
+    The same run's trace holds that the driver's fetch leaves no maintenance running beside its
+    `git worktree add` (#1446, C15): what git starts after a fetch prunes worktrees in the
+    background from git 2.54 on, and can remove the one being made (#920). The driver turns it
+    off, whatever the clone's configuration (the rig's is for its own commands)."""
+    machine.git("config", "--unset", "maintenance.auto", where=machine.clone)
+    trace = machine.tmp / "trace"
     log = machine.tmp / "agents"
     text = RECORDING_GIT.format(python=sys.executable, log=str(log), git=shutil.which("git"))
     terminal = machine.agent(machine.key, machine.other)
-    done = run(machine, env={**terminal, **stand_in(machine, "git", text)})
+    env = {**terminal, **stand_in(machine, "git", text), "GIT_TRACE": str(trace)}
+    done = run(machine, env=env)
     assert done.returncode == 0 and "the driver uses its own" in done.stdout, said(done)
     used: dict[str, set[str]] = {}
     for line in log.read_text().splitlines():
@@ -247,6 +255,10 @@ def test_only_the_signing_gets_the_drivers_own_agent(machine):
     assert used["fetch"] == used["ls-remote"] == used["push"] == {terminal["SSH_AUTH_SOCK"]}
     own = re.search(r"^\$ ssh-agent -D -a (\S+)$", done.stdout + transcript(machine), re.M)[1]
     assert used["-s"] == {own}
+    lines = trace.read_text().splitlines()
+    assert any("git fetch --no-tags" in line for line in lines)
+    assert any("git worktree add" in line for line in lines)
+    assert [line for line in lines if re.search("maintenance run|gc --auto", line)] == []
 
 
 def test_another_keys_signature_is_deleted_and_the_run_stops(machine):
@@ -330,20 +342,6 @@ def test_a_push_that_fails_keeps_the_signed_tag_and_a_rerun_pushes_it(machine):
     assert again.returncode == 0, said(again)
     assert "signed: " not in again.stdout and f"pushed: origin's {V} is {obj}\n" in again.stdout
     assert tag_of(machine, machine.origin) == obj
-
-
-def test_the_drivers_fetch_leaves_no_maintenance_running_beside_its_worktree_add(machine):
-    """The maintenance that git starts after a fetch prunes worktrees in the background from
-    git 2.54 on, and can remove the one that `git worktree add` is making (#920): the driver's
-    fetch turns it off, whatever the clone's configuration (the rig's is for its own commands)."""
-    machine.git("config", "--unset", "maintenance.auto", where=machine.clone)
-    trace = machine.tmp / "trace"
-    done = run(machine, env={"GIT_TRACE": str(trace)})
-    assert done.returncode == 0, said(done)
-    lines = trace.read_text().splitlines()
-    assert any("git fetch --no-tags" in line for line in lines)
-    assert any("git worktree add" in line for line in lines)
-    assert [line for line in lines if re.search("maintenance run|gc --auto", line)] == []
 
 
 @pytest.mark.parametrize("case", ["changes", "another commit"])

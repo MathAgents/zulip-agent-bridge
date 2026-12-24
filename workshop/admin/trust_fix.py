@@ -9,8 +9,9 @@ environment, and the bridge's until a rollout; with Sage, miniforge's certifi an
 until its unattended upgrades run, the system's `ca-certificates`. A VM launched from an image
 built before #882 also lacks `CLAUDE_CODE_CERT_STORE=system` in Claude Code's managed settings,
 so the requests that take Claude Code's own CA list trust its bundled roots too (2.1.283's hold
-that root). This brings each row's VM to the new image's, over SSH as `ubuntu` with the host
-key pinned (`scan_hosts.py`):
+that root); one from an image built before #1413 lacks `DISABLE_UPDATES=1` there, so an agent's
+`claude update` can move it off the release's pin. This brings each row's VM to the new
+image's, over SSH as `ubuntu` with the host key pinned (`scan_hosts.py`):
 `trust_fix_remote.py` runs there as root, read from stdin, with
 `workshop/ami/files/bin/trust_stores.py`'s source for its check and `apt_repair.py`'s, which it
 runs before its `apt-get update` (#947). Each step acts only where it
@@ -20,10 +21,14 @@ a new image, changes nothing.
 Without `--apply` nothing changes on a VM: each row says what would be done, and the check, the
 image's smoke test's, fails where something is still to do. With `--apply`, each VM's run holds
 off its idle stop (idle stop's hold file), from inside its lock on the VM: the remote half
-writes it, renews it and removes it, so no other run can. A row without an `ip` has no VM and
-is skipped. A stopped VM can't be
-reached: `!start` it first, or, with `--apply`, give `--start-stopped N --region R --scope-tag
-K=V…` (#995, `power.StartStop`, as `push_config.py`'s): each row's stopped VM is started for its
+writes it, renews it and removes it, so no other run can. A row with neither an `ip` nor an
+`instance` has no VM and is skipped. A stopped VM can't be reached, and its row reads
+`not reached: ` and why: what EC2 says when its address can't be read (#917: `… is stopped: it
+has an address only while it runs` for a VM named by its instance), or ssh's error when the
+connection to an address fails; a row the roster names wrongly reads its refusal instead
+(`Shared`, `Misnamed`; README.md §4), which no start cures. `!start` it first, or, with
+`--apply`, give `--start-stopped N --region R --scope-tag K=V…` (#995, `power.StartStop`, as
+`push_config.py`'s): each row's stopped VM is started for its
 fix, at most N at a time, and stopped again once it is done, unless it was used since its start,
 its use can't be read, or its fix may still be running there (`FixResult.held`); a `power`
 column and a line under the table say what became of each. The commands printed under the
@@ -66,13 +71,18 @@ from admin_common import (
     DEFAULT_KNOWN_HOSTS,
     HALTED_EXIT,
     HALTED_FAILED_EXIT,
+    Addresses,
     ConnectRetry,
+    Refused,
     Runner,
+    Unchecked,
     add_start_stopped,
     first_line,
     format_table,
     host_of,
+    instance_of,
     load_roster,
+    lookup,
     redact,
     run_parallel,
     select_rows,
@@ -142,7 +152,8 @@ CONDA_BACK = (
 MANAGED = "/etc/claude-code/managed-settings.json"
 MANAGED_LOOK = f"sudo cat {MANAGED}"
 MANAGED_IMAGE = (
-    '{"env": {"DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_CERT_STORE": "system"},'
+    '{"env": {"DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1",'
+    ' "CLAUDE_CODE_CERT_STORE": "system"},'
     ' "disableClaudeAiConnectors": true}'
 )
 MANAGED_PUT = f"echo '{MANAGED_IMAGE}' | sudo install -m 0644 /dev/stdin {MANAGED}"
@@ -263,6 +274,11 @@ def parse_report(stdout: str) -> dict[str, Any] | None:
     return report if isinstance(report, dict) else None
 
 
+def no_vm(row: Mapping[str, str]) -> bool:
+    """A row with neither an `ip` nor an `instance`: skipped, with `--start-stopped` too."""
+    return not (row.get("ip") or "").strip() and not instance_of(row)
+
+
 def fix_vm(
     row: Mapping[str, str],
     runner: Runner,
@@ -271,14 +287,18 @@ def fix_vm(
     script: str,
     known_hosts: str,
     pips: bool = False,
+    addresses: Addresses | None = None,
 ) -> FixResult:
     slug = slug_of(dict(row))
-    if not (row.get("ip") or "").strip():
+    if no_vm(row):
         return FixResult(slug=slug, problem="no VM (no ip)", skipped=True)
     try:
-        host = host_of(row)
-    except ValueError as exc:
-        return FixResult(slug=slug, problem=str(exc))
+        host = host_of(row, addresses)  # #917: where EC2 says a VM named by its instance is
+    except Unchecked as exc:  # can't be told now, stopped most often: `not reached`, as at its
+        # Elastic IP before #917 (A24 at the stack's top; module doc)
+        return FixResult(slug=slug, problem=f"not reached: {refusal(slug, exc)}")
+    except ValueError as exc:  # the roster's to fix (`Shared`, `Misnamed`): never `not reached`
+        return FixResult(slug=slug, problem=refusal(slug, exc))
 
     def ssh(remote: str) -> list[str]:
         return ssh_argv(host, remote, known_hosts=known_hosts)
@@ -308,16 +328,24 @@ def fix_vm(
     return FixResult(slug=slug, host=host, problem=f"{why}: {cause(res)}")
 
 
+def refusal(slug: str, exc: ValueError) -> str:
+    """Why `host_of` refused the row, without the `<slug> not reached: ` its refusal of a row
+    named by its address begins with, in a roster that names a VM by its instance: the cell
+    adds `not reached: ` to a VM it can't tell now (`Unchecked`), and never to one the roster
+    names wrongly (`Misnamed`; Codex round 1 on #1401)."""
+    return str(exc).removeprefix(f"{slug} not reached: ")
+
+
 def cause(res: Any) -> str:
     """The connection's last line of stderr, which ends a traceback with its exception."""
     lines = [x for x in res.stderr.splitlines() if x.strip()]
     return scrub(first_line(lines[-1], 100)) if lines else f"ssh exit {res.exit_code}"
 
 
-def summary(result: FixResult, args: argparse.Namespace, *, stopped: bool = False) -> list[str]:
+def summary(result: FixResult, args: argparse.Namespace, *, power: str = "") -> list[str]:
     """Under the table, for one VM: a failed check's lines that name a store, or all of them,
     but what is left; what is left; and the commands that look into a run that ended badly,
-    after `!start` for a VM this run `stopped` again (#1031)."""
+    after `!start` for a VM this run stopped again, or failed to, by its `power` cell (#1031)."""
     out = []
     left_files = {str(x.get("file", "")) for x in result.left()}
     lines = [str(x).strip() for x in result.report.get("check") or []]
@@ -341,24 +369,37 @@ def summary(result: FixResult, args: argparse.Namespace, *, stopped: bool = Fals
     if apt and not apt.startswith("apt: nothing to repair"):  # silent, as in the rollout's row
         out += [f"\n{result.slug}: the apt source, before ca-certificates' apt-get update:"]
         out += [f"  {scrub(apt)}"]
-    return out + recovery(result, args, stopped=stopped)
+    return out + recovery(result, args, power=power)
 
 
-def recovery(result: FixResult, args: argparse.Namespace, *, stopped: bool = False) -> list[str]:
+def recovery(result: FixResult, args: argparse.Namespace, *, power: str = "") -> list[str]:
     """For a run that ended badly, the pinned-SSH commands that look into it (README.md §10):
     fixed literals, with the roster's address and conda's fixed prefixes. Printed exactly when
-    `result.looked_into()`; for a VM this run `stopped` again after its fix, or whose cell says
-    to `!stop` it since its stop failed, which is never one whose fix may still run
-    (`FixResult.held`), `!start <slug>` comes first (#1031; harmless on a VM running)."""
+    `result.looked_into()`; for a VM this run stopped again after its fix (its `power` cell
+    `AGAIN`), or whose cell says to `!stop` it since its stop failed (`NOT_AGAIN`), which is
+    never one whose fix may still run (`FixResult.held`), `!start <slug>` comes first (#1031;
+    harmless on a VM running), each with its own line."""
 
     def ssh(remote: str) -> str:
         argv = ssh_argv(result.host, remote, known_hosts=args.known_hosts)
         return as_run(argv, bot=getattr(args, "admin_bot", False))
 
     out: list[str] = []
-    if stopped and result.looked_into():  # #1031: up again first, for the commands below
-        out += [f"\n{result.slug}: stopped after its fix (its `power` cell); start it first:"]
-        out += [f"  !start {result.slug}"]
+    first = ""
+    if power == AGAIN:
+        first = "stopped after its fix (its `power` cell); start it first:"
+    elif power.startswith(NOT_AGAIN):  # #1031 item 9; Codex round 1: an answer lost too
+        first = (
+            "its stop after its fix failed (its `power` cell), and may have reached EC2 all the "
+            "same; start it first:"
+        )
+    if first and result.looked_into():  # #1031: up again first, for the commands below
+        out += [f"\n{result.slug}: {first}", f"  !start {result.slug}"]
+        if getattr(result.host, "alias", ""):  # #917: its key pinned, its address new (Codex)
+            read = as_run(status_argv(result.slug, args), bot=getattr(args, "admin_bot", False))
+            out += [f"  then its new address in place of {result.host} below, as AWS gives it "
+                    "another at each start: its `host` in what this prints",
+                    f"  {read}"]  # fmt: skip
     apt_killed, conda = result.apt_killed(), result.conda_failed()
     if result.cut or apt_killed or conda:
         out += [f"\n{result.slug}: to see what still runs there, until it reads `none running`:"]
@@ -379,7 +420,7 @@ def recovery(result: FixResult, args: argparse.Namespace, *, stopped: bool = Fal
         out += [f"  {ssh(MANAGED_LOOK)}"]
         out += ["  once you know what the file held, the image's in its place, then the dry run:"]
         out += [f"  {ssh(MANAGED_PUT)}"]
-    elif managed == "absent":  # step 5 writes its key alone (review round 1, N5)
+    elif managed == "absent":  # step 5 writes its own keys alone (review round 1, N5)
         out += [f"\n{result.slug}: Claude Code's managed settings were missing, and with them"]
         out += ["  the image's other keys: the image's file in its place, then the dry run:"]
         out += [f"  {ssh(MANAGED_PUT)}"]
@@ -410,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         rows = select_rows(load_roster(args.roster), args.only)
         script = remote_script()
+        addresses = lookup(args, rows)  # #917: its dry run reads the VMs too
     except (OSError, ValueError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1
@@ -428,7 +470,9 @@ def main(argv: list[str] | None = None) -> int:
     window = None
     if args.start_stopped is not None:  # #995: power.StartStop, around each VM's fix
         try:
-            window = start_stop(args, rows, runner, log=say) if args.apply else None
+            window = (
+                start_stop(args, rows, runner, log=say, addresses=addresses) if args.apply else None
+            )
         except ValueError as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 1
@@ -442,12 +486,18 @@ def main(argv: list[str] | None = None) -> int:
         def work() -> FixResult:
             kh, pips = args.known_hosts, args.upgrade_left_pips
             return ended(fix_vm(row, runner, apply=args.apply, script=script, known_hosts=kh,
-                                pips=pips))  # fmt: skip
+                                pips=pips, addresses=addresses))  # fmt: skip
 
-        if window is None:
+        def refused(why: str) -> FixResult:
+            # its VM can't be told now, `push_config.start_refusal_kind`'s `unread`: said as
+            # `fix_vm` says it, in the plan too (#1409)
+            exc = window.raised.get(slug_of(row))
+            if exc is not None and (isinstance(exc, Unchecked) or not isinstance(exc, Refused)):
+                why = f"not reached: {why}"
+            return ended(FixResult(slug=slug_of(row), problem=why))
+
+        if window is None or no_vm(row):
             return work()
-        slug = slug_of(row)
-        refused = lambda why: ended(FixResult(slug=slug, problem=why))  # noqa: E731
         return window.around(row, work, refused, keep=FixResult.held)
 
     results = run_parallel(
@@ -462,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     print(format_table(columns, cells))
     for r in results:
         cell = power.get(r.slug, "") if power is not None else ""
-        if lines := summary(r, args, stopped=cell == AGAIN or cell.startswith(NOT_AGAIN)):
+        if lines := summary(r, args, power=cell):
             print(*lines, sep="\n")
     bad = [r.slug for r in results if not r.passed(args.apply)]
     skipped = sum(r.skipped for r in results)
@@ -527,6 +577,16 @@ def pips(results: list[FixResult], args: argparse.Namespace) -> None:
         )
 
 
+def status_argv(slug: str, args: argparse.Namespace) -> list[str]:
+    """status.py's read of SLUG's VM, the script beside this one, with this run's roster,
+    `known_hosts` and scope: its `--json` has the address EC2 shows the VM at now, its row's
+    `host` (#917; Codex round 2 on #1322: `!status` doesn't show it)."""
+    script = os.path.join(os.path.dirname(sys.argv[0]), "status.py")
+    argv = [sys.executable, "-E", "-s", script, "--roster", args.roster]
+    argv += ["--known-hosts", args.known_hosts, "--only", slug, "--json"]
+    return argv + [x for tag in getattr(args, "scope_tag", None) or [] for x in ("--tag", tag)]
+
+
 def rerun(
     args: argparse.Namespace, slugs: list[str], *, pips: bool | None = None, apply: bool = True
 ) -> str:
@@ -543,8 +603,9 @@ def rerun(
     start = getattr(args, "start_stopped", None)  # a namespace of before #995 has none
     if start is not None:  # #995: a VM this run started is stopped again since
         argv += ["--start-stopped", str(start)]
-        argv += ["--region", args.region] if args.region else []
-        argv += [x for tag in args.scope_tag for x in ("--scope-tag", tag)]
+    # with it or not: where a VM named by its instance is read (#917; Codex on #1322)
+    argv += ["--region", args.region] if getattr(args, "region", None) else []
+    argv += [x for tag in getattr(args, "scope_tag", None) or [] for x in ("--scope-tag", tag)]
     argv += [x for slug in slugs for x in ("--only", slug)]
     tail = [*(["--apply"] if apply else []), *([PIPS] if pips else [])]
     return as_run([*argv, *tail], bot=args.admin_bot)

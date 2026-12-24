@@ -20,7 +20,11 @@ from zab.render import redact
 from zab.render.redact import SECRET_PATTERNS, redact_secrets
 
 #: Every rule `redact_secrets` applies.
-RULES = [pattern for pattern, _ in SECRET_PATTERNS] + [redact._ZULIP_KEY_ANY_LINE_END]
+RULES = [
+    *(pattern for pattern, _ in SECRET_PATTERNS),
+    redact._ZULIP_KEY_ANY_LINE_END,
+    redact._AUTHORIZATION,
+]
 _ZULIP = r"\g<prefix>[redacted zulip api key]"
 #: The rules as they were before #666 (0.2.18), in their order then.
 BEFORE_666 = [
@@ -129,6 +133,7 @@ TOKENS = {
         "-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOY\n-----END PGP PRIVATE KEY BLOCK-----",
         ["lQOY"],
     ),
+    "bearer": ("Authorization: Bearer " + (OPAQUE := "Zm9v.Yg_x~+/-" * 3 + "=="), [OPAQUE]),
 }
 LINE_ENDS = ["\n", "\r\n", "\r", "\u2028"]
 #: None; the characters a rule's guard looks at; others; line ends.
@@ -229,13 +234,103 @@ def test_a_match_takes_the_rest_of_its_token(text: str, expected: str) -> None:
     assert not matching_rules(expected)
 
 
+BASIC = "Ym90QHgueTo" + "MTIzNDU2Nzg5MGFiY2Rl" * 2 + "=="
+
+
+@pytest.mark.parametrize("credential", [f"Bearer {OPAQUE}", f"basic {BASIC}"])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "curl -H 'authorization: %s' https://x.y/api",
+        '{\\"Authorization\\":\\"%s\\"}',  # JSON in a JSON string
+        '[\n  "Proxy-Authorization",\n  "%s"\n]',  # a pair printed over lines (Codex round 4)
+        "| Authorization | %s |",
+        "[(b'host', b'x'), (b'authorization', b'%s')]",  # a Python server's raw headers (ASGI)
+    ],
+)
+def test_an_authorization_headers_credential_is_hidden(form: str, credential: str) -> None:
+    """#1565 (N3 of #1677's review): a credential with no form of its own, known by its header.
+    The rest of the text stays."""
+    scheme, secret = credential.split()
+    assert check(form % credential, [secret]) == form % f"{scheme} [redacted token]"
+
+
+@pytest.mark.parametrize("token", ["hf_" + "aBcDeFgHiJkLmNoPq" * 2, "0a1b2c3d" * 4])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "h11._util.LocalProtocolError: Illegal header value b'Bearer %s\\n'",
+        '{"name": "Authorization", "value": "Bearer %s"}',
+        "curl --oauth2-bearer %s https://x.y/api",
+    ],
+)
+def test_a_bearer_credential_is_hidden_wherever_it_stands(form: str, token: str) -> None:
+    """The first is what httpx says of a token read from a file with its line's end: no header is
+    named there. A token may have no digit, or no capital letter."""
+    assert check(form % token, [token]) == form % "[redacted token]"
+
+
+@pytest.mark.parametrize("name", [n for n in TOKENS if n != "bearer"])
+def test_a_secret_wrapped_in_an_authorization_header_goes_as_before(name: str) -> None:
+    """The header's rule never takes what another rule needs to know its secret by: alone in the
+    header, or glued behind an opaque token, whose middle a guarded prefix then is."""
+    token, secrets = TOKENS[name]
+    for text in (f"Authorization: Bearer {token}", f"Authorization: Bearer {'q7' * 12}{token}"):
+        out = check(text, secrets)
+        assert not any(s in out for s in secrets), out
+
+
+@pytest.mark.parametrize(
+    "credential",
+    [
+        f"Bearer {SK}.the_rest_of_an_opaque_token_1",
+        f"Bearer {GHP}/and/its/rest",
+        f"Bearer opaque.{AKIA}.rest",
+        "Basic dXNlcjpwYXNzd29yZA==",  # 20 characters with its padding
+    ],
+)
+def test_a_headers_credential_goes_whole(credential: str) -> None:
+    """Codex round 1 on #1752: a token's own rule leaves what follows it past a dot or a slash,
+    and the padding counts."""
+    scheme = credential.split()[0]
+    assert check(f"Authorization: {credential}", []) == f"Authorization: {scheme} [redacted token]"
+
+
+@pytest.mark.parametrize("escaped", ["\\/", r"\\\/", r"\u002B", r"\u002f", r"\u003D"])
+@pytest.mark.parametrize("before", [7, 25])
+def test_a_headers_credential_goes_whole_from_escaped_json(before: int, escaped: str) -> None:
+    """Codex round 2 on #1752: JSON may write a `/`, a `+` or a `=` escaped, before the 20th
+    character or after it. The pair's own quotes stay, escaped or not."""
+    credential = "aB3" * 9
+    credential = credential[:before] + escaped + credential[before:]
+    for quote in ('"', r"\"", r"\u0022"):
+        text = f'{{"Authorization":"Bearer {credential}{quote},"a":1}}'
+        assert check(text, [credential[-20:]]) == (
+            f'{{"Authorization":"Bearer [redacted token]{quote},"a":1}}'
+        )
+
+
+def test_a_stand_in_for_a_credential_stays() -> None:
+    for text in [
+        "Authorization: Bearer $OPENAI_API_KEY_FROM_THE_SHELL",
+        'f"Authorization: Bearer {token_of_the_participant}"',
+        "Authorization: Bearer <your-personal-access-token>",
+        "Authorization: Bearer YOUR_ACCESS_TOKEN",
+        "authorization: the bearer of this message, incomprehensibilities",
+        "# Basic Definitions/Theorems",  # `Basic` needs its header's name
+        "Bearer authentication/authorization, as `grep -rn Bearer src/zab/render/redact.py` finds",
+        "http://localhost:8888/lab?token=" + "0a1b2c3d" * 6,  # a notebook server's way in
+    ]:
+        assert redact_secrets(text) == text
+
+
 #: The fuzz's pieces: whole tokens, a rule's prefix or part, runs of token characters, and
 #: separators, the line ends among them.
 PREFIXES = [
     "sk-", "sk-ant-", "ghp_", "github_pat_", "AKIA", "ASIA", "eyJ", "eyJa.", ".eyJ", "key=",
     "key = ", "+key=", "- key=", "ZULIP_API_KEY=", "ZULIP_API_KEY = '", "-u x@y:",
-    "--user 'a@b:", "ZULIP_API_KEY", "-u ", "--user ", "-----BEGIN PRIVATE KEY-----",
-    "-----END PRIVATE KEY-----",
+    "--user 'a@b:", "ZULIP_API_KEY", "-u ", "--user ", "Authorization: Bearer ",
+    "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----",
     "-----BEGIN PGP PRIVATE KEY BLOCK-----", "-----END PGP PRIVATE KEY BLOCK-----",
 ]  # fmt: skip
 RUNS = ["ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", "abcdefghijklmnopqrstuvwxyz", "aZ09", "a_b-c"]
@@ -343,6 +438,10 @@ LONG_INPUTS = {
     "aws, dot run": AKIA + ".eyJa" + "." * MB,
     "aws, contexts": AKIA + "-u" * (MB // 2),
     "zuliprc, blanks": "key=" + ZKEY + " " * MB + "x",
+    "bearer, token": "Authorization: Bearer " + "a" * MB,
+    "bearer, escapes": "Authorization: Bearer " + r"\/" * (MB // 2),
+    "bearer, backslashes": "Authorization: Bearer " + "\\" * MB,
+    "bearer, no scheme": "Authorization" + " " * MB + ":" + " " * MB,
     "zuliprc after \\r, blanks": "\rkey=" + ZKEY + " " * MB + "x",
 }
 

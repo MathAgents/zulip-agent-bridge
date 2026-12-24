@@ -174,8 +174,12 @@ def is_codex_app_server(p: Proc) -> bool:
 
 
 def is_claude(p: Proc) -> bool:
-    """Claude Code, native (`claude`) or under node: its servers exit with its turn."""
+    """Claude Code, native (`claude`) or under node: its servers exit with its turn. The bridge
+    on a VM runs the native installer's `…/claude/versions/<version>`, its configured
+    `~/.local/bin/claude` resolved, so that its name and `comm` are the version (#1340)."""
     if p.name == "claude" or p.comm == "claude":
+        return True
+    if p.argv and os.path.dirname(p.argv[0]).endswith("/claude/versions"):
         return True
     return p.name in ("node", "nodejs") and len(p.argv) > 1 and "claude" in p.argv[1]
 

@@ -18,9 +18,14 @@ another type, and an entry that isn't an object with a name is skipped. Unknown 
 for the Oct 9 image (`tools-nt-agents-2026-v3.json`, beside this script). It writes that list to
 `/etc/zab/tools.json` (root, 0644, atomically) only where nothing is there, or where the file is
 one it wrote itself (`"origin": "rollout"`), which it then replaces, so a corrected list reaches
-the kept VMs. An image's own manifest, readable or not, is never touched. Each entry of the list
-names the paths it `requires`; one whose paths aren't all on this VM is left out, so the list
-never names a tool the VM lacks (a test image without Magma or Sage, say). An entry may also
+the kept VMs. An image's own manifest, readable or not, is never touched, and an image that
+writes its own, every image since #474, keeps the source it wrote it from (`IMAGE_SOURCE`):
+there the list is never installed, even where the manifest has gone, since its versions are the
+Oct 9 image's (Lean v4.34.1, #1539); the agents' section then says the list is missing. A
+list that an earlier release installed there is left as it is. Each entry of the list names
+the paths it `requires`; one whose paths aren't all on this VM is left
+out, so the list never names a tool the VM lacks (a test image without Magma or Sage, say). An
+entry may also
 hold `with`, fields by feature: where the caller says the VM has a feature (`--with FEATURE`,
 which push_config.py passes from what it found there), the entry's fields are that feature's
 (the SageMath entry's summary with the `sage` wrapper, #482; `sage_wrapper.py`). The written file
@@ -45,6 +50,9 @@ import unicodedata
 from typing import Any
 
 MANIFEST = "/etc/zab/tools.json"
+#: The source every image since #474 (Oct 18) writes its own list from, and keeps: such an image
+#: never gets the Oct 9 image's list, whose versions are that image's (Lean v4.34.1, #1539).
+IMAGE_SOURCE = "/usr/local/share/workshop/tools.toml"
 MAX_BYTES = 1 << 20  # as zab.core.software
 ORIGIN = "rollout"
 FIELDS = ("name", "version", "area", "call", "summary")
@@ -307,6 +315,8 @@ def install(listing: str, dest: str = MANIFEST, features: frozenset[str] = froze
     mine, old = ours(dest)
     if mine is False:
         return f"tools: kept the image's own {dest}"
+    if os.path.lexists(IMAGE_SOURCE):
+        return f"tools: left alone: this image writes its own list ({IMAGE_SOURCE})"
     with open(listing, encoding="utf-8") as f:
         text = f.read()
     parse(text)  # schema 1, or ManifestError

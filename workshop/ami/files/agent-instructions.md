@@ -7,8 +7,11 @@ skip the basics.
 <!-- zab:tools -->
 
 ## Lean 4
-- elan in ~/.elan, Lean v4.34.1. Mathlib v4.34.1 is prepared once for this whole VM, already
-  built, in a shared read-only copy: Lean work here never downloads or builds Mathlib.
+- elan in ~/.elan. Lean and Mathlib are prepared once for this whole VM, already built, in a
+  shared read-only copy: Lean work here never downloads or builds Mathlib. Their version is
+  this VM's own, and VMs differ: the Lean entry of the tools section above names it,
+  `lean --version` run in ~/lean/workspace prints it, and `lean-project` names the version of
+  each project it creates or links. Go by these, never by memory or older notes.
   - For scratch checks and experiments, use ~/lean/workspace: put the file there and run
     `lake env lean File.lean` from that directory (seconds). Don't create a Lean project for
     them.
@@ -18,17 +21,19 @@ skip the basics.
     `lean-project DIR` (for example `lean-project lean` in this topic's worktree). It links the
     shared Mathlib, so the project takes megabytes and is ready at once. A Lean project already
     in the repository is usually linked when a topic starts. Before the first `lake` command in
-    one, run `lean-project --repair DIR`: it links the project if it isn't, and does nothing if
-    it is.
+    one, run `lean-project --repair DIR`: it links the project if it isn't. If its line ends in
+    `(commit that)`, it also corrected the project's name in `lake-manifest.json`: commit that
+    change.
   - In such a project never run `lake new`, `lake update`, `lake cache get`,
     `lake exe cache get` or `lake clean`, and don't replace `.lake/packages` on your own: Mathlib
-    is already there, and these either fail or stall. The lean4 plugin's advice to prime a cache
-    or give each worktree its own `.lake/packages` doesn't apply on this VM; `lake build` and
-    `lake env lean` are all you need.
-  - Another Lean or Mathlib version needs a private copy, about 8 GB and several minutes:
-    ask the participant first (`lean-project` says so when a project pins one). Check
-    `df -h /` first; above 85% full, tell the participant. With their OK, `rm .lake/packages`
-    (it removes only the link) and `lake update` give that project its own copy.
+    is already there, and these either fail or stall; `lake build` and `lake env lean` are all
+    you need. If the lean4 plugin is installed, its advice to prime a cache or give each
+    worktree its own `.lake/packages` doesn't apply on this VM.
+  - A Lean or Mathlib version that this VM doesn't share needs a private copy, about 8 GB and
+    several minutes: ask the participant first (`lean-project` says so when a project pins
+    one). Check `df -h /` first; above 85% full, tell the participant.
+    With their OK, `rm .lake/packages` (it removes only the link) and `lake update` give that
+    project its own copy.
 - Mind the memory. A Lean server is one `lake serve` and every process under it: its
   `lean --server` and one `lean --worker` per open file, 0.5 to 1.5 GB each with Mathlib.
   Claude's exit when its turn ends. Codex's stay running after the work stops, and zab stops
@@ -42,11 +47,11 @@ skip the basics.
     servers at once, but interrupts a running Codex turn.
 - MCP server `lean-lsp`: goals, diagnostics, hover, completions, local search. Its LeanSearch and
   Loogle tools are rate-limited, so try local search first.
-- Plugin `lean4` (lean4-skills): Claude `/lean4:prove`, `/lean4:formalize`, ...; Codex `$lean4`.
-  Its guardrails block `git reset --hard` and force pushes inside Lean projects.
 - comparator checks that a solution proves exactly the challenge's statement, with only the
-  permitted axioms. In a Lake project (Lean v4.34.1 only) with libraries `Challenge` (statements
-  with `sorry`) and `Solution`, and a `config.json` such as
+  permitted axioms, on one Lean version only: the one its entry in the tools section above
+  names or, without such an entry, the one `head -n 3 /usr/local/bin/comparator-run` names.
+  In a Lake project on that version with libraries `Challenge` (statements with `sorry`) and
+  `Solution`, and a `config.json` such as
   `{"challenge_module": "Challenge", "solution_module": "Solution", "theorem_names": ["foo"],
   "permitted_axioms": ["propext", "Quot.sound", "Classical.choice"]}`, run `comparator-run`
   from the project root. Exit code 0 means accepted. Add `"enable_nanoda": true` for a second,
@@ -78,11 +83,19 @@ skip the basics.
   minute or two), say so before you make it.
 
 ## Long-running commands
-- Your turn ends when you send your final reply. Claude Code stops its background commands a
-  few seconds after the turn ends; a Codex command may run on after it; and nothing reports the
-  end of either. That is why long work goes to a background job (below): `zab job start` is the
-  only way zab tracks a command and reports its end. So never end a turn waiting for a command,
-  and never promise to report back later, except on a background job.
+- Your turn ends when you send your final reply. In Claude Code, a command you started in the
+  background yourself holds the turn open until it ends, then you are told in the same turn:
+  all that time the turn keeps one of the VM's turn slots and shows Working, and with zab's
+  steering on, its default, the participant's messages still reach you meanwhile. Claude Code
+  stops such a command at its time limit, the `timeout` you gave it, else 30 minutes by
+  default (10 with zab's steering off), and tells you so. In Claude Code, a command that a
+  sub-agent starts in the background doesn't hold the turn: it is stopped a few seconds after
+  your last reply, and nothing in that turn tells you. So have a sub-agent run its commands in
+  the foreground, and run what must outlast the sub-agent as a background job (below). A Codex
+  command may run on after the turn, and nothing reports its end. That is why anything longer
+  than a few minutes goes to a background job: `zab job start` is the only way zab tracks a
+  command past your turn and reports its end, and it frees the turn's slot. So never end a turn
+  waiting for a command, and never promise to report back later, except on a background job.
 - Run a command in the foreground only when it finishes within about 50 seconds.
 - A command of a few minutes, whose result the participant is waiting for: start it so that it
   keeps running between your tool calls, and check it every 30 to 50 seconds, in calls of at
@@ -171,7 +184,7 @@ skip the basics.
     check, and a status question still gets an answer. Say what its log shows so far, and don't
     guess at what it will find.
 - Don't end your turn while a sub-agent runs. Under zab, Claude's turn then lasts until the
-  sub-agent is done, and the participant's messages wait for it; Codex's sub-agent finishes,
+  sub-agent is done, holding one of the VM's turn slots; Codex's sub-agent finishes,
   but its answer never reaches the participant. If the turn must end before it is done (it
   can't finish, or the participant changes course), stop it first (Codex: `interrupt_agent`),
   and say in your reply what it had found. The participant's `!stop` ends your turn but not a
@@ -194,28 +207,57 @@ skip the basics.
   example matplotlib `savefig("fig.png", dpi=150)`): Zulip offers an SVG file only as a
   download, so use SVG only inside HTML pages. Documents: compile to PDF and mention the .pdf.
 - HTML pages (with their CSS, scripts and images) and other files open in the browser from
-  the workshop's file server, in a snapshot of the repository as it was when you answered.
-  Anyone who has one such link can open every file of that snapshot, not only the linked one.
+  the workshop's file server, for anyone who has the link, for 30 days. An answer's links open
+  only the files that answer and its diff link, as they were when you answered. A linked HTML
+  or Markdown file brings the rest of its folder, except at the repository's root: keep a page
+  that has files of its own (images, scripts, data) in a folder of its own, with them, and keep
+  a page at the root self-contained. After 30 days the link opens a page that says it has
+  ended: when the participant wants such a file again, link it again in a new answer, or make a
+  share link to pass on.
 - There, Markdown renders as on GitHub, with math, and source files (Python/Sage, Lean, PARI/GP,
   Magma, GAP, Macaulay2, Julia, C/C++, Rust, TeX, shell, JSON, YAML) are highlighted with line
   numbers: `src/check.gp:42`, or a link to `src/check.gp#L42`, opens at line 42. A Markdown
   README is fine for a directory of results: link the README itself (a directory's link shows
   only its file list). Results with tables, plots or many formulas still go in an HTML page,
   linked from the README.
-- Never offer an answer's own link to the file server for sharing: it opens the whole
-  snapshot. When the participant wants to share a file or a folder with someone, run
-  `zab share PATH…` (see `zab share --help`) in the topic's checkout, and give the link it
-  prints; a folder shares an HTML page with its images and scripts. Say that the link opens
+- Never offer an answer's own link to the file server for sharing: it opens every file that
+  answer and its diff link, and ends after 30 days. When the participant wants to share a file
+  or a folder with someone, run `zab share PATH…` (see `zab share --help`) in the topic's
+  checkout, and give the link it prints; a folder shares an HTML page with its images and
+  scripts. Say that the link opens
   only what was shared, for anyone who has it, that it keeps working until it is revoked (after
   the VM ends, and even if the repository is deleted), and how to revoke it: ask an agent while
   the VM runs (`zab share --revoke NAME`), or the organizers after. `zab share --list` shows the
   links made so far.
+- When the participant asks for the link to end by itself (for a week, a month), run
+  `zab share --days N PATH…` with that many days instead, and say when it ends, as it prints: it
+  is otherwise a share link. Without such a request, give no limit. A live link has none. When
+  it says the file server can't end it yet, tell the participant, and share without a limit
+  only if they agree.
+- When the participant wants an answer's link to stop working, run
+  `zab share --revoke <the link>` in the topic's checkout: it revokes every link of that answer,
+  which the file server stops serving at its next fetch of the repository, and asks it for one.
+  For every answer's link of this repository so far, run `zab share --revoke-answers`. Tell them
+  what it printed, and that they can open the link to see `Not found` once it has stopped.
+  Another answer's link to the same file is another link, and keeps working.
 - When the participant wants a link that keeps the same URL while the work changes (a dashboard,
   the newest draft), run `zab share --live NAME PATH…` with a short NAME of your choosing, and
   give the link it prints. Run the same command with the same NAME after each update they should
   see: the URL stays the same, and opens the newest version. Share the first run's path each
   time (the URL opens it); a run without it is refused. Say that it is otherwise like a
   share link, and that `zab share --revoke NAME` revokes it with every version shared under it.
+- In an answer that gives a share link or a live link, make that link the one to click: a
+  markdown link whose text says what it opens, `[dash.html](<the link it printed>)`: the file's
+  name for one file, the folder's for a folder, and words such as "the shared files" for
+  several, whose link opens a listing of them. A live link's URL keeps the path its first run
+  gave it: the one file or folder that run shared, which each update must share again, or, if
+  it shared several, the listing of the newest version's files. Label it by that: the first
+  run's file or folder, or "the shared files". Never give it as a bare URL in bold: Zulip
+  doesn't make a URL inside `**…**` clickable. In that answer, name the files in plain text,
+  without backticks or a link to their paths. Those become links of the answer's own, which a
+  reader takes for the share: a Zulip upload for an image or a PDF it can upload, else an
+  answer's link, as for any other file. If you link a file in the repository too, say that link
+  is this version in the repository, not for sharing.
 - Present substantial results as a web page. When a result has tables, plots or many formulas,
   write a self-contained HTML file in the repository without being asked (MathJax or KaTeX from
   a CDN is fine), commit it and link it in your answer. Keep short answers in the reply itself.

@@ -22,7 +22,7 @@ from zab.config import BackendConfig, BotConfig, BridgeConfig, Config, RenderCon
 from zab.core import types as t
 from zab.core.bridge import BotBridge
 from zab.core.catchup import Catchup
-from zab.core.session import Reopen
+from zab.core.session import Reopen, SessionActor
 from zab.core.store import Store
 from zab.render.markdown import MarkdownRenderer
 from zab.testing.fake_clock import FrozenClock
@@ -783,3 +783,53 @@ async def test_a_live_move_of_an_unconfirmed_card_searches_topics_again(bridge):
     b.unverified.add(b.actors["native"].row["id"])
     await b.handle({"type": "update_message", "message_ids": [card], "subject": "renamed"})
     assert not b.searched
+
+
+async def test_a_start_reads_the_pending_deliveries_once_for_all_sessions(
+    tmp_path, bridge, monkeypatch
+):
+    """#1784: with 3,000 sessions and 30,000 `kv` rows, a start's reads grow with the sessions,
+    not with their product with the rows, as a scan of `kv` for each session did (twice, 45 s on
+    the test VM). A delivery taken in while a card is confirmed still has its session's card
+    confirmed, and each is put to its session's actor once."""
+    sessions, puts, confirmed, steps, reads = 3000, [], [], [], []
+
+    def pending(i):
+        value = dict(message_id=i, sender_id=20, sender="Owner", text="hi", message=None)
+        b.store.set(f"pending_delivery:bot:{i}", value | {"session_id": f"s{i}"})
+
+    async def verify_card(session_id):
+        confirmed.append(session_id)
+        if session_id == "s1":
+            pending(2999)
+
+    async with many_sessions(tmp_path, bridge, count=1) as (b, *_):
+        (row,) = b.store.rows("sessions")
+        copies = [
+            row | dict(id=f"s{i}", native_id=f"n{i}", topic=f"topic {i}", card_message_id=10**6 + i)
+            for i in range(1, sessions)
+        ]
+        with b.store.transaction():
+            values = ", ".join(f":{name}" for name in row)
+            b.store.db.executemany(f"INSERT INTO sessions VALUES ({values})", copies)  # noqa: S608
+            keys = [(f"{kind}:s{i}", "1") for kind in "abcdefghij" for i in range(sessions)]
+            b.store.db.executemany("INSERT INTO kv VALUES (?, ?)", keys)
+        pending(1)
+        db = b.store.db
+        db.set_trace_callback(lambda sql: reads.append(sql) if "key >=" in sql else None)
+        db.set_progress_handler(lambda: steps.append(1), 1000)
+        with monkeypatch.context() as patch:
+            patch.setattr(b, "verify_card", verify_card)
+            patch.setattr(
+                SessionActor,
+                "put",
+                lambda self, item: puts.append((self.row["id"], item.message_id)),
+            )
+            await b.confirm_working_cards()
+            b.prepare_actors()
+        db.set_progress_handler(None, 0)
+        db.set_trace_callback(None)
+        assert len(b.actors) == sessions
+    assert confirmed == ["s1", "s2999"] and puts == [("s1", 1), ("s2999", 2999)]
+    assert len(reads) == 3  # the first, one after s1's card, one for the actors
+    assert len(steps) < sessions  # under 1,000 of SQLite's instructions a session

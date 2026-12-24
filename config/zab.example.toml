@@ -47,7 +47,7 @@ kind = "codex"
 connect = "daemon"                 # "daemon": connect to `codex app-server --listen unix://`; "spawn": stdio child
 socket = ""                        # empty = $CODEX_HOME/app-server-control/app-server-control.sock
 codex_home = ""                    # empty = inherit (~/.codex)
-answer_external_approvals = false  # also answer approvals for turns started in the TUI (§8.6)
+# approval: `never` alone, Codex runs commands without asking; any other is refused (§7.6)
 defaults = { model = "", effort = "", approval = "never", sandbox = "workspace-write" }
 
 [backends.claude]

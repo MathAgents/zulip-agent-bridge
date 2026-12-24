@@ -8,6 +8,7 @@ import fnmatch
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 
 import build_ami as ba
@@ -136,7 +137,7 @@ def fake_lean(tmp_path: pathlib.Path, lake: str) -> dict[str, str]:
         d.mkdir()
     (shared / "mathlib").mkdir()
     (bin_ / "lean-project").write_text(
-        f'#!/bin/sh\nmkdir -p "$1/.lake" && ln -s {shared} "$1/.lake/packages"\n'
+        f'#!/bin/sh\nmkdir -p "$1/.lake" && ln -s "{shared}" "$1/.lake/packages"\n'
     )
     (bin_ / "lake").write_text(f"#!/bin/sh\n{lake}\n")
     for stub in bin_.iterdir():
@@ -181,6 +182,36 @@ def test_the_offline_lake_build_check(tmp_path, where, lake, had_cache, ok):
     assert not any((tmp_path / "tmp").iterdir())
 
 
+def test_each_scratch_projects_trap_takes_no_decision_at_its_first_command():
+    """#1388, from #1378: with bash 5.2, the EXIT trap's first simple command can take the
+    status of the command a signal cut (#1374), so `end()`'s first, `cd /`, stands alone, never
+    at the head of the `&&` chain that removes the project. The test below forces it."""
+    for where, script in offline_builds().items():
+        (body,) = re.findall(r"end\(\) \{ (.*?); \}", script)
+        assert body.split("; ")[0] == "cd / || :", (where, body)
+
+
+@pytest.mark.parametrize("where", ["build.sh", "build_ami.py"])
+def test_a_hangup_just_after_the_build_forks_still_removes_the_scratch_project(
+    tmp_path, slowfork, where
+):
+    """#1388: the check's shell hung up (its build session lost, the builder stopping) just
+    after it forked `timeout 900 lake build`, #1374's race forced on every run (`slowfork`).
+    `end()`'s `cd /` then takes that command's status, 1: at the head of an `&&` chain, as
+    before #1388, it stopped the chain, and the scratch project stayed in the builder's /tmp.
+    Now the project goes, its link first, and the shared Mathlib stays."""
+    env = fake_lean(tmp_path, "exit 0")
+    stub = tmp_path / "bin" / "timeout"  # the command the hangup cuts: it sends it, and fails
+    stub.write_text('#!/bin/sh\nkill -HUP "$PPID"\nexit 1\n')
+    stub.chmod(0o755)
+    argv = ["/usr/bin/env", "--default-signal=HUP", "bash", "-c", offline_builds()[where]]
+    run = subprocess.run(argv, env={**env, **slowfork}, capture_output=True, text=True,  # noqa: S603
+                         check=False, timeout=60)  # fmt: skip
+    assert run.returncode in (129, -signal.SIGHUP), (run.returncode, run.stderr)
+    assert (tmp_path / "shared" / "mathlib").is_dir()
+    assert not list((tmp_path / "tmp").iterdir()), list((tmp_path / "tmp").rglob("*"))
+
+
 def test_the_offline_lake_build_runs_with_no_network_in_both_smoke_tests():
     """A network namespace of its own (`unshare --net`, as root, then agent): any fetch fails."""
     text = BUILD_SH.read_text()
@@ -189,4 +220,4 @@ def test_the_offline_lake_build_runs_with_no_network_in_both_smoke_tests():
     assert 'bash -c "$LAKE_FRESH"' in smoke
     script = ba.SMOKE_SCRIPT
     assert "check sudo unshare --net -- runuser -u agent -- env -i HOME=/home/agent" in script
-    assert script.index('bash -c "$fresh"') < script.index("SMOKE-RESULT")
+    assert script.index('bash -c "$fresh"') < script.index('echo "SMOKE-RESULT $fail"')

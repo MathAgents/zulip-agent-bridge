@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -231,3 +232,56 @@ def test_only_this_runs_power_off_line_counts():
     found = this_runs_power_offs(log, since, since + 900)
     assert found == [log.splitlines()[2]]
     assert this_runs_power_offs(log, since + 1000, since + 2000) == []
+
+
+@pytest.mark.parametrize("part", ["test_idle_stop", "test_a_background_job_holds_the_vm_up"])
+@pytest.mark.parametrize(
+    ("row", "since_917", "pushed"),
+    [
+        ("198.51.100.4,i-test", False, False),  # an older build connects to the row's `ip`
+        ("198.51.100.4,i-test", True, True),  # a build since finds the VM by its instance
+        ("198.51.100.4,", True, False),  # but not a row that names none
+        ("203.0.113.50,", False, True),  # the VM's address still, an Elastic IP
+    ],
+)
+async def test_scenario_11s_own_cleanup_never_pushes_to_an_address_the_vm_has_lost(
+    tmp_path, monkeypatch, part, row, since_917, pushed
+):
+    """#1411: each part's own clean-up, after the VM came up at another address, goes by the
+    run's rule (`RigConfig.elsewhere`): not run where the tested build would reach the roster's
+    old address; the run then stops, and says why and what takes idle stop off."""
+    from e2e import test_idle_stop as s11
+
+    roster = tmp_path / "roster.csv"
+    roster.write_text(f"slug,ip,instance\nzab-test,{row}\n")
+    rig = config.load({"HOME": str(tmp_path), "ZAB_E2E_ROSTER": str(roster)})
+    pushes: list[tuple[str, ...]] = []
+
+    def push(rig, *extra: str) -> None:
+        pushes.append(extra)
+        if extra[-1] != "0":
+            raise RuntimeError("the part ends here")
+
+    async def up(ec2, instance_id, vm) -> None:
+        vm.host = "203.0.113.50"
+
+    for module in (s11, admin):
+        monkeypatch.setattr(module, "push_config", push)
+    monkeypatch.setattr(config, "reads_instances", lambda path: since_917)
+    monkeypatch.setattr(s11, "vm_up", up)
+    monkeypatch.setitem(cleanup.undo.__kwdefaults__, "pause", 0)
+    monkeypatch.setattr(s11.installed, "job_help", lambda vm: True)
+    monkeypatch.setattr(s11, "holds_for_jobs", lambda: True)
+    vm = SimpleNamespace(host="198.51.100.4", as_agent=lambda *a: a, run=lambda *a, **kw: None)
+    args = [None, rig, None, "i-test", vm, None, *(["n"] if "job" in part else [])]
+    with pytest.raises(RuntimeError) as caught:
+        await getattr(s11, part)(*args)
+    assert pushes == [("--idle-stop", "10"), *([("--idle-stop", "0")] if pushed else [])]
+    assert isinstance(caught.value, cleanup.Leftover) != pushed
+    if not pushed:
+        assert caught.value.stops and "the part ends here" in caught.value.after
+        assert str(caught.value) == (
+            f"{cleanup.IDLE_STOP_LEFT} (RuntimeError: push_config --idle-stop 0 not run: it "
+            "connects to the roster's `ip`, 198.51.100.4, and the VM is at 203.0.113.50 now; "
+            f"{cleanup.TAKE_OFF})"
+        )

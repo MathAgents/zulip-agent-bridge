@@ -290,38 +290,20 @@ async def test_rename_resolve_move(live):
     print("AT9", sid, live.topic)
 
 
-@pytest.mark.parametrize("emoji, expected", [("+1", "accepted"), ("-1", "declined")])
-async def test_approvals(live, emoji, expected):
-    live.runtime.config.backends["codex"].defaults["sandbox"] = "workspace-write"
-    await live.send(
-        "@**codex dev-gpt** !new --approval on-request "
-        "This is an approval UI test. Request escalated permission explicitly by running "
-        "the harmless shell command `printf ZAB_APPROVAL_OK` with sandbox_permissions set to "
-        "require_escalated and justification 'May I print the approval test marker?'. "
-        "Do not run it without escalation, and if denied do not retry. Then say APPROVAL_TEST_DONE."
-    )
+async def test_a_session_that_would_ask_is_refused(live):
+    prompt = "Run `printf ZAB_%s_OK NEVER` in the shell, then reply with exactly what it printed."
+    await live.send("@**codex dev-gpt** !new --approval on-request " + prompt)
 
-    async def pending():
-        actor = await live.actor()
-        if actor:
-            rows = live.runtime.store.rows("approvals", session_id=actor.row["id"], state="pending")
-            if rows:
-                return rows[0]
-            if await live.finished():
-                raise AssertionError("No approval: " + await live.answer(await live.finished()))
-        return None
+    async def refused():
+        said = [m["content"] for m in await live.messages()]
+        return any("policy is ` on-request `, but zab no longer lets Codex ask" in x for x in said)
 
-    approval = await until(pending)
-    message = await live.message(approval["message_id"])
-    assert "1207964" in message["content"]
-    await live.tester.request(
-        "POST", f"messages/{approval['message_id']}/reactions", emoji_name=emoji
-    )
+    await until(refused, 30)
+    assert not await live.actor()
+    await live.send("@**codex dev-gpt** !new --approval never " + prompt)
     result = await until(live.finished)
-    state = live.runtime.store.rows("approvals", request_id=approval["request_id"])[0]["state"]
-    assert state == expected
-    assert "APPROVAL_TEST_DONE" in await live.answer(result)
-    print("AT6", expected, live.topic)
+    assert "ZAB_NEVER_OK" in await live.answer(result)
+    print("AT6", live.topic)
 
 
 async def test_math_and_mentions(live):

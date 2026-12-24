@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # comparator-run [config.json]: run leanprover/comparator on the Lake project in the current
-# directory (libraries Challenge and Solution, Lean v4.34.1), the way its README recommends:
+# directory (libraries Challenge and Solution, Lean v4.36.0), the way its README recommends:
 # in a transient systemd user unit without AF_UNIX sockets, with landrun as the sandbox and
-# lean4export (and the nanoda kernel) from /usr/local/lib/comparator. workshop/ami/README.md.
+# lean4export and the nanoda kernel from /usr/local/lib/comparator, nanoda named because Lean's
+# own `nanoda_bin` comes first on `lake env`'s PATH (#1539). workshop/ami/README.md.
 set -euo pipefail
 LIB=/usr/local/lib/comparator
 cfg=${1:-config.json}
@@ -12,8 +13,12 @@ if [ ! -f "$cfg" ]; then
 fi
 command -v lake >/dev/null || { echo "comparator-run: lake is not on PATH (~/.elan/bin)" >&2; exit 2; }
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+# A name of its own each run: the name systemd-run chooses counts the user bus's connections, which
+# start again when the bus does, and a name some unit still holds is refused (#1446, #1650).
 exec systemd-run --user --pipe --wait --collect --quiet \
+  --unit="comparator-$(cat /proc/sys/kernel/random/uuid)" \
   --property=RestrictAddressFamilies=~AF_UNIX \
   -E PATH="$LIB:$PATH" -E HOME="$HOME" \
   -E COMPARATOR_LANDRUN="$LIB/landrun" -E COMPARATOR_LEAN4EXPORT="$LIB/lean4export" \
+  -E COMPARATOR_NANODA="$LIB/nanoda_bin" \
   --working-directory "$PWD" -- lake env "$LIB/comparator" "$cfg"

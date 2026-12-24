@@ -9,8 +9,8 @@ crashing check never stops the others. The report is written to
 `~/.local/state/zab/preflight.json`, which `workshop/admin/status.py` gathers
 (workshop/admin/README.md §3).
 
-Nothing printed can carry a token: details are the first line of an output, redacted with the
-§11.6 patterns.
+Nothing printed can carry a token: details are one line of an output, the first or, for the push
+test, the one that says why it failed, redacted with the §11.6 patterns.
 """
 
 from __future__ import annotations

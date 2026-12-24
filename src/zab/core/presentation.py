@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from zab.core.types import InvalidSetting, ItemInfo, ItemKind, Renderer, TokenUsage
+from zab.core.types import ErrorKind, InvalidSetting, ItemInfo, ItemKind, Renderer, TokenUsage
 from zab.render.links import ZULIP_TIME
 from zab.render.markdown import normalize, redact_secrets
 
@@ -51,11 +51,70 @@ def turn_tokens(usage: TokenUsage | None) -> str | None:
 AGENT_NAMES = {"claude": "Claude", "codex": "Codex"}
 
 
+#: The notes a backend appends to a turn's final text, as `bridge_note` marks them, which
+#: recovery keeps after a snapshot's answer (`SessionActor.completion_notes`, #1227): Codex's
+#: that sub-agents still run (`codex_events.subagent_note`) and Claude's that a background job
+#: was stopped (`claude_stream.BACKGROUND_NOTE`). Their exact words, so that an agent's text
+#: that merely starts as a bridge note isn't one; a test holds both backends to them.
+COMPLETION_NOTE = re.compile(
+    r"⚠️ \*\*Bridge\*\* \(not Codex\): (?:A sub-agent was|[0-9]+ sub-agents were) still "
+    r"running when this turn ended\. (?:Its answer|Their answers) won't be posted here: ask "
+    r"Codex about (?:it|them) in a new message, or send !stop to stop (?:it|them)\."
+    r"|⚠️ \*\*Bridge\*\* \(not Claude\): A background job was still running when this turn "
+    r"ended and has been stopped; ask again to run it in the foreground\."
+)
+
+
 def bridge_note(kind: str, text: str, level: str = "warning") -> str:
     """`text` marked as the bridge's own words, not the agent's (SPEC §4.9, B.4; issue #677):
     🔧 for information, ⚠️ for warnings and errors. `kind` is the bot's backend kind."""
     icon = "🔧" if level == "info" else "⚠️"
     return f"{icon} **Bridge** (not {AGENT_NAMES.get(kind, 'the agent')}): {text}"
+
+
+#: What a participant can do about a failed turn, for the kinds where they can do something (SPEC
+#: §7.9; the maintainer's decision on #1565). A kind says only so much: a usage limit can be a
+#: spend limit, which may never reset and which another model may not avoid, and no reset time is
+#: known well enough to print; a kind read from an error's text is a guess at a network error.
+ADVICE: dict[str, str] = {
+    ErrorKind.USAGE_LIMIT: (
+        "Usage limit reached. Send your message again once the limit resets or is raised. If it "
+        "applies to one model only, another may work (!model). !usage shows the limits the agent "
+        "reports."
+    ),
+    ErrorKind.CONTEXT_WINDOW: (
+        "The conversation doesn't fit in the model's context window. Start a new topic; if the "
+        "agent still answers here, send !handover first, to have it write down where the work "
+        "stands."
+    ),
+    ErrorKind.NETWORK: (
+        "This looks like a network error, or an error at the model's service. Send your message "
+        "again in a minute."
+    ),
+}
+
+
+#: What stands for an error's message where the backend gave none: one that isn't a string
+#: (`session.kept_error`), or a blank one of a kind without advice (`failure`)
+NO_MESSAGE = "(no message)"
+
+
+def failure(kind: str, message: str) -> str:
+    """A failed turn's error for the bridge's note (SPEC §7.9): the kind's advice and the message,
+    or, for a kind without advice, the kind and the message. The message is "the error", never
+    what the agent said: it can be zab's own, such as "Codex turn failed" (#1565)."""
+    if (advice := ADVICE.get(kind)) is None:
+        return f"{kind}: {message if message.strip() else NO_MESSAGE}"
+    return f"{advice} The error: {message}" if message.strip() else advice
+
+
+def side_failure(agent: str, kind: str, message: str) -> str:
+    """A side question's failure, in the words of `failure` (SPEC §7.13). `agent` is the backend's
+    kind; `kind` is the error's, or the turn's status when it has no error."""
+    name = AGENT_NAMES[agent]
+    if kind in ADVICE:
+        return f"{name} couldn't answer. {failure(kind, message)}"
+    return f"{name} couldn't answer ({kind}): {message}"
 
 
 def invalid_setting(error: InvalidSetting) -> str:
@@ -136,7 +195,6 @@ def status(
     finished turn's `usage` is a second line (`turn_tokens`), part of the summary's one edit."""
     heading = {
         "running": "⏳ **Working**",
-        "awaiting_approval": "⏸ **Waiting for approval**",
         "completed": "✅ **Done**",
         "interrupted": "⏹ **Stopped**",
         "failed": "❌ **Failed**",

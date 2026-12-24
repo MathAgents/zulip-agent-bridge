@@ -127,6 +127,9 @@ def test_a_synced_row_and_a_protected_vm(scripts):
     found = ending.dry_run(text)
     assert found == ending.TeardownDryRun(keep={A: "i-0a"})
     assert ending.dry_run(text.replace("protection is on", "protection is off")).keep == {}
+    # a roster path with a space, quoted in the hint (Codex round 4 on #1453)
+    spaced = teardown.describe([], [], [vm(A, "i-0a")], roster="/w/a workshop/roster.csv")
+    assert ending.dry_run(spaced).keep == {A: "i-0a"}, spaced
 
 
 def test_a_teardown_of_spares_has_no_rows(scripts):
@@ -390,16 +393,11 @@ def test_a_spares_address_and_an_earlier_runs_bots():
     assert ending.stale_throwaways(names, TMP) == ["Codex · zab-test-tmp-1a"]
 
 
-def test_a_plans_records_and_the_instances_running():
+def test_a_plans_records():
     records = [{"plan": "P-2", "event": "plan"}, {"plan": "P-3", "event": "apply_start"},
                {"plan": "P-3", "event": "apply_end", "exit": 0}, {"event": "read"}]  # fmt: skip
     assert sorted(ending.of_plan(records, "P-3")) == ["apply_end", "apply_start"]
     assert ending.of_plan(records, "P-9") == {}
-    states = [("pending", A), ("running", B), ("stopped", "zab-spare-1"), ("running", None)]
-    found = [{"InstanceId": f"i-{n}", "State": {"Name": state},
-              "Tags": [{"Key": "participant", "Value": who}] if who else []}
-             for n, (state, who) in enumerate(states)]  # fmt: skip
-    assert ending.running(found) == ["i-3", A, B]
 
 
 # ------------------------------------------------------------------- approvals and config
@@ -545,5 +543,5 @@ def test_the_launch_refusal_a9_matches_as_the_product_renders_it():
     with pytest.raises(ActionError) as refused:
         action("!launch zab-test-r", retired)
     said = str(refused.value)
-    assert "the roster keeps its host or ip" in said
-    assert "clears its host and ip in roster.csv and reactivates its bots" in said
+    assert "its row keeps a host, ip or instance" in said
+    assert "clears its host, ip and instance in roster.csv and reactivates its bots" in said

@@ -45,6 +45,7 @@ src/zab/render/code.py
 workshop/adminserver
 workshop/admin/admin_common.py
 workshop/admin/archive_check.py
+workshop/admin/check_keys.py
 workshop/admin/collect_exports.py
 workshop/admin/final_sync.py
 workshop/admin/keep_until.py
@@ -52,6 +53,7 @@ workshop/admin/new_workshop.py
 workshop/admin/provision_repos.py
 workshop/admin/push_config.py
 workshop/admin/push_waker.py
+workshop/admin/regenerate_bots.py
 workshop/admin/roster_import.py
 workshop/admin/roster_sync.py
 workshop/admin/scan_hosts.py

@@ -15,6 +15,7 @@ Organizers send the commands; they never run a script.
 | `!launch` | `launch.py`, then `scan_hosts.py` |
 | `!start`, `!stop` | `power.py` |
 | `!protect on`, `!protect off` | `protect.py` |
+| `!roster retag` | `adopt_spare.py --retag` ([ADMIN §3.3](../../docs/ADMIN.md)) |
 | `!adopt-spare` | `adopt_spare.py`, then the rest of the hand-over ([ORGANIZERS §7.2](../../docs/ORGANIZERS.md)) |
 | `!grow-disk` | `grow_disk.py` |
 | `!teardown` | `teardown.py` |
@@ -35,12 +36,18 @@ refuses to run without them (#808): there is no default workshop or region.
 AWS_PROFILE=<aws-profile> uv run --with boto3 python workshop/aws/launch.py --roster roster.csv \
     --region <region> --ami <ami> --security-group-id <sg> --instance-type <type> --key-name zab-admin-<ws> \
     --admin-key ~/zab-admin/etc/break-glass/zab-deployer.pub --tag workshop=<ws> --tag zab-scope=<SCOPE> \
-    --spares 2 --dry-run                                     # look first; then without --dry-run
+    --spares 2 --spares-file out/spares.json --dry-run       # look first; then without --dry-run
 AWS_PROFILE=<aws-profile> uv run --with boto3 python workshop/aws/teardown.py --region <region> \
-    --tag workshop=<ws> --tag zab-scope=<SCOPE> [--only <slug> …] [--dry-run] [--yes] \
-    [--roster roster.csv]                     # clears the ip of each row whose address it releases
-    [--spares-file out/spares.json]           # drops the spares at an address it releases (#607)
+    --tag workshop=<ws> --tag zab-scope=<SCOPE> --roster roster.csv \
+    --spares-file out/spares.json [--only <slug> …] [--dry-run] [--yes]
 ```
+
+Pass `--roster` and `--spares-file` to every teardown, as the bot does ("teardown.py", below).
+With `--roster`, the run is refused, nothing ended, when a VM it would end is named by a row
+outside its `--only`, or is a spare a row names (one handed over by hand); and it clears the
+`instance` and `ip` of each row whose `instance` names a VM it ends, and the `ip` of each row at
+an Elastic IP it releases. Without it, neither is checked. `--spares-file` drops the entry of each
+spare it ends (#607).
 
 `--key-name zab-admin-<ws>` is the key pair the server imported from its fleet key, so the server
 reaches a VM launched by hand as it does its own. Give one `--admin-key` per entry of the workshop's
@@ -69,7 +76,7 @@ another credential.
 - **Instance:** `m7a.2xlarge` (DECISIONS D23), `--instance-type`: 8 vCPUs, each a physical Zen 4
   core with AVX-512, and 32 GiB of memory. Every process that imports Mathlib holds about
   7.3 GB, mostly shared pages. Each agent runs up to 10 turns at once (`max_concurrent_turns`,
-  #919), and a turn that uses Lean starts a Lean server of its own, about 1.3 GB idle with one
+  #919), and a turn that uses Lean starts a Lean server of its own, 1.5 to 1.7 GB with one
   small file open: with every turn in Lean at once, those and the agents' other processes fill
   the VM's usable memory and run into the swap (SPEC §7.10; 5 GiB, 8 GiB on VMs launched
   before #997). The common case, turns that wait on the model, needs much less; Sage, Magma
@@ -102,12 +109,16 @@ another credential.
 - **Metadata:** IMDSv2 required. **No instance profile or IAM role,** so the agents on a VM can't
   reach AWS.
 - **Network:** the default VPC; a security group that admits TCP 22 alone (below), outbound
-  unrestricted; SSH by key only. One Elastic IP per VM, so that a stop and start, for example to
-  resize a VM, keeps its address, and the roster's `ip` and the pinned host keys stay valid.
+  unrestricted; SSH by key only. **No Elastic IP** (#917): each VM gets an address AWS assigns
+  (`AssociatePublicIpAddress`), which changes at each start and costs nothing while it is
+  stopped. The roster's `instance` names the VM, the scripts read its address from EC2 before
+  each connection, and its host key is pinned under the instance. A VM launched before keeps its
+  Elastic IP until it ends (decided Dec 23, #917), and its row is named by that address unless
+  `scan_hosts.py --rekey` names it by its instance.
 - **Tags:** `Name=ws-<slug>`, `participant=<slug>` and the scope tags (`--tag`).
 - **Quotas:** each running `m7a.2xlarge` counts 8 vCPUs against the region's quota for running
-  On-Demand standard instances, and every VM holds an Elastic IP, running or stopped. Both
-  quotas are per region, and an increase can take days: BOOTSTRAP §6.4 reads and requests them.
+  On-Demand standard instances; a VM launched before #917 also holds an Elastic IP, running or
+  stopped. Both quotas are per region, and an increase can take days: BOOTSTRAP §6.4 reads and requests them.
 
 ## Before the launch: the security group
 
@@ -156,8 +167,20 @@ uv run --with boto3 python workshop/aws/launch.py --roster test-roster.csv \
   before the column (`host` = `ws-<slug>`) whose VM it cannot see; fill in `region` beforehand
   to assign rows to a second region ("Regions", below).
 - Idempotent: a row whose `participant` tag already has a live instance **in this workshop** is
-  not launched again; its Elastic IP is reconciled instead (allocated or attached if a previous
-  run died in between). Resources of another event, even with the same login, are ignored.
+  not launched again; its address is read instead (an Elastic IP's, for a VM launched before
+  #917; none is allocated or associated any more), and its `instance` recorded (by
+  `scan_hosts.py --rekey` for a row named by its Elastic IP). Resources of another event, even with the same login, are ignored.
+- **A row whose VM isn't the one it names fails** (exit 1), and its line says what to correct
+  (#1405). The row is left as it was, but for an `ip` that another row's VM has now, which is
+  cleared (#604). Correct the row before the next run: with neither `ip` nor `instance`, its VM is
+  found by its tag alone. The cases: its `instance` is no live VM of the scope, and the line names
+  the cells to clear, `host`, `ip` and `instance`. Its `instance` is another participant's VM. Or it has no
+  `instance`, and its `ip` is no Elastic IP of the VM tagged as its own: a broken VM replaced by
+  hand keeps the row's tag, and the row would point back at it. A row whose `instance` is a
+  spare's VM, handed over by hand, is left alone and listed as `check`, not as an error.
+- **A free Elastic IP** of the scope, tagged as a row's or a spare's and on no VM, is listed with
+  the `aws ec2 release-address` command that releases it: it costs money until a deployer runs
+  that, with the account's own credentials. Nothing associates it (#1405).
 - Launches from the AMI with the settings of "The VMs": `m7a.2xlarge` (8 vCPUs, 32 GiB; D23), an 80
   GiB gp3 root (`aws_common.ROOT_GB`, #998), or the image's own where it is larger, deleted on
   termination, initialized at `--init-rate` (200 MiB/s by default, #1007; each launch's line
@@ -166,7 +189,7 @@ uv run --with boto3 python workshop/aws/launch.py --roster test-roster.csv \
   (`workshop/ami/README.md`, "First boot"): host name,
   git identity (the roster names and e-mail; a row without an e-mail fails), `~/work`,
   `/etc/zab-participant.json` (slug and checkout), then the post-AMI decisions (a 5 GiB
-  swap file, #997, Claude Code's auto-updater off through
+  swap file, #997, Claude Code's updates off, `claude update` included (#1413), through
   `/etc/claude-code/managed-settings.json`, Codex's `check_for_update_on_startup = false`, the
   LMFDB MCP server for both CLIs; all
   idempotent, mirrored in `workshop/ami/build.sh`). No key import and no cron job:
@@ -183,10 +206,13 @@ uv run --with boto3 python workshop/aws/launch.py --roster test-roster.csv \
   retags the spare's instance, volume and Elastic IP as the participant's (`Name` and
   `participant` only: the scope tags are already there, and the admin server's role refuses a
   retag naming any other key, docs/ADMIN.md §5), fills the row's
-  `host`, `ip`, `region` and `host_keys` from `spares.json`, and marks the spare adopted there
-  (`--dry-run` changes nothing). It refuses a spare that isn't `running`, or whose port 22
-  doesn't answer, before changing anything (#455): start it first (`power.py --start --wait
-  --only zab-spare-N`, with the scope tags and region, waits for its port 22). `--spares N` means "make sure `zab-spare-1` …
+  `host`, `ip` (its address now), `instance`, `region` and `host_keys`, and marks the spare adopted there
+  (`--dry-run` changes nothing). It starts a stopped spare itself and waits for its port 22
+  (#715), and refuses one `pending` or `stopping`, or running with its port 22 silent (#455).
+  Then, before the retag, it reads the VM's own record over SSH, the host key pinned to a
+  fingerprint of `spares.json`'s `host_keys`, and refuses a VM that doesn't say it is that spare,
+  such as one handed over by hand (#1488); a spare without `host_keys` is refused at the dry run
+  (ORGANIZERS §3.7). `--spares N` means "make sure `zab-spare-1` …
   `zab-spare-N` exist", not a total: after a hand-over, run `launch.py` without `--spares`
   unless a replacement for the adopted spare is wanted (it would be launched under the same
   name).
@@ -197,8 +223,9 @@ uv run --with boto3 python workshop/aws/launch.py --roster test-roster.csv \
   pair's, appended at first boot (unless already there) on participant VMs and spares alike.
   Each file must hold exactly one OpenSSH public key (no options, no private key; a comment
   with spaces is fine). Only new VMs get them: a run that reuses existing VMs lists them in a
-  warning with their addresses; append the key by hand there (`ssh ubuntu@<ip> 'cat >>
-  ~/.ssh/authorized_keys' < key.pub`) or relaunch them.
+  warning with their addresses; append the key by hand there, by a login with a key that
+  the VM has (ORGANIZERS §7.1, *Over SSH by hand*; a spare's: §7.2, step 0) and with
+  `'cat >> ~/.ssh/authorized_keys' < key.pub` as its command, or relaunch them.
 - **Host keys.** After the launches, the script reads each new VM's console
   (`get_console_output(Latest=True)`: on Nitro the default output stays empty) until cloud-init's
   `BEGIN/END SSH HOST KEY FINGERPRINTS` block appears (up to 15 minutes in all; it is printed at
@@ -212,13 +239,15 @@ uv run --with boto3 python workshop/aws/launch.py --roster test-roster.csv \
   `{"<ws>/<region>/zab-spare-1": {"name", "workshop", "region", "instance_id", "ip",
   "host_keys": "SHA256:… SHA256:…", "updated"}}`. On a rerun, an entry keeps its earlier
   fingerprints and any other field, such as the `adopted_by` mark of a hand-over by hand, only
-  for the same instance (a replacement can reuse the tagged Elastic IP); and another entry of the
-  scope and region at the address it records, a spare torn down whose address EC2 gave this
-  one, is dropped (#607). `teardown.py --spares-file` drops the entries at the addresses it
-  releases. `--spares-file FILE`
+  for the same instance (a replacement can reuse the tagged Elastic IP). Another entry at the
+  address it records stays since #917 (#607 dropped it): spares are found by `instance_id`.
+  `teardown.py --spares-file` drops the entries of the instances it terminates, and those
+  without an `instance_id` at the addresses it releases. A stopped spare has no address and is kept by its `instance_id`;
+  with `--spares`, a file that doesn't read refuses the launch and is never written over (#1406).
+  `--spares-file FILE`
   puts it elsewhere (the admin server keeps it outside the read-only release tree; pass the
   same file to `adopt_spare.py --spares-file`).
-- Allocates an Elastic IP per VM, associates it, waits for port 22, writes `host`, `ip` and
+- Waits for each new VM's address, AWS's, and its port 22, writes `host`, `ip`, `instance` and
   `host_keys` back to the roster, and prints an `~/.ssh/config` snippet (`User ubuntu`) per participant and
   spare.
 
@@ -231,11 +260,17 @@ image is built with [`workshop/ami/`](../ami/README.md)), the key pair for the `
 `launch.py` works in one region (`--region`) and sees only that region's
 instances, so the roster records each VM's region in its `region` column, written when a VM is
 launched or found. A row whose `region` names another region is **left alone**, reported as
-"other region", not as an error; so is a row whose `host` says `ws-<slug>` exists but whose VM is
-not in this region: it was launched elsewhere, or it is gone. Run `launch.py` in its region to
-record it, or clear `host` and `ip` when its VM is really gone, which is also how a VM is replaced
-after `teardown.py`. Filling in a row's `region` before its first launch assigns it to that
-region. **Never change a recorded region**: `roster_import.py` refuses it for a row with a VM.
+"other region", not as an error; so is a row without an `instance` whose `host` says `ws-<slug>`
+exists but whose VM is not in this region: it was launched elsewhere, or it is gone. Run
+`launch.py` in its region to record it, or clear `host`, `ip` and `instance` when its VM is really
+gone, which is also how a VM is replaced after `teardown.py`. Filling in a row's `region` before its first launch assigns it to that
+region. A row with no VM (no `ip`, no `instance`) whose `region` names another says so, never
+"its VM is in" (#1550): `no VM in the roster yet, recorded for <region>; rerun with --region
+<region>`, or, for a row whose `host` is kept, `no VM in the roster, its host kept, recorded for
+<region>; rerun with --region <region>`. The run there launches the first, and finds the second's VM by its
+tag if it still runs; if none does, a `host` of `ws-<slug>` makes it say to clear `host` and
+`ip` once the VM is really gone, which the roster can't tell. **Never change a recorded region**: `roster_import.py` refuses it for a row that has or
+had a VM (its `host`, which a teardown keeps, or its `ip`), or that EC2 has a VM tagged for.
 
 The admin server serves each workshop in one region, the region of its entry: its bot's scripts
 run there alone. A fleet split over two regions is managed by hand, and needs, in the second one:
@@ -243,7 +278,7 @@ run there alone. A fleet split over two regions is managed by hand, and needs, i
 1. the fleet's image and security group, with their scope tags (BOOTSTRAP §6.1; a new region end
    to end is BOOTSTRAP §6.5), and the workshop's key pair, `zab-admin-<ws>`, imported there with
    `import_key_pair.py` from the server's fleet key (below);
-2. its own vCPU and Elastic IP quotas ("The VMs");
+2. its own vCPU quota ("The VMs"; a new VM takes no Elastic IP);
 3. `region` written in the rows that go there, before their first launch, and only in rows
    without a VM yet (empty `host`);
 4. a launch there with a credential allowed in that region: `launch.py --region <region> --ami
@@ -251,9 +286,24 @@ run there alone. A fleet split over two regions is managed by hand, and needs, i
    scope `--tag`s as the first region's launch. It launches that region's rows and leaves the others alone, as the
    first region's runs leave these alone.
 
-The admin scripts after the launch (`scan_hosts`, `zulip_provision`, `provision_repos`,
-`push_config`, `status`) work from the `ip` column and don't care about regions. `teardown.py`,
-`protect.py` and `power.py` take `--region` and run once per region.
+The admin scripts after the launch reach a row named by its `instance`, as every row launched
+since #917 is, where EC2 shows its VM, in one region per run: run `scan_hosts`, `provision_repos`
+and `push_config` with boto3 (`uv run --with boto3`), `--region <region>`, a `--scope-tag` for
+each of the workshop's scope tags and `--only` each row of that region, once per region (a row
+of another region is refused). `zulip_provision` connects to no VM, and `status` reads every
+row's region itself. Rows launched before #917, named by their Elastic IPs, are reached at their
+`ip` in any region only in a roster where no row has an `instance`: the address is the roster's,
+with no EC2 read for it (a run with `--start-stopped`, `scan_hosts.py --rekey` and `status.py`
+read EC2 all the same, the first two in their `--region`). Once any row has one, a row named by its address is read in EC2 too, in the run's `--region`:
+it is reached at its `ip` only while EC2 shows a VM of the scope at that address tagged as the
+row's: its slug, the tag its `host` records (a VM tagged before slugs) or a spare's (a hand-over
+by hand; `aws_common.owner_problem`), and a row whose `region` names another region is refused (`its VM is in <region>, not
+<region>: run with --region <region>`; `admin_common.Addresses.shared`), as a row named by its
+`instance` is. In such a roster, a row with no VM, no `ip` and no `instance`, which
+`--start-stopped` asks too, is refused as `no VM in the roster (no ip or instance)`, with `,
+recorded for <region>` when its `region` names another (#1550); in a roster that names no VM
+by its instance, its work runs and fails on its missing address, as before. `teardown.py`, `protect.py` and `power.py` take `--region` and run once per
+region.
 
 ## Stopping and starting the fleet: power.py
 
@@ -270,27 +320,33 @@ uv run --with boto3 python workshop/aws/power.py --roster roster.csv "${S[@]}" -
 ```
 
 - **What it selects: always named, never implicitly everyone** (docs/ADMIN.md §2.2):
-  - `--all`: every roster row with an `ip` in the region, never a spare. Rows without a VM
+  - `--all`: every roster row with an `instance` or an `ip` in the region, never a spare. Rows without a VM
     and rows in another region are listed as `skip`.
   - `--spares`: every spare of the scope and region in `spares.json` that is neither adopted
-    nor handed over (its address in a roster row); the others are listed as `skip`.
+    nor handed over (its instance, its address or its `host_keys` in a roster row); the others
+    are listed as `skip`.
   - Both together: the whole fleet, as the overnight stop wants.
   - `--only` (repeatable, slugs or `zab-spare-N`), alone: those names. A name that can't be
-    served is refused before any AWS call: no `ip`, another region, unknown, an adopted
-    spare, or a spare whose address a row now uses.
-  - Two roster rows with one `ip` are a roster error, since either would act on the other's
-    VM: refused under `--only`, and otherwise listed as `skip` and counted as failures.
+    served is refused before any AWS call: no `instance` or `ip`, another region, unknown, an adopted
+    spare, or a spare handed over.
+  - Two roster rows with one `ip`, unless each has an `instance`, are a roster error, since
+    either would act on the other's VM: the roster is refused whole (#1406).
   - A `--spares-file` that is named must exist when spares are selected (`--spares`, or a
     `zab-spare-N`). A selection of rows needs no file, and a missing one reads as empty:
     `launch.py` writes it only when it launches spares, and the admin bot always names it. An
     existing file is still read, and a corrupt one still refuses the run.
-- **How it finds the VMs.** A row's VM is the instance at the row's `ip`, as `status.py` finds
-  it. A spare's VM is the instance at its address in `spares.json`, and it must carry the
-  spare's own tag. Only instances with every scope tag **and** a `participant` tag, and no
+- **How it finds the VMs.** A row's VM is the one its `instance` names, or, without one, the
+  instance at its `ip`, as `status.py` finds it. A spare's VM is the one of its `instance_id` in
+  `spares.json`, or, without one, at its address there, and it must carry the spare's own tag. Only instances with every scope tag **and** a `participant` tag, and no
   `zab-admin` tag, are candidates, so the admin server is never started or stopped. An
-  instance tagged as another participant is refused (a typo in `ip`).
+  instance tagged as another participant is refused (a typo in `ip`), and so is a spare that AWS
+  gave the address a row kept, when their host keys tell it (#1406): clear the row's `ip`.
 - **The region.** `--region`, required (#808). A row with a VM and an empty `region` cell is one
-  launched before `launch.py` recorded it, in `us-west-2`, as `status.py` reads it.
+  launched before `launch.py` recorded it, in `us-west-2`, as `status.py` reads it. A row with
+  no VM (no `ip`, no `instance`) is told so before any region (#1536): `skip <slug>: no ip in
+  the roster (no VM yet)`; for a row whose `host` is kept, as a teardown keeps it, `skip
+  <slug>: no ip in the roster (no VM recorded, its host kept)` (#1550); or, for a row `!roster remove` excluded, `skip <slug>:
+  excluded from the roster (!roster remove), no VM`.
 - **Idempotent.** It prints one line per target and a summary. A VM moving the other way
   (`stopping` for `--start`) fails and the others still run; the exit code is then 1.
   `--dry-run` reads EC2 and prints the same lines with "would". A failed EC2 lookup (an
@@ -334,12 +390,13 @@ hand, without the script:
   # Name=tag:participant,Values=<slug> to the filters
   ```
 
-What survives a stop and start: the Elastic IP (so the roster's `ip` and the pinned
-`known_hosts` stay valid), the host keys, `/etc/zab-participant.json`, the hostname and the EBS
+What survives a stop and start: the instance (so the roster's `instance` and the host key
+pinned under it stay valid; the address changes, unless it is an Elastic IP), the host keys, `/etc/zab-participant.json`, the hostname and the EBS
 volume, with everything on it. Cloud-init's per-instance modules do not run again (the first-boot
 script, the host-key fingerprints on the console). `zab` and the Codex app server are
 `systemctl --user` units of `agent`, who lingers, so they come back with the VM: check that on
-one VM after the first rollout. A stopped VM costs only its volume and its Elastic IP.
+one VM after the first rollout. A stopped VM costs only its volume, and its Elastic IP if it has
+one.
 
 Run it with a credential for the fleets' account that may start and stop its instances
 (`AWS_PROFILE=<aws-profile>`).
@@ -358,9 +415,10 @@ uv run --with boto3 python workshop/aws/spare_idle_stop.py --roster roster.csv "
 ```
 
 - **Which spares:** each one named that `spares.json` has for the scope and region, neither
-  adopted nor handed over (its address a roster row's): those are skipped, as a name without an
-  entry is.
-- **Its VM in EC2:** the instance at its address, tagged as the spare. One stopped or stopping is
+  adopted nor handed over (its instance, its address or its `host_keys` a roster row's): those are
+  skipped, as a name without an entry is.
+- **Its VM in EC2:** the instance of its `instance_id` (without one, at its address), tagged as the
+  spare. One stopped or stopping is
   skipped: run it again after the spare's next start. The others are waited for, until their
   port 22 answers, 5 minutes at most for all of them together. With `--started` (the bot's
   `!start`, right after `power.py --start`), a stopped one is waited for too: EC2 may still read
@@ -384,34 +442,80 @@ agents out themselves (ORGANIZERS §5.2).
 
 An instance with termination protection, a kept VM, is listed as `keep …` and left alone,
 together with the Elastic IP associated with it. To remove one after all, lift the protection
-first with `protect.py --off --only <slug>`.
+first with `protect.py --off --roster roster.csv --only <slug>`, with the region and the scope
+tags ("protect.py", below), which refuses, nothing lifted, a VM a row outside `--only` names.
+
+**A VM another row names** (#917; `workshop/admin/README.md` §4, "One VM, one row"). With
+`--roster` and `--only`, the run is refused, with nothing terminated, released or written, when
+a VM it selects (by its `participant` tag) is named by a row outside `--only`: by that row's
+`instance`, at an address EC2 shows on the VM now, or by the tag that its `host` records, a login
+from before slugs that is the other row's slug (#1760). The refusal names the VM and the rows
+that name it, and the dry run says the same. (A VM that no row names, while the row of its tag has
+another as its `instance`, is not refused: it may be a stray, and a line, `check i-…`, says so.)
+Fix the roster, or name both rows in one run, which
+ends the VM only when it carries the `participant` tag of one of them, since the run selects VMs
+by that tag; for a protected VM, only when each row has a VM of its own tag: its `protect.py --off`
+of both rows fails for a row without one (`<slug>: no live instance with …`), so a stale `ip` is
+fixed in the roster alone. A VM still tagged as a spare that a row names (a hand-over by hand)
+is selected by neither row: it ends with `--only zab-spare-N --handed-over`, once that row's
+work is synced (below). A roster that doesn't read refuses the run too, at its first check and
+after the question; before a try alone (EC2 lags, below), that VM alone, and the run goes on.
+Without `--only` no row is outside the run, and the roster is read before the VMs end only when an
+unprotected spare is among them, which a row may name: one that doesn't read refuses that run too.
+`--handed-over` lifts the check, and the one for a spare a row names: the deployer's own
+teardown, by hand, of such a VM, once the other row's work is synced. No roster is read before the
+VMs end then, so none refuses the run. The admin bot never passes it. `protect.py --off --roster` refuses the same VM before a teardown (below).
+
+**The exit code** says what a caller may rely on, here and in the module doc's "The exit code"
+alone; `test_teardown_exits_as_its_module_doc_says` lists the cases, each with its code:
+- 0: no check refused the run, and nothing failed. A dry run then changed nothing. Any other run
+  ended every VM it selected and released every address it selected, but for a VM kept as
+  protected without `--strict`, which keeps its Elastic IP; under `--strict` none was kept.
+- 2: the question was declined, or the arguments were refused (a usage error); nothing was
+  changed.
+- 3: no termination was sent; at least one VM was read, and each is still there as far as the
+  run knows: no read again failed for it, missed it or found it no longer selected, and none was
+  seen ended. The run was refused, or kept a VM as protected under `--strict`. A refused run
+  released and wrote nothing; one that kept a VM may have released other addresses and cleared
+  rows. The admin bot's `!retire` says its VM is still there, and gives `!protect on` when it
+  lifted the protection (#1404).
+- 1: anything else: read the run's output. A termination may have been sent, since EC2 may take
+  a call whose answer is lost.
 
 EC2 enforces a change of termination protection minutes late (#378). A VM it still refuses as
 protected (`OperationNotPermitted`) is tried again for up to 5 minutes (`RETRY_SECONDS`), then
-listed `refused …` with its Elastic IP kept, while the others are torn down; the exit code is
-then 1. A failed wait or release is reported the same way and never stops the rest. The other
+listed `refused …` with its Elastic IP kept, while the others are torn down, and the run
+fails. A failed wait or release is reported the same way and never stops the rest. The other
 direction is worse: a VM protected moments ago may still read as unprotected and be terminated.
 So after `protect.py`, run `teardown.py` only once `protect.py` has said `EC2 shows it now` for
 each VM, or 5 minutes later.
 
 **`--strict`** (behind `!retire`): every VM selected must go. One that EC2 still reads as
 protected, which would be kept, is listed `refused …` instead, with its Elastic IP kept, and the
-exit code is 1. The others are torn down as without it.
+run fails (exit code above). The others are torn down as without it.
 
 **`--roster`** (behind `!teardown` and `!retire`): the `ip` of every roster row whose
-address the run released is cleared, and its `host` kept, so that no row keeps an address EC2 may
+address the run released is cleared, and the `instance` and `ip` of every row whose instance it
+terminated, and the `host` kept, so that no row keeps an address EC2 may
 give to the next VM it allocates one for.
 
 **`--spares-file`** (behind `!teardown` and `!retire`, #607): every entry of the scope and region
-in `spares.json` at an address the run released goes, written atomically, so that no later run
+in `spares.json` whose instance the run terminated goes, or, without an `instance_id`, at an
+address it released, written atomically, so that no later run
 offers a spare that is gone, nor takes a new spare at its recycled address for it. A file it
-can't read or write is reported with the entries to remove by hand, and the exit code is 1.
+can't read or write is reported with the entries to remove by hand, and the run fails.
 
 Listed as `skip …` and left alone:
 
 - an instance or address without a `participant` tag;
 - an address associated with anything this run does not terminate: another instance, or a
   network interface alone. In a default VPC, releasing it would silently disassociate it.
+
+Each address is read again just before its own release, after the terminations: one associated
+since the first read with anything but a VM the run ended, or no longer selected (retagged, or
+gone), is kept (`keep …: associated with … since the first read: not released`), and so is one
+whose read fails; the run then fails (the exit code above). EC2 may still change an address
+between that read and its release, a window of one call (#1463).
 
 A whole-scope teardown therefore never removes a builder or smoke instance that
 `build_ami.py --keep` left running (tagged `role=ami-build`, no `participant`). Terminate such
@@ -422,8 +526,12 @@ an instance by hand, then delete its security group and key pair, as `--keep` sa
 ```bash
 AWS_PROFILE=<aws-profile> uv run --with boto3 python workshop/aws/protect.py \
     --region <region> --tag workshop=<ws> --tag zab-scope=<SCOPE> \
-    [--only <slug> …] [--off] [--dry-run] [--no-wait]
+    [--only <slug> …] [--off --roster roster.csv] [--dry-run] [--no-wait]
 ```
+
+Give every `--off` its `--only` and its `--roster`, as the bot does (below): without an `--only`,
+`--off` lifts the protection of every VM of the scope, and the roster isn't checked; without
+`--roster`, a VM another row names can be left running unprotected, its teardown refused.
 
 For every live instance with the scope tags and a `participant` tag, or only the `--only`
 participants, it turns on
@@ -432,8 +540,19 @@ cannot delete a VM somebody kept. It also makes an OS shutdown **stop** the inst
 (`InstanceInitiatedShutdownBehavior=stop`), because idle stop powers kept VMs off from inside.
 `--off` lifts the protection again, before a teardown; shutdown still means stop.
 
+**`--off --roster`** (behind `!retire`, its month end and `!protect off`, #1404): with `--only`,
+the run is refused, nothing changed, dry run or not, when a VM it selects is named by a row
+outside `--only`, by that row's `instance`, at an address EC2 shows on the VM now or by the tag
+that its `host` records, as `teardown.py --roster` refuses to end it: lifting its protection first would leave it running
+unprotected. The refusal names the VM, the rows and which is likely wrong, by the VM's
+`participant` tag: the other row, whose `ip` is usually stale (its own VM's Elastic IP, released,
+which AWS gave this one), or whose `instance` names it by mistake; check, then fix that row. The
+exit code is 3. A roster that doesn't read refuses the run too (exit 1).
+
 It is idempotent: it reads both attributes, changes only what differs, and prints one line per
-instance. `--dry-run` only reads. Run it once per region. EC2 shows a change of termination
+instance; but termination protection on is written whatever EC2 reads (`set termination
+protection on again`), since a read can lag behind a `--off` of moments ago (#1404). `--dry-run`
+only reads. Run it once per region. EC2 shows a change of termination
 protection late, sometimes by minutes (#378), so after setting it, the script reads it back
 every 10 s for up to 5 minutes and says per VM `set; EC2 shows it now` or `set; EC2 doesn't show
 it yet (it can take a few minutes)`; never a failure for that. `--no-wait` skips the reads. It needs `ec2:DescribeInstances`,
@@ -456,9 +575,9 @@ Behind `!grow-disk` (ORGANIZERS §4.1). It grows one row's root volume to `--siz
 
 - **The checks,** at the dry run and again at the apply. Each failure is one `refusing: …` line,
   exit 1, and nothing changed:
-  - the row is the roster's, not a spare, with an `ip`;
+  - the row is the roster's, not a spare, with an `instance` or an `ip`;
   - EC2 has exactly one live instance with every scope tag and the row's `participant` tag, and
-    no `zab-admin` tag, `running` or `stopped`, at the row's `ip`;
+    no `zab-admin` tag, `running` or `stopped`, the row's `instance` or, without one, at its `ip`;
   - its root volume carries every scope tag (the server's role may modify only such a volume);
   - the size is larger than the volume's, since EBS volumes never shrink, or equal to it on a
     running VM, for the file system alone (below);
@@ -476,7 +595,8 @@ Behind `!grow-disk` (ORGANIZERS §4.1). It grows one row's root volume to `--siz
   hours of the volume's last modification, its file system alone. A VM that isn't running is
   never grown. Every check above holds. Its last line, `auto result: ` and JSON, says what it
   did: `grown` (exit 0), `failed` (exit 1), or, exit 3 and nothing changed, `stopped`, `capped`
-  (at GB already) or `wait` (within the 6 hours, the file system filling the volume already).
+  (at GB already), `freed` (below `--auto-threshold` again) or `wait` (within the 6 hours, the file
+  system filling the volume already).
   With `--expect-instance ID`, the instance whose disk was read, a row's VM that is another
   instance now gives `replaced` (exit 3), before any change.
 

@@ -5,6 +5,7 @@ its use (`idle_stop.py --in-use`, `admin_common.vm_in_use`), `push_config.py --s
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import threading
@@ -90,14 +91,16 @@ def fleet(bob: str = "stopped") -> Ec2:
 
 def window(
     ec2: Ec2, *, used=(), at_once: int = 4, answers=lambda ip: True, log=None, ready=None,
-    rows=ROWS, halted_in="",
+    rows=ROWS, halted_in="", named=None,
 ):  # fmt: skip
     seen: list[str] = []
+    # `named`: the whole roster's, as `admin_common.start_stop` gives the run's `Addresses`
+    shared = None if named is None else ac.Addresses(lambda: list(ec2.instances), "", named).shared
     made = power.StartStop(
         ec2, SCOPE, rows, at_once=at_once, in_use=lambda row: list(used),
         unread_reasons=idle.UNREAD, halted_in=halted_in,
         log=(log if log is not None else seen.append), answers=answers, ready=ready,
-        sleep=ec2.time.sleep, clock=ec2.time.monotonic,
+        sleep=ec2.time.sleep, clock=ec2.time.monotonic, shared=shared,
     )  # fmt: skip
     return made, seen
 
@@ -106,6 +109,69 @@ def go(made: power.StartStop, slug: str, ran: list[str] | None = None) -> str:
     row = next(r for r in ROWS if r["slug"] == slug)
     done = ran if ran is not None else []
     return made.around(row, lambda: done.append(slug) or "done", lambda why: f"refused: {why}")
+
+
+def ending(ec2: Ec2, ended: threading.Event, **kw) -> power.StartStop:
+    """A window of one slot whose run ends when `ended` is set (push_config.py's SIGTERM)."""
+    return power.StartStop(
+        ec2, SCOPE, ROWS, at_once=1, in_use=lambda row: [], unread_reasons=idle.UNREAD,
+        log=lambda line: None, answers=kw.pop("answers", lambda ip: True),
+        sleep=kw.pop("sleep", ec2.time.sleep), clock=ec2.time.monotonic,
+        cancelled=ended.is_set, **kw,
+    )  # fmt: skip
+
+
+def test_a_slot_freed_after_the_runs_end_starts_nothing():
+    """Codex round 3 on #1059: a row waiting for its start slot when SIGTERM comes, then given
+    it, never starts its VM: the real `around`, its wait and the check before `StartInstances`."""
+    ec2, ended = fleet(), threading.Event()
+    made = ending(ec2, ended)
+    made.slots.acquire()  # another row's start, under way
+    said: list[str] = []
+    waiting = threading.Thread(target=lambda: said.append(go(made, "bob")))
+    waiting.start()
+    time.sleep(0.2)
+    assert waiting.is_alive()  # it waits for the slot
+    ended.set()
+    made.slots.release()
+    waiting.join(5)
+    assert said == [f"refused: {power.CANCELLED}"] and ec2.changes() == []
+    assert go(made, "bob") == f"refused: {power.CANCELLED}" and ec2.changes() == []
+
+
+def test_a_start_whose_run_ends_before_it_is_up_is_stopped_again():
+    """The run ends while the VM this run started is still `pending`: nobody's yet, it is
+    stopped again at once, not waited for, and its row is refused."""
+    ec2, ended = fleet(), threading.Event()
+    ec2.slow.add("i-bob")  # pending throughout
+    made = ending(ec2, ended, answers=lambda ip: False, sleep=lambda s: ended.set())
+    assert go(made, "bob").startswith("refused: started, but the run is ending: stopped again")
+    assert ec2.changes() == [("start", ["i-bob"]), ("stop", ["i-bob"])]
+
+
+def test_a_start_whose_run_ends_once_it_runs_is_left_running():
+    """Codex round 5 on #1059: the run ends once EC2 shows the VM it started `running`, before
+    its SSH lets a login in. Booted, its bridge may already serve its participant, and its use
+    can't be read any more: it is left running, never stopped, as a VM whose use is unread."""
+    ec2, ended = fleet(), threading.Event()
+    made = ending(ec2, ended, answers=lambda ip: False, sleep=lambda s: ended.set())
+    cell = "started, left running: the run ended once it was running, its use unread"
+    assert go(made, "bob") == f"refused: {cell}" and made.cells["bob"] == cell
+    assert ec2.changes() == [("start", ["i-bob"])] and ec2.state("i-bob") == "running"
+    assert "left running: bob" in made.summary()
+
+
+def test_a_start_whose_run_ends_while_its_lookups_fail_is_left_running():
+    """Codex round 6 on #1059 and its review's B1: every lookup after the start fails, and the run
+    ends. Its state unread (here EC2 has it running), it is left running, never stopped: only a
+    VM the latest lookup read `pending`, or a lagging `stopped`, is stopped again."""
+    ec2, ended = fleet(), threading.Event()
+    ec2.fail = set(range(3, 50))  # every lookup after `around`'s own
+    made = ending(ec2, ended, answers=lambda ip: False, sleep=lambda s: ended.set())
+    cell = "started, left running: the run ended, its state and use unread"
+    assert go(made, "bob") == f"refused: {cell}"
+    assert ec2.changes() == [("start", ["i-bob"])]  # no StopInstances
+    assert "left running: bob" in made.summary()
 
 
 def test_a_running_vm_is_worked_on_and_left_running():
@@ -126,6 +192,150 @@ def test_a_stopped_vm_is_started_worked_on_and_stopped_again():
     assert made.cells["bob"] == power.STOPPED_AGAIN
     assert seen == ["power: bob i-bob: started for its row", "power: bob i-bob: stopped again"]
     assert made.summary() == "stopped VMs: 1 started, 1 stopped again"
+
+
+def test_a_vm_named_by_its_instance_is_tried_at_the_address_of_its_start():
+    """#917: a row with an `instance` is found by it, never at its `ip` (here, alice's VM's),
+    and its port 22 is tried at the address EC2 shows once it runs, which AWS gave it at this
+    start, never the one the row kept."""
+    ec2, tried = fleet(), []
+    ec2.instances[1]["PublicIpAddress"] = ""
+    started = ec2.start
+
+    def start(ids):
+        answer = started(ids)
+        ec2.instances[1]["PublicIpAddress"] = "198.51.100.9"
+        return answer
+
+    ec2.start = start
+    rows = [{"slug": "bob", "ip": "203.0.113.1", "host": "ws-bob", "instance": "i-bob"}]
+    made, _ = window(ec2, rows=rows, answers=lambda ip: tried.append(ip) or True)
+    assert made.vms == {"bob": "i-bob"}
+    assert made.around(rows[0], lambda: "done", lambda why: why) == "done"
+    assert ec2.changes() == [("start", ["i-bob"]), ("stop", ["i-bob"])]
+    assert tried == ["198.51.100.9"]
+
+
+def test_a_rekeyed_vm_is_tried_at_its_elastic_ip_on_another_interface():
+    """Codex round 3 on #1322: a VM launched before #917, named by its instance since
+    `scan_hosts.py --rekey`, its Elastic IP on an interface other than its first, has no
+    `PublicIpAddress`: its port 22 is tried at the roster's `ip`, while EC2 lists it on it."""
+    ec2, tried = fleet(), []
+    ec2.instances[1]["PublicIpAddress"] = ""
+    ec2.instances[1]["NetworkInterfaces"] = [{}, {"Association": {"PublicIp": "203.0.113.20"}}]
+    ec2.start = lambda ids, start=ec2.start: [start(ids), ec2.instances[1].update(
+        PublicIpAddress="")][0]  # fmt: skip
+    rows = [{"slug": "bob", "ip": "203.0.113.20", "host": "ws-bob", "instance": "i-bob"}]
+    made, _ = window(ec2, rows=rows, answers=lambda ip: tried.append(ip) or True)
+    assert made.around(rows[0], lambda: "done", lambda why: why) == "done"
+    assert tried == ["203.0.113.20"]
+
+
+def test_a_vm_another_row_names_too_is_never_started_for_one():
+    """Codex rounds 5 and 6 on #1311 and #1322: bob's VM, stopped, tagged as a spare, say
+    (handed over by hand), which alice's row names by its instance and bob's, launched before
+    #917, by its address. No run starts it or works on it for bob, `--only bob` or not, as
+    every script's `host_of` refuses it (README.md §4, "One VM, one row")."""
+    ec2, ran = fleet(), []
+    rows = [r for r in ROWS if r["slug"] == "bob"]
+    named = {"i-bob": "alice", "203.0.113.2": "bob"}  # the whole roster's (`named_vms`)
+    made, _ = window(ec2, rows=rows, named=named)
+    said = made.around(rows[0], lambda: ran.append("bob") or "done", lambda why: why)
+    assert said == "its VM i-bob is also alice's in the roster: fix the roster"
+    assert not ran and ec2.changes() == []
+    made, _ = window(ec2, named=named)  # both selected: refused all the same
+    assert "bob" not in made.vms and made.shared["bob"].startswith("its VM i-bob is also")
+    # Codex round 6: tagged as alice's, which bob's tag check alone would skip, his work then
+    # running there without a start: refused all the same
+    ec2.instances[1]["Tags"] = [{"Key": k, "Value": v} for k, v in vm("alice").items()]
+    made, _ = window(ec2, rows=rows, named=named)
+    said = made.around(rows[0], lambda: ran.append("bob") or "done", lambda why: why)
+    assert said == "its VM i-bob is also alice's in the roster: fix the roster" and not ran
+
+
+@pytest.mark.parametrize(
+    ("raised", "kind"),
+    [
+        (ValueError("EC2's read of the workshop's VMs failed: Connect timeout"), "unread"),
+        (ac.Misnamed("its VM is in us-east-2, not us-west-2: run with --region us-east-2"),
+         "roster"),
+        (None, "roster"),  # a VM another row names too: said, not raised
+    ],
+)  # fmt: skip
+def test_the_real_start_stop_keeps_what_its_shared_raised(raised, kind):
+    """The review of #1322 (N1, 7476041299): `StartStop` itself records the exception a row's
+    `shared` raised (`raised`), which push_config's `start_refusal_kind` reads for
+    `--auto-result`; a refusal said, not raised, records none."""
+    ec2 = fleet()
+
+    def shared(row):
+        if row["slug"] != "bob":
+            return ""
+        if raised is None:
+            return "VM i-bob is also carol's in the roster"
+        raise raised
+
+    made = power.StartStop(ec2, SCOPE, ROWS, at_once=1, in_use=lambda row: [], log=print,
+                           unread_reasons=idle.UNREAD, answers=lambda ip: True,
+                           sleep=ec2.time.sleep, shared=shared)  # fmt: skip
+    assert "bob" in made.shared and "alice" not in made.shared
+    assert made.raised.get("bob") is raised and "alice" not in made.raised
+    assert pc.start_refusal_kind(made.raised.get("bob")) == kind
+    ran: list[str] = []
+    said = made.around(ROWS[1], lambda: ran.append("bob") or "done", lambda why: why)
+    assert said == made.shared["bob"] and not ran and ec2.changes() == []
+
+
+def test_its_own_read_refuses_a_shared_vm_when_the_runs_read_failed():
+    """Codex round 8 on #1322: a roster named by addresses alone, alice's a second Elastic IP of
+    bob's VM. The run's read of EC2 failed, so its `shared` says nothing for such a roster (as on
+    main); StartStop's own read succeeded, and with the whole roster's `named` it finds the one
+    VM both rows reach: started and worked on for neither."""
+    ec2, ran = Ec2(), []
+    ec2.add("i-bob", "203.0.113.2", "stopped", vm("bob"))
+    ec2.instances[0]["NetworkInterfaces"] = [
+        {"Association": {"PublicIp": ip}} for ip in ("203.0.113.2", "203.0.113.9")
+    ]
+    rows = [{"slug": "alice", "ip": "203.0.113.9"}, {"slug": "bob", "ip": "203.0.113.2"}]
+    named = {"203.0.113.9": "alice", "203.0.113.2": "bob"}  # the whole roster's (`named_vms`)
+
+    def failed():
+        raise RuntimeError("RequestLimitExceeded: slow down")
+
+    checker = ac.Addresses(failed, "", named)
+    assert checker.shared(rows[1]) == ""  # the run's read, failed: no word on either row
+    made = power.StartStop(ec2, SCOPE, rows[1:], at_once=1, in_use=lambda row: [], log=print,
+                           unread_reasons=idle.UNREAD, answers=lambda ip: True,
+                           sleep=ec2.time.sleep, shared=checker.shared,
+                           named=named)  # fmt: skip
+    said = made.around(rows[1], lambda: ran.append("bob") or "done", lambda why: why)
+    assert said == "its VM i-bob is also alice's in the roster: fix the roster"
+    assert not ran and ec2.changes() == []
+
+
+def test_a_vm_started_since_the_runs_read_is_worked_on_where_it_answers():
+    """The review of #1322 (N1), `--start-stopped`'s running branch: bob's VM, named by its
+    instance, was stopped at the run's read (alice's need) and started since by someone else
+    (the waker). StartStop finds it running and works on it, unstarted; its work reaches it at
+    the address EC2 gives it now, the run's read being over a minute old, never "is stopped"."""
+    ec2, now = Ec2(), [0.0]
+    ec2.add("i-0a0a0a0a", "203.0.113.1", "running", vm("alice"))
+    ec2.add("i-0b0b0b0b", "203.0.113.2", "stopped", vm("bob"))
+    alice = {"slug": "alice", "ip": "203.0.113.1", "instance": "i-0a0a0a0a"}
+    bob = {"slug": "bob", "ip": "203.0.113.2", "instance": "i-0b0b0b0b"}
+    named = {"i-0a0a0a0a": "alice", "i-0b0b0b0b": "bob"}
+    addresses = ac.Addresses(lambda: [dict(i) for i in ec2.instances], "", named,
+                             clock=lambda: now[0])  # fmt: skip
+    assert ac.host_of(alice, addresses) == "203.0.113.1"  # the run's read: bob's VM stopped
+    ec2.instances[1].update(State={"Name": "running"}, PublicIpAddress="198.51.100.42")
+    now[0] = ac.STALE_READ_S + 1  # the waker's start, then bob's turn
+    made = power.StartStop(ec2, SCOPE, [bob], at_once=1, in_use=lambda row: [], log=print,
+                           unread_reasons=idle.UNREAD, answers=lambda ip: True,
+                           sleep=ec2.time.sleep, shared=addresses.shared,
+                           named=named)  # fmt: skip
+    said = made.around(bob, lambda: str(ac.host_of(bob, addresses)), lambda why: why)
+    assert said == "198.51.100.42" and ec2.changes() == []
+    assert made.cells["bob"] == power.RUNNING
 
 
 def test_a_vm_used_since_its_start_is_left_running():
@@ -207,6 +417,135 @@ def test_a_stop_that_fails_names_the_command():
     assert made.cells["bob"] == (
         "started, NOT stopped again (RuntimeError: UnauthorizedOperation: no): !stop bob"
     )
+
+
+@pytest.mark.parametrize("how", ["the read fails", "no LaunchTime now", "none at its start"])
+def test_a_vm_whose_start_cant_be_read_before_its_stop_is_left_running(how):
+    """#1410: this run stops only its own start, by EC2's `LaunchTime` at the first read with
+    the VM running and just before the stop: either one missing, it is left running, its row
+    says what to do, and it counts towards `UNREAD_LIMIT`."""
+    ec2 = fleet()
+    made, seen = window(ec2)
+    bob = ec2.instances[1]
+    if how == "none at its start":
+        launch = ec2.launch
+        ec2.launch = lambda inst: inst.pop("LaunchTime", None)
+        stop_first = lambda: launch(bob)  # noqa: E731
+    elif how == "the read fails":
+        stop_first = lambda: ec2.fail.add(len(ec2.lookups()) + 1)  # noqa: E731
+    else:
+        stop_first = lambda: bob.pop("LaunchTime")  # noqa: E731
+    assert made.around(ROWS[1], lambda: [stop_first(), "done"][1], lambda why: why) == "done"
+    left = f"left running: {power.START_UNREAD}: !stop bob"
+    assert made.cells["bob"] == f"started, {left}" and seen[-1] == f"power: bob i-bob: {left}"
+    assert ec2.changes() == [("start", ["i-bob"])] and made.unread == 1
+    assert made.summary().endswith("; left running: bob")  # its work ran: not failed
+
+
+@pytest.mark.parametrize("state", ["running", "pending"])
+def test_a_first_running_read_without_a_launch_time_is_never_filled_in_later(state):
+    """Codex on #1667: the first read with bob's VM running shows no `LaunchTime`; someone starts
+    it again before the next, whose value is that start's, never this run's: left running, even
+    if EC2 shows it `pending` just before the stop."""
+    ec2 = fleet()
+    bob, launch, reads = ec2.instances[1], ec2.launch, []
+    ec2.launch = lambda inst: inst.pop("LaunchTime", None)
+
+    def ready(row) -> bool:
+        if not reads:
+            launch(bob)
+        reads.append(row)
+        if ec2.time.now >= power.START_WAIT_S - power.POLL_S:
+            bob["State"]["Name"] = state
+            ec2.slow.add("i-bob")  # it stays so
+        return False
+
+    made, _ = window(ec2, ready=ready)
+    assert go(made, "bob").endswith(f"; {power.START_UNREAD}: !stop bob") and len(reads) > 1
+    assert ec2.changes() == [("start", ["i-bob"])]
+
+
+def test_a_vm_pending_again_is_someone_elses_start_whatever_its_launch_time():
+    """#1410: bob's VM ran for this run, let no login in, and is `pending` just before the stop:
+    started again since, even if EC2 still showed the old `LaunchTime` (not verified): left."""
+    ec2 = fleet()
+
+    def ready(row) -> bool:
+        if ec2.time.now >= power.START_WAIT_S - power.POLL_S:
+            ec2.instances[1]["State"]["Name"] = "pending"  # its `LaunchTime` as it was
+            ec2.slow.add("i-bob")  # it stays so
+        return False
+
+    made, _ = window(ec2, ready=ready)
+    assert go(made, "bob").endswith(f"; {power.STARTED_SINCE}: !stop bob")
+    assert ec2.changes() == [("start", ["i-bob"])]
+
+
+def test_three_vms_not_ready_whose_start_is_unread_halt_the_starts():
+    """Codex on #1667: a VM that never got ready, left running since its start can't be read,
+    counts towards `UNREAD_LIMIT` as one whose use can't: the fourth is never started."""
+    ec2 = Ec2()
+    rows = [{"slug": f"p{n}", "ip": f"203.0.113.{n}", "host": ""} for n in range(1, 5)]
+    for n in range(1, 5):
+        ec2.add(f"i-{n}", f"203.0.113.{n}", "stopped", vm(f"p{n}"))
+    ec2.launch = lambda inst: inst.pop("LaunchTime", None)
+    made, _ = window(ec2, rows=rows, ready=lambda row: False)
+    said = [made.around(row, lambda: "done", lambda why: why) for row in rows]
+    assert all(power.START_UNREAD in x for x in said[:3]) and made.tripped
+    assert "; left running: p1, p2, p3; failed: p1, p2, p3, p4; " in made.summary()
+    assert said[3].startswith("not started: ") and len(ec2.changes()) == 3
+
+
+def test_a_vm_started_again_since_counts_as_read():
+    """#1410: someone else's start is an answer, no check that is broken on every VM: it resets
+    the count towards `UNREAD_LIMIT`."""
+    ec2 = fleet()
+    made, _ = window(ec2)
+    made.unread = 2
+    work = lambda: ec2.launch(ec2.instances[1])  # noqa: E731
+    made.around(ROWS[1], work, lambda why: why)
+    assert power.STARTED_SINCE in made.cells["bob"] and made.unread == 0 and not made.halted
+
+
+def test_a_vm_not_ready_whose_start_reads_ends_a_run_of_unread_ones():
+    """Codex on #1667 (#1410): unread, unread, then one that never got ready and that someone
+    else has started since. That read worked, so the next unread one is the first of a new run,
+    not the third, which halted the starts one VM early."""
+    ec2 = fleet()
+    ready = lambda row: ec2.launch(ec2.instances[1])  # noqa: E731  # started again at each try
+    made, _ = window(ec2, ready=ready)
+    made.unread = 2
+    assert go(made, "bob").endswith(f"; {power.STARTED_SINCE}: !stop bob")
+    assert made.unread == 0 and not made.halted
+
+
+@pytest.mark.parametrize("when", ["as it starts", "just before its stop", "after its work"])
+def test_a_vm_gone_after_its_start_is_never_said_to_run(when):
+    """N4 of #1667's review (#1410): bob's VM, started by this run, is terminated meanwhile. It
+    read `left running`, with a `!stop`, which would find no VM. Its row is
+    among the failed unless its work ran."""
+    ec2 = fleet()
+    end = lambda: ec2.instances[1]["State"].update(Name="terminated")  # noqa: E731
+
+    def ready(row) -> bool:
+        last = ec2.time.now >= power.START_WAIT_S  # the last try, then the read before the stop
+        if when == "as it starts" or (when == "just before its stop" and last):
+            end()
+        return when == "after its work"
+
+    made, seen = window(ec2, ready=ready)
+    said = made.around(ROWS[1], lambda: [end(), "done"][1], lambda why: why)
+    slow = "its SSH (203.0.113.2:22) lets no login in after 5 minutes; "
+    cell = {
+        "as it starts": f"started, but {power.GONE}",
+        "just before its stop": f"started, but {slow}{power.GONE}",
+        "after its work": f"started; {power.GONE}",
+    }[when]
+    ran = when == "after its work"
+    assert said == ("done" if ran else cell) and made.cells["bob"] == cell
+    assert seen[-1].endswith("scope now (terminated, or a tag changed)") and made.unread == 0
+    assert ec2.changes() == [("start", ["i-bob"])]
+    assert made.summary() == "stopped VMs: 1 started, 0 stopped again" + "; failed: bob" * (not ran)
 
 
 def test_rows_without_a_vm_and_a_failed_lookup_run_as_before():
@@ -374,8 +713,10 @@ def test_a_failed_lookup_while_it_comes_up_is_read_again():
     ec2.fail = set(range(3, 1000))
     made, _ = window(ec2)
     said = go(made, "bob")
-    head = "refused: started, but the EC2 lookup failed: RuntimeError: RequestLimitExceeded: "
-    assert said.startswith(f"{head}slow down, still after 5 minutes: "), said
+    head = "refused: started, left running: the EC2 lookup failed: RuntimeError: "
+    assert said == (f"{head}RequestLimitExceeded: slow down, still after 5 minutes; "
+                    f"{power.START_UNREAD}: !stop bob")  # fmt: skip
+    assert ec2.changes() == [("start", ["i-bob"])]  # whose start it runs by is unread (#1410)
 
 
 def test_port_22_answering_is_not_enough_a_login_must_get_in():
@@ -401,7 +742,8 @@ def test_after_three_unread_checks_in_a_row_no_more_vms_are_started():
         ec2.add(f"i-{n}", f"203.0.113.{n}", "stopped", vm(f"p{n}"))
     made, seen = window(ec2, used=["turns unknown"], rows=rows)
     said = [made.around(row, lambda: "done", lambda why: why) for row in rows]
-    halted = "the use of 3 started VMs in a row couldn't be read, so no more are started"
+    halted = "the use or the start of 3 started VMs in a row couldn't be read, so no more are "
+    halted += "started"
     assert said == ["done"] * 3 + [f"not started: {halted}"] * 2 and made.tripped
     assert ec2.changes() == [("start", [f"i-{n}"]) for n in (1, 2, 3)]
     assert f"power: {halted}" in seen and made.summary().endswith(f"; {halted}")
@@ -418,8 +760,8 @@ def test_a_run_told_another_workshops_halted_starts_none():
     breaker never trips (`tripped`), so its exit says nothing new."""
     ec2 = fleet()
     made, seen = window(ec2, halted_in="harvard-2026")
-    halt = "the use of 3 started VMs in a row couldn't be read in harvard-2026, so no more are "
-    halt += "started"
+    halt = "the use or the start of 3 started VMs in a row couldn't be read in harvard-2026, so "
+    halt += "no more are started"
     assert made.halted == halt and not made.tripped
     assert go(made, "alice") == "done" and made.cells["alice"] == power.RUNNING
     assert go(made, "bob") == f"refused: not started: {halt}"
@@ -467,6 +809,7 @@ def facts(**changes) -> dict:
         ({}, []),
         ({"activity": None}, []),
         ({"activity": NOW - 60}, ["zab active since its start"]),
+        ({"activity": NOW + 60}, ["zab's newest activity is dated 1 min in the future"]),
         ({"turns": 2}, ["2 turn(s) running"]),
         ({"jobs": 1}, ["1 background job(s) running"]),
         ({"logins": ["ubuntu@pts/0"]}, ["logged in: ubuntu@pts/0"]),
@@ -529,9 +872,10 @@ def test_use_facts_reads_zab_as_agent_and_leaves_out_its_own_session(proc, tmp_p
     status = json.dumps({"sessions": [], "running_turns": [{"session_id": 1}],
                          "last_activity": NOW - 30})  # fmt: skip
     run = StatusRun(status, who="", jobs="")
-    got = idle.use_facts(run, str(proc), now=NOW, pid=70, monotonic=MONO, config=str(config))
+    got = idle.use_facts(run, str(proc), now=NOW, pid=70, monotonic=MONO, config=str(config),
+                         hold=str(tmp_path / "no-hold"))  # fmt: skip
     assert got == {"now": NOW, "uptime": 7200.0, "turns": 1, "activity": NOW - 30, "jobs": 0,
-                   "logins": ["ubuntu@pts/1"]}  # fmt: skip
+                   "logins": ["ubuntu@pts/1"], "load": 0.05, "hold": None}  # fmt: skip
     (_, kwargs), *_ = [c for c in run.calls if c[0] == idle.ZAB_STATUS]
     assert kwargs["user"] == kwargs["group"] == "agent" and kwargs["env"]["HOME"] == "/home/agent"
     assert idle.in_use(got) == [
@@ -558,6 +902,13 @@ def test_main_in_use_prints_the_facts_and_writes_nothing(tmp_path, proc, capsys)
     printed = json.loads(capsys.readouterr().out)
     assert printed["turns"] == 0 and idle.in_use(printed) == []
     assert [c[0][0] for c in run.calls] == [idle.ZAB_STATUS[0], "systemctl", "who"]
+    hold = tmp_path / "hold"  # the hold it is given, never the default's (Codex round 2, #1058)
+    hold.write_text(f"{NOW + 600:.0f}\n")
+    os.utime(hold, (NOW, NOW))
+    assert idle.main(["--in-use"], run=run, proc=str(proc), now=NOW, monotonic=MONO,
+                     config=str(config), hold=str(hold)) == 0  # fmt: skip
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["hold"] == NOW + 600 and idle.not_idle(printed, 10)[-1] == idle.HELD
 
 
 def test_vm_in_use_sends_idle_stop_on_stdin_and_reads_its_last_line():
@@ -602,6 +953,8 @@ def test_push_config_wraps_each_row_and_adds_the_column(roster, out_dir, monkeyp
     class Window:
         off = ""
         halted, tripped = "", False
+        shared: dict = {}  # noqa: RUF012 - none refused for a shared VM here
+        raised: dict = {}  # noqa: RUF012
 
         def __init__(self) -> None:
             self.cells = {"alice": power.RUNNING, "bob": "not started: it is shutting-down"}
@@ -625,6 +978,53 @@ def test_push_config_wraps_each_row_and_adds_the_column(roster, out_dir, monkeyp
     assert lines[-1] == Window().summary()
 
 
+@pytest.mark.parametrize(
+    ("raised", "kind", "outcome"),
+    [
+        (None, "roster", "refused"),  # a VM another row names too
+        (ac.Misnamed("the VM at its address is tagged participant=dave"), "roster", "refused"),
+        (ValueError("EC2's read of the workshop's VMs failed: Connect timeout"), "unread",
+         "skipped"),
+    ],
+)  # fmt: skip
+def test_start_stopped_refusals_keep_their_kind_in_auto_result(
+    roster, out_dir, monkeypatch, capsys, raised, kind, outcome
+):
+    """Codex round 9 on #1322: a row `--start-stopped` refuses before starting its VM (the run's
+    `shared`) is said by `--auto-result` as `host_of`'s refusals are (`refusal_kind`): a VM
+    another row names too, or one the roster names wrongly, `refused`/`roster`; an EC2 read that
+    failed for it, `skipped`/`unread`; never a failed install. Another refusal of the window
+    (its start, halted) stays a failure."""
+    from .test_admin_push import Checks
+
+    monkeypatch.setattr(pc, "subprocess_runner", Checks())
+
+    class Window:
+        off, halted, tripped = "", "", False
+
+        def __init__(self) -> None:
+            self.cells: dict[str, str] = {}
+            self.shared = {"bob": "its VM i-0b0b0b0b is also carol's in the roster: fix it"}
+            self.raised = {"bob": raised} if raised is not None else {}
+
+        def around(self, row, work, refused):
+            if ac.slug_of(row) == "bob":
+                return refused(self.shared["bob"])
+            return refused("not started: it is stopping after 10 minutes")
+
+        def summary(self) -> str:
+            return ""
+
+    monkeypatch.setattr(pc, "start_stop", lambda *a, **k: Window())
+    assert pc.main(push(roster, out_dir, *START, "--if-idle", "10", "--auto-result")) == 1
+    lines = [json.loads(x.removeprefix(pc.AUTO)) for x in capsys.readouterr().out.splitlines()
+             if x.startswith(pc.AUTO)]  # fmt: skip
+    got = {line["slug"]: (line["outcome"], line["kind"]) for line in lines}
+    assert got == {"alice": ("failed", "before-release"), "bob": (outcome, kind)}
+    assert pc.start_refusal_kind(ac.Unchecked("x")) == "unread"
+    assert pc.start_refusal_kind(ac.Shared("x")) == "roster"
+
+
 def test_push_config_exits_halted_when_its_own_breaker_tripped(roster, out_dir, monkeypatch,
                                                                 capsys):  # fmt: skip
     """#1031: its exit says it halted its starts, so that a plan of every workshop halts them
@@ -634,7 +1034,7 @@ def test_push_config_exits_halted_when_its_own_breaker_tripped(roster, out_dir, 
     monkeypatch.setattr(pc, "subprocess_runner", FakeRunner())
 
     class Window:
-        off, cells = "", {}
+        off, cells, shared, raised = "", {}, {}, {}
 
         def __init__(self, halted: str = "", trips: bool = False, refuses: str = "") -> None:
             self.halted, self.tripped, self.trips, self.refuses = halted, False, trips, refuses
@@ -783,6 +1183,32 @@ def test_trust_fix_apply_wraps_each_vm_and_says_what_became_of_it(tmp_path, monk
     assert "\nNot done on alice: wait out apt's lock" in out  # it started them: no `!start`
 
 
+@pytest.mark.parametrize("raised", [ValueError("x"), ac.Unchecked("x"), ac.Misnamed("x"), None])
+def test_trust_fix_says_not_reached_of_a_refusal_no_roster_fix_cures(
+    tmp_path, monkeypatch, capsys, raised
+):
+    """#1409, item 1: a row refused before any start reads `not reached: ` where push_config.py's
+    `--auto-result` says `unread`, EC2 not read for it, and never where it says `roster`."""
+
+    class Window:
+        off, halted, tripped = "", "", False
+        cells: dict[str, str] = {}  # noqa: RUF012
+        raised = {}  # noqa: RUF012
+
+        def around(self, row, work, refused, keep=None):
+            return refused("its reason")
+
+        def summary(self) -> str:
+            return ""
+
+    if raised is not None:
+        Window.raised = {"alice": raised}
+    assert trust(tmp_path, monkeypatch, lambda *a, **k: Window(), "--apply") == 1
+    unread = pc.start_refusal_kind(raised) == "unread"
+    said = "not reached: its reason" if unread else "its reason"
+    assert f"\ndone: alice (-): {said}\n" in capsys.readouterr().out
+
+
 def test_trust_fix_exits_halted_when_its_own_breaker_tripped(tmp_path, monkeypatch, capsys):
     """#1031: as push_config.py's at its apply: `HALTED_EXIT` with every VM passing,
     `HALTED_FAILED_EXIT` with one that didn't."""
@@ -854,7 +1280,13 @@ def test_only_a_fix_that_may_still_run_keeps_its_vm_up(steps, cut, held, looked)
     assert bool(up) is looked and "!start" not in "\n".join(up)
     first = ["\nalice: stopped after its fix (its `power` cell); start it first:",
              "  !start alice"]  # fmt: skip
-    assert trust_fix.recovery(result, args, stopped=True) == ([*first, *up] if looked else [])
+    assert trust_fix.recovery(result, args, power=trust_fix.AGAIN) == (
+        [*first, *up] if looked else []
+    )
+    failed = f"{trust_fix.NOT_AGAIN} (UnauthorizedOperation): !stop alice"  # #1031 item 9
+    first[0] = ("\nalice: its stop after its fix failed (its `power` cell), and may have "
+                "reached EC2 all the same; start it first:")  # fmt: skip
+    assert trust_fix.recovery(result, args, power=failed) == ([*first, *up] if looked else [])
     assert (trust_fix.AGAIN, trust_fix.NOT_AGAIN) == (power.STOPPED_AGAIN, power.NOT_STOPPED_AGAIN)
 
 
@@ -868,7 +1300,7 @@ def test_a_vm_whose_conda_failed_is_stopped_and_its_commands_start_it_first(
     ec2 = Ec2()
     ec2.add("i-alice", "198.51.100.7", "stopped", vm("alice"))
 
-    def made(opts, rows, runner, *, log):
+    def made(opts, rows, runner, *, log, addresses=None):
         return power.StartStop(ec2, SCOPE, rows, at_once=6, in_use=lambda row: [], log=log,
                                unread_reasons=idle.UNREAD, answers=lambda ip: True,
                                sleep=ec2.time.sleep, clock=ec2.time.monotonic)  # fmt: skip
@@ -886,19 +1318,24 @@ def test_a_vm_whose_conda_failed_is_stopped_and_its_commands_start_it_first(
     assert out.count("!start alice") == 1
 
 
-def test_a_vm_whose_stop_failed_gets_the_start_line_too(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    "error", [RuntimeError("UnauthorizedOperation: not allowed"), TimeoutError("read timed out")]
+)
+def test_a_vm_whose_stop_failed_gets_the_start_line_too(tmp_path, monkeypatch, capsys, error):
     """Review round 1, N3: a VM whose stop failed has a cell that says `!stop alice`: the
     commands under the table begin with `!start alice` for it too, harmless on a VM running,
-    so that a `!stop` sent for the cell first leaves them a VM to reach."""
+    so that a `!stop` sent for the cell first leaves them a VM to reach. #1031 item 9: its line
+    never says it was stopped, nor that it wasn't: a stop whose answer was lost (a timeout) may
+    have reached EC2 (Codex round 1 on #1290)."""
     ec2 = Ec2()
     ec2.add("i-alice", "198.51.100.7", "stopped", vm("alice"))
 
     def stop(ids):
-        raise RuntimeError("UnauthorizedOperation: not allowed")
+        raise error
 
     ec2.stop = stop
 
-    def made(opts, rows, runner, *, log):
+    def made(opts, rows, runner, *, log, addresses=None):
         return power.StartStop(ec2, SCOPE, rows, at_once=6, in_use=lambda row: [], log=log,
                                unread_reasons=idle.UNREAD, answers=lambda ip: True,
                                sleep=ec2.time.sleep, clock=ec2.time.monotonic)  # fmt: skip
@@ -909,6 +1346,8 @@ def test_a_vm_whose_stop_failed_gets_the_start_line_too(tmp_path, monkeypatch, c
     row = next(line for line in out.splitlines() if line.startswith("alice "))
     assert f"{power.NOT_STOPPED_AGAIN} (" in row and row.rstrip().endswith("!stop alice"), row
     assert out.index("\n  !start alice\n") < out.index("conda list --revisions")
+    assert "alice: its stop after its fix failed (its `power` cell)" in out  # item 9
+    assert "alice: stopped after its fix" not in out
 
 
 def test_a_vm_left_running_gets_no_start_line(tmp_path, monkeypatch, capsys):
@@ -916,7 +1355,7 @@ def test_a_vm_left_running_gets_no_start_line(tmp_path, monkeypatch, capsys):
     ec2 = Ec2()
     ec2.add("i-alice", "198.51.100.7", "stopped", vm("alice"))
 
-    def made(opts, rows, runner, *, log):
+    def made(opts, rows, runner, *, log, addresses=None):
         return power.StartStop(ec2, SCOPE, rows, at_once=6, log=log,
                                in_use=lambda row: ["1 turn(s) running"],
                                unread_reasons=idle.UNREAD, answers=lambda ip: True,
@@ -936,7 +1375,7 @@ def test_a_vm_whose_apt_was_killed_mid_install_is_left_up(tmp_path, monkeypatch,
     ec2 = Ec2()
     ec2.add("i-alice", "198.51.100.7", "stopped", vm("alice"))
 
-    def made(opts, rows, runner, *, log):
+    def made(opts, rows, runner, *, log, addresses=None):
         return power.StartStop(ec2, SCOPE, rows, at_once=6, in_use=lambda row: [], log=log,
                                unread_reasons=idle.UNREAD, answers=lambda ip: True,
                                sleep=ec2.time.sleep, clock=ec2.time.monotonic)  # fmt: skip

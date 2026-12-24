@@ -44,7 +44,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
-from host import Paths, Refused, System
+from host import Paths, Refused, System, tail
 
 STAGED = "zab-files-staged"
 PORT = 8081
@@ -72,6 +72,8 @@ print("rendering on" if page and b'class="math inline"' in page else "RENDERING 
 _PLAIN_PATH = re.compile(r"(?:/[A-Za-z0-9_.-][A-Za-z0-9._-]*)++", re.ASCII)
 _ORG = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", re.ASCII)
 _MIRROR = re.compile(r"[a-z0-9._-]{1,100}\.git", re.ASCII)
+#: What the server says as it stops for a `ZAB_FILES_SNAPSHOT_DAYS` it can't take.
+BAD_DAYS = "not a number of days: "
 START_SECONDS, GONE_SECONDS, TRIES, PAUSE = 30, 120, 6, 10
 
 
@@ -216,8 +218,14 @@ def start(paths: Paths, system: System, org: str) -> None:
         f.write(unit)
     if not (system.systemctl("daemon-reload") and system.systemctl("restart", STAGED)):
         raise Refused("the staged server didn't start")
-    wait_for(system, lambda: system.http(f"{LOOPBACK}/_zab/static/files.css")[0] == 200,
-             START_SECONDS, "the staged server doesn't answer files.css")  # fmt: skip
+    try:
+        wait_for(system, lambda: system.http(f"{LOOPBACK}/_zab/static/files.css")[0] == 200,
+                 START_SECONDS, "the staged server doesn't answer files.css")  # fmt: skip
+    except Refused as exc:  # zab-files.env's bad line stops it, status 78 (README §3, #1599)
+        said = [line for line in system.journal(STAGED) if line.startswith(BAD_DAYS)]
+        if not said:
+            raise
+        raise Refused(f"{exc}: it says {tail(said[-1])}") from None
     if not system.systemctl("is-active", STAGED):  # files.css could be another process's
         raise Refused("the staged server isn't active (README step 5)")
     if f"serving the repositories of {org}" not in system.journal(STAGED):

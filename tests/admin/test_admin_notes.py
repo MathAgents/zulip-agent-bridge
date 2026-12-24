@@ -62,4 +62,4 @@ async def test_a_refusals_cut_output_has_an_italic_note():
         planner = SimpleNamespace(server=SimpleNamespace(scrubber=Scrubber()), _attach=attach)
         shown = await Planning._block(planner, None, "line\n" * 50, "P-7-output.txt")
         note = shown.split("\n")[-1]
-        assert note.startswith("*Cut to 40 lines") and italic(note), note
+        assert note.startswith("*Cut to fit") and italic(note), note

@@ -14,12 +14,11 @@ Rules for this module:
 from __future__ import annotations
 
 import enum
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
 BackendKind = Literal["codex", "claude"]
-ApprovalKind = Literal["command", "file_change", "network", "other"]
 
 
 class ItemKind(enum.StrEnum):
@@ -49,13 +48,6 @@ class TurnStatus(enum.StrEnum):
     FAILED = "failed"
 
 
-class ApprovalDecision(enum.StrEnum):
-    ACCEPT = "accept"
-    ACCEPT_FOR_SESSION = "accept_for_session"
-    DECLINE = "decline"
-    CANCEL = "cancel"
-
-
 class ErrorKind(enum.StrEnum):
     USAGE_LIMIT = "usage_limit"
     CONTEXT_WINDOW = "context_window"
@@ -72,7 +64,6 @@ class ErrorKind(enum.StrEnum):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Capabilities:
     steer: bool  # can inject input into a running turn (Codex: yes; Claude: unless steer=false)
-    approvals: bool  # emits ApprovalRequested and accepts respond() (Codex: yes; Claude: no)
     live_attach: bool  # can attach to a session another client is driving (Codex daemon: yes)
     rename: bool  # supports rename() (Codex: yes)
     fork: bool = False  # supports fork_session(); opt in only after native verification
@@ -86,7 +77,7 @@ class SessionSettings:
 
     model: str | None = None
     effort: str | None = None
-    approval: str | None = None  # Codex approvalPolicy, or Claude --permission-mode
+    approval: str | None = None  # Codex: `never` alone (SPEC §7.6); Claude: --permission-mode
     sandbox: str | None = None  # Codex sandbox or permission profile; unused by Claude
     account: str | None = None  # Claude account name (a key of backends.claude.accounts)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -305,25 +296,6 @@ class PlanUpdated(BackendEvent):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ApprovalRequested(BackendEvent):
-    turn_id: str
-    request_id: str  # opaque; pass back to respond()
-    kind: ApprovalKind
-    summary: str  # the command, or "edit 3 files"
-    detail: str = ""  # cwd and reason, or a diff
-    decisions: tuple[ApprovalDecision, ...] = (
-        ApprovalDecision.ACCEPT,
-        ApprovalDecision.ACCEPT_FOR_SESSION,
-        ApprovalDecision.DECLINE,
-    )
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ApprovalResolved(BackendEvent):
-    request_id: str  # answered elsewhere (e.g. the TUI) or cleared by the backend
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class UsageUpdated(BackendEvent):
     usage: TokenUsage  # the session's running total (§8.5, §9.4)
 
@@ -334,7 +306,7 @@ class TurnCompleted(BackendEvent):
     status: TurnStatus
     final_text: str | None = None  # the text of the last agent message of the turn (§8.5, §9.4)
     error: ErrorInfo | None = None
-    native_diff: str | None = None  # Codex turn/diff/updated; used only outside git repos (§10.5)
+    native_diff: str | None = None  # Codex turn/diff/updated; the core reads and keeps none (§10.5)
     usage: TokenUsage | None = None  # this turn only
 
 
@@ -546,8 +518,6 @@ class Backend(Protocol):
         """
         raise NotImplementedError("This backend has no sub-agents to stop")
 
-    async def respond(self, request_id: str, decision: ApprovalDecision) -> None: ...
-
     async def update_settings(self, session_id: str, settings: SessionSettings) -> SessionSettings:
         """Validate before mutation; apply from the next turn (SPEC §7.9).
 
@@ -738,8 +708,9 @@ class WorkspaceManager(Protocol):
     async def fork_base(self, ws: Workspace, name: str) -> str | None:
         """The local wrapper commit prepare(base_commit=...) wants for a fork (#202).
 
-        The parent workspace as it stands, selected as for publish_snapshot (tracked changes,
-        staged and untracked files within the caps), committed **with the parent's HEAD as
+        The parent workspace as it stands, selected as publish_snapshot selects before it keeps
+        only what is linked (tracked changes, staged and untracked files within the caps), and
+        all of that selection, committed **with the parent's HEAD as
         parent** under refs/zab/forks/<name> and never pushed. A tracked file a snapshot would
         drop (denylisted, a second hard link) keeps HEAD's version, so merging the fork back
         never deletes it; new denylisted or oversized files stay out. Created only if absent:
@@ -765,24 +736,36 @@ class WorkspaceManager(Protocol):
         ...
 
     async def publish_snapshot(
-        self, ws: Workspace, name: str, *, github_owner: str
+        self, ws: Workspace, name: str, *, github_owner: str, linked: Collection[str]
     ) -> SnapshotRef | None:
-        """Commit the workspace as it stands and push it to GitHub (§10.7, rc6).
+        """Commit what `linked` links of the workspace and push it to GitHub (§10.7, #1596).
 
-        Tracked changes plus untracked files (respecting .gitignore), minus every denylisted
-        path even when tracked (§11.4), minus untracked files over the size caps; built with a
-        temporary index (`GIT_INDEX_FILE`) from HEAD's tree, `write-tree` and `commit-tree`
-        without a parent (a push carries no unpublished history, whose commits may hold
-        denylisted files), under the hardening of §10.6. The branch, the real index and the
-        working tree are never touched. Kept under `refs/zab/turns/<name>`, created only if
-        absent, then pushed to `origin` as that same ref
-        with the checkout's deploy key and a timeout of about 20 s; no branch is ever pushed.
+        First the selection: tracked changes plus untracked files (respecting .gitignore),
+        minus every denylisted path even when tracked (§11.4), minus untracked files over the
+        size caps, minus changed or untracked files with a second hard link. Then only what
+        `linked` links of it: `linked` holds the canonical paths (absolute, symlinks resolved,
+        §11.3) that the turn's answer and its diff link. A file brings itself; a directory,
+        its files; a linked `.html`, `.htm`, `.md` or `.markdown` file (any case), a regular
+        one, outside the repository's top level, every file of its folder and below too. The
+        top level itself, a path outside it and a path the selection leaves out bring nothing;
+        nothing linked means no commit and no push. A linked path whose name holds U+FFFD means
+        no commit either (git's names reach zab decoded, so it may not be the file it reads
+        as), and that turn links as without the file server. So does every turn of a workspace
+        whose root isn't its repository's top level (the diff's paths are the top level's),
+        which zab never prepares for a workshop. Built with a temporary index (`GIT_INDEX_FILE`)
+        from HEAD's tree, `write-tree` and `commit-tree` without a parent (a push carries no
+        unpublished history, whose commits may hold denylisted files), with a `Nonce: <64
+        hex>` line in its message, 256 random bits kept nowhere else, under the hardening of
+        §10.6. The branch, the real index and the working tree are never touched. Kept under
+        `refs/zab/turns/<name>`, created only if absent, then pushed to `origin` as that same
+        ref with the checkout's deploy key and a timeout of 120 s; no branch is ever pushed.
         `name` is `<session id>/<turn row>`: the session's UUID (letters, digits and `-`), `/`,
-        digits. Once per name: an existing ref's commit is reused, and pushed again (which is
-        idempotent), so a retried completion keeps linking the snapshot it already posted.
-        None unless `origin` is a GitHub repository owned by `github_owner`, outside a git
-        repository, and on any failure, including a failed push: rendering then falls back to
-        §11.3 without snapshot links. Never raises.
+        digits. Once per name: an existing ref's commit is reused, whatever `linked` is now,
+        while GitHub has the ref at it, and is not pushed again, so a retried completion keeps
+        linking the snapshot it already posted; otherwise None, since it may have been revoked.
+        None too unless `origin` is a GitHub repository owned by `github_owner`, outside a git
+        repository, with nothing linked, and on any failure, including a failed push: rendering
+        then falls back to §11.3 without snapshot links. Never raises.
         """
         ...
 
@@ -819,11 +802,13 @@ class RenderContext:
     auto_upload_ext: frozenset[str] = frozenset({"png", "jpg", "jpeg", "gif", "svg", "pdf"})
     # The turn's snapshot on the central file server, for the final answer and its diff (rc6,
     # §10.7): links to files in it go there instead of *(local)* or text uploads. A provider,
-    # awaited only by a message that would link at least one file, so that a turn linking no
-    # file publishes and pushes nothing; the core memoizes it per turn, so the answer and its
-    # diff share one snapshot and one push. It returns None when there is no snapshot and never
-    # raises. None = snapshot links off.
-    snapshot: Callable[[], Awaitable[PublishedSnapshot | None]] | None = None
+    # called only by a message that would link at least one file, with the canonical paths it
+    # would link (absolute, symlinks resolved, §11.3; #1596), so that a turn linking no file
+    # publishes and pushes nothing, and a snapshot holds only what is linked. The core
+    # memoizes it per turn, seeded with the diff's files, so the answer and its diff share one
+    # snapshot, which holds both sets, and one push. It returns None when there is no snapshot
+    # and never raises. None = snapshot links off.
+    snapshot: Callable[[Sequence[str]], Awaitable[PublishedSnapshot | None]] | None = None
     turn_number: int | None = None  # used in the names of overflow uploads (§11.7)
     # Repo-relative paths the turn being answered created or modified (its diff against the
     # start snapshot, §10.5); None = no turn information. A reference that would resolve to

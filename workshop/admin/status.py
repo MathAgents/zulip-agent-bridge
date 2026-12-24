@@ -27,17 +27,19 @@ checks read the unit's state and the sentinel's marks, nothing that idle stop co
 they come with the doctor's read, which is `zab-monitor`'s where idle stop is set up.
 
 Kept VMs stop themselves when idle (issue #207), so EC2 is read first (`DescribeInstances` by
-the workshop tag, once per region in the `region` column of the rows that have an `ip`,
-us-west-2 when empty, for a row launched before launch.py recorded it; the instance whose
+the workshop tag, once per region in the `region` column of the roster's rows that have a VM,
+`--only` or not (#1408), us-west-2 when empty, for a row launched before launch.py recorded it;
+the instance the row's `instance` names, or for a row without one (#917) the instance whose
 public address is the row's `ip`, the one SSH would try; a region that fails is said, and the
 others are still read). A VM that EC2 says is
 stopped, stopping or starting is reported from that state alone, with no SSH attempt, which would
 wait out `ConnectTimeout` or a shutdown (#439): its bridge column reads `stopped`, `stopping` or
 `starting`, and the summary counts those apart. The others are read over SSH; one that SSH can't
-reach is looked up again, since it may have stopped meanwhile, and stays `unreachable` unless EC2
-now explains it. That needs boto3 and a credential (`AWS_PROFILE=… uv run --with boto3 python
-workshop/admin/status.py …`); without them every VM is tried over SSH, and when one is
-unreachable a line says why the lookup failed. `--no-ec2` skips the lookups.
+reach is looked up again, in every region that could be read, since it may have stopped
+meanwhile, and stays `unreachable` unless EC2 now explains it. That needs boto3 and a credential
+(`AWS_PROFILE=… uv run --with boto3 python workshop/admin/status.py …`); without them every VM is
+tried over SSH, and when one is unreachable a line says why the lookup failed. `--no-ec2` skips
+the lookups.
 
 Nobody runs `zab preflight` since participants have no SSH (PM on issue #36, Wed 13:00), so
 each column takes the first source that has its checks: Codex login, the doctor's `codex:login`
@@ -58,7 +60,12 @@ last line of `/var/log/zab-idle-stop.log`, its last verdict), the last activity 
 --json`'s `last_activity`, newer than 0.2.3; null before), and the root file system's size, use
 and available space in bytes (`disk`, from the same `df -Pk /` line as the percentage, #552),
 and the instance at the row's address as the EC2 lookup before the reads had it (`instance`,
-#998: the VM the read reached; null with `--no-ec2` or a failed lookup).
+#998: the VM the read reached; null with `--no-ec2` or a failed lookup), and the five rollout
+settings the VM's bridge reports (`settings`, #1163: `running`, the defaults it started with,
+and when, `ready_at`; `chosen`, the participant's own `!unmentioned` over the default; `file`,
+the config's now; null from a zab before 0.2.27), and the tokens recorded for the turns that
+ended in the hour before the read (`tokens_last_hour`, #1108: per backend, `turns` and four sums;
+null likewise).
 `--read-user-only` (#998) reads as `zab-monitor` alone, never as `ubuntu`, so that no read is a
 login, whatever the VM's idle stop: a VM that user can't read (no idle stop, or one set up
 before #507) is left out of the answer. The admin server's collector sweeps so (ADMIN §4.1).
@@ -88,8 +95,11 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from admin_common import (
     DEFAULT_KNOWN_HOSTS,
+    Addresses,
+    Refused,
     Runner,
     RunResult,
+    Unchecked,
     allowlist_pending,
     first_line,
     format_table,
@@ -108,6 +118,9 @@ from aws_common import (  # on the path through admin_common
     Ec2,
     Scope,
     add_tag_argument,
+    has_participant,
+    instance_of,
+    named_vms,
     parse_tags,
     scope_tags,
 )
@@ -205,6 +218,10 @@ class VmStatus:
     metrics: dict[str, Any] = field(default_factory=dict)  # load_numbers()
     #: the instance at the row's address, as the EC2 lookup before the read had it (#998)
     instance: str | None = None
+    settings: dict[str, Any] | None = None  # settings_json(), #1163
+    tokens_last_hour: dict[str, Any] | None = None  # tokens_json(), #1108
+    #: refused by README.md §4's "One VM, one row": never shown `stopped` (`mark_stopped`)
+    refused: bool = False
 
     def row(self) -> list[str]:
         return [
@@ -553,6 +570,8 @@ def summarize(row: Mapping[str, str], stdout: str) -> VmStatus:
         st.running_turns = running_turns_json(status.get("sessions"), status.get("running_turns"))
         last = status.get("last_activity")  # only in zab newer than 0.2.3 (ADMIN.md §9 V7)
         st.last_activity = float(last) if iso_time(last) else None
+        st.settings = settings_json(status.get("settings"))  # only in zab 0.2.27 on (#1163)
+        st.tokens_last_hour = tokens_json(status.get("tokens_last_hour"))  # likewise (#1108)
     if not errors and isinstance(checks, list):
         failed = [c for c in checks if not c.get("ok") and not c.get("warning")]
         errors.extend(f"preflight {c.get('name', '?')}: {c.get('detail', '')}" for c in failed)
@@ -578,13 +597,18 @@ def gather_vm(
     *,
     known_hosts: str = str(DEFAULT_KNOWN_HOSTS),
     fallback: bool = True,
+    addresses: Addresses | None = None,
 ) -> VmStatus:
     """One VM's row: read as `READ_USER`, else as `ubuntu` (`as_ubuntu`); without `fallback`
-    (`--read-user-only`), `NOT_READ` instead of the read as `ubuntu`."""
+    (`--read-user-only`), `NOT_READ` instead of the read as `ubuntu`. `addresses`: the EC2
+    lookup's, where a VM named by its instance answers (#917)."""
     try:
-        host = host_of(row)  # the roster's ip; host keys pinned to known_hosts (README.md §0)
-    except ValueError as exc:
-        return VmStatus(slug=slug_of(row), last_error=str(exc))
+        # the address EC2 shows (#917), else the roster's ip; host keys pinned to known_hosts
+        host = host_of(row, addresses)
+    except ValueError as exc:  # a VM named by its instance, unread: unreachable (Codex, #1322)
+        bridge = "unreachable" if instance_of(row) or isinstance(exc, Refused) else "?"
+        refused = isinstance(exc, Refused)
+        return VmStatus(slug=slug_of(row), bridge=bridge, last_error=str(exc), refused=refused)
     res = runner(
         ssh_argv(host, READ_REQUEST, user=READ_USER, known_hosts=known_hosts), timeout_s=180
     )
@@ -610,42 +634,62 @@ def instance_ips(inst: Mapping[str, Any]) -> set[str]:
     ips = {inst.get("PublicIpAddress") or ""}
     for nic in inst.get("NetworkInterfaces") or []:
         ips.add((nic.get("Association") or {}).get("PublicIp") or "")
+        for private in nic.get("PrivateIpAddresses") or []:  # a secondary one's (#917)
+            ips.add((private.get("Association") or {}).get("PublicIp") or "")
     return ips - {""}
 
 
 def ec2_states(
-    regions: set[str], make_ec2: Any = None, *, tag: Scope, ids: dict[str, str] | None = None
-) -> tuple[dict[str, str], str]:
-    """`{public ip: state}` for the workshop's instances, and "" or why the lookup failed (no
+    regions: set[str], make_ec2: Any = None, *, tag: Scope, ids: dict[str, str] | None = None,
+    found: list[Mapping[str, Any]] | None = None, unread: dict[str, str] | None = None,
+) -> tuple[dict[str, str], str]:  # fmt: skip
+    """`{public ip: state}` and `{instance id: state}` in one, for the workshop's instances, and
+    "" or why the lookup failed (no
     boto3, no credential, no permission), in which case the result is partial: a region that
-    fails is said, and the others are still read. One reason for every region is said alone;
-    otherwise each reason names its regions. `ids` gets each address's instance ID.
+    fails is said (`lookup_problem`), and the others are still read. `ids` gets each address's
+    instance ID, `found` each instance with a `participant` tag, whose address SSH tries (#917),
+    and `unread` each region that failed, with why.
 
-    Keyed by address, not by the `participant` tag: after a hand-over the roster's `ip` is a
+    Keyed by instance and address, not by the `participant` tag: after a hand-over the roster's
+    `instance` (or, before #917, its `ip`) is a
     spare's (ORGANIZERS §7.2), whose tag still names the spare, while the participant's broken
     original may be stopped under her name (codex on #220). Only the instance SSH tried can explain
     why SSH failed."""
     states: dict[str, str] = {}
-    failed: dict[str, list[str]] = {}  # why → its regions
+    failed: dict[str, str] = {}  # region → why
     for region in sorted(regions):
         try:
             ec2 = (make_ec2 or Ec2)(region)
             for inst in ec2.find_instances(scope_tags(tag), (*EC2_LABELS, "running")):
+                if isinstance(inst.get("InstanceId"), str):  # never an address: `i-…` (#917)
+                    states[inst["InstanceId"]] = inst["State"]["Name"]
+                if found is not None and has_participant(inst):
+                    found.append(inst)
                 for ip in instance_ips(inst):
                     states[ip] = inst["State"]["Name"]
                     if ids is not None and isinstance(inst.get("InstanceId"), str):
                         ids[ip] = inst["InstanceId"]
         except Exception as exc:  # boto3/botocore errors: say why, read the other regions
-            why = f"{type(exc).__name__}: {first_line(str(exc), 100)}"
-            failed.setdefault(why, []).append(region)
-    if list(failed.values()) == [sorted(regions)]:  # no boto3, no credential: all alike
-        return states, next(iter(failed))
-    return states, "; ".join(f"{why} (in {', '.join(where)})" for why, where in failed.items())
+            failed[region] = f"{type(exc).__name__}: {first_line(str(exc), 100)}"
+    if unread is not None:  # its rows' VMs untold (`Addresses`, #917)
+        unread.update(failed)
+    return states, lookup_problem(regions, failed)
+
+
+def lookup_problem(regions: set[str], failed: Mapping[str, str]) -> str:
+    """Why the lookups of `regions` that `failed` did, region → why, or "": one reason for every
+    region alone (no boto3, no credential), otherwise each reason with its regions."""
+    whys: dict[str, list[str]] = {}
+    for region, why in sorted(failed.items()):
+        whys.setdefault(why, []).append(region)
+    if list(whys.values()) == [sorted(regions)]:
+        return next(iter(whys))
+    return "; ".join(f"{why} (in {', '.join(where)})" for why, where in whys.items())
 
 
 def ec2_label(row: Mapping[str, str], states: dict[str, str]) -> str:
     """`stopped`, `stopping` or `starting` when EC2 says the row's instance is so; else ""."""
-    return EC2_LABELS.get(states.get((row.get("ip") or "").strip(), ""), "")
+    return EC2_LABELS.get(states.get(instance_of(row) or (row.get("ip") or "").strip(), ""), "")
 
 
 def gather_or_down(
@@ -655,17 +699,41 @@ def gather_or_down(
     *,
     known_hosts: str = str(DEFAULT_KNOWN_HOSTS),
     fallback: bool = True,
+    addresses: Addresses | None = None,
 ) -> VmStatus:
     """`gather_vm`, unless EC2 already said the VM is not running (`states`, read first): then
     its row from that state alone, with no SSH attempt (#439)."""
     label = ec2_label(row, states)
     if not label:
-        return gather_vm(row, runner, known_hosts=known_hosts, fallback=fallback)
+        return gather_vm(
+            row, runner, known_hosts=known_hosts, fallback=fallback, addresses=addresses
+        )
+    # a stopped VM two rows name, or a row whose VM can't be told: that, never `stopped`
+    # (README.md §4, "One VM, one row"; Codex round 7 on #1322)
+    if (why := refusal(row, addresses)) is not None:
+        return VmStatus(slug=slug_of(row), bridge="unreachable", last_error=why, refused=True)
     try:
         host = host_of(row)
     except ValueError:
-        host = "-"  # never: EC2 matched the row's ip
+        host = "-"  # a VM named by its instance (#917), which has no address while stopped
     return VmStatus(slug=slug_of(row), host=host, bridge=label)
+
+
+def refusal(row: Mapping[str, str], addresses: Addresses | None) -> str | None:
+    """Why the row is refused by README.md §4's "One VM, one row" (`host_of`'s `Refused`), or
+    None: for a row whose VM EC2 says is stopped, which no SSH tries. The checks are a running
+    VM's (`Addresses.host`), its owner's among them."""
+    if addresses is None:
+        return None
+    try:
+        host_of(row, addresses)
+    except Unchecked as exc:  # for a row named by its instance: stopped, which its state says
+        return None if instance_of(row) else str(exc)
+    except Refused as exc:  # another row's VM too, or tagged as another participant's (#1408)
+        return str(exc)
+    except ValueError:  # EC2's read, for a row named by its instance: its state stands
+        return None
+    return None
 
 
 def mark_stopped(
@@ -673,7 +741,7 @@ def mark_stopped(
 ) -> None:
     """An unreachable VM whose instance is stopped, stopping or starting says so (issue #207)."""
     for st, row in zip(results, rows, strict=True):
-        if st.bridge != "unreachable":
+        if st.bridge != "unreachable" or st.refused:  # a roster conflict stays one (Codex)
             continue
         label = ec2_label(row, states)
         if label:
@@ -725,6 +793,71 @@ def _bounded(value: Any, top: float) -> int | float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     return value if 0 <= value <= top else None  # NaN fails both comparisons
+
+
+#: The five rollout settings a VM's bridge reports (#1163; `zab.admin.kept.KEYS`, which a test
+#: holds equal), and a value as one may read: `!rollout`'s words, or one of their shape that it
+#: never gives, set on the VM by hand (`raw-log=content`), shown as it is
+SETTINGS = ("steer", "multi-party", "raw-log", "unmentioned", "claude-effort")
+#: ... and those a participant may choose on their VM over the default (`chosen`)
+CHOSEN = ("unmentioned",)
+_SETTING = re.compile(r"[a-z]{1,16}")
+
+
+def settings_json(value: Any) -> dict[str, Any] | None:
+    """`zab status --json`'s `settings` for `--json` (#1163): `running`, the defaults the bridge
+    started with, and `file`, the config's now, each with the five keys; `chosen`, what the
+    participant chose on the VM over a default (`unmentioned`, their DM `!unmentioned`), which
+    is what they get where it is set and `bridge.multi_party` is on (SPEC §13.1); each value
+    of `_SETTING`'s shape or null (the VM's owner controls this text, #327), and a map the VM
+    didn't give null; `ready_at`, when `running` was recorded (`iso_time`), null unless a
+    plausible time. Null for a VM whose zab reports none. A null value says nothing, neither
+    agreement nor a difference."""
+    if not isinstance(value, dict):
+        return None
+
+    def kept(found: Any, keys: tuple[str, ...]) -> dict[str, str | None] | None:
+        if not isinstance(found, dict):
+            return None
+        return {k: v if isinstance(v := found.get(k), str) and _SETTING.fullmatch(v) else None
+                for k in keys}  # fmt: skip
+
+    return {
+        "running": kept(value.get("running"), SETTINGS),
+        "ready_at": iso_time(value.get("ready_at")),
+        "chosen": kept(value.get("chosen"), CHOSEN),
+        "file": kept(value.get("file"), SETTINGS),
+    }
+
+
+#: What `zab status --json`'s `tokens_last_hour` has (#1108): the kinds of backend, and each
+#: one's sums beside its `turns` (`zab.core.store`'s `USAGE_BACKENDS` and `USAGE_COUNTS`, which a
+#: test holds equal); and the most turns and tokens that an hour of one VM may plausibly have.
+TOKEN_BACKENDS = ("claude", "codex")
+TOKEN_COUNTS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+MAX_HOUR_TURNS, MAX_HOUR_TOKENS = 10**5, 10**12
+
+
+def tokens_json(value: Any) -> dict[str, dict[str, int | None] | None] | None:
+    """`zab status --json`'s `tokens_last_hour` for `--json` (#1108): for `claude` and `codex`,
+    the turns that ended in the hour before the read and the sums of the tokens recorded for
+    them. The VM's owner controls this text (#327): only these keys are passed on, each a whole
+    number from 0 to its bound, or null, as is a backend the VM gave no map for. Null for a VM
+    whose zab reports none (before 0.2.27, or a log it can't read)."""
+    if not isinstance(value, dict):
+        return None
+
+    def whole(number: Any, top: int) -> int | None:
+        return number if type(number) is int and 0 <= number <= top else None
+
+    out: dict[str, dict[str, int | None] | None] = {}
+    for backend in TOKEN_BACKENDS:
+        found = value.get(backend)
+        out[backend] = None
+        if isinstance(found, dict):
+            out[backend] = {"turns": whole(found.get("turns"), MAX_HOUR_TURNS)}
+            out[backend] |= {k: whole(found.get(k), MAX_HOUR_TOKENS) for k in TOKEN_COUNTS}
+    return out
 
 
 def iso_time(epoch: Any) -> str | None:
@@ -779,6 +912,8 @@ def vm_json(st: VmStatus) -> dict[str, Any]:
         "idle_stop": st.idle_stop,
         "doctor_failures": st.doctor_failures,
         "last_error": st.last_error or None,
+        "settings": st.settings,  # new in #1163: older readers ignore it
+        "tokens_last_hour": st.tokens_last_hour,  # new in #1108: older readers ignore it
     }
 
 
@@ -838,17 +973,29 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
     try:
-        rows = select_rows(load_roster(args.roster), args.only)
+        everyone = load_roster(args.roster)
+        rows = select_rows(everyone, args.only)
     except ValueError as exc:
         print(f"roster: {exc}", file=sys.stderr)
         return 1
     states: dict[str, str] = {}
+    unread: dict[str, str] = {}  # the regions whose read failed → why (Codex round 7 on #1322)
     ids: dict[str, str] = {}  # each address's instance, as the lookup before the reads has it
-    problem = ""
+    found: list[Mapping[str, Any]] = []  # where a VM named by its instance answers (#917)
     if not args.no_ec2:  # first, so that no SSH waits on a VM that isn't running (#439)
-        # the regions of rows with a VM: a row without an `ip` matches no instance
-        launched = {region_of(row) for row in rows if (row.get("ip") or "").strip()}
-        states, problem = ec2_states(launched, tag=scope, ids=ids)
+        # the regions of every row with a VM, `--only` or not, so that a row whose `region` cell
+        # is wrong reads the same either way (#1408); one without `instance` or `ip` matches none
+        launched = {region_of(r) for r in everyone if instance_of(r) or (r.get("ip") or "").strip()}
+        states, _ = ec2_states(launched, tag=scope, ids=ids, found=found, unread=unread)
+    # its regions all read; how every row names its VM, `--only` or not, so that no row is read
+    # on a VM another row names (README.md §4, "One VM, one row"; Codex round 6 on #1322)
+    named = named_vms(everyone)
+    # with `--no-ec2`, a roster that names a VM by its instance has no row whose VM can be told:
+    # each is refused, never read at a stored address (Codex round 7 on #1322)
+    blind = "--no-ec2: EC2 isn't read, so no row's VM can be told" if args.no_ec2 else ""
+    addresses = None if args.no_ec2 and not any(k.startswith("i-") for k in named) else Addresses(
+        lambda: found, "", named, unread=unread, refused=blind, default_region=UNRECORDED_REGION
+    )  # fmt: skip
     results = run_parallel(
         rows,
         lambda row: gather_or_down(
@@ -857,28 +1004,34 @@ def main(argv: list[str] | None = None) -> int:
             states,
             known_hosts=args.known_hosts,
             fallback=not args.read_user_only,
+            addresses=addresses,
         ),
         parallel=args.parallel,
         on_error=lambda row, exc: VmStatus(
             slug=slug_of(row), last_error=f"{type(exc).__name__}: {exc}"
         ),
     )
-    unreachable = [row for row, r in zip(rows, results, strict=True) if r.bridge == "unreachable"]
-    if not unreachable:
-        problem = ""  # the lookup explained nothing SSH needed: no line about it, as before
-    elif not args.no_ec2:
-        if not problem:  # stopped since the first lookup, or stopping while SSH tried
-            again, problem = ec2_states({region_of(row) for row in unreachable}, tag=scope)
-            states = {**states, **again}
+
+    def unreached() -> bool:
+        return any(r.bridge == "unreachable" for r in results)
+
+    problem = ""  # said only where a VM is unreachable that EC2 doesn't explain
+    if not args.no_ec2 and unreached():
+        # stopped since the first lookup, or stopping while SSH tried: each region that one read
+        # is read again, whatever another answered (#1410); one that failed isn't tried again
+        again, _ = ec2_states(launched - set(unread), tag=scope, unread=unread)
+        states = {**states, **again}
         mark_stopped(results, rows, states)
-        if problem:
+        if unreached() and (problem := lookup_problem(launched, unread)):
             print(
                 f"EC2 lookup failed ({problem}): unreachable VMs may be stopped; run with "
                 "`uv run --with boto3` and AWS_PROFILE set, or pass --no-ec2",
                 file=sys.stderr,
             )
     for st, row in zip(results, rows, strict=True):  # the VM each read reached (#998)
-        st.instance = ids.get((row.get("ip") or "").strip())
+        # #917: a row named by its instance is read there alone, its key pinned under it
+        iid, at = instance_of(row), ids.get((row.get("ip") or "").strip())
+        st.instance = (iid if iid in states else None) if iid else at
     results = [r for r in results if r.bridge != NOT_READ]
     if args.json:
         print(json.dumps(fleet_json(results, problem), indent=2))

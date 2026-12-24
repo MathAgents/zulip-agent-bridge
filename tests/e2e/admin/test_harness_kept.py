@@ -1,7 +1,8 @@
 """A18's laptop side (`harness/kept.py`), offline (docs/ADMIN.md §7, §8.4; #356, #358): the
 scripts' argument lists, their tables, the stage of the cutover's O4 (ADMIN §8.4 at v0.2.15)
-through the real `stage_server.py`, the waits of A18 through `settle`, and the bots and the
-sandbox made ready before a rerun, never by an owner change (#758)."""
+through the real `stage_server.py`, the waits of A18 through `settle`, the bots and the
+sandbox made ready before a rerun, never by an owner change (#758), and C3's `!waker` plan as
+push_waker.py prints it (#1088)."""
 
 from __future__ import annotations
 
@@ -22,10 +23,15 @@ import pytest
 
 from e2e.admin.harness import kept, settle
 from e2e.admin.harness import rig as rigs
+from e2e.admin.harness.chat import parse_plan
 from e2e.admin.harness.kept import KINDS, SLUG, TRANSITION_S, Laptop, row_of, table
 from e2e.harness.config import CHECKOUT
 from e2e.harness.secret_files import SecretFileError
 from e2e.harness.vm import Result
+from zab.admin import planning
+from zab.admin.actions import DRY_RUN, Action, Step
+from zab.admin.audit import Head
+from zab.admin.plans import Plan, Requirement
 from zab.zulip.client import ZulipError
 
 IP = "198.51.100.9"
@@ -169,6 +175,91 @@ def test_the_scripts_tables_are_read_by_their_columns(scripts):
         row_of(Result(0, text, ""), "slug")
     with pytest.raises(AssertionError, match="no table"):
         row_of(Result(2, "", "join refused: --identity: expected a private key file"), "slug")
+
+
+def test_c3s_waker_plan_is_read_as_push_waker_prints_it(tmp_path, scripts, monkeypatch, capsys):
+    """C3's check (#1088): this checkout's push_waker.py --config-dir, run as `!waker on
+    zab-test-c` runs it with a fake EC2, beside the first workshop's opt-in already in the
+    config, and its dry run shown in the plan as the bot renders it (`planning.plan_message`).
+    `kept.waker_run` reads zab-test-c's line and e2e2's totals, and nothing else: no entry, no
+    address (the requester's mention is none). With `--show-entry`, which the bots never pass,
+    it reads the entry and its addresses, which A18 fails on."""
+    waker = importlib.import_module("push_waker")  # on the path of `scripts`
+    for name in [n for n in os.environ if n.startswith("AWS_")]:
+        monkeypatch.delenv(name)
+    for name in ("AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"):
+        monkeypatch.setenv(name, os.devnull)  # as `use_profile` sets them: undone after
+    instance, other = "i-0123456789abcdef0", "i-0fedcba9876543210"
+    tags = [{"Key": "workshop", "Value": rigs.E2E2.name}, {"Key": "participant", "Value": SLUG}]
+    vm = {"InstanceId": instance, "State": {"Name": "stopped"}, "Tags": tags}
+    ec2 = SimpleNamespace(describe_instances=lambda **_: {"Reservations": [{"Instances": [vm]}]})
+    arn = f"arn:aws:sts::123456789012:assumed-role/zab-test-admin/{other}"
+    sts = SimpleNamespace(get_caller_identity=lambda: {"Arn": arn})
+    boto3 = SimpleNamespace(
+        client=lambda service, region_name: sts if service == "sts" else ec2,
+        DEFAULT_SESSION=SimpleNamespace(get_credentials=lambda: "the role's"),
+    )
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    roster = tmp_path / "roster.csv"
+    roster.write_text(f"slug,email,ip,region,zulip_user_id\n{SLUG},t2@example.com,{IP},,12\n")
+    (tmp_path / "out" / SLUG).mkdir(parents=True)
+    key = "[api]\nemail=b@example.com\nkey=DECOY\nsite=https://zulip.example.com\n"
+    for kind in KINDS:
+        (tmp_path / "out" / SLUG / f"{kind}.zuliprc").write_text(key)
+    home = tmp_path / "waker"
+    home.mkdir()
+    allow = dict(allow_user_ids=[11], allow_emails=["t@example.com"])
+    bots = [dict(name=f"{kind}-zab-test-b", instance_id=other, zuliprc=f"/w/{kind}.zuliprc",
+                 **allow) for kind in KINDS]  # fmt: skip
+    first = dict(name=rigs.E2E.name, organizers_channel=34, bots=bots)
+    (home / "config.toml").write_text(waker.render_shared([first]))
+    argv = ["--config-dir", str(home), "--workshop", rigs.E2E2.name, "--roster", str(roster)]
+    argv += ["--keys", str(tmp_path / "out"), "--region", "us-east-1"]
+    argv += ["--organizers-channel", "35", "--only", SLUG]
+    assert waker.main(argv) == 0
+    dry = capsys.readouterr().out
+
+    shown = ("python", "push_waker.py", *argv)
+    action = Action("waker", rigs.E2E2.name, 22, ("on", SLUG),
+                    (Step((*shown, "--apply"), shown),), DRY_RUN, (SLUG,), ())  # fmt: skip
+    plan = Plan(42, rigs.E2E2.name, 22, 12, f"!waker on {SLUG}", "planning", 0.0, None, (), "",
+                None, None, None, "", None)  # fmt: skip
+    message = planning.plan_message(plan, action, "3f9a2c" + "ab" * 29, Requirement("change"),
+                                    requester="@_**Zab Tester2|12**", expires=0.0, output=dry,
+                                    head=Head(7, "c" * 64), limit=10000)  # fmt: skip
+    parsed = parse_plan(message.text)
+    assert parsed is not None and "@_**Zab Tester2|12**" in parsed.text
+    got = kept.waker_run(parsed.text)
+    line = f"{SLUG}: {instance}, 2 bots; allowlist 1 Zulip user ID(s), 0 e-mail(s)"
+    assert got.vms == {SLUG: kept.WakerVm(line, (instance,), 2, 1, 0)}, dry  # the ID alone
+    assert got.totals == {(rigs.E2E2.name, 1, 2)}, dry
+    assert (got.entry, got.addresses) == ((), 0), dry
+    assert kept.waker_run(f"{parsed.text}\n{dry}") == got  # an attachment repeats the dry run
+    with pytest.raises(AssertionError, match=f"two lines of {SLUG}: "):
+        kept.waker_run(f"{line}\n{line.replace(', 2 bots;', ', 1 bots;')}")
+    accepted = scripts.aws_common._EMAIL_RE.pattern  # the addresses a roster row may hold
+    assert kept.EMAIL.pattern == accepted.removeprefix("^").removesuffix("$")
+    for address in ("t2@example.com", "alerts!@example.org"):  # Codex round 3 on #1236
+        leak = line.replace(SLUG, address)  # a regression's: counted, never quoted
+        assert kept.addresses(leak) == kept.waker_run(leak).addresses == 1
+        assert kept.addresses(f"{line}\nalso {address}") == 1
+        # A18 counts first (`addresses`): this message is masked, but pytest's traceback would
+        # show `waker_run`'s argument, the text itself (Codex round 4 on #1236)
+        twice = f"{leak}\n{leak.replace(', 2 bots;', ', 1 bots;')}"
+        assert kept.addresses(twice) == 2
+        with pytest.raises(AssertionError, match=r"^two lines of <address>") as two:
+            kept.waker_run(twice)
+        assert "@" not in str(two.value)
+
+    assert waker.main([*argv, "--show-entry"]) == 0
+    entry = kept.waker_run(capsys.readouterr().out)
+    assert (entry.vms, entry.totals) == (got.vms, got.totals)
+    names = (rigs.E2E2.name, f"codex-{SLUG}", f"claude-{SLUG}")
+    assert entry.entry == tuple(f'name = "{name}"' for name in names)
+    assert entry.addresses == 0  # a bound row's entry holds its ID alone (#1459)
+    assert kept.unaddressed("t2@example.com, @_**Zab Tester2|12**") == (
+        "<address>, @_**Zab Tester2|12**"
+    )
 
 
 def test_join_servers_own_table(tmp_path, scripts, capsys):

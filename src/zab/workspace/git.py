@@ -32,12 +32,14 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
+import secrets
 import shutil
 import stat as statmod
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass
 
 from zab.core.types import (
@@ -744,7 +746,21 @@ _SNAPSHOT_IDENTITY = {
     "GIT_AUTHOR_EMAIL": "zab@localhost",
     "GIT_COMMITTER_NAME": "zab",
     "GIT_COMMITTER_EMAIL": "zab@localhost",
+    # empty, which git reads as now: `LocalWorkspace` passes an inherited date through, and the
+    # file server ends a snapshot, or a share for a time, by its commit's date (#1599 item 3)
+    "GIT_AUTHOR_DATE": "",
+    "GIT_COMMITTER_DATE": "",
 }
+#: A linked page brings the rest of its folder, which its images, scripts and data are in, and
+#: at the repository's root itself alone (#1596, the maintainer's answer to its Q2). Compared
+#: without case, as the files host compares extensions (`content_type`, `render.language`).
+PAGE_FOLDER_EXT = frozenset({".html", ".htm", ".md", ".markdown"})
+#: How many of a snapshot's commit's first digits its push names it by (#1606): enough for git to
+#: find it here. An answer's link takes all 40, which are kept off the push's command line.
+PUSHED_AS = 12
+#: A turn snapshot's `Nonce:` line, 256 random bits, as a share's (`zab.tools.share`): a
+#: snapshot of known files can't be computed without it (#1596). Kept nowhere but the commit.
+NONCE_BYTES = 32
 
 
 async def publish_snapshot(
@@ -752,10 +768,12 @@ async def publish_snapshot(
     name: str,
     *,
     github_owner: str,
+    linked: Collection[str],
     file_cap: int = SNAPSHOT_FILE_CAP,
     total_cap: int = SNAPSHOT_TOTAL_CAP,
 ) -> SnapshotRef | None:
-    """Commit the workspace (:func:`snapshot_commit`) and push the ref to GitHub (SPEC §10.7).
+    """Commit what ``linked`` links (:func:`snapshot_commit`) and push the ref to GitHub (SPEC
+    §10.7). Nothing linked means no commit and no push.
 
     Only when ``origin`` has exactly one push destination (its push URLs, else its URLs, as
     configured: ``git push origin`` would go to every one of them; codex on #133) and that is a
@@ -763,23 +781,34 @@ async def publish_snapshot(
     owner's repositories alone, so a snapshot pushed anywhere else could never be linked.
     A ``url.*.insteadOf`` or ``pushInsteadOf`` rule that rewrites that destination means no
     snapshot either (the push would go where the rule says). Nothing is committed for any
-    other origin. The push goes to the remote, ``git push origin
-    refs/zab/turns/<name>:refs/zab/turns/<name>``, so that git resolves it exactly as ``git
+    other origin. The push names the commit made, never the ref here, which may have moved since
+    (only another ref named by those very digits, made here in that moment, would be pushed in
+    its place; #1606), and goes to the remote, ``git push origin <the commit's first digits,
+    PUSHED_AS>:refs/zab/turns/<name>``, so that git resolves it exactly as ``git
     remote get-url --push --all origin`` did (a literal URL would undergo ``pushInsteadOf``
     even where an explicit ``pushurl`` does not; codex on #133); from the checkout, with the
     hardening of :func:`git`, no hooks, no prompts and a ``PUSH_TIMEOUT_S`` bound. The URL is
-    the deploy key alias of ``zab setup-repo``. No branch is pushed. Returns the commit and
+    the deploy key alias of ``zab setup-repo``. No branch is pushed. A name that already has a
+    ref here, a retried completion's, is only looked up on GitHub (:func:`_published`): its
+    commit is returned while GitHub has the ref at it, and otherwise nothing is published, since
+    it may have been revoked there. Returns the commit and
     the repository's name; None on any failure, a failed push included (logged): rendering
     then goes on without snapshot links. Never raises.
     """
-    if not _SNAPSHOT_NAME.fullmatch(name):
+    linked = tuple(linked)
+    if not _SNAPSHOT_NAME.fullmatch(name) or not linked:
         return None
     try:
         origin = await _github_origin(ws)
         if origin is None or origin[0].casefold() != github_owner.casefold():
             return None
         repo = origin[1]
-        sha = await snapshot_commit(ws, name, file_cap=file_cap, total_cap=total_cap)
+        held = await _published(ws, name, origin[2])
+        if held is not None:
+            return SnapshotRef(sha=held, repo=repo) if held else None
+        sha = await snapshot_commit(
+            ws, name, linked=linked, file_cap=file_cap, total_cap=total_cap, fresh=True
+        )
         if sha is None:
             return None
         ref = f"refs/zab/turns/{name}"
@@ -792,7 +821,7 @@ async def publish_snapshot(
                 "--quiet",
                 "--no-verify",
                 "origin",
-                f"{ref}:{ref}",
+                f"{sha[:PUSHED_AS]}:{ref}",
                 cwd=top.stdout.strip() or None,
                 timeout_s=PUSH_TIMEOUT_S,
                 env=_PUSH_ENV,
@@ -812,6 +841,38 @@ async def publish_snapshot(
         logger.warning("snapshot push of %s failed (exit %s): %s", ref, push.exit_code, why)
         return None
     return SnapshotRef(sha=sha, repo=repo)
+
+
+async def _published(ws: Workspace, name: str, remote: str) -> str | None:
+    """What a retried completion does with the ref ``name`` has here (#1606 item 3): its commit
+    when ``remote``, GitHub, has the ref at it, so there is nothing to push; "" for no snapshot,
+    when GitHub hasn't the ref, has another commit there, or can't be read, or when the ref here
+    is symbolic, which zab never makes (asked, since gits differ: up to 2.51 `update-ref
+    --no-deref` replaces a dangling one, from 2.52 it refuses to); None, to commit and
+    push, when there is no ref here. A ref here that couldn't be read is None too:
+    `snapshot_commit`'s ``fresh`` then gives no commit but one it makes, whatever git says of the
+    ref (Codex rounds 1 and 3 on #1641).
+
+    A ref gone from GitHub was revoked, on another VM say (``zab share --revoke`` deletes only
+    its own checkout's), or its push never landed, and git can't tell which. Publishing a revoked
+    answer's files again, under a new link too, is the worse error; the answer keeps the links
+    it has without the file server, as after the push that failed."""
+    top = (await git(ws, "rev-parse", "--show-toplevel")).stdout.strip()
+    ref = f"refs/zab/turns/{name}"
+    if top and (await git(ws, "symbolic-ref", "-q", ref, cwd=top)).exit_code == 0:
+        logger.warning("snapshot %s not published: its ref here is symbolic", ref)
+        return ""
+    here = await _commit_at(ws, ref, top) if top else None
+    if here is None:
+        return None
+    res = await git(ws, "ls-remote", "--refs", remote, ref, cwd=top, timeout_s=60, env=_PUSH_ENV)
+    # the pattern matches a ref's tail: only the ref itself counts
+    pairs = [line.split("\t") for line in res.stdout.split("\n")]
+    if res.exit_code == 0 and [here, ref] in pairs:
+        return here
+    why = "GitHub doesn't have it at this commit" if res.exit_code == 0 else "GitHub can't be read"
+    logger.warning("snapshot %s not published again: %s", ref, why)
+    return ""
 
 
 async def _github_origin(ws: Workspace) -> tuple[str, str, str] | None:
@@ -843,31 +904,44 @@ async def snapshot_commit(
     ws: Workspace,
     name: str,
     *,
+    linked: Collection[str],
     file_cap: int = SNAPSHOT_FILE_CAP,
     total_cap: int = SNAPSHOT_TOTAL_CAP,
+    fresh: bool = False,
 ) -> str | None:
-    """Commit the workspace as it stands under ``refs/zab/turns/<name>`` (SPEC §10.7).
+    """Commit what ``linked`` links of the workspace under ``refs/zab/turns/<name>`` (SPEC
+    §10.7, #1596).
 
-    Tracked changes plus untracked files that ``.gitignore`` does not exclude, minus every
-    denylisted path even when tracked (§11.4), minus untracked files over ``file_cap`` or past
-    ``total_cap``, and minus changed or untracked files with more than one hard link (a link
-    named ``notes.txt`` to a credential file has the credential's contents; the denylist sees
-    only names). Files staged in the real index count as tracked, ignored or large ones too.
-    Built in a temporary index (``GIT_INDEX_FILE``, outside the repository) that
-    starts from HEAD's tree; ``write-tree`` and ``commit-tree`` **without a parent**, so that a
-    push carries no unpublished history (whose commits may hold denylisted files); the ref,
-    created only if absent, keeps it alive. A name that already has a ref returns that commit
-    unchanged, so a retried completion links the same snapshot. The branch, the real index,
-    the stash and the working tree are untouched, and every call carries the hardening of
-    :func:`git`. ``name`` is ``<session id>/<turn row>``. Returns the commit sha; None outside
-    a git repository, for a malformed name, and on any failure (logged by type): rendering
-    then goes on without snapshot links.
+    First the selection: tracked changes plus untracked files that ``.gitignore`` does not
+    exclude, minus every denylisted path even when tracked (§11.4), minus untracked files over
+    ``file_cap`` or past ``total_cap``, and minus changed or untracked files with more than one
+    hard link (a link named ``notes.txt`` to a credential file has the credential's contents;
+    the denylist sees only names). Files staged in the real index count as tracked, ignored or
+    large ones too. Then only what ``linked`` links of it (:func:`_narrowed`): ``linked`` holds
+    canonical paths, absolute with symlinks resolved, as the renderer resolves a message's
+    references (§11.3), and those at or outside the repository's top level link nothing.
+    Nothing linked of the selection means no commit. Built in a temporary index
+    (``GIT_INDEX_FILE``, outside the repository) that starts from HEAD's tree; ``write-tree``
+    and ``commit-tree`` **without a parent**, so that a push carries no unpublished history
+    (whose commits may hold denylisted files), and a ``Nonce:`` line in its message
+    (``NONCE_BYTES`` from :mod:`secrets`), so that no one who has the files can compute the
+    commit; the ref, created only if absent, keeps it alive. A name that already has a ref
+    returns that commit unchanged, whatever ``linked`` is now, or with ``fresh`` None: only a
+    commit made by this call is then returned, so :func:`publish_snapshot` pushes no other. The
+    branch, the real index, the stash and the working tree are untouched, and every call
+    carries the hardening of :func:`git`. ``name`` is ``<session id>/<turn row>``. Returns the
+    commit sha; None outside a git repository, for a malformed
+    name, with nothing linked, with a linked path whose name holds U+FFFD, in a workspace whose
+    root isn't its repository's top level, and on any failure (logged by type): rendering then
+    goes on without snapshot links.
     """
     if not _SNAPSHOT_NAME.fullmatch(name):
         return None
     tmp = await asyncio.to_thread(tempfile.mkdtemp, prefix="zab-snapshot-")
     try:
-        return await _snapshot_commit(ws, name, tmp, file_cap, total_cap)
+        return await _snapshot_commit(
+            ws, name, tmp, file_cap, total_cap, linked=tuple(linked), fresh=fresh
+        )
     except (TimeoutError, OSError) as exc:
         _degrade("snapshot_commit", ws, exc)
         return None
@@ -929,10 +1003,69 @@ def _snapshot_candidate(top: str, rel: str) -> tuple[bool, int]:
     return True, st.st_size
 
 
+async def _linked_paths(ws: Workspace, top: str, linked: Iterable[str]) -> set[str]:
+    """The paths, relative to the top level `top`, of the canonical paths `linked` that lie
+    under it (#1596): the top level itself, and anything outside it, link nothing. The top
+    level is canonicalized as the renderer canonicalizes the paths (`Workspace.realpath`)."""
+    root = (await ws.realpath(top)).rstrip("/")
+    out = set()
+    for path in linked:
+        if not root or not path.startswith(root + "/"):
+            continue
+        rel = posixpath.normpath(path[len(root) + 1 :])
+        if rel not in (".", "..") and not rel.startswith(("../", "/")):
+            out.add(rel)
+    return out
+
+
+#: The index modes of a regular file, the only kind of entry that is a page (#1596).
+_REGULAR_MODES = frozenset({"100644", "100755"})
+
+
+def _narrowed(held: Mapping[str, str], linked: Collection[str]) -> list[str]:
+    """The paths of the selection `held` (path → index mode) that `linked` links (#1596; both
+    relative to the top level, `linked` never the top level itself): a file, itself; a
+    directory, every file of the selection under it; a page of `PAGE_FOLDER_EXT` that the
+    selection holds as a regular file, every file of its folder and below too, but at the top
+    level itself alone, which `under` never reaches. A symlink named as a page (Codex round 1)
+    is no page: the files host serves no symlink. A path the selection doesn't hold brings
+    nothing, a page included."""
+    exact: set[str] = set()
+    folders: set[str] = set()
+    for rel in linked:
+        if rel not in held:
+            folders.add(rel)  # a directory, or nothing the selection holds
+            continue
+        exact.add(rel)
+        folder, base = posixpath.split(rel)
+        page = posixpath.splitext(base)[1].lower() in PAGE_FOLDER_EXT
+        if page and held[rel] in _REGULAR_MODES:
+            folders.add(folder)
+
+    def under(path: str) -> bool:
+        parent = posixpath.dirname(path)
+        while parent:
+            if parent in folders:
+                return True
+            parent = posixpath.dirname(parent)
+        return False
+
+    return [p for p in held if p in exact or under(p)]
+
+
 async def _snapshot_commit(
-    ws: Workspace, name: str, tmp: str, file_cap: int, total_cap: int, *, fork: bool = False
+    ws: Workspace,
+    name: str,
+    tmp: str,
+    file_cap: int,
+    total_cap: int,
+    *,
+    fork: bool = False,
+    linked: Collection[str] = (),
+    fresh: bool = False,
 ) -> str | None:
-    """A turn snapshot (§10.7), or with `fork` a fork base (:func:`fork_base_commit`)."""
+    """A turn snapshot (§10.7) of what `linked` links, or with `fork` a fork base of the whole
+    selection (:func:`fork_base_commit`)."""
     if not await is_git_repo(ws):
         return None
     res = await git(ws, "rev-parse", "--show-toplevel")
@@ -944,7 +1077,13 @@ async def _snapshot_commit(
     # restart) gets the same commit, so links already in Zulip stay a ref tip that the server
     # serves (codex reviews on #133 and #134). A new commit would differ by its timestamp alone.
     if (existing := await _commit_at(ws, ref_name, top)) is not None:
-        return existing
+        return None if fresh else existing
+    if not fork and await ws.realpath(top) != await ws.realpath(ws.root):
+        # The diff's paths are relative to the top level, and the renderers join them to the
+        # workspace's root (`linked_files`): only where the two are one can a turn snapshot
+        # hold what its diff links, and nothing else (Codex round 4 on #1596).
+        logger.warning("snapshot refused: the workspace's root isn't its repository's top level")
+        return None
     head = await git(ws, "rev-parse", "--verify", "-q", "HEAD^{commit}", cwd=top)
     base = head.stdout.strip() if head.exit_code == 0 else ""
     if base and not _SHA_RE.match(base):
@@ -1039,6 +1178,46 @@ async def _snapshot_commit(
     tree = await run("write-tree")
     if tree is None or not _SHA_RE.match(tree.stdout.strip()):
         return None
+    if not fork:
+        # Only what the answer and its diff link, of that selection (#1596): the index is
+        # emptied and given back, from the selection's tree, exactly the paths kept, then
+        # listed again, so that nothing else can be in the commit. Fail closed: git's names
+        # reach us decoded with replacement characters, so `\xff` and a real `\ufffd` read
+        # alike, and one could pass for the other: the mode of a page (Codex round 2), or a
+        # new file for a directory (round 3). A linked path with U+FFFD means no commit: one
+        # without it names at most one entry of the selection, with its own mode and folders,
+        # so a name of the selection with U+FFFD comes only from under a linked folder. And a
+        # listing that differs from the paths kept means no commit (review of #1604).
+        selected = await run("ls-files", "-s", "-z")  # `<mode> <id> <stage>\t<path>` each
+        if selected is None:
+            return None
+        modes: dict[str, str] = {}
+        for entry in _nul_list(selected.stdout):
+            meta, _, path = entry.partition("\t")
+            modes[path] = meta.split(" ", 1)[0]
+        wanted = await _linked_paths(ws, top, linked)
+        if any("�" in path for path in wanted):
+            logger.warning("snapshot refused: a name git printed with a replacement character")
+            return None
+        keep = _narrowed(modes, wanted)
+        if not keep:
+            return None  # nothing linked: no commit, and no push
+        if await run("read-tree", "--empty") is None:
+            return None
+        spec = os.path.join(tmp, "paths")
+        await asyncio.to_thread(_write, spec, "\0".join(keep) + "\0")
+        # `--` after the tree: a file of the working tree named as the tree would make it
+        # ambiguous, and git would refuse (an ignored one can be, as nothing of the tree)
+        given = [f"--pathspec-from-file={spec}", "--pathspec-file-nul", tree.stdout.strip(), "--"]
+        if await run("reset", "-q", *given) is None:
+            return None
+        held = await run("ls-files", "-z")
+        if held is None or set(_nul_list(held.stdout)) != set(keep):
+            logger.warning("snapshot refused: the narrowed index holds other paths")
+            return None
+        tree = await run("write-tree")
+        if tree is None or not _SHA_RE.match(tree.stdout.strip()):
+            return None
     if fork:
         # HEAD as the parent: the fork's branch merges back like any other branch (#202)
         message = f"zab fork base {name}\n\nWorking tree on {base}"
@@ -1046,15 +1225,21 @@ async def _snapshot_commit(
     else:
         # No parent: pushing the snapshot must not upload the checkout's unpublished history,
         # whose commits may hold the very files the denylist leaves out of the tree (codex #133).
-        message = f"zab turn snapshot {name}" + (f"\n\nWorking tree on {base}" if base else "")
+        # A nonce, as a share's: the commit can't be computed from the files (#1596).
+        lines = f"Working tree on {base}\n" if base else ""
+        message = f"zab turn snapshot {name}\n\n{lines}Nonce: {secrets.token_hex(NONCE_BYTES)}"
         parent = []
+    # in a file of `tmp`, which only this user can read: another user of the machine can read a
+    # command line, and the nonce in it (#1606 item 8)
+    said = os.path.join(tmp, "message")
+    await asyncio.to_thread(_write, said, message + "\n")
     commit = await git(
         ws,
         "commit-tree",
         tree.stdout.strip(),
         *parent,
-        "-m",
-        message,
+        "-F",
+        said,
         cwd=top,
         env=_SNAPSHOT_IDENTITY,
     )
@@ -1063,10 +1248,11 @@ async def _snapshot_commit(
         return None
     # Create-only (an empty old value): a concurrent publication of the same name keeps its
     # commit, and this one adopts it.
-    ref = await git(ws, "update-ref", ref_name, sha, "", cwd=top)
+    # the ref itself, never a branch that a dangling symbolic ref names (Codex round 5 on #1641)
+    ref = await git(ws, "update-ref", "--no-deref", ref_name, sha, "", cwd=top)
     if ref.exit_code == 0:
         return sha
-    return await _commit_at(ws, ref_name, top)
+    return None if fresh else await _commit_at(ws, ref_name, top)
 
 
 async def _snapshot_ref(ws: Workspace, name: str, top: str) -> str | None:

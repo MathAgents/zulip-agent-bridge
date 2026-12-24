@@ -31,8 +31,12 @@ def is_bridge_child(pgid: int) -> bool:
 
 
 def leader_identity(pgid: int, native_id: str, binary: str) -> str | None:
-    """Refuse unknown/nonmatching leaders without signalling (Linux and macOS)."""
-    if pgid <= 1 or pgid == os.getpgrp() or is_bridge_child(pgid):
+    """Refuse unknown/nonmatching leaders without signalling (Linux and macOS). A stored value
+    that can't be a process group is refused without looking it up: from 2^31 on, `getpgid`
+    raised `OverflowError`, which ended the recovery (#1387)."""
+    if type(pgid) is not int or not 1 < pgid < 2**31:
+        return None
+    if pgid == os.getpgrp() or is_bridge_child(pgid):
         return None
     try:
         if os.getpgid(pgid) != pgid or os.getsid(pgid) != pgid:

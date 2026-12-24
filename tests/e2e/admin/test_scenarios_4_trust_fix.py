@@ -27,7 +27,9 @@ rollout fix them, the older `ca-certificates` and the expired Macaulay2 apt sour
   as it ended. A row whose step names apt's lock, unattended upgrades soon after the VM's
   start (`zab-test-a`'s most likely), is sent again some minutes later, as an organizer would;
   the first apply's own changes are checked on its row, since a later one reads them
-  `current`. Then EC2 shows `zab-test-a` stopped again.
+  `current`. Then EC2 shows `zab-test-a` stopped again. The report's notes keep `zab-test-a`'s
+  dry-run `check` cell whole, and its `done:` line, which says where the apply reached it
+  (#1342), each address in them written `<address>`.
 - **On the VM,** as `ubuntu` over the fleet's SSH from the server: Claude Code's managed settings
   hold `CLAUDE_CODE_CERT_STORE=system` in their `env`, and no idle-stop hold is left.
 - **Then `!trust-fix zab-test-b`:** its dry run reads `ok` under `check`, with nothing it
@@ -50,7 +52,7 @@ from typing import Any
 
 import pytest
 
-from e2e.admin.conftest import requires
+from e2e.admin.conftest import masked, requires
 from e2e.admin.harness.chat import Plan, Talk, status_rows, table
 from e2e.admin.harness.rig import E2E
 from e2e.admin.harness.settle import until
@@ -74,8 +76,9 @@ UNSET = (
     "d = json.loads(p.read_text()); d.get('env', {}).pop('CLAUDE_CODE_CERT_STORE', None); "
     "p.write_text(json.dumps(d)); print(json.dumps(d))"
 )
-#: A `claude store` cell with step 5's work to do (`trust_fix_remote.step_claude`).
-WOULD = ": would set system"
+#: What a `claude store` cell says of a key that step 5 has to set (`trust_fix_remote.step_claude`):
+#: `CLAUDE_CODE_CERT_STORE`, and after it `DISABLE_UPDATES`, on a VM without it (#1413).
+WOULD = re.compile(r": would set (system|1)(?=;|$)")
 
 
 def rows(text: str) -> dict[str, dict[str, str]]:
@@ -118,29 +121,38 @@ async def until_fixed(
     for n in range(TRIES):
         if DONE.fullmatch(row["check"]) or APT_LOCK not in json.dumps(row):
             break
-        scenario.notes.append(f"{slug} waited on apt's lock (try {n + 1}): {row}")
+        scenario.notes.append(masked(f"{slug} waited on apt's lock (try {n + 1}): {row}"))
         await asyncio.sleep(AGAIN_S)
         again = await plan_of(t, f"!trust-fix {slug}", [slug])
         _, text = await t.approve(again)
         row = rows(text)[slug]
-        scenario.notes.append(f"{slug}'s apply again: {changed(row)}")
+        scenario.notes.append(masked(f"{slug}'s apply again: {changed(row)}"))
     return row
+
+
+def done_line(text: str, slug: str) -> str:
+    """The apply's `done: <slug> (<where it reached the VM>): …` line, as `slug` ended
+    (`trust_fix.done_line`), or "" without one."""
+    found = re.search(rf"^done: {re.escape(slug)} \(.*$", text, re.M)
+    return found.group(0) if found else ""
 
 
 def store_after(cell: str) -> str:
     """The first apply's `claude store` cell that follows from the dry run's (`step_claude`):
-    `<value>: would set system` becomes `<value> -> system`; `system, current` stays."""
-    if cell == "system, current":
-        return cell
-    assert cell.endswith(WOULD), f"a `claude store` cell that no apply sets: {cell}"
-    return f"{cell.removesuffix(WOULD)} -> system"
+    each `<value>: would set system` or `1` becomes `<value> -> system` or `1`; `system, current`
+    stays."""
+    after = WOULD.sub(r" -> \1", cell)
+    known = after != cell or cell == "system, current"
+    assert known, f"a `claude store` cell that no apply sets: {cell}"
+    return after
 
 
 def planned(row: dict[str, str]) -> str:
     """`zab-test-b`'s dry-run row, once its key is out (`UNSET`): `FAILED` under `check`, and
     step 5 with its work to do. The first apply's `claude store` cell that follows from it."""
     assert row["check"] == "FAILED", f"{B}'s dry run: {row}"
-    assert row["claude store"].endswith(WOULD), f"step 5 has nothing to do on {B}: {row}"
+    todo = WOULD.search(row["claude store"])  # the store's own key first: `UNSET` took it out
+    assert todo and todo.group(1) == "system", f"step 5 has no store to set on {B}: {row}"
     return store_after(row["claude store"])
 
 
@@ -178,7 +190,9 @@ async def test_a24_the_trust_fix_as_a_plan(scenario, tester, rigged, server, aws
     unset(server, ip_of(server, B))
     plan = await plan_of(t, "!trust-fix all", [A, B])
     shown = rows(plan.text)
-    assert shown[A]["check"].startswith("not reached: "), shown[A]
+    stopped = shown.get(A, {}).get("check", "")  # whole, in the notes (#1342)
+    scenario.notes.append(f"{A}'s dry run, stopped: {masked(stopped) or 'no row'}")
+    assert stopped.startswith("not reached: "), f"{A}'s check: {stopped!r}"
     shown_status = status_rows(plan.text)
     assert shown_status.get(A, {}).get("state") == "stopped", plan.text[-1500:]
     assert shown_status[A]["power"] == "start, then stop", shown_status  # #995
@@ -197,10 +211,12 @@ async def test_a24_the_trust_fix_as_a_plan(scenario, tester, rigged, server, aws
     )
     assert text.startswith(heads), text.split("\n")[0]
     done = rows(text)
+    # where the apply reached the VM it started, its address written `<address>` (#1342)
+    scenario.notes.append(f"{A}'s apply: {masked(done_line(text, A)) or 'no done: line'}")
     assert done[A]["power"] == "started, stopped again", done[A]  # #995
     assert done[B]["power"] == "running", done[B]
     assert f"\ndone: {B} (" in text and f"\ndone: {A} (" in text, text[-1500:]  # as each ended
-    scenario.notes.append(f"{B}'s apply: {changed(done[B])}")
+    scenario.notes.append(masked(f"{B}'s apply: {changed(done[B])}"))
     fixed_rows(done[B], await until_fixed(t, scenario, done[B]), store=store)
     last = await until_fixed(t, scenario, done[A], A)  # started again for each rerun
     assert DONE.fullmatch(last["check"]), f"{A}'s row after the apply: {last}"

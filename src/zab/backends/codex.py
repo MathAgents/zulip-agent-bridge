@@ -11,20 +11,21 @@ import shlex
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from zab import pins
 from zab.backends.codex_events import EventMapper, error_info, item_info, turn_summary
-from zab.backends.codex_rpc import CodexRpc, RpcError
+from zab.backends.codex_rpc import CodexRpc, Recheck, RpcError
 from zab.backends.codex_settings import ModelCatalog
 from zab.backends.codex_usage import snapshot
 from zab.config import BackendConfig
 from zab.core import presentation as view
 from zab.core import types as t
 from zab.core.reason import must_verify
+from zab.core.settings import reset_fields, with_resets
+from zab.core.watchdog import waiting
 from zab.render.redact import redact_secrets
 
 PIN = pins.CODEX_VERSION  # zab/pins.py: the release moves it, a rollout applies it (SPEC §8.3)
@@ -36,9 +37,17 @@ PIN = pins.CODEX_VERSION  # zab/pins.py: the release moves it, a rollout applies
 REFUSED = (
     "Codex thread is already loaded with an unverified git identity, by another client such "
     "as a terminal's codex, or by this bridge before it restarted: quit that client if any, "
-    "wait a minute after any turn there ends, then send !status or !attach again (or restart "
-    "the app-server when all its turns are idle)"
+    "wait a minute after any turn there ends, then send !status, or the !attach or !fork again "
+    "(or restart the app-server when all its turns are idle)"
 )
+#: A turn that isn't sent, since the thread's load closed before it could be (`start_turn`)
+CLOSED = "Codex closed this session's thread before your message went in; use !status to retry."
+#: How long a thread's next use waits for the app-server to finish closing it (`_until_closed`,
+#: #1646), and how often it looks. A turn's start waits under the admission gate's lock, for which
+#: `zab gate close` waits `admission.CLOSE_WAIT_S` (60 s): well under that.
+CLOSING_WAIT_S, CLOSING_LOOK_S = 30.0, 1.0
+#: Threads asked of `thread/list` at once, as #858's probe asked, live (DECISIONS, 2026-11-05).
+THREAD_PAGE = 100
 SOURCES = [
     "cli",
     "vscode",
@@ -88,12 +97,39 @@ SIDE_MCP_PAGES = 10
 #: below the thread the stop follows them, and how many threads it reads at a time.
 SUBAGENT_STOP_S, SUBAGENT_LIST_LIMIT, SUBAGENT_MAX_DEPTH = 10.0, 100, 8
 SUBAGENT_READS = 8
-DECISIONS = {
-    t.ApprovalDecision.ACCEPT: "accept",
-    t.ApprovalDecision.ACCEPT_FOR_SESSION: "acceptForSession",
-    t.ApprovalDecision.DECLINE: "decline",
-    t.ApprovalDecision.CANCEL: "cancel",
-}
+#: The one approval policy the bridge sends Codex (SPEC §7.6, #1520): no turn of its own asks
+#: before it runs a command.
+NEVER = "never"
+#: What a session with another policy gets, instead of running without asking (`never_asks`):
+#: why, what the bridge didn't do, and how to go on.
+ASKS = (
+    "This session's approval policy is {policy}, but zab no longer lets Codex ask you before it "
+    "runs commands: the policy has to be `never`. So the bridge {outcome}"
+)
+GO_ON = "that starts a session in which Codex runs commands without asking you."
+NOT_STARTED = (
+    f"started nothing. Mention me with `!new --approval never` and your message: {GO_ON} If you "
+    "didn't choose the policy with `--approval`, this agent's config does: whoever set it up can "
+    'write `approval = "never"` there.'
+)
+NOT_FORKED = f"made no fork. Mention me with `!new --approval never` in a new topic: {GO_ON}"
+NOT_RUN = (
+    "ran nothing, and Codex didn't get your message. Mention me with `!new --approval never` and "
+    f"the message in a new topic, or here after `!detach`: {GO_ON} `!session` shows how to go on "
+    "with this one in a terminal."
+)
+
+
+def never_asks(approval: str | None, outcome: str, refusal: type[Exception]) -> str:
+    """`NEVER`, for a session whose policy it is. One set to another, or to none (`""`: Codex's
+    own setting then holds, which may be to ask), is refused: run without asking, it would do
+    what its owner had forbidden (SPEC §7.6, §12; #1520). `approval` is the one zab stores, never
+    the one Codex reports for the thread, which another client can change between the report and
+    the request (Codex rounds 1 and 2 on #1727)."""
+    if approval == NEVER:
+        return NEVER
+    policy = view.code(approval[:40]) if approval else "none (Codex's own setting holds)"
+    raise refusal(ASKS.format(policy=policy, outcome=outcome))
 
 
 def device_code_reply(url: str, code: str) -> str:
@@ -108,6 +144,26 @@ def device_code_reply(url: str, code: str) -> str:
     )
 
 
+def refused_as_closing(exc: RpcError, native_id: str) -> bool:
+    """Whether the app-server refused `thread/resume` because it is closing that very thread
+    (seen on the test VM on 2026-12-23, the pin 0.177.3, #1646). `-32600` alone covers many
+    refusals."""
+    return (
+        exc.method == "thread/resume"
+        and exc.code == -32600
+        and str(exc).startswith(f"thread {native_id} is closing;")
+    )
+
+
+@dataclass
+class Closing:
+    """One close of a thread that its next uses wait for (`_until_closed`, #1646), and what
+    those that still wait say once it is no longer noted: that it closed, unless one of them
+    gave up."""
+
+    ended: str = "closed"
+
+
 class CodexBackend:
     kind = "codex"
 
@@ -119,7 +175,6 @@ class CodexBackend:
         )
         self.capabilities = t.Capabilities(
             steer=True,
-            approvals=True,
             live_attach=config.connect == "daemon",
             rename=True,
             fork=True,  # thread/fork, verified on 0.157.1 (#202, DECISIONS 2026-10-10)
@@ -140,20 +195,31 @@ class CodexBackend:
         self.defaults: dict[str, t.SessionSettings] = {}
         self.catalog = ModelCatalog()
         self.observed: dict[str, t.SessionSettings] = {}
-        # The approval and sandbox a thread's start or resume reported, for a fork whose parent
-        # has no explicit ones: a native fork inherits neither (#202, DECISIONS 2026-10-10).
-        self.policies: dict[str, t.SessionSettings] = {}
+        # The sandbox a thread's start or resume reported, for a fork whose parent has no
+        # explicit one: a native fork inherits none (#202, DECISIONS 2026-10-10).
+        self.sandboxes: dict[str, str | None] = {}
         self.settings_pending: dict[str, t.SessionSettings] = {}
+        # The threads this backend started: only their defaults (`_remember_defaults`) are known
+        # to be Codex's own, not what an older thread last ran on (#1588)
+        self.created: set[str] = set()
         self.specs: dict[str, t.SessionSpec] = {}
         self.pending_context: dict[str, str] = {}
         self.own_turns: set[tuple[str, str]] = set()
         self.starting: set[str] = set()
         self.load_locks: dict[str, asyncio.Lock] = {}  # `_loading`
+        # The threads whose resume was refused as closing and that nothing has shown closed yet
+        # (#1646): opened unloaded, and waited for at their next use (`_until_closed`). Whatever
+        # shows one closed drops it: `thread/closed`, a read `notLoaded`, a resume accepted
+        self.closing: dict[str, Closing] = {}
         # The threads this connection sent `thread/resume` for, the identity check passed
         # (#632): a load that failed after it, or was cancelled, is retried as the bridge's own.
         # Also the threads it started or forked, which nothing else vouches for once `!attach`
         # passes no record (#830). Each with the identity it sent (`identity_marker`).
         self.resumed: dict[str, dict[str, str] | str] = {}
+        # The threads whose last resume was answered and of which no `thread/closed` was handled
+        # since: one handled before the answer tells of an earlier load (`_resume`, #1626). Not
+        # `resumed`, which that one drops too: a terminal may have made the load that answers
+        self.answered: set[str] = set()
         # The threads whose identity `_load` reported (`_announce`) in this process
         self.announced: set[str] = set()
         # The run of the app-server this connection reaches (`app_server_instance`, #830): a
@@ -161,9 +227,7 @@ class CodexBackend:
         self.instance: str | None = None
         self.pending_requests: dict[str, list[dict[str, Any]]] = {}
         self.client_ids: set[str] = set()
-        self.requests: dict[str, tuple[Any, str]] = {}
         self.usage_observations: dict[str, tuple[dict[str, Any], float]] = {}
-        self.epoch = ""
         self.login_events: asyncio.Queue[dict[str, Any] | None] | None = None
 
     async def start(self) -> None:
@@ -199,7 +263,6 @@ class CodexBackend:
                 self.resumed.clear()  # a new connection: whatever is loaded is checked again
                 self.mapper.reconnected()  # sub-agents' states: unknown now (#660)
                 self.catalog = ModelCatalog()
-                self.epoch = uuid4().hex
                 self.ready.set()
                 delay = 1
                 self.queue.put_nowait(t.BackendStatus(session_id="", up=True))
@@ -208,7 +271,7 @@ class CodexBackend:
                     if "disconnected" in message:
                         raise t.BackendUnavailable(message["disconnected"])
                     if "id" in message:
-                        await self._approval(message)
+                        await self._asked(message)
                     elif (side := message.get("params", {}).get("threadId")) in self.side:
                         self.side[side].put_nowait(message)  # a side question's (#716)
                     elif side in self.side_ended:
@@ -219,9 +282,7 @@ class CodexBackend:
                         self.observed[p["threadId"]] = t.SessionSettings(
                             model=values["model"], effort=values.get("effort")
                         )
-                        self._remember_policy(
-                            p["threadId"], values.get("approvalPolicy"), values.get("sandboxPolicy")
-                        )
+                        self._remember_sandbox(p["threadId"], values.get("sandboxPolicy"))
                     elif message["method"] == "account/login/completed":
                         if self.login_events is not None:
                             self.login_events.put_nowait(message["params"])
@@ -229,12 +290,6 @@ class CodexBackend:
                         raw_id = message["params"]["requestId"]
                         for pending in self.pending_requests.values():
                             pending[:] = [m for m in pending if m["id"] != raw_id]
-                        for key, (rid, sid) in list(self.requests.items()):
-                            if raw_id == rid:
-                                self.requests.pop(key)
-                                self.queue.put_nowait(
-                                    t.ApprovalResolved(session_id=sid, request_id=key)
-                                )
                     else:
                         if message["method"] == "thread/tokenUsage/updated":
                             params = message["params"]
@@ -244,6 +299,8 @@ class CodexBackend:
                             )
                         elif message["method"] == "thread/closed":  # unloaded: no longer ours
                             self.resumed.pop(message["params"]["threadId"], None)
+                            self.answered.discard(message["params"]["threadId"])
+                            self.closing.pop(message["params"]["threadId"], None)
                         for event in self.mapper.notification(
                             message["method"], message.get("params", {})
                         ):
@@ -271,9 +328,6 @@ class CodexBackend:
                     self.login_events.put_nowait(None)
                 self.ready.clear()
                 self.rpc = None
-                for key, (_, sid) in self.requests.items():
-                    self.queue.put_nowait(t.ApprovalResolved(session_id=sid, request_id=key))
-                self.requests.clear()
                 self.pending_requests.clear()
                 await rpc.close()
             await asyncio.sleep(delay * random.uniform(0.8, 1.2))  # noqa: S311
@@ -302,65 +356,51 @@ class CodexBackend:
             raise t.BackendUnavailable("Codex daemon unavailable")
         return await self.rpc.call(method, params)
 
-    async def _kept_call(self, method: str, **params: Any) -> dict[str, Any]:
+    async def _start_call(self, recheck: Recheck, **params: Any) -> dict[str, Any]:
+        """`_call` of a `turn/start`, with what must still hold when it is sent again."""
+        if not self.rpc or not self.rpc.up:
+            raise t.BackendUnavailable("Codex daemon unavailable")
+        return await self.rpc.call("turn/start", params, recheck=recheck)
+
+    async def _kept_call(
+        self, method: str, recheck: Recheck | None = None, **params: Any
+    ) -> dict[str, Any]:
         """`_call` without the RPC's deadline: a side question's fork or turn, whose answer
         `_kept` cleans up however late it comes (codex round 4 on #739)."""
         if not self.rpc or not self.rpc.up:
             raise t.BackendUnavailable("Codex daemon unavailable")
-        return await self.rpc.call(method, params, keep=True)
+        return await self.rpc.call(method, params, keep=True, recheck=recheck)
 
-    async def _approval(self, message: dict[str, Any]) -> None:
+    async def _asked(self, message: dict[str, Any]) -> None:
+        """A request of Codex's to its client (SPEC §7.6, §8.5): none is passed on to Zulip. One
+        of the bridge's own turn is declined, an approval among them, which a turn begun before
+        #1520 may still ask for. One of any other turn is its own client's to answer."""
         assert self.rpc
         method, p = message["method"], message.get("params", {})
         sid, tid = p.get("threadId", ""), p.get("turnId", "")
-        if sid in self.side or sid in self.side_ended:  # a side question never asks (#716)
-            if method in (
-                "item/commandExecution/requestApproval",
-                "item/fileChange/requestApproval",
-            ):
-                await self.rpc.send({"id": message["id"], "result": {"decision": "decline"}})
-            else:
-                error = {"code": -32601, "message": "not supported by zab"}
-                await self.rpc.send({"id": message["id"], "error": error})
-            if sid in self.side:  # declined, never shown; one after the answer, too
-                self.side[sid].put_nowait({"method": "zab/declined", "params": {"request": method}})
-            return
-        if not (self.config.answer_external_approvals or (sid, tid) in self.own_turns):
+        side = sid in self.side or sid in self.side_ended  # a side question never asks (#716)
+        if not side and (sid, tid) not in self.own_turns:
             if sid in self.starting:
                 self.pending_requests.setdefault(sid, []).append(message)
             return
-        if method not in (
-            "item/commandExecution/requestApproval",
-            "item/fileChange/requestApproval",
-        ):
-            await self.rpc.send(
-                {"id": message["id"], "error": {"code": -32601, "message": "not supported by zab"}}
-            )
-            self.queue.put_nowait(  # nothing failed for the user: information (#677)
-                t.Notice(
-                    session_id=sid,
-                    level="info",
-                    message="Codex asked for something the bridge can't do from Zulip "
-                    f"({view.code(str(method))}), so the bridge declined it. Codex was told and "
-                    "can carry on.",
-                )
-            )
+        answer: dict[str, Any] = {"error": {"code": -32601, "message": "not supported by zab"}}
+        if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            answer = {"result": {"decision": "decline"}}
+        await self.rpc.send({"id": message["id"], **answer})
+        if sid in self.side:  # declined, never shown; one after the answer, too
+            self.side[sid].put_nowait({"method": "zab/declined", "params": {"request": method}})
+        if side:
             return
-        key = f"{self.name}:{self.epoch}:{message['id']}"
-        self.requests[key] = message["id"], sid
-        item = self.mapper.items.get(p.get("itemId"))
-        command = method == "item/commandExecution/requestApproval"
-        self.queue.put_nowait(
-            t.ApprovalRequested(
+        logging.getLogger(__name__).warning(
+            "Codex asked (%s) in a turn of the bridge's: declined", method, extra={"session": sid}
+        )
+        self.queue.put_nowait(  # nothing failed for the user: information (#677)
+            t.Notice(
                 session_id=sid,
-                turn_id=tid,
-                request_id=key,
-                kind="command" if command else "file_change",
-                summary=p.get("command") or (item.title if item else "edit files"),
-                detail="\n".join(
-                    filter(None, [p.get("cwd"), p.get("reason"), item.detail if item else None])
-                ),
-                decisions=tuple(DECISIONS),
+                level="info",
+                message="Codex asked for something the bridge can't do from Zulip "
+                f"({view.code(str(method))}), so the bridge declined it. Codex was told and "
+                "can carry on.",
             )
         )
 
@@ -384,8 +424,9 @@ class CodexBackend:
         return identity_config(spec, result["config"].get("shell_environment_policy") or {})
 
     async def create_session(self, spec: t.SessionSpec) -> t.SessionInfo:
+        never_asks(spec.settings.approval, NOT_STARTED, ValueError)
         if spec.settings.model is not None or spec.settings.effort is not None:
-            if await self.catalog.load(self) is not None:
+            if await self.catalog.load_for(self, spec.settings.model) is not None:
                 self.catalog.validate(spec.settings, t.SessionSettings(), t.SessionSettings())
         params = {
             "config": await self._identity_config(spec),
@@ -406,6 +447,7 @@ class CodexBackend:
         info = self._info(response["thread"], spec.settings)
         self.resumed[info.native_id] = identity_marker(spec)  # loaded by this connection
         self.settings[info.native_id] = spec.settings
+        self.created.add(info.native_id)
         self._remember_defaults(info.native_id, response, spec.settings)
         self.specs[info.native_id] = spec
         self.mapper.totals[info.native_id] = {}
@@ -425,7 +467,14 @@ class CodexBackend:
         `interrupted`: the snapshot a resume would give. The thread joins `mapper.closed`,
         which `start_turn`, `fork_session`, `side_question` and `update_settings` load first
         (`_load`). A read that fails, or a turn in progress (another client loaded it
-        meanwhile), resumes it now, as before."""
+        meanwhile), resumes it now, as before.
+
+        A thread the app-server is closing, idle and without a client for a minute, as after a
+        restart of the bridge alone, still reads loaded, and its resume is refused
+        (`refused_as_closing`, #1646). It is opened as an unloaded one, at once: the resume isn't
+        sent again, and the round of the other sessions' reopens doesn't wait. Another open while
+        it closes, a reopen or an `!attach`, finds it loaded with no record to vouch for it, and
+        is refused (§5.5)."""
         async with self._loading(native_id):
             return await self._open(native_id, spec)
 
@@ -435,16 +484,59 @@ class CodexBackend:
         were it still in `mapper.closed`, refuse it as another client's."""
         return self.load_locks.setdefault(native_id, asyncio.Lock())
 
-    async def _load(self, native_id: str, spec: t.SessionSpec) -> None:
+    async def _load(self, native_id: str, spec: t.SessionSpec, *, wait: bool = True) -> None:
         """At its next use, load a thread `open_session` read unloaded or the server closed,
         then report the identity it is now loaded with (`_announce`), at once: whatever its
         caller does next may fail (a refused `!effort`, a fork without a completed turn, a
         `turn/start` error), and the thread's later uses load nothing, so nothing else would
-        report it (codex round 2 on #818). A settings change reports again after it."""
+        report it (codex round 2 on #818). A settings change reports again after it.
+
+        `wait`: for a thread still closing (`_until_closed`), before the lock, so that a load
+        that doesn't wait isn't held up by one that does. A `!fork` doesn't (`fork_session`)."""
+        if wait:
+            await self._until_closed(native_id)
         async with self._loading(native_id):
             if native_id in self.mapper.closed:
                 await self._resume(native_id, spec)
                 self._announce(native_id, self.settings[native_id])
+
+    async def _until_closed(self, native_id: str) -> None:
+        """Wait, `CLOSING_WAIT_S` at most, for a thread opened while the app-server was closing
+        it (#1646) to read `notLoaded`, or for its `thread/closed`. No resume has been sent for
+        this use yet. Whatever ends the wait, `_resume` then checks the thread as one of unknown
+        identity (§5.5): still closing, or loaded by another client since, it is refused, and
+        `!status` tries again.
+
+        Uses that wait side by side, a turn and a `!btw`, stop together: the first to give up
+        ends the wait of all, and each logs why. A thread whose first read says `notLoaded` had
+        closed before this use: nothing was waited for, and nothing is logged."""
+        if (close := self.closing.get(native_id)) is None:
+            return
+        started, looked, outcome = time.monotonic(), False, None
+        try:
+            async with asyncio.timeout(CLOSING_WAIT_S):  # a read that stalls included
+                while native_id in self.closing:
+                    if self._unloaded(await self._read(native_id)):
+                        outcome = "closed"
+                        break
+                    looked = True
+                    await waiting(asyncio.sleep(CLOSING_LOOK_S))
+        except TimeoutError:
+            if native_id in self.closing:  # its `thread/closed` may have come while a read stalled
+                close.ended = "not closed"
+        except RpcError:
+            outcome = "unknown, its read was refused"
+            if native_id in self.closing:
+                close.ended = outcome
+        self.closing.pop(native_id, None)
+        if outcome == "closed" and not looked:
+            return
+        logging.getLogger(__name__).info(
+            "Waited %.1f s for thread %s to close: %s",
+            time.monotonic() - started,
+            native_id,
+            outcome or close.ended,
+        )
 
     def _announce(self, native_id: str, settings: t.SessionSettings) -> None:
         """`SessionChanged` with the session's settings, which the core persists: after the
@@ -455,42 +547,71 @@ class CodexBackend:
         self.announced.add(native_id)
         self.queue.put_nowait(t.SessionChanged(session_id=native_id, settings=settings))
 
+    async def _read(self, native_id: str) -> dict[str, Any]:
+        """The thread without its turns, which loads nothing."""
+        return (await self._call("thread/read", threadId=native_id, includeTurns=False))["thread"]
+
+    @staticmethod
+    def _unloaded(thread: dict[str, Any]) -> bool:
+        return (thread.get("status") or {}).get("type") == "notLoaded"
+
+    async def _ended_turns(self, native_id: str) -> list[dict[str, Any]] | None:
+        """The thread's last turns, which reading loads nothing for; None if one is in progress."""
+        turns = await self._call(
+            "thread/turns/list",
+            threadId=native_id,
+            limit=2,
+            sortDirection="desc",
+            itemsView="summary",
+        )
+        running = any(turn["status"] == "inProgress" for turn in turns["data"])
+        return None if running else turns["data"]
+
     async def _open(self, native_id: str, spec: t.SessionSpec) -> t.SessionInfo:
-        turns = None
+        thread = turns = None
         try:
-            thread = (await self._call("thread/read", threadId=native_id, includeTurns=False))[
-                "thread"
-            ]
-            if (thread.get("status") or {}).get("type") == "notLoaded":
-                turns = await self._call(
-                    "thread/turns/list",
-                    threadId=native_id,
-                    limit=2,
-                    sortDirection="desc",
-                    itemsView="summary",
-                )
+            thread = await self._read(native_id)
+            if self._unloaded(thread):
+                self.closing.pop(native_id, None)
+                turns = await self._ended_turns(native_id)
         except RpcError:  # no rollout yet, …: resumed, as before
             turns = None
-        if turns is None or any(turn["status"] == "inProgress" for turn in turns["data"]):
-            return await self._resume(native_id, spec)
+        if turns is None:
+            try:
+                return await self._resume(native_id, spec)
+            except RpcError as exc:
+                if thread is None or not refused_as_closing(exc, native_id):
+                    raise
+                self.closing.setdefault(native_id, Closing())
+                with contextlib.suppress(RpcError):
+                    turns = await self._ended_turns(native_id)
+                if turns is None:
+                    raise
+                logging.getLogger(__name__).info(
+                    "Codex is closing thread %s: opened without resuming it", native_id
+                )
         # Its spec (owned turns, client ids) is the one `_load` resumes it with. No identity is
         # recorded as applied (§5.5): whoever loads the thread first sets its environment, maybe
         # a terminal's client, and a persisted record would vouch for that load after a restart
         # of the bridge alone (review of #818). `_load` reports it once the bridge has loaded it.
-        extra = {k: v for k, v in spec.settings.extra.items() if k not in APPLIED}
-        spec = replace(spec, settings=replace(spec.settings, extra=extra))
+        spec = replace(spec, settings=without_record(spec.settings))
         info = self._info(thread, spec.settings)
-        self._listed(info, turns["data"])
+        self._listed(info, turns)
         self.mapper.active.pop(native_id, None)
-        # No defaults, pending settings or policy until a resume reports the resolved ones
+        # No defaults, pending settings or sandbox until a resume reports the resolved ones
         # (`_remember_defaults` sets the defaults once): `thread/read` gives the persisted
         # model and effort, or null "when unavailable" (codex round 1 on #818). They are shown
-        # meanwhile (`observed`, which every resume replaces); what is sent or validated is
-        # read only after the load (`start_turn`, `fork_session`, `side_question`,
-        # `update_settings`).
-        self.observed[native_id] = t.SessionSettings(
-            model=thread.get("model"), effort=thread.get("reasoningEffort")
-        )
+        # meanwhile (`observed`, which every resume replaces), but not where the next turn is
+        # sent another: a value the topic stores, or a reset's (#1588), and no effort of a model
+        # it won't run on. What is sent or validated is read only after the load (`start_turn`,
+        # `fork_session`, `side_question`, `update_settings`).
+        shown = {"model": thread.get("model"), "effort": thread.get("reasoningEffort")}
+        marked = reset_fields(spec.settings)
+        if "model" in marked or spec.settings.model not in (None, shown["model"]):
+            shown = {"model": None, "effort": None}
+        if spec.settings.effort is not None:
+            shown["effort"] = None
+        self.observed[native_id] = t.SessionSettings(**shown | marked)
         self.settings[native_id] = spec.settings
         self.specs[native_id] = spec
         if spec.context_prompt:
@@ -519,7 +640,7 @@ class CodexBackend:
         """`thread/resume`, then the snapshot: the thread is loaded, and this connection gets
         its events. Under `_loading`."""
         revision = self.mapper.revisions.get(native_id, 0)
-        # Restore only proven bridge-owned turns before resume can replay approvals.
+        # Restore only proven bridge-owned turns before resume can replay their requests.
         self.own_turns.update(
             (native_id, tid) for tid in spec.settings.extra.get("owned_turn_ids", [])
         )
@@ -527,12 +648,14 @@ class CodexBackend:
         # Loaded threads ignore resume's shell_environment_policy on 0.157.1.
         # Never silently use a participant's identity or interrupt another client.
         # The config first: between the check and the resume only the resume's send is left,
-        # for another client to load the thread in (review of #818, N1).
+        # for another client to load the thread in (review of #818, N1). So the resume is sent
+        # once (`SENT_ONCE`), and the list is asked for whole, without a `limit`: a retry of a
+        # later page would leave the first one seconds old (#1592).
         config = await self._identity_config(spec)
         if not self._vouched(native_id, spec):
             cursor = None
             while True:
-                page = await self._call("thread/loaded/list", cursor=cursor, limit=100)
+                page = await self._call("thread/loaded/list", cursor=cursor)
                 if native_id in page["data"]:
                     # This thread only: the daemon is up, and its other threads reopen.
                     raise t.SessionRefused(REFUSED)
@@ -547,13 +670,27 @@ class CodexBackend:
         self.resumed[native_id] = identity_marker(spec)
         try:
             response = await self._call("thread/resume", **params)
-        except RpcError:
-            # refused: loaded by this connection only if it held it before (review of #854, N2)
-            if held is None:
+        except RpcError as exc:
+            if refused_as_closing(exc, native_id):
+                # Whoever loads the thread once it has closed, no earlier load vouches for it,
+                # neither this connection's nor the stored record's, whatever this caller does
+                # next and though no `thread/closed` may come (#1646): `_vouched`
+                self.mapper.closed.add(native_id)
                 self.resumed.pop(native_id, None)
-            else:
+                # Nor after a restart of the bridge in this run of the app-server: the core
+                # stores the settings without the record (the review of #1690, N1). An
+                # `!attach` brings none, and has no stored session of its own yet.
+                if (bare := without_record(spec.settings)) != spec.settings:
+                    self._announce(native_id, bare)
+            # else refused: loaded by this connection only if it held it before (review of
+            # #854, N2), and no `thread/closed` dropped it while the resume waited (#1626)
+            elif held is None:
+                self.resumed.pop(native_id, None)
+            elif native_id in self.resumed:
                 self.resumed[native_id] = held
             raise
+        self.closing.pop(native_id, None)  # loaded now, whatever the calls below do
+        self.answered.add(native_id)  # a `thread/closed` handled from here on is this load's
         spec = remember_identity(spec, self.instance)
         info = self._info(response["thread"], spec.settings)
         turns = await self._call(
@@ -564,6 +701,12 @@ class CodexBackend:
             itemsView="summary",
         )
         self._listed(info, turns["data"])
+        if native_id in self.answered:
+            self.mapper.closed.discard(native_id)
+        else:  # closed again meanwhile: its next use checks and loads it (`mapper.closed`), and no
+            # record of this load is stored, to vouch for whoever loads the thread since (#1626)
+            info.settings = without_record(spec.settings)
+            spec = replace(spec, settings=info.settings)
         if self.mapper.revisions.get(native_id, 0) != revision:
             info.active_turn_id = self.mapper.active.get(native_id)
             # A turn whose completion the stream handled during this call, and which the list
@@ -592,7 +735,6 @@ class CodexBackend:
         # them into existing history. Use the §8.4 first-input fallback as well.
         if spec.context_prompt:
             self.pending_context[native_id] = spec.context_prompt
-        self.mapper.closed.discard(native_id)
         return info
 
     def _vouched(self, native_id: str, spec: t.SessionSpec) -> bool:
@@ -604,8 +746,9 @@ class CodexBackend:
           the bridge, also when the resume failed or was cancelled after it went out (review
           of #818): retried with the identity it sent, never refused. With another one (a
           bot of the same backend attaching it), it is checked, and refused.
-        - A thread this connection doesn't hold (opened unloaded, or closed by the server) may
-          have been loaded since by another client, in its own environment (#632).
+        - A thread this connection doesn't hold (opened unloaded, closed by the server, or its
+          resume refused as closing, #1646) may have been loaded since by another client, in
+          its own environment (#632).
         - Otherwise the spec's record says what the bridge's load applied, and in which run of
           the app-server (`applied_instance`). A record from an earlier boot or run of the
           daemon, or from before #830, vouches for nothing: that run's loads are gone, and the
@@ -631,15 +774,18 @@ class CodexBackend:
         A native fork inherits neither model, effort nor sandbox (DECISIONS, 2026-10-10): the
         child gets the parent's effective settings with the spec's explicit values on top, model,
         approval and sandbox on the fork itself, then on each of its turns as the parent's own
-        turns send them, effort included (`ThreadForkParams` has no effort). An approval or
-        sandbox the parent runs with without having set it goes on the fork only. The parent is
-        only read: no resume beyond the reopen its own next turn would make, no rename, setting
-        or turn.
+        turns send them, effort included (`ThreadForkParams` has no effort). A sandbox the parent
+        runs with without having set it goes on the fork only; an approval other than `never`,
+        or none, is refused (`never_asks`). The parent is only read: no resume beyond the
+        reopen its own next turn would make, no rename, setting or turn.
         """
         parent = self.specs.get(native_id)
         if parent is None:
             raise ValueError("The session to fork from isn't open.")
-        await self._load(native_id, parent)  # as start_turn would, with its own spec
+        # As start_turn would, with its own spec, but without the wait for a thread still closing
+        # (#1646): a `!fork` runs in the bot's message handler, and the wait would hold up the
+        # messages of its other topics. The load's check refuses a thread still loaded (§8.6).
+        await self._load(native_id, parent, wait=False)
         listed = await self._call(
             "thread/turns/list",
             threadId=native_id,
@@ -650,22 +796,24 @@ class CodexBackend:
         last = next((turn["id"] for turn in listed["data"] if turn["status"] != "inProgress"), None)
         if last is None:
             raise ValueError("There is no completed turn to fork from yet.")
+        await self._settle_resets(native_id)  # as its next turn would (#1588)
         base = self.effective_settings(native_id) or t.SessionSettings()
         given = spec.settings
+        # the parent's own policy first: one that asks makes no fork, whatever the child is given
+        never_asks(self._stored_policy(native_id), NOT_FORKED, ValueError)
         settings = t.SessionSettings(
             model=given.model or base.model,
             effort=given.effort or base.effort,
-            approval=given.approval or base.approval,
+            approval=never_asks(given.approval or NEVER, NOT_FORKED, ValueError),
             sandbox=given.sandbox or base.sandbox,
         )
         if settings.sandbox:
             self._sandbox_policy(settings.sandbox)  # refused before anything is created
-        # What the parent runs with without having set it goes on the fork alone, where the
+        # A sandbox the parent runs with without having set it goes on the fork alone, where the
         # server builds the whole policy from the mode and config.toml as for thread/start; on
         # the child's turns a bare `sandboxPolicy` type would drop its network access and
         # writable roots (review of #568). Its turns send what the parent's own turns send.
-        policy = self.policies.get(native_id, t.SessionSettings())
-        fallback = {"approval": policy.approval, "sandbox": policy.sandbox}
+        fallback = {"sandbox": self.sandboxes.get(native_id)}
         params: dict[str, Any] = {
             "threadId": native_id,
             "lastTurnId": last,
@@ -730,6 +878,7 @@ class CodexBackend:
                     raise ValueError("There is no completed turn to ask about yet.")
                 running = next((x["id"] for x in turns if x["status"] == "inProgress"), None)
                 frame = SIDE_QUESTION_FRAME + (await self._progress(native_id, running))
+                await self._settle_resets(native_id)
                 settings = self.effective_settings(native_id) or t.SessionSettings()
                 instructions = "\n\n".join(filter(None, (parent.context_prompt, frame)))
                 params: dict[str, Any] = {
@@ -760,8 +909,12 @@ class CodexBackend:
                     start["model"] = settings.model
                 if settings.effort:
                     start["effort"] = settings.effort
-                begun = asyncio.ensure_future(self._kept_call("turn/start", **start))
                 thread: str = child
+
+                async def still_off(_: RpcError) -> None:  # overloaded: checked again (#1626)
+                    await self._check_side_mcp(thread)
+
+                begun = asyncio.ensure_future(self._kept_call("turn/start", still_off, **start))
                 started = await self._kept(begun, lambda r: self._end_side(thread, r["turn"]["id"]))
                 turn = started["turn"]["id"]
                 answer = await self._side_answer(queue)
@@ -891,10 +1044,9 @@ class CodexBackend:
                         "This agent isn't connected to your ChatGPT subscription yet: send me "
                         "!login in a direct message."
                     )
-                detail = redact_secrets(error.message.replace("\x00", "")) if error else ""
+                detail = redact_secrets(error.message.replace("\x00", "")).strip() if error else ""
                 line = (detail.splitlines() or [status])[0][:300]
-                kind = error.kind.value if error else status
-                raise ValueError(f"Codex couldn't answer ({kind}): {line}")
+                raise ValueError(view.side_failure("codex", error.kind if error else status, line))
 
     async def _progress(self, sid: str, turn_id: str | None) -> str:
         """What the running turn has done so far, in words, for a side question's frame: the
@@ -951,7 +1103,7 @@ class CodexBackend:
         self.side_ended.append(child)
         for state in (
             self.observed,
-            self.policies,
+            self.sandboxes,
             self.usage_observations,
             self.mapper.active,
             self.mapper.revisions,
@@ -974,10 +1126,23 @@ class CodexBackend:
         return self._info(result["thread"], self.settings.get(native_id, t.SessionSettings()))
 
     async def list_sessions(self, cwd: str | None, limit: int = 20) -> list[t.SessionInfo]:
-        result = await self._call(
-            "thread/list", cwd=cwd, limit=limit, sortKey="updated_at", sourceKinds=SOURCES
-        )
-        return [self._info(x, t.SessionSettings()) for x in result["data"]]
+        """The `limit` threads updated last (SPEC §8.7), asked for in pages (`THREAD_PAGE`)."""
+        threads: list[dict[str, Any]] = []
+        cursor = None
+        while len(threads) < limit:
+            page = await self._call(
+                "thread/list",
+                cwd=cwd,
+                limit=min(limit - len(threads), THREAD_PAGE),
+                sortKey="updated_at",
+                sourceKinds=SOURCES,
+                **({"cursor": cursor} if cursor else {}),
+            )
+            threads += page["data"]
+            cursor = page.get("nextCursor")
+            if not cursor or not page["data"]:
+                break
+        return [self._info(x, t.SessionSettings()) for x in threads]
 
     @staticmethod
     def _input(value: t.UserInput, context: str = "") -> list[dict[str, str]]:
@@ -995,42 +1160,75 @@ class CodexBackend:
     async def start_turn(self, session_id: str, turn_input: t.UserInput) -> str:
         if session_id in self.mapper.closed:  # opened unloaded, or closed since (#632)
             await self._load(session_id, self.specs[session_id])
+        marked = await self._settle_resets(session_id)
         settings = self.effective_settings(session_id) or self.settings[session_id]
+        approval = never_asks(self._stored_policy(session_id), NOT_RUN, t.SessionRefused)
         params = {
             k: v
             for k, v in {
                 "model": settings.model,
                 "effort": settings.effort,
-                "approvalPolicy": settings.approval,
+                "approvalPolicy": approval,
             }.items()
             if v
         }
         if settings.sandbox:
             params["sandboxPolicy"] = self._sandbox_policy(settings.sandbox)
+        # closed while the thread loaded or the resets settled: as in the pause below (#1626). One
+        # that is read only once the request is on its way can't be helped
+        if session_id in self.mapper.closed:
+            raise t.SessionRefused(CLOSED)
+        # What the turn is given persists for the thread's later turns: `!model` answers it, and
+        # the turn's status names it, whether or not Codex sends `thread/settings/updated` (#1588)
+        sent = {k: params[k] for k in ("model", "effort") if k in params}
+        seen = self.observed.get(session_id, t.SessionSettings())
+        self.observed[session_id] = replace(seen, **sent)
         self.client_ids.add(turn_input.client_id)
         self.starting.add(session_id)
+
+        async def still_loaded(overloaded: RpcError) -> None:
+            # closed in the pause, the thread may be another client's load by now, in its
+            # environment (§5.5, #1626): the turn's next try loads it, checked (`_load`)
+            if session_id in self.mapper.closed:
+                raise overloaded
+
         try:
-            result = await self._call(
-                "turn/start",
+            result = await self._start_call(
+                still_loaded,
                 threadId=session_id,
                 clientUserMessageId=turn_input.client_id,
                 input=self._input(turn_input, self.pending_context.get(session_id, "")),
                 **params,
             )
             self.pending_context.pop(session_id, None)
-            self.settings_pending.pop(session_id, None)
+            if marked.keys() <= sent.keys():  # else no catalog: the next turn tries the reset again
+                self.settings_pending.pop(session_id, None)
+                if marked:
+                    ran = with_resets(self.settings[session_id], {})
+                    self.settings[session_id] = ran
+                    if session_id in self.specs:
+                        self.specs[session_id] = replace(self.specs[session_id], settings=ran)
+                    self._announce(session_id, ran)
             tid = result["turn"]["id"]
             self.own_turns.add((session_id, tid))
             self.mapper.active[session_id] = tid
             self.starting.discard(session_id)
             for message in self.pending_requests.pop(session_id, []):
-                await self._approval(message)
+                try:
+                    await self._asked(message)
+                except Exception as exc:  # the turn runs all the same: its prompt isn't sent again
+                    logging.getLogger(__name__).warning(
+                        "Declining a request failed: %s", type(exc).__name__
+                    )
             return tid
         finally:
             self.starting.discard(session_id)
             self.pending_requests.pop(session_id, None)
 
     async def steer(self, session_id: str, turn_id: str, turn_input: t.UserInput) -> None:
+        """Refused where `start_turn` would be (§7.6): the turn may be a terminal's, which runs
+        its commands without asking. The core holds the message, and its own turn says why."""
+        never_asks(self._stored_policy(session_id), NOT_RUN, t.SteerRejected)
         self.client_ids.add(turn_input.client_id)
         try:
             await self._call(
@@ -1083,26 +1281,32 @@ class CodexBackend:
         as a terminal client's on a thread it loaded (§8.6), whose sub-agents are that turn's,
         so nothing is stopped (`TurnElsewhere`; review of #851). That read has
         `SUBAGENT_STOP_S`, as the walk does: a hung daemon never holds the session for the
-        call's own timeout (review round 2 of #851).
+        call's own timeout (review round 2 of #851). Such a turn may start during the walk, so the
+        status is read again before each interrupt (#1626): the turn to interrupt was found
+        before that read, so it is none that a turn starting after it spawns. Once one runs, the
+        rest is left alone: `TurnElsewhere`, or `unseen` with what was stopped before it.
 
         Live, `thread/list` lists no sub-agent thread (DECISIONS, 2026-11-05, #858): the
         loaded threads, all read, hold every running sub-agent, one started before the
         bridge's last restart included: `unseen` only when not all could be read."""
         try:
             async with asyncio.timeout(SUBAGENT_STOP_S):
-                thread = await self._call("thread/read", threadId=native_id, includeTurns=False)
+                await self._no_turn_elsewhere(native_id)
         except (RpcError, TimeoutError) as exc:
             raise t.BackendUnavailable("Codex's thread could not be read") from exc
-        if ((thread.get("thread") or {}).get("status") or {}).get("type") == "active":
-            raise t.TurnElsewhere(native_id)
-        interrupted, complete = await self._stop_subagents(native_id, set(), listed=True)
+        interrupted, complete = await self._stop_subagents(native_id, set(), listed=True, idle=True)
         if not complete and not interrupted:
             raise t.BackendUnavailable("Codex's sub-agents could not all be stopped or checked")
         # what it stopped, and that one may still run (Codex round 2 on #861)
         return t.SubagentStop(len(interrupted), unseen=not complete)
 
+    async def _no_turn_elsewhere(self, native_id: str) -> None:
+        """`TurnElsewhere` if the thread, which runs no turn of the core's, is `active`."""
+        if ((await self._read(native_id)).get("status") or {}).get("type") == "active":
+            raise t.TurnElsewhere(native_id)
+
     async def _stop_subagents(
-        self, session_id: str, stopped: set[tuple[str, str]], *, listed: bool
+        self, session_id: str, stopped: set[tuple[str, str]], *, listed: bool, idle: bool = False
     ) -> tuple[list[str], bool]:
         """Interrupt the running turn of each sub-agent of the thread, at any depth up to
         `SUBAGENT_MAX_DEPTH`, unless `stopped` has that very turn: the thread runs on during
@@ -1119,7 +1323,8 @@ class CodexBackend:
         down (DECISIONS, 2026-11-05). The sub-agent threads whose turn it interrupted, and
         whether every step got through: a sub-agent whose turn couldn't be looked up, or whose
         interrupt was refused while its turn runs, may run on (Codex round 1 on #851), and
-        each is logged."""
+        each is logged. `idle`: no turn of the core's runs on the thread, and one that starts
+        there ends the walk (`stop_subagents`)."""
         log = logging.getLogger(__name__)
         interrupted: list[str] = []
         try:
@@ -1156,6 +1361,8 @@ class CodexBackend:
                             if turn is None and (child in active or child in running):
                                 turn = await self._running_turn(child)
                             if turn and (child, turn) not in stopped:
+                                if idle:
+                                    await self._no_turn_elsewhere(session_id)
                                 stopped.add((child, turn))
                                 if await self._interrupted(child, turn):
                                     interrupted.append(child)
@@ -1168,6 +1375,8 @@ class CodexBackend:
                                 type(exc).__name__,
                             )
         except Exception as exc:  # deliberate breadth: never in the way of the thread's stop
+            if isinstance(exc, t.TurnElsewhere) and not interrupted:
+                raise
             log.warning("Sub-agents of %s not all stopped: %s", session_id, type(exc).__name__)
             return interrupted, False
         return interrupted, complete
@@ -1284,13 +1493,6 @@ class CodexBackend:
         turns = result.get("data") or []
         return turns[0]["id"] if turns and turns[0].get("status") == "inProgress" else None
 
-    async def respond(self, request_id: str, decision: t.ApprovalDecision) -> None:
-        if not self.rpc or request_id not in self.requests:
-            raise t.BackendUnavailable("approval no longer pending")
-        rid, _ = self.requests[request_id]
-        await self.rpc.send({"id": rid, "result": {"decision": DECISIONS[decision]}})
-        self.requests.pop(request_id, None)
-
     @staticmethod
     def _sandbox_policy(mode: str) -> dict[str, str]:
         types = {
@@ -1309,26 +1511,48 @@ class CodexBackend:
             model=response.get("model"), effort=response.get("reasoningEffort")
         )
         self.observed[sid] = resolved
-        self._remember_policy(sid, response.get("approvalPolicy"), response.get("sandbox"))
+        self._remember_sandbox(sid, response.get("sandbox"))
+        marked = reset_fields(overrides)
         if sid not in self.defaults:
+            # a reset's own values (#1588), not the thread's, which it leaves behind
+            own = replace(resolved, **marked)
             self.defaults[sid] = t.SessionSettings(
-                model=resolved.model if overrides.model is None else None,
-                effort=resolved.effort if overrides.effort is None else None,
+                model=own.model if overrides.model is None else None,
+                effort=own.effort if overrides.effort is None else None,
             )
-        if any(
+        if (marked and sid not in self.settings_pending) or any(
             getattr(overrides, key) is not None
             and getattr(overrides, key) != getattr(resolved, key)
             for key in ("model", "effort")
         ):
-            self.settings_pending[sid] = self.catalog.effective(overrides, self.defaults[sid])
+            pending = self.catalog.effective(overrides, self.defaults[sid])
+            known = {f: value for f, value in marked.items() if value}
+            self.settings_pending[sid] = replace(pending, **known)
 
-    def _remember_policy(self, sid: str, approval: Any, sandbox: Any) -> None:
-        """The approval and sandbox mode a thread runs with, from its start or resume response
-        or a `thread/settings/updated`: a fork's fallback when its parent has none set (#202)."""
-        self.policies[sid] = t.SessionSettings(
-            approval=approval if isinstance(approval, str) else None,  # not a granular policy
-            sandbox=SANDBOX_MODES.get(sandbox.get("type")) if isinstance(sandbox, dict) else None,
+    async def _settle_resets(self, sid: str) -> dict[str, str | None]:
+        """Before a turn, a fork or a side question: the fields marked as reset (#1588), with the
+        catalog's defaults for them in `settings_pending` where they aren't known yet: the
+        reset found no catalog. With none now either, a fork is given none, and Codex starts it on
+        its own defaults."""
+        marked = reset_fields(self.settings.get(sid, t.SessionSettings()))
+        pending = self.settings_pending.get(sid)
+        if marked and pending and not (pending.model and pending.effort):
+            if await self.catalog.load(self) is not None:
+                default = self.defaults.get(sid, t.SessionSettings())
+                self.settings_pending[sid] = self.catalog.effective(pending, default)
+        return marked
+
+    def _remember_sandbox(self, sid: str, sandbox: Any) -> None:
+        """The sandbox mode a thread runs with, from its start or resume response or a
+        `thread/settings/updated`: a fork's when its parent has none set (#202)."""
+        self.sandboxes[sid] = (
+            SANDBOX_MODES.get(sandbox.get("type")) if isinstance(sandbox, dict) else None
         )
+
+    def _stored_policy(self, sid: str) -> str | None:
+        """What `never_asks` judges a session by (§7.6). Not from `effective_settings`, which can
+        be a pending model or effort change, with the policy of when that was made."""
+        return self.settings.get(sid, t.SessionSettings()).approval
 
     def effective_settings(self, session_id: str) -> t.SessionSettings | None:
         settings = self.settings.get(session_id)
@@ -1336,10 +1560,12 @@ class CodexBackend:
             return None
         if session_id in self.settings_pending:
             return replace(self.settings_pending[session_id])
+        observed = self.observed.get(session_id)
+        if observed and observed.model:  # an effort not known is that model's, not the default's
+            settings = replace(settings, model=observed.model)
         effective = self.catalog.effective(
             settings, self.defaults.get(session_id, t.SessionSettings())
         )
-        observed = self.observed.get(session_id)
         if observed and session_id not in self.settings_pending:
             effective = replace(
                 effective,
@@ -1376,12 +1602,21 @@ class CodexBackend:
         previous = self.settings.get(session_id, t.SessionSettings())
         current = self.effective_settings(session_id)
         default = self.defaults.get(session_id, t.SessionSettings())
+        marked = reset_fields(settings)
+        fresh = {f for f, value in marked.items() if value is None}
+        again = {f for f in fresh - reset_fields(previous).keys() if getattr(previous, f) is None}
+        if again and session_id not in self.created:
+            # A reset of a field stored as not set, on a thread from before this process, may
+            # follow one that a restart lost: what the thread ran on is no default (#1588)
+            known = {f: None for f in ("model", "effort") if f in again or "model" in again}
+            default = replace(default, **known)
         candidate = settings
         # An effort-only change must keep a terminal-selected (or pending) model.
         if settings.model == previous.model and current and current.model:
-            candidate = replace(settings, model=current.model)
+            if "model" not in fresh:
+                candidate = replace(settings, model=current.model)
             previous = replace(previous, model=current.model)
-        if await self.catalog.load(self) is not None:
+        if await self.catalog.load_for(self, candidate.model) is not None:
             candidate = self.catalog.validate(candidate, previous, default)
         elif must_verify.get():
             # An unmentioned `!model`/`!effort` (#713): unverified, it may be Claude's value.
@@ -1393,8 +1628,16 @@ class CodexBackend:
             extra=dict(settings.extra),
         )
         accepted.extra |= {k: previous.extra[k] for k in APPLIED if k in previous.extra}
+        pending = self.catalog.effective(candidate, default)
+        if "model" in marked and accepted.effort is None:
+            marked["effort"] = None  # the model's, resolved with it
+            if pending.model is None:  # no catalog, and no default known: nor is its effort
+                pending = replace(pending, effort=None)
+        accepted = with_resets(accepted, {f: getattr(pending, f) for f in marked})
         self.settings[session_id] = accepted
-        self.settings_pending[session_id] = self.catalog.effective(candidate, default)
+        if again:
+            self.defaults[session_id] = default
+        self.settings_pending[session_id] = pending
         if session_id in self.specs:
             self.specs[session_id] = replace(self.specs[session_id], settings=accepted)
         if session_id in self.announced:  # after any announcement still queued (`_announce`)
@@ -1413,7 +1656,7 @@ class CodexBackend:
         one without a catalog, as `update_settings` refuses them after it. A reset passes."""
         if value is None:
             return
-        models = await self.catalog.load(self)
+        models = await self.catalog.load_for(self, value if field == "model" else None)
         if models is None:
             if must_verify.get():
                 raise t.InvalidSetting(field, value, [], "Codex's model list is unavailable.")
@@ -1572,6 +1815,10 @@ def remember_identity(spec: t.SessionSpec, instance: str | None = None) -> t.Ses
     load the record vouches for."""
     record = {"applied_git_identity": identity_marker(spec), "applied_instance": instance}
     return replace(spec, settings=replace(spec.settings, extra=spec.settings.extra | record))
+
+
+def without_record(settings: t.SessionSettings) -> t.SessionSettings:
+    return replace(settings, extra={k: v for k, v in settings.extra.items() if k not in APPLIED})
 
 
 def identity_config(spec: t.SessionSpec, policy: dict | None = None) -> dict:

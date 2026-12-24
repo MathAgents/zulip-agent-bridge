@@ -312,6 +312,64 @@ def test_refusals_change_nothing(ec2, kw, said):
         assert not ec2.changed() and not ssh.argvs
 
 
+@pytest.mark.parametrize("other", ["instance", "ip"])
+def test_a_vm_another_row_names_too_grows_for_neither(other):
+    """Codex round 8 on #1322 (README.md §4, "One VM, one row"): alice's VM, found by her tag,
+    is bob's too in the roster, by its instance or at an address EC2 shows on it: refused,
+    before any volume is read or SSH reaches it."""
+    iid = "i-0123456789abcdef0"
+    ec2, ssh = Ec2(), Ssh()
+    ec2.instances[0]["InstanceId"], ec2.volume["Attachments"] = iid, [{"InstanceId": iid}]
+    bob = {"slug": "bob", "instance": iid} if other == "instance" else {"slug": "bob", "ip": IP}
+    rows = [{"slug": "alice", "ip": "203.0.113.200", "instance": iid}, bob]
+    code, out, _ = grow(ec2, dry_run=True, ssh=ssh, rows=rows)
+    assert (code, out) == (1, [f"refusing: alice's VM {iid} is also bob's in the roster: fix it"])
+    assert not ssh.argvs and all(c[0] == "find_instances" for c in ec2.calls)
+
+
+def test_two_rows_at_one_ip_refuse_the_roster_before_any_read(tmp_path, monkeypatch, capsys):
+    """#1406, item 4: bob's row, after alice's, holds the address of her VM too, or of his. The
+    script saw the last row alone at it: it refused her, or grew his and never said that hers is
+    stale. Whichever is named, the roster is refused, and EC2 isn't read."""
+    path = tmp_path / "roster.csv"
+    path.write_text(f"slug,email,ip\nalice,a@example.org,{IP}\nbob,b@example.org,{IP}\n")
+    monkeypatch.setattr(gd, "Ec2", lambda *a, **kw: pytest.fail("EC2 read"))
+    flags = [f"--tag={k}={v}" for k, v in SCOPE.items()]
+    for slug in ("alice", "bob"):
+        argv = ["--roster", str(path), "--slug", slug, "--size", "300", "--region", "us-west-2"]
+        assert gd.main([*argv, *flags, "--dry-run"]) == 1
+        said = capsys.readouterr().out
+        assert said.startswith(f"refusing: duplicate ip '{IP}': rows alice and bob. One of them")
+
+
+def test_a_row_with_an_instance_is_its_vm_reached_where_ec2_says():
+    """#917: a row's `instance` must be its VM, and its `ip`, the address that VM had, plays no
+    part: the read reaches the VM at the address EC2 shows now, its key pinned under the
+    instance."""
+    iid = "i-0123456789abcdef0"
+    rows = [{"slug": "alice", "ip": "203.0.113.200", "instance": iid}]
+    ec2, ssh = elsewhere(), Ssh()
+    ec2.instances[0]["InstanceId"], ec2.volume["Attachments"] = iid, [{"InstanceId": iid}]
+    code, out, _ = grow(ec2, dry_run=True, ssh=ssh, rows=rows)
+    assert code == 0, out
+    assert [argv[-3] for argv in ssh.argvs] == ["ubuntu@198.51.100.8"]
+    assert f"HostKeyAlias={iid}" in ssh.argvs[0]
+    rows = [{"slug": "alice", "ip": IP, "instance": "i-2"}]
+    code, out, _ = grow(Ec2(), dry_run=True, ssh=ssh, rows=rows)
+    assert code == 1
+    assert out == ["refusing: the roster's instance for alice, i-2, is not its VM i-1"]
+    # Codex round 3 on #1322: a VM rekeyed at its Elastic IP, which is on another interface: no
+    # `PublicIpAddress`, reached at the roster's `ip` while EC2 lists it on the instance
+    ec2, ssh = Ec2(), Ssh()
+    ec2.instances[0]["PublicIpAddress"] = None
+    ec2.instances[0]["InstanceId"], ec2.volume["Attachments"] = iid, [{"InstanceId": iid}]
+    code, out, _ = grow(ec2, dry_run=True, ssh=ssh, rows=[{"slug": "alice", "ip": IP,
+                                                         "instance": iid}])  # fmt: skip
+    assert code == 0, out
+    assert [argv[-3] for argv in ssh.argvs] == [f"ubuntu@{IP}"]
+    assert f"HostKeyAlias={iid}" in ssh.argvs[0]
+
+
 def test_a_modification_six_hours_old_or_optimizing_is_no_bar():
     for mod in (six_hours_ago(0), six_hours_ago(-60, "optimizing")):
         code, out, _ = grow(Ec2(mods=[mod]), dry_run=True)
@@ -369,6 +427,26 @@ def test_a_vm_stopped_meanwhile_is_left_to_its_next_boot():
     code, out, _ = grow(Stops(), ssh=ssh)
     assert code == 0 and len(ssh.argvs) == 1  # the dry part's read only
     assert out[-1].endswith("grows to 300 GB at its next boot")
+
+
+def test_a_vm_started_meanwhile_is_grown_at_the_address_of_its_start():
+    """#917 (Codex on #1311): stopped at the checks, so with no address then, and started during
+    EBS's wait, a VM without an Elastic IP is reached at the address EC2 shows after the wait."""
+
+    class Starts(Ec2):
+        def modify_volume(self, vid, size):
+            super().modify_volume(vid, size)
+            self.instances[0]["State"]["Name"] = "running"
+            self.instances[0]["PublicIpAddress"] = "198.51.100.44"
+
+    iid = "i-0123456789abcdef0"
+    ec2, ssh = Starts(state="stopped"), Ssh()
+    ec2.instances[0]["NetworkInterfaces"] = []  # no Elastic IP: its `ip`, one it had, no more
+    ec2.instances[0]["InstanceId"], ec2.volume["Attachments"] = iid, [{"InstanceId": iid}]
+    code, out, _ = grow(ec2, ssh=ssh, rows=[{"slug": "alice", "ip": IP, "instance": iid}])
+    assert code == 0, out
+    (grown,) = ssh.argvs
+    assert grown[-3] == "ubuntu@198.51.100.44" and f"HostKeyAlias={iid}" in grown
 
 
 #: How a grow whose file system didn't grow is finished: the next boot, or the same size again,
@@ -498,14 +576,14 @@ def test_a_failed_or_slow_modification_fails_the_apply():
 # ------------------------------------------------------------------ automatic growth (#998)
 
 
-def auto(ec2, *, cap=400, ssh=None, now=NOW, expect=None):
+def auto(ec2, *, cap=400, ssh=None, now=NOW, expect=None, threshold=None):
     """`--auto-cap`: its exit, its lines, and its last line's JSON."""
     out: list[str] = []
     clock = Clock()
     code = gd.run(
         ROWS, ec2, slug="alice", size=0, scope=SCOPE, dry_run=False, runner=ssh or Ssh(),
         known_hosts="/kh", log=out.append, sleep=clock.sleep, clock=clock, now=lambda: now,
-        cap=cap, expect=expect,
+        cap=cap, expect=expect, threshold=threshold,
     )  # fmt: skip
     assert out[-1].startswith(gd.AUTO) and sum(line.startswith(gd.AUTO) for line in out) == 1
     return code, out, json.loads(out[-1][len(gd.AUTO) :])
@@ -605,6 +683,28 @@ def test_auto_failures_say_why_and_how_far_it_got():
     assert (code, r["outcome"]) == (1, "failed") and "lacks zab-scope=mathagents" in r["reason"]
 
 
+def test_auto_grows_nothing_where_the_disk_was_freed_since_the_read():
+    """#1005 (the review of #1003, N6): with `--auto-threshold`, the `df` read just before
+    `ModifyVolume` decides too: a root file system below it now (the participant freed space
+    since the collector's read, up to about 30 minutes before) changes nothing, `freed`, exit
+    NOTHING, with its use; one at it or above grows. A `df` that can't be read leaves the
+    collector's read to decide, as before; within EBS's 6 hours, growing the file system alone
+    costs nothing and goes on."""
+    ec2, ssh = Ec2(size=80), Ssh()  # df: 79%
+    code, out, r = auto(ec2, ssh=ssh, threshold=85)
+    assert (code, r["outcome"], r["used"], r["from"], r["to"]) == (gd.NOTHING, "freed", 79, 80, 80)
+    assert r["reason"] == "alice's root file system is 79% used now, below 85%"
+    assert out[-2] == f"nothing grows now: {r['reason']}" and not ec2.changed()
+    assert [argv[-1] for argv in ssh.argvs] == [gd.DF]  # read, never grown
+    code, _, r = auto(Ec2(size=80), threshold=79)
+    assert (code, r["outcome"], r["to"]) == (0, "grown", 120)
+    code, _, r = auto(Ec2(size=80), ssh=Ssh(ok=False), threshold=85)
+    assert r["outcome"] == "failed"  # grown in EC2, its SSH step failing as before
+    ec2 = interrupted()  # grown to 300 GB 10 minutes ago, its file system not
+    code, _, r = auto(ec2, threshold=85)
+    assert (r["outcome"], r["fs"], r["to"]) == ("grown", "grown", 300) and not ec2.changed()
+
+
 def test_auto_cap_takes_the_place_of_size_and_its_line_is_the_bots(capsys):
     """`--auto-cap` or `--size`, never both; the bot reads the same line, and the same 6 hours
     (`zab.admin.autogrow`)."""
@@ -619,6 +719,9 @@ def test_auto_cap_takes_the_place_of_size_and_its_line_is_the_bots(capsys):
     with pytest.raises(SystemExit):
         gd.main([*common, "--size", "300", "--expect-instance", "i-1"])
     assert "--expect-instance goes with --auto-cap" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        gd.main([*common, "--size", "300", "--auto-threshold", "85"])
+    assert "--auto-threshold goes with --auto-cap" in capsys.readouterr().err
     assert gd.main([*common, "--auto-cap", "400"]) == 1  # no roster: refused, as with --size
     assert "refusing: " in capsys.readouterr().out
     _, out, _ = auto(Ec2(size=80))

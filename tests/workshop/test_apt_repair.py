@@ -1,12 +1,17 @@
 """`workshop/admin/apt_repair.py` (#947): an older image's expired Macaulay2 snapshot source,
 removed at a rollout so that the VM's `apt-get update` works, and Macaulay2's packages held; and
 the rollout's step that runs it (`push_config.apt_step`). `apt-mark` and `dpkg-query` are
-stand-ins that log their arguments."""
+stand-ins that log their arguments, but for the tests of dpkg's lock (#1779), one of which runs
+the real ones on a database of its own."""
 
 from __future__ import annotations
 
 import os
+import shutil
 import stat
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import apt_repair as ar
 import pytest
@@ -318,6 +323,142 @@ def test_the_holds_come_before_the_removal(tmp_path, capsys):
     assert not vm.sources.exists()
 
 
+# --- dpkg's lock, held by another program (#1779) -----------------------------------------------
+
+#: `apt-mark hold`'s stderr on such a lock, but for dpkg's note, as apt 2.8.4 and dpkg 1.22.6 give
+#: it; the PID is the largest that a 64-bit Linux gives out.
+WORDS = "dpkg frontend lock was locked by another process with pid 4194304"
+LAST = (
+    "E: Sub-process dpkg --set-selections returned an error code (2)\n"
+    "E: Executing dpkg failed. Are you root?\n"
+)
+
+
+def clock(monkeypatch, at=lambda now: None) -> SimpleNamespace:
+    """The script's clock, which only its sleeps move; AT is called after each with the time."""
+    now = SimpleNamespace(s=0.0)
+
+    def sleep(seconds):
+        now.s += seconds
+        at(now.s)
+
+    monkeypatch.setattr(ar, "time", SimpleNamespace(monotonic=lambda: now.s, sleep=sleep))
+    return now
+
+
+def failing(vm: Vm, tmp_path, stderr: str):
+    """VM's `apt-mark` fails with STDERR until the answer is called; it says so in the C locale
+    alone, since dpkg translates its messages."""
+    said = tmp_path / "said"
+    said.write_text(stderr)
+    body = f'test -e {said} || exit 0\ntest "$LC_ALL" = C && cat {said} >&2\nexit 100'
+    vm._tool(tmp_path / "apt-mark", body)
+    vm.sources.write_text(SNAPSHOT)
+    return said.unlink
+
+
+@pytest.mark.parametrize(("freed", "said"), [(4, ""), (40, "; waited 40 s for dpkg's lock")])
+def test_a_lock_is_waited_for_and_the_wait_said(tmp_path, capsys, monkeypatch, freed, said):
+    vm = Vm(tmp_path)
+    free = failing(vm, tmp_path, f"dpkg: error: {WORDS}\n{LAST}")
+    clock(monkeypatch, lambda now: free() if now == freed else None)
+    assert vm.run(capsys) == (0, removed(vm, ALL_HELD) + said) and not vm.sources.exists()
+
+
+def test_the_file_is_read_again_after_a_wait(tmp_path, capsys, monkeypatch):
+    """Someone repairs the file by hand while the script waits: theirs stays."""
+    vm = Vm(tmp_path)
+    failing(vm, tmp_path, f"dpkg: error: {WORDS}\n{LAST}")
+    clock(monkeypatch, lambda now: vm.sources.write_text(PPA))
+    assert vm.run(capsys)[0] == 0 and vm.sources.read_text() == PPA and len(vm.holds()) == 1
+
+
+def test_apt_mark_ends_at_the_same_time_however_long_the_wait(tmp_path, capsys, monkeypatch):
+    """HOLD_S after the first try began, so that the last try too ends within the step's 180 s."""
+    vm, ends = Vm(tmp_path), []
+    vm.sources.write_text(SNAPSHOT)
+    monkeypatch.setattr(ar, "LOCK_WAIT_S", 4.0)
+    now = clock(monkeypatch)
+
+    def hold(apt_mark, packages, timeout):
+        ends.append(now.s + timeout)
+        raise ar.Locked(WORDS)
+
+    monkeypatch.setattr(ar, "hold", hold)
+    vm.run(capsys)
+    assert ends == [ar.HOLD_S] * 3 and vm.sources.exists()
+
+
+def test_the_lines_of_a_wait_fit_the_rows_cell():
+    """`push_config.apt_step` cuts the line at 200 characters; a process's name has 15 at most."""
+    kept = ar.UNHELD.format(ar.SOURCES, f"waited 120 s: {WORDS} (unattended-upgr)")
+    gone = removed(SimpleNamespace(sources=ar.SOURCES), f"{ALL_HELD}; waited 120 s for dpkg's lock")
+    assert max(len(kept), len(gone)) <= 200
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        "dpkg: error: required read/write access to the dpkg database directory /x",
+        "E: Unable to parse package file /x (1)",
+    ],
+)
+def test_another_failure_ends_at_once_and_is_named(tmp_path, capsys, monkeypatch, why):
+    """Both as the real programs gave them: the first error line is the cause, not the last."""
+    vm = Vm(tmp_path)
+    failing(vm, tmp_path, f"{why}\n{LAST}")
+    now = clock(monkeypatch)
+    assert vm.run(capsys) == (1, ar.UNHELD.format(vm.sources, why))
+    assert now.s == 0 and len(vm.holds()) == 1 and vm.sources.exists()
+
+
+#: Another process, which holds the lock named by its argument until its stdin ends.
+HOLDER = (
+    "import fcntl, sys; f = open(sys.argv[1], 'w'); fcntl.lockf(f, fcntl.LOCK_EX); "
+    "print('held', flush=True); sys.stdin.read()"
+)
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0 or not (shutil.which("apt-mark") and shutil.which("dpkg-query")),
+    reason="needs apt and dpkg, and never runs as root, which could change the machine's own",
+)
+@pytest.mark.parametrize(("lock", "name"), [("lock-frontend", "frontend"), ("lock", "database")])
+def test_the_real_apt_mark_waits_for_a_real_lock(tmp_path, capsys, monkeypatch, lock, name):
+    """The real programs, on a database of the test's own whose lock another process holds: past
+    the bound, the source is kept and the line names the lock and its holder; freed during the
+    wait, the package is held and the source goes."""
+    db, vm = tmp_path / "dpkg", Vm(tmp_path)
+    monkeypatch.setattr(ar, "LOCK_WAIT_S", 4.0)  # each try runs the real programs: three, not 61
+    for part in ("updates", "info", "state/lists/partial", "cache/archives/partial"):
+        (db / part).mkdir(parents=True)
+    (db / "available").touch()
+    (db / "status").write_text(
+        "Package: msolve\nStatus: install ok installed\nMaintainer: x <x@example.org>\n"
+        "Architecture: all\nVersion: 1\nDescription: x\n"
+    )
+    vm.sources.write_text(SNAPSHOT)
+    options = (
+        f"-o Dir::State::status={db}/status -o Dir::State={db}/state -o Dir::Cache={db}/cache "
+        "-o Dir::Etc::sourcelist=/dev/null -o Dir::Etc::sourceparts=/dev/null "
+        f"-o DPkg::Options::=--admindir={db}"
+    )
+    vm._tool(tmp_path / "apt-mark", f'exec {shutil.which("apt-mark")} {options} "$@"')
+    vm._tool(tmp_path / "dpkg-query", f'exec {shutil.which("dpkg-query")} --admindir={db} "$@"')
+    argv = [sys.executable, "-c", HOLDER, str(db / lock)]
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as other:  # noqa: S603
+        assert other.stdout.readline() == b"held\n"
+        clock(monkeypatch)
+        code, line = vm.run(capsys)
+        words = f"dpkg {name} lock was locked by another process with pid {other.pid}"
+        assert code == ar.LATER
+        assert f"rollout: waited 4 s: {words} (" in line and vm.sources.exists()
+        assert "install ok installed" in (db / "status").read_text()
+        clock(monkeypatch, lambda now: other.communicate())  # freed at the first sleep
+        assert vm.run(capsys) == (0, removed(vm, "held msolve")) and not vm.sources.exists()
+    assert "hold ok installed" in (db / "status").read_text()
+
+
 # --- the rollout's step (push_config.apt_step) --------------------------------------------------
 
 
@@ -336,6 +477,7 @@ def runner_answering(code, stdout, stderr=""):
     calls = []
 
     def run(argv, timeout_s=120.0, **_):
+        assert timeout_s >= ar.HOLD_S + 30 >= ar.LOCK_WAIT_S + 60  # the script's bounds (#1779)
         calls.append(argv)
         return ac.RunResult(code, stdout, stderr)
 
@@ -355,6 +497,9 @@ def runner_answering(code, stdout, stderr=""):
         (1, f"apt: hold failed, so {SRC} is kept for the next rollout: E: Could not get lock",
          False, True),
         (1, f"apt: {SRC} not removed: Permission denied", False, True),
+        # dpkg's lock alone (#1779): a note, so that an `!adopt-spare` goes on
+        (ar.LATER, ar.UNHELD.format(SRC, f"waited 119 s: {WORDS}"), True, False),
+        (ar.LATER, "", False, True),
     ],
 )  # fmt: skip
 def test_the_rollout_notes_what_it_did_or_left_and_records_a_failure(code, line, noted, failed):
@@ -363,11 +508,10 @@ def test_the_rollout_notes_what_it_did_or_left_and_records_a_failure(code, line,
 
     run, calls = runner_answering(code, line + "\n")
     result = Result()
-    assert pc.apt_step(result, run, lambda remote: ["ssh", "vm", "--", remote], STAGING) is (
-        code == 0
-    )
+    done = pc.apt_step(result, run, lambda remote: ["ssh", "vm", "--", remote], STAGING)
+    assert done is not failed
     assert result.notes == ([line] if noted else [])
-    assert result.failures == ([f"apt source: {line}"] if failed else [])
+    assert result.failures == ([f"apt source: {line or 'failed'}"] if failed else [])
     # as root, the uploaded copy, with the system Python, an argument list quoted whole
     assert calls == [["ssh", "vm", "--", f"sudo /usr/bin/python3 {STAGING}/apt_repair.py"]]
 

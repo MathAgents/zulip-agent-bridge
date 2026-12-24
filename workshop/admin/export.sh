@@ -54,5 +54,4 @@ if tar --list --gzip --file "$out" | grep -E '(^|/)(auth\.json|\.credentials\.js
   exit 1
 fi
 
-echo "wrote $out ($(du -h -- "$out" | cut -f1)); an organizer fetches it with (workshop/admin/README.md §7.2):"
-echo "  ssh ubuntu@<ip> -- sudo -u agent cat -- $out > export-${slug}.tar.gz"
+echo "wrote $out ($(du -h -- "$out" | cut -f1)); fetch it with workshop/admin/collect_exports.py, which makes it afresh (workshop/admin/README.md §7.2)"

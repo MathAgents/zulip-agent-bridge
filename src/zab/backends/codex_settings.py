@@ -1,9 +1,11 @@
-"""Connection-scoped model discovery and settings validation (SPEC §7.9, §8.4)."""
+"""Model discovery and settings validation (SPEC §7.9, §8.4): Codex's catalog, read again
+once it is `CATALOG_TTL_S` old, or names no model asked for, and forgotten with the connection."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -13,20 +15,43 @@ if TYPE_CHECKING:
     from zab.backends.codex import CodexBackend
 
 
+#: How long a read of `model/list` is used before it is read again (#1061): Codex refreshes its
+#: own catalog from OpenAI's models endpoint every 5 minutes (0.157.1, `models-manager`), so a
+#: model released after the bridge connected is listed within about that long.
+CATALOG_TTL_S = 300.0
+#: After a failed read, the last good list is used this long before an expired copy is read
+#: again (the review of #1210): a daemon that fails or stalls costs a command its 2 s timeout at
+#: most once a minute, and a refusal (`load_for`) still reads once.
+RETRY_S = 60.0
+
+
 class ModelCatalog:
     def __init__(self) -> None:
         self.connection: object = None
         self.models: list[dict[str, Any]] | None = None
+        self.read_at: float | None = None  # `time.monotonic()` at the last good read
+        self.tried_at: float | None = None  # ... at the last read begun, whatever came of it
         self.lock = asyncio.Lock()
 
-    async def load(self, backend: CodexBackend) -> list[dict[str, Any]] | None:
+    async def load(
+        self, backend: CodexBackend, *, fresh: bool = False
+    ) -> list[dict[str, Any]] | None:
+        """The catalog: the last good read while it is younger than `CATALOG_TTL_S`, or a read
+        failed less than `RETRY_S` ago, and `fresh` is false; else `model/list` read again. A
+        failed read keeps the last good list of this connection; with none, None, and settings
+        are accepted unvalidated (fail open), and each use reads again."""
         try:
             async with asyncio.timeout(2), self.lock:
                 rpc = backend.rpc
                 if rpc is not self.connection:
                     self.connection, self.models = rpc, None
-                if self.models is not None:
+                    self.read_at = self.tried_at = None
+                now = time.monotonic()
+                young = self.read_at is not None and now - self.read_at < CATALOG_TTL_S
+                held = self.tried_at is not None and now - self.tried_at < RETRY_S
+                if self.models is not None and not fresh and (young or held):
                     return self.models
+                self.tried_at = now
                 models, seen = [], set()
                 cursor = None
                 while True:
@@ -53,14 +78,33 @@ class ModelCatalog:
                     seen.add(cursor)
                 if not models or backend.rpc is not rpc:
                     raise ValueError("catalog unavailable")
-                self.models = models
+                self.models, self.read_at = models, time.monotonic()
                 return models
         except Exception as exc:
+            if self.models is not None and backend.rpc is self.connection:
+                logging.getLogger(__name__).warning(
+                    "model/list unavailable; keeping the last list (%s)", type(exc).__name__
+                )
+                return self.models
             logging.getLogger(__name__).warning(
                 "model/list unavailable; accepting settings without validation (%s)",
                 type(exc).__name__,
             )
             return None
+
+    async def load_for(
+        self, backend: CodexBackend, model: str | None
+    ) -> list[dict[str, Any]] | None:
+        """`load`, read again at once when it doesn't list `model` and this call hasn't tried a
+        read yet, whatever came of one: a model released since the last read is accepted, a
+        refusal lists the models of now (#1061), and a command makes one attempt at most, so a
+        failing daemon costs it one timeout (Codex on #1210)."""
+        before = self.tried_at
+        models = await self.load(backend)
+        if models is not None and model is not None and self.find(model) is None:
+            if self.tried_at == before:  # no read tried by this call already
+                models = await self.load(backend, fresh=True)
+        return models
 
     def find(self, name: str | None) -> dict[str, Any] | None:
         return next(

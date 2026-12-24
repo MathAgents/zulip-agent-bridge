@@ -166,8 +166,12 @@ class _Env(dict):
 #: What a refusal may quote of `TOKEN_ENV`'s value: an absolute path of path-safe characters.
 #: Anything else, a token put in the variable itself say, is never quoted (#902's review, B1).
 _QUOTABLE = re.compile(r"/[A-Za-z0-9._@+/-]{1,4095}")
-#: Variables that would have `gh` or git trace a call, its headers among them: never passed.
-_TRACING = ("GH_DEBUG", "GIT_TRACE", "GIT_TRACE_CURL", "GIT_TRACE_PACKET", "GIT_CURL_VERBOSE")
+#: Variables that would have `gh` or git trace a call, its headers among them (`DEBUG` is `gh`'s
+#: older name for `GH_DEBUG`), or `gh` take another host or token (#1353's Codex): never passed.
+_DROPPED = (
+    "GH_DEBUG", "DEBUG", "GIT_TRACE", "GIT_TRACE_CURL", "GIT_TRACE_PACKET", "GIT_CURL_VERBOSE",
+    "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITHUB_TOKEN",
+)  # fmt: skip
 
 
 def _named(path: str) -> str:
@@ -247,13 +251,19 @@ def raw_words(env: Mapping[str, str] | None = None) -> list[Token]:
 
 
 def _token_env(token: Token) -> _Env:
-    """The environment of a call to the test release repository: the user's own, but for the
-    variables that would trace the call, with its token as `GH_TOKEN`, which `gh` (and git
-    through `gh auth git-credential`) take first."""
+    """The environment of a call with the rig's token, to the test release repository or for
+    `deploy_keys.prune`: the user's own, but for the variables that would trace the call or send
+    it elsewhere (`_DROPPED`), with the token as `GH_TOKEN`, which `gh` (and git through `gh auth
+    git-credential`) take first."""
     if not isinstance(token, Token) or not token:
         raise ValueError(f"no token for the test release repository ({TOKEN_ENV})")
-    kept = {name: value for name, value in os.environ.items() if name not in _TRACING}
+    kept = {name: value for name, value in os.environ.items() if name not in _DROPPED}
     return _Env({**kept, "GH_TOKEN": token.value})
+
+
+def gh_api(*args: str) -> list[str]:
+    """A `gh api` call to github.com, whatever host `gh` is logged in to."""
+    return ["gh", "api", "--hostname", "github.com", *args]
 
 
 def _tools(run: Local) -> None:
@@ -275,7 +285,7 @@ def guard(repo: str, token: Token, run: Local = local, *, private: bool = True) 
         names = "MathAgents/zab-test*" if private else f"MathAgents/{PUBLIC_PREFIX}*"
         raise ValueError(f"{repo!r} is not one of {names}: A10b changes no other")
     _tools(run)
-    ask = ["gh", "api", f"repos/{repo}", "--jq", "[.full_name, .private] | @tsv"]
+    ask = gh_api(f"repos/{repo}", "--jq", "[.full_name, .private] | @tsv")
     seen = run(ask, env=_token_env(token), timeout=60)
     if not seen.ok:
         raise RuntimeError(f"gh api repos/{repo}: {seen.stderr.strip()[-300:]}")
@@ -422,14 +432,16 @@ def deploy_key(server, repo: str, token: Token, run: Local = local) -> str:
     public = server.script(MAKE_KEY, KEY, sudo=True).stdout.strip()
     if not public.startswith("ssh-ed25519 "):
         raise RuntimeError("the server's deploy key has no ssh-ed25519 public half")
-    ask = ["gh", "api", f"repos/{repo}/keys", "--jq", ".[].key"]
+    # every page: one key per server the rig has had
+    ask = gh_api("--paginate", f"repos/{repo}/keys?per_page=100", "--jq", ".[].key")
     listed = run(ask, env=_token_env(token), timeout=60)  # never a local: built for each call
     if not listed.ok:
         raise RuntimeError(f"gh api repos/{repo}/keys: {listed.stderr.strip()[-300:]}")
     body = " ".join(public.split()[:2])
     if body not in {" ".join(line.split()[:2]) for line in listed.stdout.splitlines()}:
-        added = run(["gh", "api", "-X", "POST", f"repos/{repo}/keys", "-f",
-                     "title=zab-admin-e2e (A10b)", "-f", f"key={body}", "-F", "read_only=true"],
+        added = run(gh_api("-X", "POST", f"repos/{repo}/keys", "-f",
+                           "title=zab-admin-e2e (A10b)", "-f", f"key={body}", "-F",
+                           "read_only=true"),
                     env=_token_env(token), timeout=60)  # fmt: skip
         if not added.ok:
             raise RuntimeError(f"adding the deploy key: {added.stderr.strip()[-300:]}")
@@ -466,9 +478,9 @@ def reviewed_sha256(script: Path, repo_dir: Path, etc: Path, commit: str, base: 
 #: C0 controls, on an ASCII line and on a non-ASCII one, C1 controls, format characters, line
 #: and paragraph separators, spaces other than ASCII's, default-ignorable code points, private
 #: use, encoded surrogates, which perl's lax `utf8::decode` takes and so does the helper
-#: (#963's review, B1), and a line that isn't UTF-8. A tab stays. No NUL: deploy.sh would take
-#: the file for a binary one. Not here: a code point above U+10FFFF, which perl decodes too and
-#: `sanitize` writes back raw, where the helper shows its bytes as `<XX>`: both visible, apart.
+#: (#963's review, B1), a line that isn't UTF-8, and code points above U+10FFFF, which perl's
+#: `utf8::decode` takes too, but `sanitize` and the helper both treat as not UTF-8 (#975). A tab
+#: stays. No NUL: deploy.sh would take the file for a binary one.
 HIDDEN = (
     "Non-ASCII text, kept: a middle dot \u00b7 and an em dash \u2014; "
     "on their line, CR \r and ESC \x1b[1m.\n"
@@ -482,6 +494,8 @@ HIDDEN = (
 ).encode() + (
     b"Surrogates, encoded: \xed\xa0\x80 and \xed\xbf\xbf, beside a \xc2\xb7.\n"
     b"Not UTF-8: \xff, and a cut sequence \xe2\x80.\n"
+    b"Above U+10FFFF: \xf4\x90\x80\x80, \xf7\xbf\xbf\xbf and perl's \xfe\x82\x80\x80\x80\x80\x80,"
+    b" beside a \xc2\xb7.\n"
 )
 #: HIDDEN's lines as both show them: deploy.sh's `sanitize` and the plan helper's `sanitized()`.
 SHOWN = (
@@ -497,6 +511,8 @@ SHOWN = (
     "Private use: <U+E000>.",
     "Surrogates, encoded: <U+D800> and <U+DFFF>, beside a \u00b7.",
     "Not UTF-8: <FF>, and a cut sequence <E2><80>.",
+    "Above U+10FFFF: <F4><90><80><80>, <F7><BF><BF><BF> and perl's <FE><82><80><80><80><80><80>,"
+    " beside a <C2><B7>.",
 )
 #: As any user on the server: deploy.sh's `sanitize`, its perl program `$1`, of the bytes on
 #: standard input, in base64; perl with a clean environment, as the plan helper runs deploy.sh

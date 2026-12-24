@@ -61,7 +61,7 @@ def test_set_workshop_parses_and_reads_its_own_text_back(line, fields):
     ("line", "why"),
     [
         ("!set-workshop harvard-2026", "name what changes"),
-        ("!set-workshop harvard-2026 region=us-east-1", "`region=us-east-1` is not an option"),
+        ("!set-workshop harvard-2026 region=us-east-1", "`region=` is not an option"),  # #1158
         ("!set-workshop harvard-2026 tag=x", "is not an argument of !set-workshop"),
         ("!set-workshop harvard-2026 ami=newest ami=newest", "is given twice"),
         (f"!set-workshop harvard-2026 ami=newest ami={NEW_AMI}", "`ami=` is given twice"),
@@ -174,7 +174,7 @@ def test_the_same_gift_step_and_an_unknown_workshop_are_refused(site):
     config = dataclasses.replace(config_of(site), workshops=(ws, *config_of(site).workshops[1:]))
     with pytest.raises(ActionError, match="gifts_step: harvard-2026's is that text already"):
         build(site, config, gifts_step=GIFTS)
-    with pytest.raises(ActionError, match="mit-2027: no workshop of that name on this server"):
+    with pytest.raises(ActionError, match=r"^no workshop of that name on this server"):
         setworkshop.build(
             Command("set-workshop", workshop="mit-2027", ami="newest"), config, plan="P-9",
             bot=GLOBAL, layout=site.paths.layout, config_path=str(site.config_path),
@@ -264,7 +264,8 @@ async def test_show_workshop_answers_on_the_servers_bot(site, server):
     assert answer.startswith("**harvard-2026**, as the bots loaded it:\n```")
     assert f'ami = "{AMI}"' in answer and "audit #" in answer
     await say(server, DREW, "!show-workshop mit-2027", 5001)
-    assert "`mit-2027` is not a workshop of this server" in posts(site, GLOBAL)[-1]["content"]
+    shown = posts(site, GLOBAL)[-1]["content"]  # never the name (#1158)
+    assert "no workshop of that name on this server" in shown and "mit-2027" not in shown
 
 
 # --------------------------------------------------------------------------- the root helper

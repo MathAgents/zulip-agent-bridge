@@ -137,7 +137,7 @@ def start_prompt(
 
 
 def units(vm) -> list[str]:
-    out = vm.run(vm.as_agent(*UNITS), check=False).stdout
+    out = vm.run(vm.as_agent(*UNITS)).stdout
     return [line.split()[0] for line in out.splitlines() if line.strip()]
 
 

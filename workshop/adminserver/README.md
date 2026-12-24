@@ -10,7 +10,8 @@ global bot; the waker runs here too.
 | `tmpfiles.conf` | `/etc/tmpfiles.d/zab-admin.conf`: the directories and modes of ADMIN §1.3, `secrets/bots/` for the workshop bots' keys, an empty `retired-slugs.txt` (0600, never truncated) for `roster_import.py --retired`, and `audit.jsonl`, append-only |
 | `imds.nft`, `zab-admin-imds.service` | `/etc/zab-admin/imds.nft`, `/etc/systemd/system/` |
 | `nftables-imds.nft`, `nftables-stop-imds.nft`, `nftables.service.d/zab-admin-imds.conf` | `/etc/zab-admin/`, `/etc/systemd/system/nftables.service.d/` |
-| `zab-admin-bot.service`, `zab-admin-collector.service`, `zab-admin-config.service` and `.path`, `zab-admin-starter.service` and `.socket`, `zab-archive-check@.service` and `zab-archive-check.socket`, `zab-console.service`, `zab-waker.service` | `/etc/systemd/system/` |
+| `needrestart.conf` | `/etc/needrestart/conf.d/zab.conf`: needrestart restarts no `zab-*` unit itself; the bots take a library update up at a quiet moment (ADMIN §1.9) |
+| `zab-admin-bot.service`, `zab-admin-collector.service`, `zab-admin-config.service` and `.path`, `zab-admin-restart.service` and `.path`, `zab-admin-starter.service` and `.socket`, `zab-archive-check@.service` and `zab-archive-check.socket`, `zab-console.service`, `zab-waker.service` | `/etc/systemd/system/` |
 | `Caddyfile` | `/etc/caddy/Caddyfile`, with `<CONSOLE_HOST>` set to the host of `console_url` |
 | `caddy.service.d/zab-admin.conf` | `/etc/systemd/system/caddy.service.d/zab-admin.conf` |
 | `admin.example.toml` | the model for `/etc/zab-admin/admin.toml` (root 0644); it loads with `zab.admin.config` |
@@ -27,6 +28,7 @@ global bot; the waker runs here too.
 | `zab-admin-collector` | `zab-admin` | `console/` and its own `collector/` | the bot's keys, read-only | yes |
 | `zab-admin-config` (#418), a oneshot started by its `.path` unit | root | `/etc/zab-admin` itself (a new workshop's entry, or `!set-workshop`'s change of one, in `admin.toml` and `admin.toml.bak`, by renames) and `secrets/bots/` (the bot's key), every other file there read-only and the other secrets hidden (#437); `/var/lib/zab-admin-config`: the request it deletes in `requests/` (zab-admin's 0700 directory, in root's), its outcome `result.json`, and `changes.jsonl` | the request | no: no network |
 | `zab-admin-upgrade-plan` (#569), a oneshot started by its `.path` unit | root | `/var/lib/zab-admin-upgrade` only | of `secrets/`, the release key alone; `/var/lib/zab-admin`, the console's and Caddy's state, `/etc/ssh` and the password hashes are hidden | no: `IPAddressDeny` |
+| `zab-admin-restart` (#1186), a oneshot started by its `.path` unit when the bot rewrites `/var/lib/zab-admin/restart-request` | root, no capability | nothing: `systemctl try-restart` of the collector, the console, the waker and the starter's service, for a library update (ADMIN §1.9) | nothing | no: no network |
 | `zab-admin-upgrade` (#569), a oneshot started by its `.path` unit | root | what `sudo bash deploy.sh --server` writes, but `/usr`, `/boot` and the home directories | what root reads | as root |
 | `zab-admin-starter` | `zab-starter` | `/var/lib/zab-starter`, its start log in `log/` | nothing under `/var/lib/zab-admin` or `secrets/` | yes |
 | `zab-archive-check@` (#374) | its own per instance (`DynamicUser`) | nothing | nothing under `/etc/zab-admin` or `/var/lib/zab-admin`; only the archive it is handed, read-only | no: no network, no socket (`socket()` and io_uring denied), the shared sockets under `/run` hidden |
@@ -161,9 +163,10 @@ sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -E -s \
 
 It looks each VM up by the roster's IP within the workshop's scope, with the server's role,
 refuses one without a `participant` tag or with a `zab-admin` tag, copies the two zuliprcs,
-and keeps the other workshops' and earlier opt-ins. It prints only this workshop's entry of
-the config it writes: the bot posts that dry run in the workshop's organizers channel, which
-must not see another workshop's participants.
+and keeps the other workshops' and earlier opt-ins. It prints a line for each VM it opts in or
+out and this workshop's totals, never an address (#1088), and nothing of another workshop: the
+bot posts that dry run in the workshop's organizers channel, which must not see another
+workshop's participants. `--show-entry` adds the workshop's entry as written, for a deployer.
 
 **One run at a time.** Workshops apply concurrently, and every run rewrites the one config, so
 `--apply` holds `waker/.lock` from reading the config to its last deletion.
@@ -234,6 +237,7 @@ The production bootstrap, every step from the AWS account to the first checks, i
 
 ```sh
 git -C ~/zab fetch --tags
+G=$(git -C ~/zab verify-tag v0.2.9 2>&1 >/dev/null) && [ "$(git -C ~/zab for-each-ref --format='%(tag)' refs/tags/v0.2.9)" = v0.2.9 ] && printf '%s\n' "$G" | grep '^Good "git" signature for '   # Good "git" signature for …; nothing: stop
 git -C ~/zab worktree add --detach ~/zab-v0.2.9 v0.2.9     # the last release you signed
 ~/zab-v0.2.9/workshop/adminserver/deploy.sh --etc ~/zab-admin/etc --since v0.2.9 --review origin/main
 # what the review prints last, to paste (gpg.format=ssh, your dedicated key):
@@ -348,7 +352,11 @@ commands.
   bots, which interrupts every plan being planned, approved or applying. So the server half,
   once the release is built and before anything is installed, runs the release's
   `python -m zab.admin.inflight` as `zab-admin`, which reads `state.db` read-only, and takes the
-  bot's lock only as a probe, shared, for an instant, to tell whether a bot runs. It waits for
+  bot's lock only as a probe, shared, for an instant, to tell whether a bot runs. With `--hold`
+  (#1298), a running bot that has it holds every workshop's approvals from then to the restart,
+  and the check waits for its quiet moment, a plan's result and backup included; a bot before
+  it holds nothing, and the check goes on without. For the hold, the check also writes its
+  request, `hold-request`, and takes `hold.lock`, in `/var/lib/zab-admin`. It waits for
   any plan applying or approved, up to `--plan-wait MINUTES` (15; 0 refuses at once), then
   refuses, and names the plans pending or being planned, which don't hold it. `--interrupt-plans
   REASON`, for a plan that is stuck, goes on: the reason reaches the server in the payload, never
@@ -356,10 +364,12 @@ commands.
   (`interrupt_plans`, `interrupted`: `unknown` when the plans couldn't be read). The bootstrap
   and `--wheel` refuse both. An in-band upgrade leaves the check out: its own plan applies,
   holding every workshop's lock. **A release without the check** (0.2.20 and older, a
-  downgrade's target) runs its own server half, which has none: send `!plans` to every bot
-  first, as before. This release's `deploy.sh`, or a later one's, says so before its prompt,
-  and refuses both options for it; the target's own, as a rollback runs it, says nothing, and
-  refuses them as unknown options.
+  downgrade's target) runs its own server half, which has none: run the running release's check
+  on the server first, just before (BOOTSTRAP §13.4, #1055). This release's `deploy.sh`, or a
+  later one's, says so before its prompt, and refuses both options for it; the target's own, as
+  a rollback runs it, says nothing, and refuses them as unknown options. The laptop half tells by the target's own `deploy.sh`,
+  whether it runs `zab.admin.inflight`, and refuses a target that has the module without that
+  run, or that run without the module: either is broken (#1039).
 - **The install,** by root through sudo. Root first copies the payload into its own 0700
   directory, refusing anything but plain files, and removes the secrets from the SSH user's
   staging area. Its git repository reads no configuration of root's, and after the fetch
@@ -381,12 +391,18 @@ commands.
   `sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -m zab.admin bot --check` runs those checks alone. Each step runs in a session of its
   own, without the terminal or the deploy lock, with `no_new_privs`, and no `zab-build` process
   is left afterwards; `zab-build` is in `/etc/cron.deny` and `/etc/at.deny`, so it can
-  schedule nothing to start later. Root then takes the tree back, checks every file again, and
-  installs every file of the table above from the new release (the Caddyfile with the host of
-  `console_url`, validated first). Only then does it rename a new `current` symlink over the
-  old one, write the change as a line of `/opt/zab-admin/deploys.jsonl`, and restart the
-  units, which reloads the IMDS rule. A failure before the rename (a failed self-check among
-  them) leaves `current` as it was and removes the directory, so the same command can run again. A unit that fails to start after it is an operational fault: the release is
+  schedule nothing to start later. Root takes the tree back before the self-checks, which then
+  run as `zab-build` on a tree it can't write, checks every file again, marks the release
+  finished (`/opt/zab-admin/built/vX.Y.Z`: the commit and the release tree's SHA-256, root's,
+  outside the tree), and installs every file of the table above from the new release (the
+  Caddyfile with the host of `console_url`, validated first). Only then does it rename a new
+  `current` symlink over the old one, write the change as a line of
+  `/opt/zab-admin/deploys.jsonl`, and restart the units, which reloads the IMDS rule. A failure
+  before the rename leaves `current` as it was, so the same command can run again: it removes
+  the directory where the build itself failed (a failed self-check among them), and keeps a
+  finished release, which the command again uses as it is. A release built once is never built
+  again, since a unit or a cut run's process may still import from it by its real path, and one
+  version at another commit is refused (ADMIN §1.6, #1464). A unit that fails to start after it is an operational fault: the release is
   installed and recorded, and deploy.sh names the units and the `sudo systemctl restart …` to run
   once the cause is fixed.
 - **The bootstrap** also installs the packages and a pinned `uv`, the users, directories and
@@ -451,8 +467,11 @@ commands.
   runs with `--no-sources`: no code of the tree runs on the laptop (#436; `python3` 3.12 or
   newer checks it). The wheel is
   placed in `/var/lib/zab-admin/releases/wheels/` for `!rollout`, zab-admin 0640: once root has
-  checked its SHA-256, `zab-admin` writes and renames it, since root never works by name in a
-  directory another user owns. A version's wheel is never replaced. deploy.sh notes when your
+  checked its SHA-256, `zab-admin` writes it, root records that SHA-256 in
+  `/opt/zab-admin/deploys.jsonl` and syncs it to disk, and `zab-admin` renames the wheel into
+  place, since root never works by name in a directory another user owns: a run cut or failed
+  before the rename leaves at most the record, and the same `--wheel` again records the wheel
+  and places it. A version's wheel is never replaced. deploy.sh notes when your
   uv is not 0.13.7, the version VERIFY V9 was checked with.
 - **uv on the server** is reinstalled whenever its pinned version or tarball hash changes.
 - **The self-check** (the server half must be the tag's own `deploy.sh`, byte for byte)
@@ -505,15 +524,19 @@ fleet key and the workshops' bot keys regenerated by the provisioner (`--secrets
 ```sh
 scp backup.tar.gz HOST:                                    # 0600, as umask 077 made it
 ssh HOST                                                   # then, on the server:
-sudo systemctl stop zab-waker.service zab-admin-bot.service
+sudo systemctl disable --now zab-waker.service zab-admin-bot.service  # stopped, and off at a boot
 sudo chattr -a /var/lib/zab-admin/audit.jsonl              # the restored log replaces it
 sudo tar -xzpf ~/backup.tar.gz -C /var/lib/zab-admin       # owners by name, and modes
 sudo chattr +a /var/lib/zab-admin/audit.jsonl
 rm ~/backup.tar.gz
 sudo -u zab-admin /opt/zab-admin/current/.venv/bin/python -I -m zab.admin audit verify \
   /var/lib/zab-admin/audit.jsonl --head SEQ:HEX            # must print ok
-sudo systemctl start zab-admin-bot.service zab-waker.service
+sudo systemctl enable --now zab-admin-bot.service zab-waker.service
 ```
+
+From the first `systemctl` line to the last, both units are stopped and disabled, so that a reboot
+during the restore starts neither (#1488); the last enables and starts both. After a compromise,
+BOOTSTRAP §13.3's step 7 says when that last line may run.
 
 The paths in the backup are those of the state directory, so the roster, `out/`,
 `retired-slugs.txt` and the audit log land where they were. At its start the bot copies this

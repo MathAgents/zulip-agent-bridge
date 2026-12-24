@@ -7,8 +7,13 @@ agent (#882).
 `SSL_CERT_FILE` or `CODEX_CA_CERTIFICATE` in an agent's environment adds roots to the system
 store's: Codex 0.157.1 then switches its HTTPS client to rustls with reqwest's built-in roots,
 emSign ECC Root CA - G3 among them, besides the system's and the file's; Claude Code adds the
-file to its own CA list (DECISIONS, the 2026-11-06 row; #859). This reads, as root, where USER's
-environment (`agent` by default) comes from:
+file to its own CA list (DECISIONS, the 2026-11-06 row; #859). With either, the HTTPS clients of
+Codex 0.169.1, the pin from v0.2.22 to v0.2.25, and of 0.177.3, the pin since v0.2.26, add roots
+of their own (#1328's T1 and T2 row of 2026-12-07, #1532's row of 2026-12-24), built into their
+binaries, in which none of G3's forms searched was found (#859's row of 2026-12-07, #1517's G3
+row of 2026-12-12). With neither, each API connection of theirs that was probed reached its host
+only through the system store. This reads, as root, where
+USER's environment (`agent` by default) comes from:
 
 - **the login shell:** `bash -lic`, as an SSH session's shell starts (`/etc/environment` through
   sudo's PAM as through sshd's, `/etc/profile`, `~/.profile` and `~/.bashrc`);

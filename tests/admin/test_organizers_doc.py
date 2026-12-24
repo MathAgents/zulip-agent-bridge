@@ -31,17 +31,39 @@ from types import SimpleNamespace
 
 import pytest
 
-from zab.admin import autogrow
+from zab.admin import autogrow, kept
 from zab.admin import runner as runner_mod
-from zab.admin.actions import PROTECT_SETTLE, Ending, Protection, protect_applying
+from zab.admin.actions import (
+    PROTECT_SETTLE,
+    ActionError,
+    Ending,
+    Protection,
+    Row,
+    build,
+    protect_applying,
+)
 from zab.admin.approvals import DESTRUCTIVE_VERBS, PHRASE_ABOVE_HALF
 from zab.admin.bot import ACK
-from zab.admin.fleet import REINSTALL, TOUCH
-from zab.admin.grammar import _GROUPS, LATER, SPECS, Command, Context, Roster, parse
+from zab.admin.fleet import REINSTALL, TOUCH, read_roster, read_spares
+from zab.admin.grammar import _GROUPS, LATER, SPECS, Command, Context, Roster, Selection, parse
+from zab.admin.kept import Setting
 from zab.admin.planning import STATUS_COLUMNS, Planning, growth_busy, left_out
 from zab.admin.plans import APPLYING, PENDING, PLANNING, REFUSED, Plan, Requirement
+from zab.admin.reads import _cell
 from zab.admin.runner import TIMEOUT, TIMEOUTS, Ran, Runner, roster_wait
-from zab.admin.wakerdown import down_line, down_text, up_text
+from zab.admin.wakerdown import (
+    MISSING_LINE,
+    UNREAD_LINE,
+    config_back_text,
+    down_line,
+    down_text,
+    entry_lines,
+    missing_text,
+    named_down_text,
+    named_up_text,
+    none_missing_text,
+    up_text,
+)
 from zab.core.session import WAITING
 from zab.waker.service import STARTING
 
@@ -57,8 +79,10 @@ from .botkit import (
     TEST_CH,
     incoming,
     make_site,
+    record_wheel,
     until,
 )
+from .test_admin_actions import FLEET
 from .test_admin_plan_fit import POWER, SRC_CONFIG, Ec2, ScriptRunner, fleet_files, plan_of
 from .test_admin_runner import RETAGGED, adopt_spare, calls, fake
 
@@ -168,6 +192,35 @@ def test_the_doc_has_commands_to_check() -> None:
     assert len([s for s in SPANS if s.startswith("!")]) > 100
 
 
+def test_the_region_refusals_the_runbook_quotes_are_the_bots() -> None:
+    """§3.7's two refusals of a named row recorded for another region (#1559): one with a VM
+    there, and one with no VM, each word for word as `actions.build` says it."""
+    for row, slots in (
+        (Row("erin", "198.51.100.7", "us-east-2"), {}),
+        (Row("erin", region="us-east-2"), {"erin": "<slug>", "us-east-2": "<its region>"}),
+    ):
+        fleet = replace(FLEET, rows=(row,))
+        with pytest.raises(ActionError) as refused:
+            build(Command("stop", selection=Selection(slugs=("erin",))), fleet)
+        said = str(refused.value)
+        for word, slot in ({"us-west-2": "<region>"} | slots).items():
+            assert word in said, (word, said)
+            said = said.replace(word, slot)
+        assert said in SPANS, said
+
+
+def test_the_launch_note_the_runbook_quotes_is_the_bots() -> None:
+    """§3.5's line of a `!launch` that gives a row with a record a new VM (#1559), and §4.1's row
+    on the multi-party switch, which needs nothing named again since."""
+    had = {key: Setting(value, False, "P-1") for key, value in kept.DEFAULTS.items()}
+    had["raw-log"] = Setting("meta", True, "P-1")
+    fleet = replace(FLEET, rows=(Row("alice"),), kept={"alice": had})
+    (note,) = build(Command("launch", selection=Selection(slugs=("alice",))), fleet).notes
+    assert f"``{note}``" in TEXT
+    assert "A row that had no VM at that rollout gets the switch with its next one" in TEXT
+    assert "name `multi-party=off` in that row's first rollout" not in TEXT
+
+
 def test_every_command_in_the_runbook_parses_with_the_bots_grammar() -> None:
     bad = []
     for span in SPANS:
@@ -193,6 +246,18 @@ def test_the_rules_the_runbook_states_are_the_bots() -> None:
     `!protect` (§5.4) and the plans that make a row's sync forgotten (§5.1)."""
     assert PHRASE_ABOVE_HALF == {"stop", "rollout", "idle-stop", "uninstall"}
     assert "| `!stop`, `!rollout`, `!idle-stop` or `!uninstall` of more than half the" in TEXT
+    # #1559: its fleet as `approvals.requirement` counts it, here and in ADMIN §2.5; the count
+    # itself is pinned by test_admin_retire (a retired row) and test_admin_approvals (excluded)
+    assert "*the fleet* means the rows that have a VM, but not those a `!retire` ended" in TEXT
+    assert (
+        "A row `!roster remove` excluded counts while it has a VM, though `all` leaves it out."
+        in TEXT
+    )
+    admin = (DOC.parent / "ADMIN.md").read_text(encoding="utf-8")
+    assert (
+        "the fleet is the rows with a VM (an `ip` or `instance` in the roster) that no `!retire` "
+        "ended (§3.3), an excluded one included, though `all` leaves it out;" in admin
+    )
     assert DESTRUCTIVE_VERBS == {"teardown", "deactivate-bots", "retire", "month-end schedule"}
     assert (
         "| `!retire`, `!teardown`, `!deactivate-bots` or `!month-end schedule` | 2 different "
@@ -407,8 +472,10 @@ def _wheel(site) -> None:
     """`test_admin_plan_fit`'s wheel of v0.2.15, all that a dry run reads of the release."""
     wheels = Path(site.paths.layout.wheels)
     wheels.mkdir()
-    with zipfile.ZipFile(wheels / "zulip_agent_bridge-0.2.15-py3-none-any.whl", "w") as whl:
+    wheel = wheels / "zulip_agent_bridge-0.2.15-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as whl:
         whl.write(SRC_CONFIG, "zab/config.py")
+    record_wheel(wheel)
 
 
 async def converse(site) -> list[str]:
@@ -446,6 +513,7 @@ async def _converse(site) -> list[str]:
         await say("`!stop bob`")  # §2.1: a command sent as code (#546)
         glued = "@**Workshop admin · harvard-2026**!status all"  # §2.1: no space (#650)
         await say(glued, flags=("mentioned",))
+        await say("!status\u00a0all")  # §2.1: a no-break space between the words (#1533)
         await say("!status all", sender=PAT)
         await say("hello", sender=CODEX_BOB)
         site.realm.subscribers[HARVARD_CH].add(PAT)
@@ -517,6 +585,10 @@ async def _converse(site) -> list[str]:
         # interrupted: P-53 applying when the bots restart
         await say("!stop alice")
         srv.store.move(53, (PENDING,), APPLYING)
+        # §3.7: P-54, `!stop all` of a workshop whose rows record no VM, refused at once (#1550)
+        _write(roster, whole.replace("198.51.100.1,", ",").replace("198.51.100.2,", ","))
+        await say("!stop all")
+        _write(roster, whole)
     finally:
         await srv.close()
     srv = await start(site)
@@ -725,9 +797,17 @@ def disk_grown() -> str:
 
 
 def waker_down() -> list[str]:
-    """The waker down (#717): `!status`'s line, and the alert and its "back" in fleet-alerts."""
+    """The waker down (#717): `!status`'s line, and the alert and its "back" in fleet-alerts;
+    its config missing or unreadable (#1178); and down too for the rows still named (#1200). And
+    an entry that is no longer its row's (#1407), for `unlike`'s reason (test_admin_wakerdown)."""
     since, now = 1_800_000_000.0, 1_800_003_600.0
-    return [down_line(since), down_text("harvard-2026", since), up_text(since, now)]
+    return [down_line(since), down_text("harvard-2026", since), up_text(since, now),
+            MISSING_LINE, missing_text("harvard-2026"), UNREAD_LINE,
+            named_down_text("harvard-2026", since), named_up_text(now),
+            config_back_text("harvard-2026", since, {"alice"}, {"alice"}),
+            config_back_text("harvard-2026", since, {"carol"}, {"alice", "carol"}),
+            none_missing_text("harvard-2026", since),
+            *entry_lines({"alice": ("i-4", "names another VM than the roster's")}, 1)]  # fmt: skip
 
 
 # ------------------------------------------------------------------- the acknowledgement (#466)
@@ -765,6 +845,23 @@ def test_the_quickstart_says_what_a_report_turn_is_and_costs() -> None:
         "you; it uses your plan like a message, and after a job longer than an hour it costs as "
         "much as a long message, since the agent reads the whole conversation again."
     ) in text
+
+
+def test_the_quickstart_says_an_answers_link_opens_what_that_answer_linked() -> None:
+    """#1596 (D4): an answer's link opens a copy of the files that answer linked and of every
+    file that turn changed, those its list of changes leaves out under "(n more)" too, with a
+    linked page's folder, for 30 days, never the whole repository; and an agent can revoke it
+    sooner (PR 2)."""
+    flat = " ".join((DOC.parent / "quickstart.md").read_text(encoding="utf-8").split())
+    assert (
+        "get links to `files.mathagents.org`, a copy of the files that answer linked and the "
+        "files changed during that turn (for a page in a folder, that whole folder), as they "
+        "were when it was posted. They open in any browser, for anyone who has the link, HTML "
+        "pages included, for 30 days; one link opens every file of that answer, not only the "
+        "linked one; ask your agent to revoke it if it should stop sooner."
+    ) in flat
+    assert "a copy of your repository" not in flat and "whole copy" not in flat
+    assert "list of changes linked" not in flat
 
 
 def test_the_quickstart_says_how_to_ask_for_a_live_link() -> None:
@@ -845,3 +942,321 @@ async def test_a_spare_that_isnt_running_is_refused_as_quoted(run_site):
     # refusal (#715)
     for number in ("3.7", "4.1"):
         assert quotes(number, "zab-spare-1: stopped, started for the adoption"), number
+
+
+# ----------------------------------------- a spare handed over by hand (#1490, review of #1491)
+
+
+def test_a_spare_handed_over_by_hand_goes_to_no_teardown_or_adoption() -> None:
+    """§4.1's "A VM is broken" and §7.2's word to the organizers after a hand-over by hand (the
+    review of #1491, C4 and C5): no `!teardown spares`, and that spare in no `!adopt-spare`.
+    `test_setup_runbook` pins what they say of the bot: it still offers that spare, and an
+    adoption would retag the participant's VM."""
+    row = next(x for x in section("4.1").split("\n") if x.startswith("| A VM is broken. |"))
+    assert "send no `!teardown spares` in this workshop" in row
+    assert "never name that spare in `!adopt-spare`" in row
+    told = next(x for x in section("7.2").split("\n") if x.startswith("**Then tell the"))
+    assert "not to send `!teardown spares`" in told
+    assert "never to name this spare in `!adopt-spare`" in told
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        "ORGANIZERS.md",
+        "BOOTSTRAP.md",
+        pytest.param(
+            "runbooks/workshop-setup.md",
+            marks=pytest.mark.skipif(
+                not (DOC.parent / "runbooks" / "workshop-setup.md").exists(),
+                reason="docs/runbooks/ is private: the exported tree has none",
+            ),
+        ),
+    ],
+)
+def test_every_teardown_of_the_spares_has_its_condition_near(doc) -> None:
+    """#1488: each `!teardown spares` a guide gives says, in its own paragraph (one line, in the
+    first two), that a spare may have been handed over by hand; the setup runbook, whose lines
+    wrap, in its step E2, which asks that question first, or by naming that step."""
+    text = (DOC.parent / doc).read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if doc.startswith("runbooks/"):
+        start = next(n for n, line in enumerate(lines) if line.startswith("E2. "))
+        end = next(n for n, line in enumerate(lines) if line.startswith("E3. "))
+        assert "did a deployer give any participant a spare by hand" in "\n".join(lines[start:end])
+        lines = lines[:start] + lines[end:]
+    said = [line for line in lines if "!teardown spares" in line]
+    assert said
+    for line in said:
+        forbids = "not to send `!teardown spares`" in line  # §7.2's own word on it
+        assert "by hand" in line or forbids or (doc.startswith("runbooks/") and "E2" in line), line
+
+
+def test_what_the_other_commands_do_with_a_spare_handed_over_by_hand(monkeypatch) -> None:
+    """Codex round 1 on #1668: `!protect on all` names the rows alone, never the VM that keeps
+    a spare's tag; and `spares=N` names `zab-spare-1` to `zab-spare-N`, that VM among them, so
+    BOOTSTRAP §17 has no replacement launched then."""
+    from .test_setup_runbook import make
+
+    (step,) = make("!protect on all", FLEET).steps
+    assert not [arg for arg in step.argv if arg.startswith("zab-spare-")]
+    assert "but not one handed over by hand, which keeps its spare's tag (§7.2)" in TEXT
+    # with the broken VM gone, no VM has that row's tag: the dry run fails, so the plan is refused
+    monkeypatch.syspath_prepend(str(DOC.parents[1] / "workshop" / "aws"))
+    import protect
+
+    said: list[str] = []
+    ec2 = SimpleNamespace(find_instances=lambda tags, states: [])
+    assert protect.protect(ec2, {"workshop": "ws1"}, only=["alice"], log=said.append) == 1
+    assert said == ["alice: no live instance with workshop=ws1"]
+    assert "with nothing protected (`alice: no live instance with …`): name the other rows" in TEXT
+    launch = make("!launch all spares=2", FLEET).steps[0].argv
+    assert [arg for arg in launch if arg.startswith("zab-spare-")] == ["zab-spare-1", "zab-spare-2"]
+    guide = (DOC.parent / "BOOTSTRAP.md").read_text(encoding="utf-8")
+    (line,) = [x for x in guide.splitlines() if x.startswith("   2. `!launch all spares=2`")]
+    assert "If a deployer gave a row a spare by hand, skip this" in line
+    # Codex rounds 2 and 3: the VM that the backup's roster doesn't name, that one or the broken
+    # one it replaced, keeps the suspected key, so step 8 doesn't delete it meanwhile
+    assert "that one or the broken one it replaced, keeps it" in guide
+    assert "step 8 doesn't delete the old key while a VM still has it" in guide
+    assert "not while a VM that `join_server.py` didn't reach still has the old key" in guide
+
+
+def test_only_the_servers_current_copy_keeps_a_spare_handed_over_from_the_bot(tmp_path) -> None:
+    """§7.2's last paragraphs (the review of #1491, C6 and C7): until the server's copy is
+    current, the bot still lists a spare handed over by hand; once it is, `read_spares` hides it
+    and `!teardown zab-spare-1` is refused. (`test_setup_runbook` pins the stale case.)"""
+    from .test_setup_runbook import handed_over
+
+    text = " ".join(section("7.2").split())
+    assert "Until the server's copy is current, the bot still lists it as a spare" in text
+    assert "nor, once the server's copy is current, by one of the spares" in text
+    for current, listed in ((False, ("zab-spare-1",)), (True, ())):
+        folder = tmp_path / ("current" if current else "stale")
+        folder.mkdir()
+        ws, roster, _ = handed_over(folder, current=current)
+        assert read_spares(ws, read_roster(str(roster))) == listed
+    ctx = Context(901, BOT, PRODUCTION, Roster(("alice",), ()))
+    refused = parse("!teardown zab-spare-1", ctx)
+    assert not isinstance(refused, Command) and "is not an available spare" in refused.reason
+
+
+def test_the_protection_sentence_and_what_to_do_are_quoted_as_the_code_gives_them(monkeypatch):
+    """§5.3 (#1484): the sentence a stopped `!retire` row's line may end with, in its two forms
+    (`actions.protection_note`); the frame of the protection off's output in a result
+    (`runner.Ran.label`), the line of it that names a VM it lifted, and the line of `!protect on
+    bob`'s dry run that names the VM it would protect (`protect.py`, against a fake EC2): each as
+    the code gives it, so that an organizer can match the instance in the one to the other."""
+    from zab.admin.actions import protection_note
+
+    text = " ".join(section("5.3").split())
+    ran = protection_note({"protect": "ok", "teardown": "not run"})
+    may = protection_note({"protect": "failed: exit 1", "teardown": "not run"})
+    assert ran.startswith("Its protection off ran: ") and may.startswith("Its protection off may ")
+    assert f"`{ran}`" in text and f"`{may}`" in text, (ran, may)
+    frame = f"── {runner_mod.Ran('aws/protect.py', row='bob').label}"
+    assert f"`{frame}`" in text, frame
+    monkeypatch.syspath_prepend(str(DOC.parents[1] / "workshop" / "aws"))
+    import protect
+
+    iid, scope = "i-0123456789abcdef0", {"workshop": "harvard-2026"}
+    tags = [{"Key": "participant", "Value": "bob"}, {"Key": "workshop", "Value": "harvard-2026"}]
+    vm = {"InstanceId": iid, "State": {"Name": "running"}, "Tags": tags}
+
+    def run(*, off: bool) -> list[str]:
+        """protect.py's lines: `--off` applied to a protected VM, or `on`'s dry run."""
+        state = {"on": off}
+        ec2 = SimpleNamespace(
+            find_instances=lambda tags, states: [vm],
+            protection=lambda i: (state["on"], "stop"),
+            set_termination_protection=lambda i, on: state.update(on=on),
+            termination_protection=lambda i: state["on"],
+        )
+        out: list[str] = []
+        protect.protect(ec2, scope, only="bob", off=off, dry_run=not off, log=out.append,
+                        sleep=lambda s: None, clock=lambda: 0.0)  # fmt: skip
+        return out
+
+    lifted = f"bob {iid} (running): set termination protection off"
+    assert lifted in run(off=True) and f"`{lifted}`" in text, lifted
+    assert "`bob i-`" in text and lifted.startswith("bob i-")
+    named = f"bob {iid} (running): would set termination protection on"
+    assert named in run(off=False) and f"`{named}`" in text, named
+
+
+def test_the_lines_of_a_stopped_or_cut_retire_are_quoted_as_the_code_gives_them() -> None:
+    """§5.3's stopped-row and restart lines, and §5's of a cancelled month-end row (#1484, items
+    20, 24 and 26; #1238), each held to the function that writes it. In the restart list the doc
+    drops the backticks inside a line, and cuts its lists of steps with `…`."""
+    from zab.admin.actions import NO_VM, STAGES, UNRECORDED
+    from zab.admin.fleet import RowEnd
+    from zab.admin.planning import Planning, noted_vm
+    from zab.admin.runner import CANCELLED_CELL, stopped_row
+
+    from .test_admin_actions import FLEET
+
+    text = " ".join(section("5.3").split())
+    order = [s for s in STAGES if s != "export"]
+    fleet = replace(FLEET, release="v0.2.15", waker=True, settings=(), releases={})
+    iid = "i-0123456789abcdef0"
+
+    def cells(stage: str, cell: str) -> dict[str, str]:
+        n = order.index(stage)
+        return {s: "ok" if i < n else cell if i == n else "not run" for i, s in enumerate(order)}
+
+    def said(slug: str, stage: str, cell: str, words: frozenset[str] = frozenset()) -> list[str]:
+        return [x.strip() for x in stopped_row(fleet, slug, cells(stage, cell), words).split("\n")]
+
+    sync = said("bob", "final-sync", "failed: exit 1")
+    moved = said("bob", "teardown", f"stopped: its VM changed ({iid} → none)")
+    assert len(sync) == 2 and len(moved) == 1
+    for line in (*sync, *moved, noted_vm("x", iid).removeprefix("x ")):
+        assert f"`{line}`" in text, line
+    export = {**dict.fromkeys(order[:5], "ok"), "export": "failed: exit 1"}
+    refused = stopped_row(fleet, "bob", export, frozenset({"export"}))
+    for part in ("Fix the cause, then send `!retire bob export` again, or `!retire bob` to end it "
+                 "without the archive.", refused.split("\n")[1].strip()):  # fmt: skip
+        assert part in refused and f"`{part}`" in text, part
+    for cell in (runner_mod.NAMED_CELL, runner_mod.KEPT_CELL, runner_mod.GONE_CELL):
+        assert f"`failed: {cell}`" in text, cell
+    assert f"`{runner_mod.NO_ARCHIVE}`" in text
+    assert f"`{UNRECORDED}`" in text and "`stopped: its VMs can't be read`" in text
+    # §5's: a month-end run's row, cancelled before its sync
+    whole = " ".join(TEXT.split())
+    cancelled = said("alice", "final-sync", CANCELLED_CELL)
+    assert len(cancelled) == 2 and all(f"`{line}`" in whole for line in cancelled), cancelled
+    # §5's: a row an earlier run had begun; §5.3's: the way back where the fleet's waker isn't on
+    assert f"`{runner_mod.RESUMED.format('alice')}`" in whole
+    alone = runner_mod._put_back(replace(fleet, waker=False), "bob", cells("protect", "not run"))
+    assert "(if it wasn't opted in, " in alone and alone in text, alone
+
+    def cut(slug: str, got: dict[str, str], command: str = "!retire x") -> str:
+        ends = {slug: RowEnd(tuple(got.items()), got["bots"] == "ok")}
+        return Planning._left(SimpleNamespace(command=command), ends).split("\n")[1]
+
+    none = {**dict.fromkeys(order, "not run"), "start": NO_VM, "idle-stop": NO_VM, "waker": "ok"}
+    gail = cells("teardown", "stopped: its VM changed (i-… → none)")
+    lines_ = {
+        "alice": cut("alice", dict.fromkeys(order, "ok")),
+        "bob": cut("bob", cells("bots", "not run")),
+        "carol": cut("carol", cells("protect", "not run")),
+        "dave": cut("dave", cells("teardown", "not run")),
+        "gail": cut("gail", gail),
+        "frank": cut("frank", none, "!retire frank unsynced"),
+    }
+    listed = text[text.index("**When the bots restart during a `!retire`**") :]
+    for slug, line in lines_.items():
+        quote = re.search(rf"`(- {slug}: [^`]*)`", listed)
+        assert quote is not None, slug
+        parts = [re.escape(p) for p in re.split(r"…", quote[1])]
+        assert re.match(".*".join(parts), line.replace("`", "")), (quote[1], line)
+    assert "`retired, torn down unsynced (final-sync failed)`" in listed
+    assert cut("erin", dict.fromkeys(order, "ok") | {"final-sync": "failed: exit 1"}) == (
+        "- erin: retired, torn down unsynced (final-sync failed)."
+    )
+
+
+# ------------------------------------------------------------ the e-mail visibility (#1538)
+
+
+def test_the_first_morning_sends_nobody_to_the_e_mail_setting() -> None:
+    """#1538: §3.8 item 2 is a stub, and keeps its number, so that §3.8's items 3 to 6 keep
+    theirs; no item of §3.8 sends anyone to the organization's e-mail setting, which §1.1 states
+    and only an administrator changes."""
+    text = section("3.8")
+    items = re.split(r"\n(?=\d\. )", text.strip())
+    assert [item.split(".", 1)[0] for item in items] == ["1", "2", "3", "4", "5", "6"]
+    assert items[1] == (
+        "2. **The e-mail visibility** needs no check on the morning (#1538): the organization's "
+        "default is §1.1's, and only an administrator changes it."
+    )
+    for words in ("Who can access", "Default user settings", "checks that the e-mail visibility"):
+        assert words not in text, words
+
+
+def test_the_announcement_speaks_to_those_a_sync_left_out() -> None:
+    """#1548, question 4: §3.8's announcement tells people with a VM from an earlier workshop,
+    who read it too, to keep using its bots."""
+    assert (
+        'Where the sync left people out (`o` lines, §3.1), who read it too, add: "If you keep a '
+        'VM from an earlier workshop, keep using its bots and sandbox."'
+    ) in section("3.8")
+
+
+def test_a_rows_e_mail_is_gits_user_email_on_its_vm(monkeypatch) -> None:
+    """#1538, design E: §3.1's *The e-mail* says what `aws_common.git_identity` sets, git's
+    `user.name` and `user.email`, from the row's name and its e-mail, a placeholder included;
+    and, from #1551's review, that the agents' commits carry their bots' identity instead:
+    `[backends.*] git_identity` is `auto` by default, the bot's Zulip name and e-mail (SPEC
+    §5.5)."""
+    from zab.config import BackendConfig
+    from zab.core import types as t
+    from zab.core.git_identity import resolve
+
+    monkeypatch.syspath_prepend(str(DOC.parents[1] / "workshop" / "aws"))
+    import aws_common
+
+    row = {"slug": "alice", "name": "Alice Smith", "email": "user1234567@example.zulipchat.com"}
+    assert aws_common.git_identity(row) == (row["name"], row["email"])
+    bot = ("Claude · alice", "claude-alice-bot@example.zulipchat.com")
+    assert resolve(BackendConfig().git_identity, *bot) == t.GitIdentity(*bot)
+    assert (
+        "and git's `user.name` and `user.email` on their VM are their Zulip name and this e-mail; "
+        "the agents' commits carry their bots' instead (SPEC §5.5)."
+    ) in " ".join(section("3.1").split())
+
+
+def test_a_hidden_persons_earlier_row_is_looked_for_on_each_line_it_can_be_on() -> None:
+    """#1538: §3.1's sentence on a roster that also has rows from a CSV names each line a
+    row without a Zulip ID that no subscriber matched is on: `-` (it holds nothing), `=`
+    (it holds something) or `x` (excluded), as `roster_sync.plan_sync` gives them
+    (`tests/workshop/test_roster_sync.py`, the hidden new row beside such a row, and an
+    excluded one)."""
+    assert (
+        "so a person who hides theirs may already have a row, on a `-`, `=` or `x` line of "
+        "the same plan: compare its name in `!roster show` with the `+` line's (for a row without "
+        "a name, where `!roster show` has `-`, go by its slug and its e-mail, and ask the "
+        "participant which address they registered with), and if it is theirs, reject the plan"
+    ) in " ".join(section("3.1").split())
+    assert _cell({"slug": "ada", "email": "ada@example.org"}, "name") == "-"  # #1558
+
+
+def test_a_syncs_e_mail_lines_are_quoted_as_the_script_prints_them(monkeypatch) -> None:
+    """#1629: §3.1's `~` and `=` lines of a row's e-mail, and the count a sync ends its summary
+    with, are `roster_sync.render_sync`'s own."""
+    root = DOC.parents[1] / "workshop"
+    monkeypatch.syspath_prepend(str(root / "aws"))
+    monkeypatch.syspath_prepend(str(root / "admin"))
+    import roster_sync as rs
+
+    old, new = "alice@example.edu", "alice@example.org"
+    view = rs.View({"user_id": 1, "full_name": "zab-provisioner"}, frozenset(), [])
+    moved = rs.render_sync(rs.Sync([], readdressed=[("alice", old, new)] * 2), view)
+    kept = rs.render_sync(rs.Sync([], clashes=[("alice", old, new, "bob")]), view)
+    text = section("3.1")
+    assert f"- `{moved.splitlines()[-1]}`: an address changed in Zulip" in text
+    assert f"- `{kept.splitlines()[-1]}`: two rows never have one address" in text
+    assert moved.splitlines()[1].endswith(" with a VM elsewhere, 2 with a new e-mail")
+    assert "`, 2 with a new e-mail`" in text and "new e-mail" not in kept
+    assert f"**`{rs.GAVE_UP.format('alice')}`**, near the plan's end" in text
+    assert f"**`{rs.HELD.format('alice')}`**, on the next line" in text  # #1587
+
+
+def test_an_answers_link_after_the_vm_is_a_deployers_to_revoke() -> None:
+    """#1596 (PR 3): §5.9's row of answers' links names the deployer's command for after the
+    VM, and the troubleshooting row both of the files host's commands for answers, the first
+    with the link itself (#1606); neither tells a deployer to give an answer to `unshare`."""
+    assert (
+        "| Their answers' links | end 30 days after each answer; sooner, one of their agents "
+        "while the VM runs (`zab share --revoke-answers`); after that, a deployer, with "
+        "`server.py unshare-answers <slug>` on the files host, for every answer it has fetched "
+        "(`workshop/files/README.md`, *Share links*) |"
+    ) in section("5.9")
+    assert (
+        "After the VM has ended, a deployer revokes an answer's link: `server.py unshare-answer "
+        "<slug> '<link>'`, the link as it was posted, or `server.py "
+        "unshare-answers <slug>` for every answer the files host has fetched (*Share links*); "
+        "else it ends 30 days after its answer, or once the files host has removed its copy of "
+        "the deleted repository (§5.9)."
+    ) in TEXT
+    assert "unshare <slug> answers" not in TEXT and "named `answers`" not in TEXT
