@@ -73,7 +73,8 @@ async def test_disconnect_fails_pending_requests(tmp_path):
 async def test_a_send_that_fails_with_the_connection_leaves_no_unread_error():
     """#1646: the reader ends while a request is being sent, and fails its waiter; the send then
     fails too, so nobody awaits that waiter. asyncio logged "Future exception was never
-    retrieved" for it once it was collected."""
+    retrieved" for it once it was collected. The send fails as the waiter does: Codex is down,
+    whichever of the two sees the connection's end first (#1794)."""
     logged, loop = [], asyncio.get_running_loop()
     loop.set_exception_handler(lambda loop, context: logged.append(context["message"]))
     rpc = CodexRpc()
@@ -87,7 +88,7 @@ async def test_a_send_that_fails_with_the_connection_leaves_no_unread_error():
 
     rpc.socket, rpc.up = SimpleNamespace(recv=recv, send=send), True
     rpc.reader = asyncio.create_task(rpc._read())
-    with pytest.raises(ConnectionError):
+    with pytest.raises(BackendUnavailable):
         await rpc.call("account/read", {})
     gc.collect()
     assert not rpc.pending and logged == []

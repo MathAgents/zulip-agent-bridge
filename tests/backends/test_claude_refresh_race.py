@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 
 import pytest
@@ -432,4 +433,24 @@ async def test_the_last_try_is_timed_from_the_first_loss(home, races, monkeypatc
     await drain(backend, extra=1)
     assert [attempt for attempt, _ in asked] == [0, 1]
     assert asked[0][1] == 0.0 and asked[1][1] > 0.0  # the second loss, after the second try
+    await backend.close()
+
+
+@integration
+async def test_a_lost_conversation_is_told_in_each_try(home, races):
+    """#1811: the try that lost the race wrote a transcript with the note in it, which the next
+    one resumes: it gives the note again with the prompt. A turn stopped before its process
+    existed told nobody."""
+    backend, sid, _tid = await started(home)
+    await drain(backend, extra=1)
+    os.remove(cb.find_transcript(str(home["account"]), sid, str(home["work"])))
+    more = UserInput(text="More.", client_id="c2", if_lost="GONE. ")
+    await backend.start_turn(sid, more)
+    await backend.interrupt(sid)
+    assert not any(e.lost for e in await drain(backend, extra=1) if isinstance(e, TurnStarted))
+    races(1)
+    await backend.start_turn(sid, more)
+    assert all(e.lost for e in await drain(backend) if isinstance(e, TurnStarted))
+    tries = [("--resume" in call["argv"], call["stdin"]) for call in calls(home)[1:]]
+    assert tries == [(False, "GONE. More."), (True, "GONE. More.")]
     await backend.close()

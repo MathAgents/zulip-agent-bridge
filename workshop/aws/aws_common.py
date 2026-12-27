@@ -544,9 +544,11 @@ def is_spare_name(name: str) -> bool:
 #:   The same file sets `CLAUDE_CODE_CERT_STORE=system` (#882): the requests that take Claude
 #:   Code's own CA list trust the system store alone, not also its bundled roots, unless it is
 #:   empty. On 2.1.283 a plain `fetch` got those, by a reading of its bundle; for 2.1.311,
-#:   DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07; build.sh, step 6). Every
-#:   other key of the file is kept; a file that isn't a JSON object is left as it is (the snippet
-#:   fails before it writes).
+#:   DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07; build.sh, step 6).
+#:   And `cleanupPeriodDays` (#1811): by default Claude Code deletes a transcript, a topic's
+#:   conversation, 30 days after its last use; a VM that runs already gets it from a rollout
+#:   (`push_config.transcripts_step`). Every other key of the file is kept; a file that isn't a
+#:   JSON object is left as it is (the snippet fails before it writes).
 #: - Codex's update check off (`check_for_update_on_startup`, in the 0.157.1 config schema),
 #:   written at the top of the file so that it stays a root key even when the file ends inside a
 #:   table such as `[projects."…"]` (codex round 1 on PR #53); the MCP table goes at the end.
@@ -569,6 +571,7 @@ data.setdefault("env", {})["DISABLE_AUTOUPDATER"] = "1"
 data["env"]["DISABLE_UPDATES"] = "1"  # no update but a rollout's (#1413)
 data["env"]["CLAUDE_CODE_CERT_STORE"] = "system"  # Claude Code's own CA list (#882)
 data["disableClaudeAiConnectors"] = True  # claude.ai connectors off (issue #36, DECISIONS)
+data["cleanupPeriodDays"] = 3650  # no transcript deleted at 30 days, its default (#1811)
 with open(path, "w") as f:
     json.dump(data, f)
 PY

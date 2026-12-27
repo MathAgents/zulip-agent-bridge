@@ -72,6 +72,17 @@ def bridge_note(kind: str, text: str, level: str = "warning") -> str:
     return f"{icon} **Bridge** (not {AGENT_NAMES.get(kind, 'the agent')}): {text}"
 
 
+def lost_line(kind: str) -> str:
+    """The status message's line of a turn that starts without the conversation (#1811). Not
+    why, which the bridge doesn't know, nor that the record is deleted: it isn't where the agent
+    keeps this session's. Nor that the agent was told: the turn may fail before."""
+    name = AGENT_NAMES.get(kind, "The agent")
+    return (
+        f"⚠️ {name} no longer has its own record of this conversation, so this turn starts "
+        f"without it. {name} can read this topic's earlier messages."
+    )
+
+
 #: What a participant can do about a failed turn, for the kinds where they can do something (SPEC
 #: §7.9; the maintainer's decision on #1565). A kind says only so much: a usage limit can be a
 #: spend limit, which may never reset and which another model may not avoid, and no reset time is
@@ -188,11 +199,13 @@ def status(
     effort_supported: bool | None = None,
     ended: float | None = None,
     usage: TokenUsage | None = None,
+    line: str = "",
 ) -> str:
     """The status message (SPEC §4.9, B.2). `notes` are the agent's interim texts, oldest
     first. Nothing in it changes only because time passes (#754): while the turn runs it shows
     when it started, as a Zulip time, and once it ended, how long it took, until `ended`. A
-    finished turn's `usage` is a second line (`turn_tokens`), part of the summary's one edit."""
+    finished turn's `usage` is a second line (`turn_tokens`), part of the summary's one edit.
+    `line` is one of the bridge's own under them (`lost_line`)."""
     heading = {
         "running": "⏳ **Working**",
         "completed": "✅ **Done**",
@@ -213,6 +226,8 @@ def status(
         lines[0] += " · effort " + (code(effort) if effort else "default")
     if finished and (tokens := turn_tokens(usage)):
         lines.append(tokens)
+    if line:
+        lines.append(line)
     selected = actions[-50:] if finished else actions[-8:]
     detail = []
     for item in selected:

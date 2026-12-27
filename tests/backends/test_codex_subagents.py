@@ -213,6 +213,38 @@ async def test_a_stop_interrupts_the_running_subagents_first(codex, tmp_path):
     valid_wire(fake)
 
 
+@pytest.mark.parametrize("step", ["sub-agent", "thread"])
+async def test_a_stop_leaves_a_turn_that_begins_meanwhile(codex, tmp_path, monkeypatch, step):
+    """#1805: the thread's turn ends while its sub-agent is interrupted, or by its own interrupt,
+    and a terminal's begins, with a sub-agent of its own. Neither of those is interrupted."""
+    fake, backend = codex
+    sid, _tid = await started(fake, backend, tmp_path)
+    child = await fake.spawn(sid)
+    await seen_running(backend, sid, child)
+    real, theirs = fake._turn_interrupt, []
+
+    async def then_a_terminals_turn(params):
+        answer, after = await real(params)
+        if params["threadId"] == (child if step == "sub-agent" else sid):
+            if step == "sub-agent":
+                await fake.finish(sid, "the answer")
+            for note in after:
+                await fake._send(note)
+            turn = {"id": "turn-terminal", "status": "inProgress", "items": [], "started": 0}
+            fake.threads[sid]["turns"].append(turn)
+            await fake._send(fake._note("turn/started", threadId=sid, turn=fake._turn_json(turn)))
+            theirs.append(await fake.spawn(sid))
+            await seen_running(backend, sid, theirs[0])
+            after = []
+        return answer, after
+
+    monkeypatch.setattr(fake, "_turn_interrupt", then_a_terminals_turn)
+    await backend.interrupt(sid)
+    assert backend.mapper.active[sid] == "turn-terminal"
+    assert stops(fake) == ([child] if step == "sub-agent" else [child, sid])
+    assert status(fake, sid) == status(fake, theirs[0]) == "inProgress"
+
+
 async def test_a_stop_finds_the_subagents_a_restart_left_untracked(codex, tmp_path):
     """A bridge restart loses what the events said, and the new connection hears nothing of a
     running sub-agent: the daemon's loaded threads hold it, its read (`thread/read`) gives its
@@ -341,6 +373,7 @@ async def test_a_stop_spares_another_topics_session_on_a_subagent_thread(codex, 
     other = remember_identity(
         t.SessionSpec(cwd=str(tmp_path), name="b", settings=t.SessionSettings(approval="never")),
         backend.instance,
+        None,  # its load isn't the bridge's own: `None` stands for an older release's (#1794)
     )
     await backend.open_session(child, other)
     theirs = await backend.start_turn(child, t.UserInput(text="hi", client_id="b1"))

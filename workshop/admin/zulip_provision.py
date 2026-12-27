@@ -752,7 +752,7 @@ def _resolve_bot_id(admin: ZulipAdmin, name: str, bot: dict[str, Any]) -> dict[s
     """The bot with its user id, looked up by the e-mail `GET /bots` gave (`GET /users/{email}`).
 
     `GET /users` can leave out a bot that exists and is active: on Thu Oct 8 the org listed
-    "Codex · patrick-shafto" but not "Claude · patrick-shafto", both created in the same run,
+    "Codex · alice" but not "Claude · alice", both created in the same run,
     while `GET /users/<its e-mail>` returned it (id, `is_bot`, active; issue #36). The lookup is
     by the bot's own address from `GET /bots`, and the answer must be an active bot with that
     address, so nothing is guessed; otherwise the row keeps its NO_USER_ID error."""

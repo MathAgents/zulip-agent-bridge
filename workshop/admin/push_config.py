@@ -41,6 +41,8 @@ such row has a line of its own among those the run prints first.
 `--restart-codex` also stops the old bridge and restarts the Codex daemon before the new bridge
 starts, unless a Codex turn is running (reported, never a failure): the first rollout of the per-bot
 git identity needs it (issue #214).
+Right before the release, every release rollout has the VM's Claude Code keep its sessions'
+transcripts, which it deletes at 30 days by default (#1811, `transcripts_step`).
 Right after the release, every release rollout brings the VM's Codex and Claude Code to the pins of
 the release it installs, its `zab/pins.py`, where they differ (SPEC §8.3; `agent_clis.py`), before
 `zab service install`, which rewrites the Codex daemon's unit to the new package and restarts it,
@@ -235,6 +237,11 @@ SAGE_SCRIPT = pathlib.Path(__file__).resolve().parent / "sage_wrapper.py"
 #: `apt_repair.py repair`, as root (#947): the image's expired Macaulay2 snapshot source removed,
 #: so that the VM's `apt-get update` works again, and Macaulay2's packages held.
 APT_SCRIPT = pathlib.Path(__file__).resolve().parent / "apt_repair.py"
+#: `trust_fix_remote.py --keep-transcripts`, as root, read from stdin as `trust_fix.py` sends the
+#: same file (#1811): Claude Code's managed settings, which that script writes too.
+TRANSCRIPTS_SCRIPT = pathlib.Path(__file__).resolve().parent / "trust_fix_remote.py"
+TRANSCRIPTS_CMD = "cd / && sudo /usr/bin/python3 -I - --keep-transcripts"
+TRANSCRIPTS = "claude transcripts: "
 SAGE_WRAPPER = pathlib.Path(__file__).resolve().parents[1] / "ami" / "files" / "bin" / "sage"
 SAGE_FEATURE = "sage-wrapper"
 #: The script's outcomes after which `~agent/.local/bin/sage` is the wrapper
@@ -2636,6 +2643,8 @@ def rollout_vm(row: Mapping[str, str], opts: Options, runner: Runner) -> VmResul
             if not res.ok:
                 _fail(result, "install files", res)
                 return result
+            # before the new bridge's first turn: a Claude Code that starts deletes what is due
+            transcripts_step(result, runner, ssh)
 
             def upgrade_and_check() -> None:
                 """The release, the services and the doctor; returns at the first failure."""
@@ -3119,6 +3128,22 @@ def sage_step(result: VmResult, runner: Runner, ssh: Any, staging: str) -> bool:
     return line.startswith(SAGE_IN_PLACE)
 
 
+def transcripts_step(result: VmResult, runner: Runner, ssh: Any) -> None:
+    """Every release rollout (#1811): Claude Code told to keep its sessions' transcripts, a topic's
+    conversation, where it isn't yet. By default it deletes one 30 days after its last use, a
+    `claude` in a terminal as well as the bridge's, so the key goes into the VM's managed
+    settings. Quiet where it was set already; otherwise noted, and so is a failure, which never
+    fails the row: the next rollout tries again."""
+    script = TRANSCRIPTS_SCRIPT.read_text(encoding="utf-8")
+    res = runner(ssh(TRANSCRIPTS_CMD), timeout_s=60, stdin=script)
+    said = (first_line(x, 240) for x in res.stdout.splitlines() if x.startswith(TRANSCRIPTS))
+    line = next(said, "")
+    if not res.ok and not line:
+        line = f"{TRANSCRIPTS}FAILED: {first_line(res.stderr) or 'no answer'}"
+    if line and not line.endswith(", current"):
+        result.notes.append(line)
+
+
 def apt_cmd(staging: str) -> str:
     """As root: `apt_repair.py`, the uploaded copy, with the system Python alone."""
     return remote_chain(["sudo", VM_PYTHON, f"{staging}/{APT_SCRIPT.name}"])
@@ -3527,6 +3552,7 @@ _DRY_NAMES = {
     WARM_OFF_CMD: "warm-up removed",
     warm_on_cmd(DRY_STAGING): "warm-up on",
     apt_cmd(DRY_STAGING): "apt source",
+    TRANSCRIPTS_CMD: "claude transcripts",
     LEAN_SHARED_UNDO_CMD: "lean rollback",
     remote_chain(["rm", "-rf", "--", DRY_STAGING]): "staging removed",
     idle_stop_on_cmd(DRY_STAGING): "idle stop installed",

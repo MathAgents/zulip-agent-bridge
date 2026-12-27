@@ -44,3 +44,33 @@ by its words, read from 0.177.3's log. If a later Codex words it otherwise, step
    | no `Waited` line for that thread | it had closed before the message came: the wait wasn't exercised. Repeat |
    | `… to close: not closed` | 30 s weren't enough. The topic says why (`Codex thread is already loaded …`), and a `!status` once the thread has closed runs the message |
    | `… to close: unknown, its read was refused` | a failure of its own, whatever the `n`: Codex refused `thread/read` |
+
+## What a topic left running
+
+A restart of the bridge alone doesn't end a command that a Codex topic left running: the bridge
+resumes a thread with nothing but its ID, and Codex then lists the mark that the bridge gave its
+load (#1794; SPEC §5.6, §8.4). Run this too for a release that moves Codex's pin: a Codex that
+doesn't list the mark has every such topic refused.
+
+1. As the test user, in a new topic: `@codex Run the shell command "sleep 1500" in an exec session
+   and leave it running: don't wait for it, don't stop it, and don't use zab job, nohup, setsid or &.
+   Then run env | grep -E '^(GIT_(AUTHOR|COMMITTER)_|ZAB_(BOT|SESSION)=)' | sort and end your turn
+   with its output.` Wait for the `✅`: six lines.
+2. On the VM, as `agent`:
+
+   ```bash
+   ps -C sleep -o pid,etimes,args
+   systemctl --user restart zab.service
+   sleep 60
+   ps -C sleep -o pid,etimes,args
+   journalctl --user -u zab.service --since -2min -o short-precise --no-pager | grep 'Codex thread'
+   ```
+
+   Expected: `sleep 1500` twice with the same PID, the second time a minute older, and a line
+   `Codex thread <id>: resumed as it is` for the topic's thread (its ID ends the `codex resume` line
+   of the topic's `!session`). `Codex thread <id>: loaded for this session` says that Codex loaded
+   the thread again, which ends its commands: expected at the upgrade from a release before #1794,
+   and for a thread that a terminal opened and left since. A line that ends in `its load's mark can't
+   be read` and an error's name is a failure of Codex to answer: look at both journals.
+3. In the same topic: `@codex run that env command again and answer with its output alone`. Expected:
+   the same six lines, and `ps -C sleep -o pid,etimes,args` still shows the same PID.

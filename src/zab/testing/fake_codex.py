@@ -20,10 +20,21 @@ VM starts its own stdio MCP servers; `thread/read` reports `notLoaded` for the o
 `restart()` is the daemon's restart at a boot or wake: nothing stays loaded, and a turn it was
 running reads `interrupted`. It unloads a thread its last client left only when a test calls
 `unload()`; between `close_thread()` and `closed()` it is closing the thread, and refuses its
-`thread/resume`, as 0.177.3 does (#1646). Each run has its own `instance`, which the bridge
-reads from the process on the other end of the socket (`codex_rpc.app_server_instance`, #830):
-the fake runs in the test's process, so a test that restarts it points that lookup at
-`instance_of`.
+`thread/resume`, as 0.177.3 does (#1646).
+
+What a thread runs with, its `config` and `developer_instructions`, is what the request that
+loaded it gave, and `commands` has what its turns left running in exec sessions, which end with
+the load (#1794). A `thread/resume` of a loaded thread leaves both as they are, with one
+exception: an idle thread that no client holds, as after a restart of the bridge alone, is shut
+down and loaded again when the request gives overrides (`config`,
+`developerInstructions`). That takes `reload_s`, and `reloads` has its id (#1788). As the test
+VM's 0.177.3 showed on 2026-12-24, and `resume_running_thread` reads; also from its source, the
+`thread/status/changed` to `notLoaded` that every client gets before the answer.
+`mcpServerStatus/list` of a thread lists the servers of that `config` too, and is refused for a
+thread that isn't loaded, as there. Each run
+has its own `instance`, which the bridge reads from the process on the other end of the socket
+(`codex_rpc.app_server_instance`, #830): the fake runs in the test's process, so a test that
+restarts it points that lookup at `instance_of`.
 """
 
 from __future__ import annotations
@@ -97,6 +108,15 @@ class FakeAppServer:
         self.loaded: set[str] = set()
         self.loads: list[str] = []
         self.closing: set[str] = set()  # of those, the ones being closed (`close_thread`)
+        self.held: set[str] = set()  # of those, the ones this connection subscribes to
+        self.left: set[str] = set()  # the ones it left, whose turns it hears no more of
+        self.attached: set[str] = set()  # of those, the ones another client does, a test's to set
+        # The idle threads shut down and loaded again at their resume, in order, and the seconds
+        # each takes: 2.04 on the test VM (DECISIONS, 2026-12-24, #1788), which no test waits for
+        self.reloads: list[str] = []
+        self.reload_s = 0.0
+        # By thread, the commands its turns left running in exec sessions (#1794), a test's to add
+        self.commands: dict[str, list[str]] = {}
         self.runs = itertools.count(1)
         self.instance = f"fake-run/{next(self.runs)}"  # `instance_of`, a new one each `restart()`
         self.calls: list[dict[str, Any]] = []
@@ -244,6 +264,8 @@ class FakeAppServer:
         (`normalize_thread_turns_status`). Connections are the test's to close."""
         self.loaded.clear()
         self.closing.clear()
+        self.held.clear()
+        self.commands.clear()
         self.instance = f"fake-run/{next(self.runs)}"
         for thread in self.threads.values():
             for turn in thread["turns"]:
@@ -259,7 +281,7 @@ class FakeAppServer:
         """The daemon unloads a thread with no subscribed connection and no running turn,
         `thread_unload_delay_secs` (60 s) after its last client left (0.157.1,
         `unload_thread_without_subscribers`; DECISIONS, 2026-11-05). A test calls it between
-        connections, so no `thread/closed` goes out. A sub-agent the thread spawned runs on, as
+        connections, so nobody is told (`closed` tells). A sub-agent the thread spawned runs on, as
         in 0.157.1 (source read, not run; DECISIONS, 2026-11-05): an unload shuts down only the
         thread's own session runtime (its tasks, exec processes and MCP servers), and only
         `close_agent` and `thread/archive` walk the sub-agent tree. So a `!stop` has to reach it
@@ -267,6 +289,8 @@ class FakeAppServer:
         thread = self.threads[thread_id]
         assert all(t["status"] != "inProgress" for t in thread["turns"]), "a running turn holds it"
         self.loaded.discard(thread_id)
+        self.held.discard(thread_id)
+        self.commands.pop(thread_id, None)
 
     def close_thread(self, thread_id: str) -> None:
         """The daemon begins to unload a thread as `unload` says, and hasn't finished (#1646):
@@ -278,11 +302,17 @@ class FakeAppServer:
         self.closing.add(thread_id)
 
     async def closed(self, thread_id: str, *, tell: bool = True) -> None:
-        """The unload `close_thread` began ends; `tell`: every connection gets `thread/closed`."""
+        """The unload `close_thread` began ends; `tell`: every connection is told, by the status
+        `notLoaded` and `thread/closed`, in this order in 0.177.3's source."""
         self.closing.discard(thread_id)
         self.unload(thread_id)
         if tell:
+            await self._status(thread_id)
             await self._send(self._note("thread/closed", threadId=thread_id))
+
+    async def _status(self, thread_id: str) -> None:
+        status = self._thread_json(self.threads[thread_id])["status"]
+        await self._send(self._note("thread/status/changed", threadId=thread_id, status=status))
 
     def _load(self, thread: dict[str, Any]) -> None:
         if thread["id"] not in self.loaded:
@@ -293,6 +323,7 @@ class FakeAppServer:
 
     async def _connection(self, socket: Any) -> None:
         self.socket = socket
+        self.held.clear()
         async for raw in socket:
             message = json.loads(raw)
             self.wire.append(("send", message))
@@ -317,6 +348,10 @@ class FakeAppServer:
                 await self._send(notification)
 
     async def _send(self, message: dict[str, Any]) -> None:
+        method, params = message.get("method", ""), message.get("params", {})
+        told = "id" in message or not method.startswith(("turn/", "item/"))
+        if not told and params.get("threadId") in self.left:
+            return
         self.wire.append(("receive", message))
         await self.socket.send(json.dumps(message))
 
@@ -379,6 +414,7 @@ class FakeAppServer:
         } | extra
         self.threads[thread["id"]] = thread
         self._load(thread)  # a new thread or fork is loaded: its MCP servers start
+        self.held.add(thread["id"])
         return thread
 
     def _thread(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -419,15 +455,22 @@ class FakeAppServer:
         return result, []
 
     async def _mcpServerStatus_list(self, params: dict[str, Any]) -> tuple[dict[str, Any], list]:
-        thread = self._thread(params) if params.get("threadId") else {}
+        thread = self._live(params) if params.get("threadId") else {}
         overrides = thread.get("config") or {}
+        own = [
+            k.removeprefix("mcp_servers.")
+            for k, v in overrides.items()
+            if type(v) is dict and k.startswith("mcp_servers.")
+        ]
         names = [*self.effective_config.get("mcp_servers", {}), *self.mcp_states]
         # 0.157.1 registers its own `codex_apps` for a ChatGPT sign-in while `features.apps`
         # is on, its default (the review of #739): listed, not started, until a turn needs it
         apps = overrides.get("features.apps") is not False
         data = []
-        for name in dict.fromkeys([*(["codex_apps"] if apps else []), *names]):
-            off = overrides.get(f"mcp_servers.{name}.enabled") is False
+        for name in dict.fromkeys([*(["codex_apps"] if apps else []), *names, *own]):
+            if params.get("serverName") not in (None, name):
+                continue
+            off = name in own or overrides.get(f"mcp_servers.{name}.enabled") is False
             default = "notStarted" if name == "codex_apps" else "disabled" if off else "connected"
             state = self.mcp_states.get(name, default)
             data.append(
@@ -475,7 +518,21 @@ class FakeAppServer:
                 -32600,
                 f"thread {sid} is closing; retry thread/resume after the thread is closed",
             )
-        self._load(thread)
+        busy = any(t["status"] == "inProgress" for t in thread["turns"])
+        overrides = params.get("config") is not None or params.get("developerInstructions")
+        free = sid in self.loaded and not busy and sid not in self.held | self.attached
+        if free and overrides:
+            self.reloads.append(sid)
+            self.unload(sid)
+            await self._status(sid)
+            await asyncio.sleep(self.reload_s)
+        if sid not in self.loaded:  # from its rollout, with what this request gives
+            thread["config"] = params.get("config")
+            thread["developer_instructions"] = params.get("developerInstructions")
+            self._load(thread)
+            await self._status(sid)
+        self.held.add(sid)
+        self.left.discard(sid)
         return self._settings_json(thread), []
 
     async def _thread_read(self, params: dict[str, Any]) -> tuple[dict[str, Any], list]:
@@ -511,13 +568,16 @@ class FakeAppServer:
         return {}, []
 
     async def _thread_turns_list(self, params: dict[str, Any]) -> tuple[dict[str, Any], list]:
+        """Pages of `limit`, the next one's `cursor` in `nextCursor` (here, its offset)."""
         turns = list(self._thread(params)["turns"])
         if params.get("sortDirection", "desc") == "desc":
             turns.reverse()
-        if params.get("limit") is not None:
-            turns = turns[: params["limit"]]
+        start = int(params.get("cursor") or 0)
+        end = start + params["limit"] if params.get("limit") is not None else len(turns)
+        more = str(end) if end < len(turns) else None
         view = params.get("itemsView") or "summary"
-        return {"data": [self._turn_json(t, view) for t in turns], "nextCursor": None}, []
+        data = [self._turn_json(t, view) for t in turns[start:end]]
+        return {"data": data, "nextCursor": more}, []
 
     async def _thread_fork(self, params: dict[str, Any]) -> tuple[dict[str, Any], list]:
         parent = self._thread(params)
@@ -548,6 +608,8 @@ class FakeAppServer:
         thread = self.threads.get(params.get("threadId", ""))
         if thread is None:
             return {"status": "notLoaded"}, []
+        self.held.discard(thread["id"])
+        self.left.add(thread["id"])
         if not thread.get("ephemeral"):
             return {"status": "unsubscribed"}, []
         del self.threads[thread["id"]]
@@ -699,7 +761,14 @@ class FakeAppServer:
             )
         turn["status"] = status
         turn["completed"] = int(time.time())
-        after.append(self._note("turn/completed", threadId=sid, turn=self._turn_json(turn)))
+        # a completed turn's end carries its last answer message, and an interrupted one's nothing,
+        # as seen at 0.177.3; nor does a failed one's, by the source (#1799, DECISIONS 2026-12-24)
+        end = self._turn_json(turn, "notLoaded")
+        said = [i for i in turn["items"] if i["type"] == "agentMessage"]
+        said = [i for i in said if i.get("phase") in (None, "final_answer") and i["text"].strip()]
+        if status == "completed" and said:
+            end |= {"items": copy.deepcopy(said[-1:]), "itemsView": "summary"}
+        after.append(self._note("turn/completed", threadId=sid, turn=end))
         return after
 
     async def _complete(

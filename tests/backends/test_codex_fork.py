@@ -313,7 +313,10 @@ def check_wire(fake) -> set[str]:
                 methods[message.get("id")] = message["method"]
             elif "result" in message:
                 name = "".join(p.title() for p in methods[message["id"]].split("/"))
-                name = {"ThreadNameSet": "ThreadSetName"}.get(name, name)
+                name = {
+                    "ThreadNameSet": "ThreadSetName",
+                    "McpserverstatusList": "ListMcpServerStatus",
+                }.get(name, name)
                 validator(f"{name}Response", schemas).validate(message["result"])
             checked.add(message.get("method") or methods[message["id"]])
     return checked

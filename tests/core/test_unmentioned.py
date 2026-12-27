@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from test_bridge import bridge as bridge
 from test_bridge import user_message
+from test_completion_delivery import snapshot
 
 from zab.core import types as t
 from zab.core.commands import (
@@ -20,11 +21,13 @@ from zab.core.commands import (
     FORK_NO_SESSION,
     NO_TURN,
     NO_TURN_NOR_SUBAGENT,
+    STOPPED_AGAIN,
     SUBAGENTS_UNCHECKED,
     TURN_ELSEWHERE,
     stopped_subagents,
 )
 from zab.core.router import HANDOVER_NAMED, NO_SESSION, RESTART_DM, Router
+from zab.core.session import StopTimeout
 from zab.core.store import Store
 
 pytestmark = pytest.mark.integration
@@ -753,9 +756,49 @@ async def test_an_idle_stop_leaves_the_answer_to_a_running_turn_here(bridge):
     b.store.update("sessions", {"id": "zed-topic"}, state="running")
     sent = [await user_message(b, fake, "!stop")]
     assert replies(fake, mark, sent) == []
-    b.store.update("turns", {"session_id": "zed-topic"}, state="completed")
+    b.store.update("turns", {"session_id": "zed-topic"}, state="interrupted")
+    b.store.set("unconfirmed_turn:zed-topic", 1)  # by a stop not confirmed: it may still run
+    sent.append(await user_message(b, fake, "!stop"))
+    assert replies(fake, mark, sent) == []
+    b.store.delete("unconfirmed_turn:zed-topic")
     sent.append(await user_message(b, fake, "!stop"))
     assert replies(fake, mark, sent) == [NO_TURN]  # "Test Bot" < "Zed · X"
+
+
+@pytest.mark.parametrize("runs", [True, False])
+async def test_a_stop_after_an_unconfirmed_one_is_answered_by_that_turns_bot(bridge, runs):
+    """#1805, unmentioned: Claude, idle, comes first by name, and leaves the answer to this bot,
+    whose turn may still run. So this one says how it stands, also where the turn has ended."""
+    b, fake, backend = bridge
+    actor = await started(b, fake, backend)
+    session_of(b, "claude", card=51)
+    actor.put(StopTimeout("turn1"))
+    await actor.inbox.join()
+    found = snapshot(actor, active_turn_id="turn1") if runs else snapshot(actor, "ANSWER")
+    backend.open_session = AsyncMock(return_value=found)
+    mark = max(fake.messages)
+    sent = [await user_message(b, fake, "!stop")]
+    said = replies(fake, mark, sent)
+    assert said[-1] == (STOPPED_AGAIN if runs else NO_TURN) and len(said) == (1 if runs else 2)
+    assert backend.interrupt.await_count == runs
+
+
+async def test_it_says_no_turn_runs_only_where_no_other_bots_does(bridge):
+    """#1805, unmentioned: this bot's unconfirmed turn has ended, and Zed's runs in the topic. The
+    answer is posted, and no line that no turn is running, unless this bot is named."""
+    b, fake, backend = bridge
+    actor = await started(b, fake, backend)
+    await zed(b, fake)
+    b.store.insert("turns", session_id="zed-topic", trigger_msg_ids="[]", state="running",
+                   started_at=time.time())  # fmt: skip
+    actor.put(StopTimeout("turn1"))
+    await actor.inbox.join()
+    backend.open_session = AsyncMock(return_value=snapshot(actor, "ANSWER"))
+    mark = max(fake.messages)
+    sent = [await user_message(b, fake, "!stop")]
+    assert replies(fake, mark, sent) == ["ANSWER"]
+    sent.append(await user_message(b, fake, "@**Test Bot** !stop"))
+    assert replies(fake, mark, sent) == ["ANSWER", NO_TURN]
 
 
 @pytest.mark.parametrize("named", [False, True])

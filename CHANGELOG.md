@@ -1,5 +1,182 @@
 # Changelog
 
+## 0.2.28
+
+What is new since 0.2.27, for a workshop's organizers first:
+- **After an update or a wake, the first answer comes sooner:** a message no longer waits until all
+  the VM's other topics have reopened.
+- **A short restart of the bots no longer ends a command that Codex left running,** and an answer
+  that Codex gives meanwhile is posted. This release's own rollout still ends such commands, once
+  more.
+- **Claude keeps a topic's conversation for ten years after its last use** on a workshop's VM, no
+  longer 30 days. Where one is gone already, the topic says so.
+- **`!stop` can be sent again** where the first one wasn't confirmed. With Codex, a command that
+  runs at a `!stop` goes on, as before, and Codex now looks for it in its next turn.
+- **A VM no longer stays up,** and out of `if-idle` rollouts, over a Codex turn that ended long ago.
+
+**Upgrade notes.** From 0.2.27, in this order: the server, then the VMs. Read each answer whole, in
+its attachment where the message is cut. An answer other than the one given here is a reason to stop
+there.
+
+- **The server, in-band, at any hour** (ADMIN §1.6; BOOTSTRAP §13.4, *Each release*). Review the
+  published tag with 0.2.27's own `deploy.sh --review <commit> --since v0.2.27`, then send
+  `!upgrade-server v0.2.28 sha256=<the review's SHA-256>` to the global admin bot.
+  - **The plan** says `render_policy.py: unchanged since v0.2.27` (no IAM policy changes), `files
+    host: unchanged since v0.2.27 (…)` and `privileged files changed: 2`: `pyproject.toml` and
+    `uv.lock`, each by the version alone. No `admin.toml` key is new.
+  - **After its `✅`,** once the bots are back, `!version` starts ``zab v0.2.28+…``. Its next line
+    goes on naming the release before, `files host: zab v0.2.27+… · up to date`, and that is right:
+    the files host's code is the same in both, so this release has no `!upgrade-files`.
+- **Before the VMs, ask the participants of a workshop in use** whether Codex is running a command
+  that they want to keep, one that went on after its turn ended. The rollout ends it, once more
+  (#1794), unless it is a background job (`zab job`). `!status` doesn't show such a command, and
+  `if-idle` skips its VM only where it keeps the VM's load at 0.5 or more.
+- **The VMs: `!rollout v0.2.28 all if-idle`** in each workshop, which leaves out the VMs that
+  somebody is using (ORGANIZERS §3.5). It ends `✅` with rows skipped or without.
+  - **A row that it skipped** gets the same some hours later, by its name. Where the reason ends
+    `use !rollout without if-idle`, or the row was skipped twice, send it without `if-idle`, while
+    neither agent has a turn running there.
+  - **A topic whose Codex turn runs over the rollout all the same** (#1794) shows "Error" on that
+    turn's status, holds its messages, and says that it needs recovery; the turn itself goes on.
+    Send `!status` there once the turn has ended: that posts its answer, and then what was held
+    runs. `!stop` doesn't reach the turn meanwhile. If another turn has ended in the same Codex
+    thread before that `!status`, such as one of a terminal's, the answer stays in Codex's thread
+    alone.
+  - **A topic whose Codex session a terminal has open at that moment,** even with no turn running,
+    says that it needs recovery, and holds its messages (#1794). Quit that terminal's Codex, wait a
+    minute, then send `!status` there.
+  - **A row's note `claude transcripts: kept 3650 days from now on (cleanupPeriodDays was unset)`**
+    is as it should be, the first time (#1811). After `claude transcripts: FAILED: …` the VM has the
+    release without that setting: send the row's rollout again. If it fails again,
+    `workshop/admin/README.md` §2, step 2, says what the reasons mean.
+  - **No row needs `restart-codex`:** the agent CLIs' pins are 0.2.27's (Codex 0.177.3, Claude Code
+    2.1.311), and the Codex daemon's unit doesn't change. No default of the five settings changes
+    either, and each row keeps its own (#1147).
+- **No step of this release needs `!trust-fix`,** for a new workshop or an old one, and none needs a
+  new image: a VM that the upgraded server launches gets the ten years at its first boot. 0.2.27's
+  `!trust-fix all`, where it hasn't been sent, still can be, on any day (#1413).
+- **A `zab` on your own machine:** upgrade it while no Codex turn runs there and no terminal has a
+  topic's Codex session open. Claude Code still deletes a conversation there 30 days after its last
+  use, unless `cleanupPeriodDays` in your `~/.claude/settings.json` says otherwise (SPEC §9.2).
+- **Going back to 0.2.27.** A VM: `!rollout v0.2.27 <slug>`, which again ends what Codex left
+  running there; the ten years stay set, and a VM that comes forward again is as at its first
+  upgrade. The server's way back is by hand (BOOTSTRAP §13.4).
+
+**Changes since 0.2.27**
+
+**The bridge, on the participants' VMs and your own machines**
+
+- **After a start of the bridge, a message no longer waits until all the VM's other sessions have
+  reopened** (#1788). The bridge reopens every session it has, one at a time, and the session a
+  message had come for could take its turn last, so that the first answer came later the more topics
+  the VM had: some 20 s for Claude on our test VM, which has 2,500 sessions, and 32 s for Codex.
+  - **The sessions with something to do go first:** a message or a command that waits, a turn that
+    the stop cut, a `!fork`, a `!btw`; and so does one that something comes for while the others are
+    still being reopened. Such a session waits for at most one that has nothing to do. The same
+    holds when Codex's daemon reconnects. This counts most after a restart of the bridge alone,
+    where Codex still holds the topics used since the VM's start: reopening an idle one of them took
+    2 s on our test VM.
+  - **A reopening that changes nothing writes nothing.** Each rewrote the session's row in the
+    store, nearly always with what it held already, and waited for the disk. Now a row that holds
+    the values already isn't written, by a reopening or by any other update. A row that differs is,
+    by what the store holds and not by what the bridge remembers, so one whose earlier write failed,
+    on a full disk for one, is still put right.
+- **What a Codex topic left running now outlives a restart of the bridge** (#1794). A command that
+  Codex had started and left running, such as a long computation, ended some seconds after each
+  start of the bridge, after an upgrade too, though Codex itself had not been restarted: to take
+  up the topic again, the bridge made Codex load it anew. It now takes up a topic just as it is, if
+  Codex still has it as the bridge had loaded it. That also saves 2 s for each such topic, which
+  the first message after a restart had to wait for.
+  - **Once more, at this upgrade,** such a command still ends: the release before didn't mark the
+    topics it loaded. The upgrade notes above say what to ask first, and what a Codex turn does
+    that runs over the upgrade.
+  - **Later,** one still ends where the bridge is away for more than a minute, as a rollout may
+    keep it, and at a restart of Codex: `zab job` remains the way to run what must go on.
+  - **What the bridge tells Codex about itself, and an edited `config.toml` of Codex's,** reach
+    such a topic when Codex next loads it: after `!restart codex`, or a stop of the VM. The agent
+    gets the bridge's own instructions with its next message, as before.
+  - A topic that a terminal opened while the bridge was away, and has left again, is loaded anew as
+    before, so that Codex works there under the topic's own name, and a command left running there
+    ends.
+- **Codex no longer works in a topic under the name of a terminal that has it open** (#1794). If a
+  terminal had opened a topic's Codex session while the bridge was away, and still had it open, the
+  bridge used it, and commits there were made as whoever the terminal's user is. The topic now says
+  that it needs recovery, and `!status` there says that the commit identity is unverified, with what
+  to do: quit the terminal's Codex, wait a minute, then `!status` again.
+- **`/mcp` in a terminal's Codex may list a server named `zab-load-` and 16 characters** (#1794). It
+  is disabled, and never starts: it is how the bridge recognizes the topics it loaded.
+- **A message no longer shows "needs recovery" for a moment while Codex restarts** (#1794). When the
+  connection to Codex ended just as the bridge was taking up a topic again, the topic counted as
+  failed until the bridge had connected again, some seconds later, and answered then.
+- **An answer that Codex gives while the bridge restarts is no longer lost** (#1799). When a turn's
+  answer came while the bridge was away, and the turn ended just after the bridge was back, the
+  topic could show "(no final message)". After a lost connection to Codex it could show an earlier,
+  interim message as the answer. The answer is now posted.
+  - Not for a turn that was stopped or failed: if its last message came while the bridge was away,
+    the topic still shows "(no final message)", or the last message before. Ask Codex for it.
+  - If Codex wrote on after its answer, as after a message sent while it worked, and the bridge
+    was back for that interim message alone, the topic shows the interim message.
+  - A topic that needs a `!status` after a restart no longer looks idle once a turn there has ended,
+    a terminal's too, with its next message waiting for no reason given.
+- **`!stop` no longer stops a terminal's turn while an answer waits for its delivery** (#1801). If
+  Zulip refused a Codex turn's answer, and a terminal then ran a turn in the same session, a
+  `!stop` in the topic, or a 🛑 on the ended turn's status, stopped the terminal's turn. A `!stop`
+  is now answered as with no turn running, and says that the answer waits, and that `!status`
+  sends it. The 🛑 does nothing.
+- **A VM no longer stays up, and out of `if-idle` rollouts, over a Codex turn that ended long ago**
+  (#1802). When somebody sent `!detach` in a topic while Codex worked there, and the bridge then
+  restarted and couldn't take the turn up again, as while Codex was overloaded, the turn counted as
+  running until the bridge next connected to Codex, often at its next start. Meanwhile idle stop
+  never stopped the VM, each `!rollout` with `if-idle` skipped it ("1 turn(s) running"),
+  `!final-sync` didn't commit that folder's work, and later turns in the folder said that their
+  changes may include work of a bot that wasn't working. The bridge now asks Codex about such a turn
+  every ten minutes, without opening its session, and records how it ended.
+  - The turn's status is the one that it ended with, also where the session went on in another
+    topic, by `!attach`, before the bridge had asked: a turn that had completed was recorded as
+    interrupted then.
+  - A turn that still runs keeps the VM up, as before. Nothing is posted in the detached topic.
+- **A second `!stop` works when the first one wasn't confirmed** (#1805). After "No stop
+  confirmation after 30 seconds.", another `!stop` did nothing, though the turn could still
+  run: Claude's bot said that no turn was running, and Codex's that one started outside Zulip was.
+  It now asks the agent again to stop that turn, and says so, as a 🛑 on the turn's status does.
+  If the turn has ended meanwhile, its answer is posted. A turn that you started in a terminal is
+  left alone.
+- **A Claude topic whose conversation is gone says so** (#1811). By default Claude Code deletes its
+  record of a conversation after 30 days without use. The topic's next turn then started afresh,
+  and nobody told Claude or the participant. Now a line in that turn's status message says it,
+  once, and Claude is told that `zab history` has the topic's messages. `!btw` and `!fork` in such
+  a topic now say that Claude has no completed turn on record there, no longer that there is none.
+
+**Workshop scripts and the admin bot**
+
+- **A topic with Claude keeps its conversation for ten years after its last use** (#1811), not 30
+  days, on a workshop's VM. At 30 days, Claude Code's default, it was deleted, and a topic resumed
+  later started afresh. The image and the first boot set the ten years on new VMs, and `!rollout`
+  sets them on the VMs that run already: the first time, their rows note
+  `claude transcripts: kept 3650 days from now on (cleanupPeriodDays was unset)`.
+  - A conversation deleted before that rollout can't be brought back. The topic's messages are still
+    in Zulip, where the agent can read them.
+  - Not for a participant whose Claude account belongs to an organization that sends Claude Code
+    settings of its own: these replace the VM's.
+
+**Images**
+
+- **An image build no longer needs PARI's own site for PARI/GP's source** (#1789;
+  `workshop/ami/README.md`). Where `pari.math.u-bordeaux.fr` gives no copy with the SHA-256
+  `build.sh` records, step 3 takes the release's tarball from Debian's archive, held to the same
+  SHA-256; on Dec 24 a check build stopped there after about 26 minutes of connection attempts.
+  For every pinned download of `build.sh`, a connection attempt now ends after 20 seconds, so that
+  a URL on a host that doesn't answer costs about 3 minutes, and a URL that serves another file is
+  named with that file's SHA-256 and the next one is tried, where the build stopped before.
+
+**Docs**
+
+- **With Codex, a command that runs when you send `!stop` goes on** (#1808), also the one that the
+  agent was waiting for: ask the agent to stop it. The participants' guide said so only of a
+  command in the background. The agents' own instructions now tell Codex to look for such a
+  command in its next turn, to stop it unless you want it to go on, and to say so. The
+  organizers' guide names it among what keeps a VM up overnight.
+
 ## 0.2.27
 
 What is new since 0.2.26, for a workshop's organizers first:

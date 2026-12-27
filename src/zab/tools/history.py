@@ -74,7 +74,8 @@ async def subscriptions(client: Any) -> list[dict[str, Any]]:
 
 def find_channel(subs: list[dict[str, Any]], ref: str) -> dict[str, Any]:
     ref = ref.strip().removeprefix("#").strip()
-    for sub in subs:
+    # an id first: another channel may have it for its name (Codex on #1812)
+    for sub in sorted(subs, key=lambda sub: ref != str(sub["stream_id"])):
         if ref == str(sub["stream_id"]) or ref.casefold() == sub["name"].casefold():
             return sub
     raise HistoryError(

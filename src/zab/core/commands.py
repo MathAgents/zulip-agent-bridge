@@ -57,6 +57,8 @@ SUBAGENTS_UNCHECKED = (
     "No turn is running, but a sub-agent an earlier turn started may still run: not every "
     "one could be stopped or checked. Try !stop again."
 )
+#: After a stop that wasn't confirmed (§7.7, #1805)
+STOPPED_AGAIN = "The turn still ran, and was asked to stop again. !status says how it stands."
 TURN_ELSEWHERE = (
     "A turn started outside Zulip, such as in a terminal, is running on this session, so "
     "nothing was stopped: stop it where it runs."

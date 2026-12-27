@@ -303,6 +303,13 @@ def test_list_topics_newest_first_with_match(zulip, run):
     assert out.index("- Line 9") < out.index("- Lemma 2") and "zab-dev" not in out
 
 
+def test_a_channel_id_goes_before_another_channels_name():
+    subs = [{"stream_id": 7, "name": "42"}, {"stream_id": 42, "name": "alice"}]
+    assert h.find_channel(subs, "42") == subs[1]
+    assert h.find_channel(subs, "Alice") == subs[1]
+    assert h.find_channel(subs[:1], "42") == subs[0]
+
+
 def test_an_unsubscribed_channel_is_refused_without_reading_it(zulip, run):
     code, out, err = run("--channel", "secret-channel", "--topic", "t")
     assert code == 1 and not out

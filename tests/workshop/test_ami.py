@@ -65,7 +65,7 @@ def test_apt_packages_cover_the_workshop_list_and_cypari2_headers():
 
 def test_pari_is_built_from_source_with_pinned_checksums():
     """D18: PARI/GP 2.17.4 into /usr/local with GMP and readline; the source tarball and the five
-    data packages are fetched from the PARI site and checked against recorded sha256 values."""
+    data packages are checked against recorded sha256 values, whichever site they come from."""
     text = BUILD_SH.read_text()
     assert 'PARI_VERSION="${PARI_VERSION:-2.17.4}"' in text
     assert re.search(r'PARI_SHA256="[0-9a-f]{64}"', text)
@@ -303,6 +303,18 @@ def test_pins_and_mcp_mirror_the_first_boot():
     assert 'data["env"]["DISABLE_UPDATES"] = "1"' in text  # #1413; the doctor's lines are in
     assert '.env.DISABLE_UPDATES == \\"1\\""' in text  # test_ami_installers.py
     assert "mcp get lmfdb 2>/dev/null | grep -q '$LMFDB_MCP_URL'" in text
+
+
+def test_smoke_checks_that_claude_code_keeps_its_transcripts():
+    """#1811: both smoke tests read `cleanupPeriodDays`, whose default deletes a transcript, a
+    topic's conversation, after 30 days."""
+    import build_ami
+
+    settings = "/etc/claude-code/managed-settings.json"
+    check = f"""check bash -c 'jq -e ".cleanupPeriodDays == 3650" {settings}'"""
+    text = BUILD_SH.read_text()
+    assert check in text[text.index("# --- 13. smoke test") : text.index("# --- 14. housekeeping")]
+    assert check in build_ami.SMOKE_SCRIPT.split('echo "SMOKE-RESULT $fail"')[0]
 
 
 def test_smoke_checks_claude_codes_ca_list_and_the_store_agent_reads():

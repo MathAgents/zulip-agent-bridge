@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import logging
 import os
 import random
@@ -46,7 +48,12 @@ CLOSED = "Codex closed this session's thread before your message went in; use !s
 #: #1646), and how often it looks. A turn's start waits under the admission gate's lock, for which
 #: `zab gate close` waits `admission.CLOSE_WAIT_S` (60 s): well under that.
 CLOSING_WAIT_S, CLOSING_LOOK_S = 30.0, 1.0
-#: Threads asked of `thread/list` at once, as #858's probe asked, live (DECISIONS, 2026-11-05).
+#: How long Codex has to say whether a thread has its load's mark (`_loaded_with`, #1794). Seen on
+#: the test VM (0.177.3, Dec 24): under 3 ms, but the first time after a load, which waits for the
+#: thread's MCP servers: 0.7 s, and 1.0 s beside one that never got ready.
+MARK_WAIT_S = 30.0
+#: Threads asked of `thread/list` at once, as #858's probe asked, live (DECISIONS, 2026-11-05),
+#: and turns of `thread/turns/list` where one turn is looked for.
 THREAD_PAGE = 100
 SOURCES = [
     "cli",
@@ -220,6 +227,13 @@ class CodexBackend:
         # since: one handled before the answer tells of an earlier load (`_resume`, #1626). Not
         # `resumed`, which that one drops too: a terminal may have made the load that answers
         self.answered: set[str] = set()
+        # The threads this connection holds and may run a turn in, each with the `load_mark` its
+        # load has: the one it was given (start, fork) or was read to have (`_resume`). Any other
+        # thread is resumed and read first (`_load`)
+        self.checked: dict[str, str] = {}
+        # By a thread whose load's mark is being read, its events since the resume: if the bridge
+        # leaves it, it is another client's, and the end of a turn begun there would go unheard
+        self.withheld: dict[str, list[t.BackendEvent]] = {}
         # The threads whose identity `_load` reported (`_announce`) in this process
         self.announced: set[str] = set()
         # The run of the app-server this connection reaches (`app_server_instance`, #830): a
@@ -260,7 +274,9 @@ class CodexBackend:
                 self.rpc = rpc
                 self.instance = rpc.instance
                 self.observed.clear()
-                self.resumed.clear()  # a new connection: whatever is loaded is checked again
+                # a new connection: whatever is loaded is checked again
+                self.resumed.clear()
+                self.checked.clear()
                 self.mapper.reconnected()  # sub-agents' states: unknown now (#660)
                 self.catalog = ModelCatalog()
                 self.ready.set()
@@ -301,6 +317,13 @@ class CodexBackend:
                             self.resumed.pop(message["params"]["threadId"], None)
                             self.answered.discard(message["params"]["threadId"])
                             self.closing.pop(message["params"]["threadId"], None)
+                        elif message["method"] == "thread/status/changed" and self._unloaded(
+                            message["params"]
+                        ):
+                            # every unload, also one no `thread/closed` tells of: another client's
+                            # archiving ends this connection's hold (0.177.3's source, #1794)
+                            self.answered.discard(message["params"]["threadId"])
+                            self.checked.pop(message["params"]["threadId"], None)
                         for event in self.mapper.notification(
                             message["method"], message.get("params", {})
                         ):
@@ -316,7 +339,8 @@ class CodexBackend:
                                     event = replace(
                                         event, model=observed.model, effort=observed.effort
                                     )
-                            self.queue.put_nowait(event)
+                            held = self.withheld.get(event.session_id)
+                            (self.queue.put_nowait if held is None else held.append)(event)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -443,9 +467,10 @@ class CodexBackend:
                 selected = self.catalog.find(value) if field == "model" else None
                 params[key] = selected["model"] if selected else value
         response = await self._call("thread/start", **params)
-        spec = remember_identity(spec, self.instance)
+        spec = remember_identity(spec, self.instance, mark := load_mark(spec))
         info = self._info(response["thread"], spec.settings)
         self.resumed[info.native_id] = identity_marker(spec)  # loaded by this connection
+        self.checked[info.native_id] = mark
         self.settings[info.native_id] = spec.settings
         self.created.add(info.native_id)
         self._remember_defaults(info.native_id, response, spec.settings)
@@ -456,11 +481,17 @@ class CodexBackend:
 
     async def open_session(self, native_id: str, spec: t.SessionSpec) -> t.SessionInfo:
         """Reopen a session (SPEC §7.8.1, §8.4): `thread/resume` when the app-server holds the
-        thread loaded, as a turn still running across a bridge restart needs, at no new cost;
-        a thread it doesn't hold is only read, and loaded at its next use (#632). Each loaded
-        thread runs its own stdio MCP servers (on the VMs, a `lean-lsp-mcp` of about 54 MB),
-        and the app-server holds none after a boot or wake: resuming every session then loaded
-        one per Codex session the VM ever had.
+        thread loaded, as a turn still running across a bridge restart needs; a thread it
+        doesn't hold is only read, and loaded at its next use (#632). Each loaded thread runs
+        its own stdio MCP servers (on the VMs, a `lean-lsp-mcp` of about 54 MB), and the
+        app-server holds none after a boot or wake: resuming every session then loaded one per
+        Codex session the VM ever had.
+
+        A thread still loaded, as after a restart of the bridge alone, is resumed with its ID
+        alone if it was loaded for this very session (`load_mark`, #1794). Given `config` or
+        `developerInstructions`, Codex shuts an idle one without a client down and loads it again:
+        2.04 s on the test VM with 0.177.3, and what its turns left running ends. A round takes the
+        reopens one after the other, those with something to do first (`Reopen.turn`).
 
         Unloaded, `thread/read` says `notLoaded` and `thread/turns/list` reads the rollout,
         both without loading it on 0.157.1, where a turn the app-server lost reads
@@ -478,11 +509,24 @@ class CodexBackend:
         async with self._loading(native_id):
             return await self._open(native_id, spec)
 
-    def _loading(self, native_id: str) -> asyncio.Lock:
+    @contextlib.asynccontextmanager
+    async def _loading(self, native_id: str) -> AsyncIterator[None]:
         """One open or load of a thread at a time (#632): a second one, such as a `!btw` while
         the first turn after a wake loads the thread, would find it loaded by the first and,
         were it still in `mapper.closed`, refuse it as another client's."""
-        return self.load_locks.setdefault(native_id, asyncio.Lock())
+        async with self.load_locks.setdefault(native_id, asyncio.Lock()):
+            try:
+                yield
+            finally:  # it failed or was cancelled before the mark was read
+                if native_id in self.checked:  # open before, and still
+                    self._tell(native_id)
+                # Else not even that the session's own turn ended: the answer may have come while
+                # the bridge was away, and the next open's snapshot has both, and settles the turn
+                self.withheld.pop(native_id, None)
+
+    def _tell(self, native_id: str) -> None:
+        for event in self.withheld.pop(native_id, ()):
+            self.queue.put_nowait(event)
 
     async def _load(self, native_id: str, spec: t.SessionSpec, *, wait: bool = True) -> None:
         """At its next use, load a thread `open_session` read unloaded or the server closed,
@@ -496,7 +540,7 @@ class CodexBackend:
         if wait:
             await self._until_closed(native_id)
         async with self._loading(native_id):
-            if native_id in self.mapper.closed:
+            if self._unchecked(native_id):
                 await self._resume(native_id, spec)
                 self._announce(native_id, self.settings[native_id])
 
@@ -537,6 +581,11 @@ class CodexBackend:
             native_id,
             outcome or close.ended,
         )
+
+    def _unchecked(self, native_id: str) -> bool:
+        """Whether the thread may be loaded by anyone, or not at all: no turn of the bridge's runs
+        in it before a resume has read its load's mark (`_load`, #1794)."""
+        return native_id in self.mapper.closed or native_id not in self.checked
 
     def _announce(self, native_id: str, settings: t.SessionSettings) -> None:
         """`SessionChanged` with the session's settings, which the core persists: after the
@@ -652,46 +701,48 @@ class CodexBackend:
         # once (`SENT_ONCE`), and the list is asked for whole, without a `limit`: a retry of a
         # later page would leave the first one seconds old (#1592).
         config = await self._identity_config(spec)
-        if not self._vouched(native_id, spec):
+        # The mark of a load for this session, and the one that the thread's load may have
+        mark = known = load_mark(spec)
+        response = None
+        if vouched := self._vouched(native_id, spec):
+            known = self._known_mark(native_id, spec)
+        else:
             cursor = None
             while True:
                 page = await self._call("thread/loaded/list", cursor=cursor)
                 if native_id in page["data"]:
+                    if self._unchecked(native_id):
+                        # held by a resume that was given up, Codex would never unload it
+                        await self._leave(native_id)
                     # This thread only: the daemon is up, and its other threads reopen.
                     raise t.SessionRefused(REFUSED)
                 cursor = page.get("nextCursor")
                 if not cursor:
                     break
-        params = {"threadId": native_id, "excludeTurns": True, "config": config}
-        if spec.context_prompt:
-            # Also install the bridge instructions when attaching a native CLI thread.
-            params["developerInstructions"] = spec.context_prompt
-        held = self.resumed.get(native_id)
-        self.resumed[native_id] = identity_marker(spec)
-        try:
-            response = await self._call("thread/resume", **params)
-        except RpcError as exc:
-            if refused_as_closing(exc, native_id):
-                # Whoever loads the thread once it has closed, no earlier load vouches for it,
-                # neither this connection's nor the stored record's, whatever this caller does
-                # next and though no `thread/closed` may come (#1646): `_vouched`
-                self.mapper.closed.add(native_id)
-                self.resumed.pop(native_id, None)
-                # Nor after a restart of the bridge in this run of the app-server: the core
-                # stores the settings without the record (the review of #1690, N1). An
-                # `!attach` brings none, and has no stored session of its own yet.
-                if (bare := without_record(spec.settings)) != spec.settings:
-                    self._announce(native_id, bare)
-            # else refused: loaded by this connection only if it held it before (review of
-            # #854, N2), and no `thread/closed` dropped it while the resume waited (#1626)
-            elif held is None:
-                self.resumed.pop(native_id, None)
-            elif native_id in self.resumed:
-                self.resumed[native_id] = held
-            raise
-        self.closing.pop(native_id, None)  # loaded now, whatever the calls below do
-        self.answered.add(native_id)  # a `thread/closed` handled from here on is this load's
-        spec = remember_identity(spec, self.instance)
+        how = "resumed as it is"
+        if vouched and known == mark:  # which ends nothing that runs in it (#1794)
+            response = await self._sent_resume(native_id, spec)
+            if not await self._loaded_with(native_id, mark):
+                await self._leave(native_id)  # else Codex ignores the configuration
+                revision, response = self.mapper.revisions.get(native_id, 0), None
+        if response is None:
+            given: dict[str, Any] = {"config": config}
+            if spec.context_prompt:
+                # Also install the bridge instructions when attaching a native CLI thread.
+                given["developerInstructions"] = spec.context_prompt
+            response = await self._sent_resume(native_id, spec, **given)
+            # Codex ignores both where a turn runs or a client holds the thread. Then only a load
+            # for the session that the thread was `!attach`ed from will do, by its mark (§5.6)
+            if await self._loaded_with(native_id, mark):
+                how, known = "loaded for this session", mark
+            elif known != mark and await self._loaded_with(native_id, known):
+                how = "joined as it is, loaded for the session it was attached from"
+            else:
+                await self._leave(native_id)
+                raise t.SessionRefused(REFUSED)
+        self._tell(native_id)
+        logging.getLogger(__name__).info("Codex thread %s: %s", native_id, how)
+        spec = remember_identity(spec, self.instance, known)
         info = self._info(response["thread"], spec.settings)
         turns = await self._call(
             "thread/turns/list",
@@ -703,6 +754,7 @@ class CodexBackend:
         self._listed(info, turns["data"])
         if native_id in self.answered:
             self.mapper.closed.discard(native_id)
+            self.checked[native_id] = known
         else:  # closed again meanwhile: its next use checks and loads it (`mapper.closed`), and no
             # record of this load is stored, to vouch for whoever loads the thread since (#1626)
             info.settings = without_record(spec.settings)
@@ -737,14 +789,91 @@ class CodexBackend:
             self.pending_context[native_id] = spec.context_prompt
         return info
 
+    async def _sent_resume(
+        self, native_id: str, spec: t.SessionSpec, **given: Any
+    ) -> dict[str, Any]:
+        """The `thread/resume` itself, and what its answer or its refusal says of the load."""
+        held = self.resumed.get(native_id)
+        self.resumed[native_id] = identity_marker(spec)
+        self.withheld.setdefault(native_id, [])
+        try:
+            response = await self._call(
+                "thread/resume", threadId=native_id, excludeTurns=True, **given
+            )
+        except RpcError as exc:
+            if refused_as_closing(exc, native_id):
+                # Whoever loads the thread once it has closed, no earlier load vouches for it,
+                # neither this connection's nor the stored record's, whatever this caller does
+                # next and though no `thread/closed` may come (#1646): `_vouched`
+                self.mapper.closed.add(native_id)
+                self.resumed.pop(native_id, None)
+                # Nor after a restart of the bridge in this run of the app-server: the core
+                # stores the settings without the record (the review of #1690, N1). An
+                # `!attach` brings none, and has no stored session of its own yet.
+                if (bare := without_record(spec.settings)) != spec.settings:
+                    self._announce(native_id, bare)
+            # else refused: loaded by this connection only if it held it before (review of
+            # #854, N2), and no `thread/closed` dropped it while the resume waited (#1626)
+            elif held is None:
+                self.resumed.pop(native_id, None)
+            elif native_id in self.resumed:
+                self.resumed[native_id] = held
+            raise
+        self.closing.pop(native_id, None)  # loaded now, whatever the calls below do
+        self.answered.add(native_id)  # a `thread/closed` handled from here on is this load's
+        return response
+
+    async def _loaded_with(self, native_id: str, mark: str) -> bool:
+        """Whether the thread, as it is loaded now, has the `load_mark`: Codex lists a thread's MCP
+        servers by the configuration it was loaded with, and starts none for it (seen on the test
+        VM, 0.177.3, #1794). Asked by its name alone, whatever its `runtimeStatus`, and with
+        `serverName`: a listing of all may connect to servers. An error, an answer that can't be
+        read and none within `MARK_WAIT_S` count as no mark."""
+        try:
+            async with asyncio.timeout(MARK_WAIT_S):
+                page = await self._call(
+                    "mcpServerStatus/list",
+                    threadId=native_id,
+                    serverName=mark,
+                    detail="toolsAndAuthOnly",
+                )
+            return mark in [server["name"] for server in page["data"]]
+        except (RpcError, TimeoutError, KeyError, TypeError) as exc:
+            logging.getLogger(__name__).info(
+                "Codex thread %s: its load's mark can't be read (%s)", native_id, type(exc).__name__
+            )
+            return False
+
+    async def _leave(self, native_id: str) -> None:
+        """Hold the thread no more: whoever it belongs to keeps it, and Codex may load it again.
+        A turn that began since the resume isn't told: its end wouldn't be heard."""
+        self.checked.pop(native_id, None)
+        try:
+            with contextlib.suppress(RpcError):
+                await self._call("thread/unsubscribe", threadId=native_id)
+        finally:
+            self.mapper.heard.pop(native_id, None)
+            events = self.withheld.get(native_id, [])  # up to when Codex had handled that
+            began = {event.turn_id for event in events if isinstance(event, t.TurnStarted)}
+            events[:] = [e for e in events if getattr(e, "turn_id", "") not in began]
+
+    def _known_mark(self, native_id: str, spec: t.SessionSpec) -> str:
+        """The mark that the load of a vouched thread should have: as this connection read it, else
+        by the spec's record, else this session's own. A release before #1794 recorded none, and
+        none of its loads has one: the record alone vouches for no load."""
+        if not self._unchecked(native_id):
+            return self.checked[native_id]
+        return spec.settings.extra.get(MARK) or load_mark(spec)
+
     def _vouched(self, native_id: str, spec: t.SessionSpec) -> bool:
-        """Whether a load of the thread the app-server may hold is the bridge's own, with the
-        spec's identity (§5.5); if not, `_resume` checks it as an unknown one, refused when it
-        is loaded.
+        """Whether a load of the thread the app-server may hold is taken for the bridge's own,
+        with the spec's identity (§5.5); if not, `_resume` checks it as an unknown one, refused
+        when it is loaded. What a vouched one is loaded with is read all the same
+        (`_loaded_with`, #1794).
 
         - A thread this connection started or forked, or resumed after the check, is loaded by
           the bridge, also when the resume failed or was cancelled after it went out (review
-          of #818): retried with the identity it sent, never refused. With another one (a
+          of #818): retried with the identity it sent. With another one (a
           bot of the same backend attaching it), it is checked, and refused.
         - A thread this connection doesn't hold (opened unloaded, closed by the server, or its
           resume refused as closing, #1646) may have been loaded since by another client, in
@@ -830,10 +959,12 @@ class CodexBackend:
             if value := getattr(settings, field) or fallback.get(field):
                 params[key] = value
         response = await self._call("thread/fork", **params)
-        spec = remember_identity(replace(spec, settings=settings), self.instance)
+        spec = replace(spec, settings=settings)
+        spec = remember_identity(spec, self.instance, mark := load_mark(spec))
         info = self._info(response["thread"], spec.settings)
         child = info.native_id
         self.resumed[child] = identity_marker(spec)  # loaded by this connection
+        self.checked[child] = mark
         self.settings[child] = spec.settings
         self._remember_defaults(child, response, spec.settings)
         self.specs[child] = spec
@@ -1113,8 +1244,9 @@ class CodexBackend:
             state.pop(child, None)
         self.mapper.closed.discard(child)
 
-    async def lookup_session(self, native_id: str) -> t.SessionInfo | None:
-        """Read native metadata without opening a thread (SPEC §8.7)."""
+    async def lookup_session(self, native_id: str, turn: str | None = None) -> t.SessionInfo | None:
+        """Read native metadata without opening a thread (SPEC §8.7), and `turn` in the list of
+        its turns (§7.8.1), which loads nothing either, whoever holds the thread."""
         try:
             result = await self._call("thread/read", threadId=native_id, includeTurns=False)
         except RpcError as exc:
@@ -1123,7 +1255,31 @@ class CodexBackend:
             ):
                 return None
             raise
-        return self._info(result["thread"], self.settings.get(native_id, t.SessionSettings()))
+        info = self._info(result["thread"], self.settings.get(native_id, t.SessionSettings()))
+        cursor = newest = None
+        while turn and not (info.active_turn_id or info.last_turn):
+            page = await self._call(
+                "thread/turns/list",
+                threadId=native_id,
+                limit=THREAD_PAGE,
+                sortDirection="desc",
+                itemsView="notLoaded",
+                **({"cursor": cursor} if cursor else {}),
+            )
+            newest = newest or next(iter(page["data"]), None)
+            self._listed(info, [listed for listed in page["data"] if listed["id"] == turn])
+            if not (cursor := page.get("nextCursor")):
+                break
+        ended = not newest or newest["id"] != turn or newest.get("completedAt")
+        if not ended and newest["status"] == "interrupted":
+            # An error that Codex reports beside a running turn sets `systemError` until the next
+            # turn, and the list then says `interrupted` of the one that runs on: the newest, with
+            # no time of its end, which a turn really interrupted has. Asked after the list, as an
+            # error may have come since the first read.
+            result = await self._call("thread/read", threadId=native_id, includeTurns=False)
+            if (result["thread"].get("status") or {}).get("type") == "systemError":
+                info.active_turn_id, info.last_turn = turn, None
+        return info
 
     async def list_sessions(self, cwd: str | None, limit: int = 20) -> list[t.SessionInfo]:
         """The `limit` threads updated last (SPEC §8.7), asked for in pages (`THREAD_PAGE`)."""
@@ -1158,7 +1314,7 @@ class CodexBackend:
         return parts
 
     async def start_turn(self, session_id: str, turn_input: t.UserInput) -> str:
-        if session_id in self.mapper.closed:  # opened unloaded, or closed since (#632)
+        if self._unchecked(session_id):  # opened unloaded, or closed since (#632)
             await self._load(session_id, self.specs[session_id])
         marked = await self._settle_resets(session_id)
         settings = self.effective_settings(session_id) or self.settings[session_id]
@@ -1176,7 +1332,7 @@ class CodexBackend:
             params["sandboxPolicy"] = self._sandbox_policy(settings.sandbox)
         # closed while the thread loaded or the resets settled: as in the pause below (#1626). One
         # that is read only once the request is on its way can't be helped
-        if session_id in self.mapper.closed:
+        if self._unchecked(session_id):
             raise t.SessionRefused(CLOSED)
         # What the turn is given persists for the thread's later turns: `!model` answers it, and
         # the turn's status names it, whether or not Codex sends `thread/settings/updated` (#1588)
@@ -1189,7 +1345,7 @@ class CodexBackend:
         async def still_loaded(overloaded: RpcError) -> None:
             # closed in the pause, the thread may be another client's load by now, in its
             # environment (§5.5, #1626): the turn's next try loads it, checked (`_load`)
-            if session_id in self.mapper.closed:
+            if self._unchecked(session_id):
                 raise overloaded
 
         try:
@@ -1256,14 +1412,15 @@ class CodexBackend:
         the events track that still runs is in the turn's answer, whose note says to send
         `!stop` (#822; Codex round 1 on #851)."""
         stopped: set[tuple[str, str]] = set()  # (thread, turn): a resumed one is stopped again
-        await self._stop_subagents(session_id, stopped, listed=False)
+        tid = self.mapper.active.get(session_id)  # the turn that is meant (#1805)
+        await self._stop_subagents(session_id, stopped, listed=False, turn_id=tid)
         refused: Exception | None = None
-        if tid := self.mapper.active.get(session_id):
+        if tid and self.mapper.active.get(session_id) == tid:  # else it has ended meanwhile
             try:
                 await self._call("turn/interrupt", threadId=session_id, turnId=tid)
             except Exception as exc:  # e.g. RpcError: the turn just ended
                 refused = exc
-        await self._stop_subagents(session_id, stopped, listed=True)
+        await self._stop_subagents(session_id, stopped, listed=True, turn_id=tid)
         if refused is not None:
             raise refused
 
@@ -1306,7 +1463,13 @@ class CodexBackend:
             raise t.TurnElsewhere(native_id)
 
     async def _stop_subagents(
-        self, session_id: str, stopped: set[tuple[str, str]], *, listed: bool, idle: bool = False
+        self,
+        session_id: str,
+        stopped: set[tuple[str, str]],
+        *,
+        listed: bool,
+        idle: bool = False,
+        turn_id: str | None = None,
     ) -> tuple[list[str], bool]:
         """Interrupt the running turn of each sub-agent of the thread, at any depth up to
         `SUBAGENT_MAX_DEPTH`, unless `stopped` has that very turn: the thread runs on during
@@ -1324,7 +1487,8 @@ class CodexBackend:
         whether every step got through: a sub-agent whose turn couldn't be looked up, or whose
         interrupt was refused while its turn runs, may run on (Codex round 1 on #851), and
         each is logged. `idle`: no turn of the core's runs on the thread, and one that starts
-        there ends the walk (`stop_subagents`)."""
+        there ends the walk (`stop_subagents`). Else `turn_id` is the thread's turn that is
+        stopped, and another that runs there, such as a terminal's, ends the walk (#1805)."""
         log = logging.getLogger(__name__)
         interrupted: list[str] = []
         try:
@@ -1363,6 +1527,8 @@ class CodexBackend:
                             if turn and (child, turn) not in stopped:
                                 if idle:
                                     await self._no_turn_elsewhere(session_id)
+                                elif self.mapper.active.get(session_id) not in (None, turn_id):
+                                    return interrupted, False  # the sub-agent may be that turn's
                                 stopped.add((child, turn))
                                 if await self._interrupted(child, turn):
                                     interrupted.append(child)
@@ -1796,9 +1962,10 @@ class CodexBackend:
         return results
 
 
-#: The record of what the bridge's own load applied to a thread (§5.5): the identity, and the
-#: run of the app-server it was loaded in (#830).
-APPLIED = ("applied_git_identity", "applied_instance")
+#: The record of what the bridge's own load applied to a thread (§5.5): the identity, the run of
+#: the app-server it was loaded in (#830), and the load's mark (`load_mark`, #1794).
+MARK = "applied_mark"
+APPLIED = ("applied_git_identity", "applied_instance", MARK)
 GIT_KEYS = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
 BOT_KEY = "ZAB_BOT"  # the session's bot, for `zab history` (issue #248)
 SESSION_KEY = "ZAB_SESSION"  # the session's id, for `zab job` (issue #655; SPEC §5.6)
@@ -1809,11 +1976,23 @@ def identity_marker(spec: t.SessionSpec) -> dict[str, str] | str:
     return {"name": who.name, "email": who.email} if who else "off"
 
 
-def remember_identity(spec: t.SessionSpec, instance: str | None = None) -> t.SessionSpec:
+def load_mark(spec: t.SessionSpec) -> str:
+    """The name of a load for this session (#1794, §8.4): that of an MCP server, always disabled,
+    which `identity_config` gives a thread together with the session's environment, so a thread
+    loaded with one has the other. Codex tells it when asked (`CodexBackend._loaded_with`)."""
+    of = json.dumps([identity_marker(spec), spec.bot, spec.session], sort_keys=True)
+    return f"zab-load-{hashlib.sha256(of.encode()).hexdigest()[:16]}"
+
+
+def remember_identity(spec: t.SessionSpec, instance: str | None, mark: str) -> t.SessionSpec:
     """Record only after start/resume succeeded; core persists returned settings. With the run
     of the app-server that loaded the thread (`app_server_instance`, #830), the only one whose
-    load the record vouches for."""
-    record = {"applied_git_identity": identity_marker(spec), "applied_instance": instance}
+    load the record vouches for, and the mark that load has."""
+    record = {
+        "applied_git_identity": identity_marker(spec),
+        "applied_instance": instance,
+        MARK: mark,
+    }
     return replace(spec, settings=replace(spec.settings, extra=spec.settings.extra | record))
 
 
@@ -1840,6 +2019,7 @@ def identity_config(spec: t.SessionSpec, policy: dict | None = None) -> dict:
     # or asks for --bot, naming each bot's backend. Nor for ZAB_SESSION: the bridge checks a
     # job's session itself, and a job with a stale one is unattached (SPEC §7.14).
     return {
+        f"mcp_servers.{load_mark(spec)}": {"command": "true", "enabled": False},
         "shell_environment_policy.set": values,
         "shell_environment_policy.exclude": list(
             dict.fromkeys([*(policy.get("exclude") or []), *GIT_KEYS, BOT_KEY, SESSION_KEY])

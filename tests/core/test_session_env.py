@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from test_bridge import bridge as bridge
 from test_bridge import user_message
-from test_detached import detach
+from test_detached import detach, listed
 from test_fork import make_rig as make_rig
 from test_fork import parent
 
@@ -55,6 +55,7 @@ async def test_a_new_session_in_a_topic_gets_a_new_id(bridge):
 async def test_detached_recovery_without_an_actor_carries_the_detached_rows_id(bridge):
     b, fake, backend = bridge
     actor, _ = await detach(b, fake)
+    listed(backend)
     backend.open_session.return_value = replace(
         backend.create_session.return_value,
         last_turn=t.TurnSummary(turn_id="turn1", status=t.TurnStatus.COMPLETED),

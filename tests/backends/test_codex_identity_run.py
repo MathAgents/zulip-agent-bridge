@@ -57,7 +57,8 @@ async def test_after_a_boot_a_thread_a_terminal_loaded_first_is_refused(daemon):
     start = len(fake.calls)
     with pytest.raises(t.SessionRefused, match="unverified git identity"):
         await backend.open_session(held, persisted(made[0]))
-    assert since(fake, start) == ["thread/read", "config/read", "thread/loaded/list"]
+    checked = ["thread/read", "config/read", "thread/loaded/list", "thread/unsubscribe"]
+    assert since(fake, start) == checked
     await backend.open_session(idle, persisted(made[1]))
     assert idle in backend.mapper.closed and not fake.requests("thread/resume")
 
@@ -113,6 +114,7 @@ async def test_a_thread_this_connection_loaded_is_vouched_for_its_identity_only(
     other = replace(bare, git_identity=t.GitIdentity("Codex · other", "other@example.test"))
     with pytest.raises(t.SessionRefused, match="unverified git identity"):
         await backend.open_session(made.native_id, other)
+    assert not fake.requests("thread/unsubscribe")  # the first one's session goes on
 
 
 async def test_a_resume_that_fails_keeps_the_connections_own_load(daemon, monkeypatch):

@@ -1,6 +1,6 @@
 # zab — Zulip Agent Bridge: specification
 
-Status: describes v0.2.27.
+Status: describes v0.2.28.
 
 This document is the source of truth for the bridge. Section numbers are stable: cite them in commits and pull requests ("SPEC §7.4"). `#NNN` is an issue or pull request of the private repository where zab is developed (CONTRIBUTING.md; D37). The words *must*, *should* and *may* are used in the RFC 2119 sense. *Phase 1* is the bridge as first built, for a workshop in October 2026, with the amendments since folded in; §18 lists what is deferred, and §16 the history.
 
@@ -507,7 +507,8 @@ reaches more than one, so that a bot the command doesn't concern stays quiet (`R
 - `!stop` stops each running turn. An idle bot stops what its ended turns left running (§7.7)
   and says so, as it says that one may still run when it couldn't stop or check them all, and
   that a turn started outside Zulip is running on its session, which it leaves alone. One
-  that stopped nothing says nothing, except that where no turn of the topic runs, one bot with
+  that stopped nothing says nothing, except that where no turn of the topic runs, nor may still
+  run after a stop that wasn't confirmed (§7.7), whose bot then answers (#1805), one bot with
   a session there answers for the topic: one whose backend stops sub-agents (Codex) before one
   whose doesn't, since only it knows what it found, then the first by name. So the topic gets
   one line (#847). Each bot whose session has running background jobs adds its line about
@@ -907,6 +908,23 @@ session reopened after a restart keeps it. git keeps the original author when an
 cherry-picks, amends or applies (`git am`) someone else's commits, and records the agent only as
 committer; merges, reverts and new commits are the agent's (DECISIONS, 2026-10-11).
 
+A Codex thread keeps the environment of the request that loaded it, and any client of the
+app-server can load one: a terminal's `codex resume` does, in the terminal's own. So the bridge
+gives each of its loads a mark, asks Codex for it after each resume, and starts no turn in a
+thread whose mark it hasn't read since its connection took hold of the thread (§8.4, issue #1794;
+the thread it has just started or forked is its own load). A thread that is loaded without the
+mark is loaded again, or refused where Codex can't do that. One load is used without this
+session's mark: after a `!detach` and an `!attach`, one with the first session's, whose commit
+identity is the same (§5.6). A load of a release before #1794 has no mark, whatever the session's
+record says of it: at the upgrade its thread is loaded again, or refused until no turn runs in it
+and no client holds it.
+
+**For the operator, once:** roll out v0.2.28, which brought this, with no Codex turn running,
+with `if-idle` where the VM runs 0.2.27 or later. A topic whose Codex turn runs over that upgrade
+is in `error` until a `!status` sent after the turn has ended, which posts its answer; `!stop`
+doesn't reach the turn meanwhile. If another turn has ended in the thread before that `!status`,
+the answer stays in Codex's thread alone.
+
 ### 5.6 The session's bot and id, `ZAB_BOT` and `ZAB_SESSION` (issues #248, #655)
 
 `SessionSpec.bot` is the name (`[[bots]] name`) of the bot the session belongs to. A backend sets
@@ -916,11 +934,12 @@ committer; merges, reverts and new commits are the agent's (DECISIONS, 2026-10-1
 the core passes it on every `SessionSpec` it builds (create, attach, reopen, recovery and fork):
 the bot whose session it is.
 
-One exception: a Codex thread that its app-server had already loaded keeps the environment it
-was loaded with, so a thread loaded before the upgrade that added `ZAB_BOT` runs without it, and
-one reopened for another bot keeps the old value, until the app-server restarts. The backend
-resumes such a thread rather than refusing it, unlike an unknown commit identity (DECISIONS,
-2026-10-13).
+One exception: a Codex thread keeps the environment it was loaded with. One that a turn or a
+client holds at the resume, and that was loaded for the session it was `!attach`ed from, another
+bot's with the same commit identity included, runs with that session's value until it is loaded
+again: at the app-server's restart, or at a resume that finds it idle without a client, which loads
+it again (§8.4). The backend resumes such a thread rather than refusing it, unlike an unknown
+commit identity (DECISIONS, 2026-10-13).
 
 It is the default bot of `zab history`, the read-only way for an agent to read another topic
 without the zuliprc (§12.2): `zab history --list-topics [--match TEXT]` and `zab history
@@ -932,18 +951,41 @@ it `zab history` takes the config's only bot or asks for `--bot`.
 with `""` it sets nothing and removes an inherited `ZAB_SESSION`. The core chooses the id before
 it calls `create_session`, `fork_session` or, for `!attach ID`, `open_session`, so that the first
 turn has it, and passes it on every spec it builds (create, attach, reopen, recovery and fork). The
-same exception holds: a Codex thread loaded before the upgrade that added it runs without it,
-and one reopened for another session keeps the old value, until the app-server restarts. It
-tells `zab job` which session started a job (§7.14; that a Codex sub-agent's commands have it
-too: **VERIFY**, #655 V5), and like `ZAB_BOT` it grants nothing: the
-bridge attaches a job to a session only after its own check (§7.14, "Which topic it belongs
-to"), so a job of such a thread is unattached.
+same exception holds: a Codex thread reopened for another session keeps the old value until it is
+loaded again. It tells `zab job` which session started a job (§7.14). A Codex sub-agent's shell has
+its parent's value, as it has its `ZAB_BOT` and commit identity (DECISIONS, verification log,
+2026-12-24, #655 V5). Like `ZAB_BOT` it grants nothing: the bridge attaches a job to a session only
+after its own check (§7.14, "Which topic it belongs to"), so a job of a thread that keeps another
+session's value is unattached.
+
+**What a restart of the bridge changes for a Codex thread that is still loaded (issue #1794).** To
+give a loaded thread another environment or other instructions, Codex must shut it down and load it
+again, which ends the commands that its turns left running. A command that runs is worth more than
+new instructions. So a thread that was loaded for this very session is resumed as it is (§8.4), and
+what the bridge would give it now takes effect so:
+
+| What has changed since the thread was loaded | When it takes effect |
+|---|---|
+| Model, effort, sandbox | At the session's next turn: each `turn/start` carries the session's own, and the approval policy, always `never` (§7.6) |
+| The commit identity (§5.5) | The thread is refused until Codex has unloaded it (§8.6) |
+| The bot or the session: a thread attached to another one while the bridge's connection held it | At this restart's reopen, which loads the thread again if it is idle and no client holds it. The commands it had running then end. Until then its shells have the first session's `ZAB_SESSION` |
+| The bridge's instructions: a new release's, or `bridge.multi_party` | For the agent, with the next message: the first input after each reopen carries them (§8.4). As Codex's own developer instructions, only at the thread's next load |
+| Codex's `config.toml`: MCP servers, `shell_environment_policy` and what else a load reads | At the thread's next load: Codex doesn't watch the file (by 0.177.3's source, not tried) |
+| Codex itself | At its daemon's restart, which ends every command its turns left running, as before |
+
+The next load comes with the daemon's restart (`!restart codex`, a VM's stop), or once Codex has
+unloaded the thread, idle and without a client for a minute, as while the bridge is stopped. The
+upgrade to the release that brought this still loads each such thread again, once it is idle and no
+client holds it (§5.5): an earlier release's loads have no mark. The mark is an MCP server that is
+always disabled, `zab-load-` and 16 hex digits, so a terminal's `/mcp` in such a thread lists it, as
+`disabled (0 tools)` (seen on the test VM, Codex 0.177.3).
 
 ## 6. State
 
 ### 6.1 Store
 
 - SQLite at `<state_dir>/zab.db` in WAL mode. Schema versions are tracked with `PRAGMA user_version`, and each migration is a numbered function. The store sets WAL and foreign keys, and leaves the automatic checkpoint and `secure_delete` at the library's defaults. Neither erases what a row held, so what must not be kept is never written (§6.3; DECISIONS, 2026-12-07).
+- An update of a row by its fields (`Store.update`) writes nothing where the stored row holds every value already: SQLite compares it, never the bridge's copy in memory, so a row whose earlier write failed is still repaired by the next one (issue #1788).
 - A `kv` value is the JSON zab wrote, with Python's `json`. Read by its key (`Store.get`), one that doesn't read, which only a hand edit puts there (bytes that strict UTF-8, -16 or -32 doesn't decode, a lone surrogate's included, or text that Python's JSON parser refuses, nesting deeper than it goes included), reads as absent and is logged by its key's prefix, once per key while the bridge runs, with the bot whose row it is, if it is one bot's (#1427), never failing the read; the VM's rule for a message without a mention (§4.5) takes the default for a stored value that isn't a rule, `null` included, logged too (#1370). What that parser takes reads, JSON's `\ud800` escape, and `NaN` and `Infinity`, which `json.dumps` writes for such a float, included, unless it has another shape than the key's readers take (`_SHAPES` in `store.py`; #1628): that reads as absent too, logged, and no read changes it; the bridge replaces or deletes it where it would a good one. A cursor (`catchup_cursor`, `catchup_pending`, `catchup_initial`, `peer_cursor`) reads so too when it isn't a message's id, an integer from 0 to 2^63 - 1, and `catchup_reconcile` when it isn't a boundary of them; one of the three `catchup_` cursors that doesn't read still says that the bot ran before, so its start isn't taken for the first, which would skip the messages sent while the bridge was down (§7.8.1). A `pending_delivery` row that doesn't read, or lacks what its readers take, reads as absent to each of them, logged, and stays in the store: the bot starts, and only that row's message is not delivered. A lone surrogate in the text of a job's report, which 0.2.26 or earlier stored for a command line with a byte that isn't UTF-8, is read as its escape (`\udcff`), and the report is delivered; so is one in a note that waits (§7.14). A later report prompt for the same end post doesn't replace it, but waits as a note, as beside a row that reads (§7.14). A row damaged while the bridge runs goes, as any other, once its message, which the bridge had read before, is delivered or waits as a note. The audience pruning reads no pending row, only whether one is there, a damaged one too, and keeps a snapshot that SQLite doesn't take for JSON text (`json_valid`); one it takes ages out by its channel and topic like any other, even if `Store.get` refuses it, such as one with bytes that aren't UTF-8, which `json_valid` doesn't check (#1427).
 - A session's `settings_json` that isn't a JSON object, which only a hand edit leaves, stops no bot: its session's reopen fails, which puts that session alone in `error` (§7.8.1). It isn't read as absent, since the defaults could let its agent do more than the session allowed. `!detach`, then a mention, starts a new session. A byte that isn't UTF-8, in this or another text column of a `sessions` row, does stop the start: SQLite refuses the row (#1628).
 - Each bot holds an exclusive lock file `<state_dir>/<bot>.lock` (`fcntl.flock`) for its whole lifetime (§4.2).
@@ -1130,7 +1172,8 @@ Each delivery is a `UserInput`:
 
 - the text, with the mention and options removed;
 - the attachments, downloaded into the workspace inbox (§10.3), with their paths appended to the text as `[attached: .zab/inbox/…]`;
-- a fresh `client_id` (uuid4).
+- a fresh `client_id` (uuid4);
+- with a turn's start, where a turn of the session has completed, what to tell the agent if its own record of it is gone (`if_lost`, §9.8, #1811).
 
 What happens depends on the session state:
 
@@ -1206,9 +1249,9 @@ A request that Codex sends all the same, as in a turn begun before the upgrade, 
 
 ### 7.7 Stopping
 
-- `!stop`, or 🛑 on the status message, calls `backend.interrupt(session)`. Neither stops a background job: `!stop NAME` and `!stop jobs` do (§7.14). A 🛑 is for its status message's turn: one handled when another turn runs, as after waiting for a reopen (§7.8.1), is dropped (review of #1090).
+- `!stop`, or 🛑 on the status message, calls `backend.interrupt(session)`. Neither stops a background job: `!stop NAME` and `!stop jobs` do (§7.14). With Codex, a command that the turn or a sub-agent runs at that moment goes on, the one that the turn waits for included, until it ends by itself, the agent stops it or its thread shuts down (§8.4, #1808); Claude's commands are stopped with the turn, but for the cases that §9.6 lists as not covered. A 🛑 is for its status message's turn: one handled when another turn runs, as after waiting for a reopen (§7.8.1), is dropped (review of #1090). A turn whose answer waits for Zulip (§7.8.2) has ended, and the backend's interrupt would reach a newer turn that a terminal client runs in the session by then (§8.6): a 🛑 for it is dropped too, and a typed `!stop` is answered as with no turn running (below), with a line that says that the answer waits and that `!status` sends it (#1801).
 - The status message immediately shows "⏹ stopping…".
-- If no `TurnCompleted` arrives within 30 s, the bridge marks the turn `interrupted` itself, posts a warning, and sets the session state to `error`. A later `!status` probes the backend and clears the error once the backend reports the session idle. Until then the turn's slot stays held, unless the session is detached or the bridge restarts, and a `TurnCompleted` that the session handles is delivered after the warning. A `!status` or a reconnect that finds the backend idle still delivers the turn's answer: from the snapshot, if its `last_turn` is that turn, or by its `TurnCompleted`, if that already waits in the queue, until which the session stays in `error`. Only where there is neither is the turn given up, and a completion that comes after that is dropped (#1442). When Zulip refused the warning, `!status` posts it first and changes nothing else: its reply, "⚠️ Error: session needs recovery; use !status again · pending answer delivery retried", asks for the `!status` that probes (#1442). The turn's row id is kept as `unconfirmed_turn:{session}` until its completion is stored or the backend is idle without one (a start also drops it where the session is detached or another turn is under way), so that a restart takes the turn up too. Where another turn runs by then, the answer is posted before that one is followed if the backend's snapshot holds it.
+- If no `TurnCompleted` arrives within 30 s, the bridge marks the turn `interrupted` itself, posts a warning, and sets the session state to `error`. A later `!status` probes the backend and clears the error once the backend reports the session idle. Another `!stop` before that, or a 🛑 on the turn's status message, also asks the backend, with `open_session`, whether Zulip took the warning or refused it (#1805): if that very turn is the one that runs, it is interrupted again, the bot says so, and the session stays as it is, in `error`, with no new 30 s. If it isn't, what the backend told is taken up as at a `!status`, with the turn's answer posted if the backend has it, and `!stop` is answered as with no turn of the session running (below): never the stop of another turn, such as a terminal client's. Until the backend is idle or the turn's end comes, the turn's slot stays held, unless the session is detached or the bridge restarts, and a `TurnCompleted` that the session handles is delivered after the warning. A `!status` or a reconnect that finds the backend idle still delivers the turn's answer: from the snapshot, if its `last_turn` is that turn, or by its `TurnCompleted`, if that already waits in the queue, until which the session stays in `error`. Only where there is neither is the turn given up, and a completion that comes after that is dropped (#1442). When Zulip refused the warning, `!status` posts it first and changes nothing else: its reply, "⚠️ Error: session needs recovery; use !status again · pending answer delivery retried", asks for the `!status` that probes (#1442). The turn's row id is kept as `unconfirmed_turn:{session}` until its completion is stored or the backend is idle without one (a start also drops it where the session is detached or another turn is under way), so that a restart takes the turn up too. Where another turn runs by then, the answer is posted before that one is followed if the backend's snapshot holds it.
 - **With no turn of the session running** (#847), `!stop` calls `backend.stop_subagents(session)` when `capabilities.stop_subagents` is on (Codex, §8.4): a turn can end while a sub-agent it spawned runs on (§8.5), and its answer would never be posted. The backend stops those sub-agents without loading or resuming the session, and the bot says how many it stopped. Codex finds them among the daemon's loaded threads (§8.4), which hold every running sub-agent, one started before the bridge's last restart included (#858). A backend that can't rule one out, because it can't see them all or a look failed in part after it stopped some, reports `unseen`, and the bot adds that not every one could be checked; with none stopped it then says that no sub-agent the bridge saw start is running, never that none was, and unmentioned that zero is gated like any other (§4.6). Codex reports `unseen` only for a look that failed in part (Codex round 2 on #861). When it stopped none of a thread it started, the bot answers "No turn is running, and no sub-agent was"; a backend that couldn't stop or check every one, and stopped none, raises, and the bot says that one may still run. A turn the core doesn't drive, such as a terminal client's on a thread it loaded (§8.6), may run on the session: its sub-agents are that turn's, so the backend stops nothing and raises `TurnElsewhere`, and the bot says that a turn started outside Zulip is running there. Claude has no such hook: a background sub-agent belongs to its turn's process, which runs until the sub-agent ends or the CLI stops it (§9.7), so it is stopped as a running turn, and with no turn running `!stop` answers "No turn is running". Never "Unknown command". Unmentioned, §4.6 says which bot answers.
 
 ### 7.8 Recovery
@@ -1273,6 +1316,19 @@ the prompts sent before it, as with no turn. A
 completion still in the backend's queue, which the pump hasn't handed the session yet, isn't
 seen: that turn is settled from the summary, as before, without its settings and actions.
 
+**An answer the bridge didn't hear** (#1799). A Codex turn's last message can come while the
+bridge is away, and the turn's end after the bridge has read the thread, or once it is connected
+again. The end of a turn that completed carries its answer (§8.5), and that is posted. One case
+differs: where the bridge, once it is back, hears an interim message that the same turn wrote
+after its answer, as after a steer, and no other answer, it posts that message, the last one
+that it heard, as it does for a turn that it heard whole. The end of a turn that was stopped or
+failed, or that wrote interim messages alone, carries none: the topic shows the last message
+that the bridge heard, or "(no final message)". A stored turn that another ended turn follows in
+the thread is marked as no longer active, as above, without its answer, unless its own
+`TurnCompleted` waits in the session's queue. A turn that ends in a session that a failed reopen
+left in `error`, a terminal's too, leaves it there, not `idle`: it is still to be reopened, as
+below.
+
 Each session calls `open_session` itself, as one step of its serialized actor, and
 reconciles the result in that same step: at startup, on `BackendStatus(up=True)`
 (§7.8.3), when its card becomes visible again, on `!status`, and after `!attach` has
@@ -1283,11 +1339,25 @@ reads the session once before it has an actor: a binding that new has no message
 start a turn with, and the snapshot in the actor then settles what changed meanwhile.
 
 The sessions of all the bots of one backend reopen in one round, one `open_session` at
-a time. On `BackendUnavailable` the round stops, and the rest wait for the next
-`BackendStatus(up=True)` as backend-down, not in `error`. A backend that is up but
-refuses one session raises `SessionRefused` (Codex: a thread its app-server had
-already loaded, with an unverified commit identity, §5.5, §8.6): only that session goes to
-`error`, and the round continues. `!status` reopens a session in `error`, or a
+a time. Those with something to do go first, in the order they come: a turn to settle or to
+track, a message or a command held, caught up or in the session's queue, a `!fork` or a
+`!btw` that waits. What comes for a session during the round, a `!status` too, brings it
+forward. Each waits for at most one of those with nothing to do, the one whose reopen is under
+way when it comes to its own (for a message caught up, once its ⏳ is out); the others come
+after them (issue #1788). With one queue for all, a message caught up at a start waited for the
+reopen of every other open session of its agent: some 20 s for Claude on the test VM's 2,500,
+and 32 s for Codex, where an idle thread that its app-server still held loaded took 2 s (since
+#1794, only one that wasn't loaded for its session: §8.4). What a bot does after its reopens
+(detached sessions, renames, the 🛑 of the gap) still waits until all of its own sessions have
+had theirs, but not for another bot's. The reopen of a session that hasn't changed writes
+nothing to the store (§6.1, issue #1788): each wrote its row again, a flush of the disk in the
+event loop.
+On `BackendUnavailable` the round stops, and the rest wait for the next
+`BackendStatus(up=True)` as backend-down, not in `error`. A Codex request that fails as the
+connection ends is one, whichever of its send and its answer meets the end first (#1794). A
+backend that is up but refuses one session raises `SessionRefused` (Codex: a thread its
+app-server had already loaded, with an unverified commit identity, §5.5, §8.6): only that
+session goes to `error`, and the round continues. `!status` reopens a session in `error`, or a
 backend-down one if its backend answers, and shows a refusal's reason (issue #306), as the
 session's own line does when a message or a command meets the refusal (#1520); of any
 other failure it shows the exception's class and `use !status to retry`. A failed reopen isn't
@@ -1320,10 +1390,28 @@ the session itself, and `!session` and `!usage` show what is recorded.
 marks prior running copies `superseded`, with an end timestamp for the old binding. Recovery
 queries backend state for detached sessions too: terminal summaries settle matching rows;
 turns absent from the backend become interrupted, following the existing Claude orphan checks.
-A backend error, one "overloaded" answer to Codex's `thread/resume` included (§8.2), leaves the
-row running until the bridge next connects to the backend (#1626); settings of the session that
-can't be read (§6.1; #1628) leave it so until somebody mends them and the bridge connects to
-the backend again, at its restart at the latest. A Codex row that says running holds off idle stop.
+A Codex turn is looked for in the list of its thread's turns first (`lookup_session` with its ID,
+§8.4), which loads and resumes nothing, so that it doesn't matter who holds the thread. One that has
+ended gets the status that it ended with, however many turns came after it, as after an `!attach`
+elsewhere, and its thread isn't opened; only one that the thread doesn't have becomes interrupted.
+The thread's newest turn, listed `interrupted` without the time of its end (`completedAt`) while the
+thread's status, read after the list, is `systemError`, may still run, as an error that Codex reports
+beside a running turn sets that status until the thread's next turn or its unload: it isn't settled,
+at a start neither. A turn that was really interrupted is listed with that time. The thread of one
+that still runs is opened, as a session's own would be: its end is then heard, and an `!attach`
+elsewhere finds the thread held by this connection (§8.7). The list is read once more after that
+open, for a turn that ended in between; what the open itself reports, the two newest turns, settles
+nothing.
+A Codex row that says running holds off idle stop, and has a rollout with `if-idle` skip the VM
+(§7.4.1). So the bridge looks again every ten minutes, for as long as it runs, at each detached
+Codex session whose turn's row still says so: by that list alone, which opens and loads nothing and
+starts no turn, and sends nothing where there is no such row (#1802). That settles a turn whose end
+the bridge didn't hear: its recovery failed, as on an "overloaded" answer (§8.2), a refusal (§5.5;
+#1794) or settings that can't be read (§6.1; #1628), or its session was detached once its reopen had
+failed. The slot of a session detached in the same run of the bridge is freed with it. While an
+`!attach` of the thread is in progress, by whichever bot, its rows are left to that. A look that
+fails is logged, and the next one tries again; a turn that still runs stays as it is.
+A Claude row that an error of its backend left running waits for the bridge's next start.
 Live completion events also settle detached rows without actors. No messages are posted to detached
 topics and no new turn is started; a later
 terminal turn is not adopted into a detached binding. A session detached before or during the
@@ -2145,11 +2233,12 @@ The opt-out list keeps traffic small. The bridge does not stream text, and the f
 | Contract method (§ types.py) | App-server calls |
 |---|---|
 | `create_session(spec)` | `thread/start` with `cwd`, `config` (the identity policy of §5.5), `serviceName: "zab"` and `developerInstructions`, the context prompt (Appendix A.1; the field is in the 0.157.1 schema: DECISIONS, 2026-09-27), plus `approvalPolicy: "never"` (§7.6) and non-empty `model` and `sandbox` (the legacy shorthand; switch to the experimental `permissions` profile only after verifying it). Then `thread/name/set` with `{threadId, name}`. |
-| `open_session(id, spec)` | `thread/resume` with `{threadId, excludeTurns: true}` and non-empty `developerInstructions` from the spec. Codex 0.157.1 does not reliably apply new resume instructions to existing history: also prefix the first accepted start/steer input after opening with `<zab-context>…</zab-context>` (§A.1), retaining the prefix across rejected submissions. Then `thread/turns/list` with `{threadId, limit: 2, sortDirection: "desc", itemsView: "summary"}`. From these, fill `SessionInfo.active_turn_id` (a turn still in progress) and `SessionInfo.last_turn` (the latest completed turn: id, status, final text, error) for reconciliation (§7.8.1). The event stream runs meanwhile: a `turn/completed` it handled during the call, for a turn the list shows running or not at all, is taken as newer than the list, and that turn is the `last_turn`, with its answer (issue #306). A completion handled before the call never overrides the list. A turn missing from the list because another client ran two newer ones within the same call is not told apart; reconciliation matches turns by id, so no answer goes to another turn. **A thread the app-server doesn't hold loaded** is not resumed (#632): `thread/read` (`includeTurns: false`) reports its `status` `notLoaded`, as for every thread after a boot or a wake, and `thread/turns/list` reads the same snapshot from the rollout, a turn the app-server lost listed `interrupted`. Its next turn, `!fork` or `!btw` resumes it first (§8.6), and so does its first `!model` or `!effort`: the defaults a change and a reset are resolved against are the ones a resume reports, while `thread/read` gives the persisted model and effort, or null when unavailable, which are only shown meanwhile. Each loaded thread runs its own MCP servers (on the VMs, a `lean-lsp-mcp`), so the threads loaded after a boot are the sessions used since, not every session of the store. A read that fails, or a turn listed in progress, resumes the thread at once. **A thread the app-server is closing** (#1646) still reads loaded, and its `thread/resume` is refused: `-32600`, `thread <id> is closing; retry thread/resume after the thread is closed`. It is idle, without a client for a minute, as after a restart of the bridge alone. That refusal, of that thread, matched by method, code and words, opens the session as for a thread not loaded, from `thread/turns/list`, at once and without another resume; its next use waits for the close (§8.6). Another open while it still closes, a reopen or an `!attach`, is refused by the identity check (§5.5), until it has closed. If a turn is listed in progress, or the list fails, the refusal stands, as every other one does. Whichever it is, no earlier record vouches for the thread after that refusal: until the bridge has loaded it again, it is checked as one of unknown commit identity (§5.5), also where no `thread/closed` comes and, for a topic's session, after a restart of the bridge, since its stored record is dropped too (#1646); a detached session's stored record stays. |
+| `open_session(id, spec)` | `thread/resume` with `{threadId, excludeTurns: true}`, `config` (the identity policy of §5.5) and non-empty `developerInstructions` from the spec, but for a thread still loaded for this session (below). Codex 0.157.1 does not reliably apply new resume instructions to existing history: also prefix the first accepted start/steer input after opening with `<zab-context>…</zab-context>` (§A.1), retaining the prefix across rejected submissions. Then `thread/turns/list` with `{threadId, limit: 2, sortDirection: "desc", itemsView: "summary"}`. From these, fill `SessionInfo.active_turn_id` (a turn still in progress) and `SessionInfo.last_turn` (the latest completed turn: id, status, final text, error) for reconciliation (§7.8.1). The event stream runs meanwhile: a `turn/completed` it handled during the call, for a turn the list shows running or not at all, is taken as newer than the list, and that turn is the `last_turn`, with its answer (issue #306). A completion handled before the call never overrides the list. A turn missing from the list because another client ran two newer ones within the same call is not told apart; reconciliation matches turns by id, so no answer goes to another turn. **A thread it holds loaded for this very session** is resumed as it is: `thread/resume` with `{threadId, excludeTurns: true}` alone, without `config` or `developerInstructions` (#1794). Given either, Codex shuts an idle thread without a client down, as after a restart of the bridge alone, and loads it again: the commands its turns left running end, and it took 2 s each on the test VM (DECISIONS, 2026-12-24, #1788, #1794). **The load's mark** says for whom a thread was loaded. Every `config` the bridge sends, with `thread/start`, `thread/fork` or `thread/resume`, has one entry beside the environment: `mcp_servers.zab-load-<digest>` = `{command: "true", enabled: false}`, an MCP server that never starts, named by the first 16 hex digits of a SHA-256 of the commit identity, the bot and the session. After every resume, and before any turn, the bridge asks `mcpServerStatus/list` with `{threadId, serverName: <the name>, detail: "toolsAndAuthOnly"}`, which answers by the configuration the thread is loaded with now: that entry, or none. The resume comes first, since Codex reloads no thread that a client holds. A thread that may be the bridge's own load (§8.6) is resumed with its ID alone and asked. **With the mark,** it stays as it is. **Without it,** as where a terminal loaded it, or Codex unloaded it just before, the bridge leaves it (`thread/unsubscribe`), resumes it with `config` and `developerInstructions`, and asks again. Still without it, a turn runs there or another client holds the thread, for which Codex ignores both: the bridge leaves it and refuses the session (§5.5). An error, an answer that can't be read and none within 30 s count as no mark. What Codex tells of the thread between a resume and its mark is passed on only then: of a turn that a terminal begins in a thread which the bridge leaves, it would hear the start and not the end, so nothing of that turn is. Where the open fails, a refusal included, nothing is passed on at all, unless the thread was open before and still is: a turn of its own that ended meanwhile is settled by the open that succeeds, with its answer. Nothing is asked after the bridge's own `thread/start` or `thread/fork`. A thread whose record names another mark, one attached from another session, is resumed with both at once, and used if Codex ignored them and the thread has the mark that the record names. A record that names none, a release's before #1794, vouches for no mark but the session's own (§5.5). An open that is cancelled, or whose connection ends, leaves the thread unread, so the next turn there resumes and asks first; so does a report that the thread was unloaded, by `thread/closed` or by the status `notLoaded`. The journal says which way a thread was taken: `resumed as it is`, `loaded for this session` or `joined as it is, loaded for the session it was attached from`. **A thread the app-server doesn't hold loaded** is not resumed (#632): `thread/read` (`includeTurns: false`) reports its `status` `notLoaded`, as for every thread after a boot or a wake, and `thread/turns/list` reads the same snapshot from the rollout, a turn the app-server lost listed `interrupted`. Its next turn, `!fork` or `!btw` resumes it first (§8.6), and so does its first `!model` or `!effort`: the defaults a change and a reset are resolved against are the ones a resume reports, while `thread/read` gives the persisted model and effort, or null when unavailable, which are only shown meanwhile. Each loaded thread runs its own MCP servers (on the VMs, a `lean-lsp-mcp`), so the threads loaded after a boot are the sessions used since, not every session of the store. A read that fails, or a turn listed in progress, resumes the thread at once. **A thread the app-server is closing** (#1646) still reads loaded, and its `thread/resume` is refused: `-32600`, `thread <id> is closing; retry thread/resume after the thread is closed`. It is idle, without a client for a minute, as after a restart of the bridge alone. That refusal, of that thread, matched by method, code and words, opens the session as for a thread not loaded, from `thread/turns/list`, at once and without another resume; its next use waits for the close (§8.6). Another open while it still closes, a reopen or an `!attach`, is refused by the identity check (§5.5), until it has closed. If a turn is listed in progress, or the list fails, the refusal stands, as every other one does. Whichever it is, no earlier record vouches for the thread after that refusal: until the bridge has loaded it again, it is checked as one of unknown commit identity (§5.5), also where no `thread/closed` comes and, for a topic's session, after a restart of the bridge, since its stored record is dropped too (#1646); a detached session's stored record stays. |
+| `lookup_session(id, turn)` | `thread/read` with `includeTurns: false`, and none where Codex has no such thread. With `turn` (§7.8.1, #1802), `thread/turns/list` with `{threadId, limit: 100, sortDirection: "desc", itemsView: "notLoaded"}` too, page by page by `cursor` until that turn comes: `active_turn_id` while it is in progress, or is the thread's newest, listed `interrupted` with no `completedAt` while the thread's `status`, read again after the list, is `systemError`, else `last_turn`; neither where no page has it. Both load nothing (DECISIONS, 2026-11-05, #632). |
 | `list_sessions(cwd)` | `thread/list` with `{cwd, limit, sortKey: "updated_at", sourceKinds: <all kinds>}`. Without `sourceKinds` the server returns only interactive sessions. A list longer than 100 is asked for in pages of 100, by `cursor`, as a live probe read 653 threads in 0.65 s (DECISIONS, 2026-11-05, #858); the schema names no largest page. The kinds are the 0.157.1 schema's: `cli`, `vscode`, `exec`, `appServer`, the `subAgent…` kinds and `unknown` (DECISIONS, 2026-09-27). |
 | `start_turn(id, input)` | `turn/start` with `{threadId, clientUserMessageId: input.client_id, input: [{type: "text", text}, …{type: "localImage", path} for image attachments]}`, plus `approvalPolicy: "never"` (§7.6) and any pending setting overrides (`model`, `effort`). Returns `turn.id`. |
 | `steer(id, turn, input)` | `turn/steer` with `{threadId, expectedTurnId: turn, clientUserMessageId, input}`. The server rejects this when no turn is active or the turn cannot be steered; return that as an error. |
-| `interrupt(id)` | `turn/interrupt` with `{threadId, turnId}` for the active turn. The turn then ends with `turn/completed`, status `interrupted`. It doesn't reach the thread's sub-agents (DECISIONS, 2026-11-05), so their running turns are interrupted too (#660). The stop walks every spawn the events reported (§8.5: an interrupt or a message from another thread makes no sub-agent of it), whatever each sub-agent's state, since a running grandchild can sit under an idle child: breadth first, each thread once, at most 8 levels down. It interrupts a sub-agent only if its turn runs: first the ones the events told of, whose turn ids the daemon sent, so that the thread's answer doesn't call them running; then the thread's own turn; then, walking also the edges of the daemon's loaded threads, any that is `active`, whose turn in progress `thread/turns/list` gives. A running sub-agent's turn keeps its thread loaded, so `thread/loaded/list` (every page) holds it, and its `thread/read` (`includeTurns: false`, which loads nothing) gives its `parentThreadId`, set only on a sub-agent; an unloaded idle sub-agent between it and the thread is read for the next edge up, a level at a time, 8 levels at most. Every loaded thread but a topic's own session is read, 8 reads at a time. Only `parentThreadId` makes an edge: a thread's `sessionId` is its whole tree's, beyond the topic's thread when that is itself an attached sub-agent, and a thread without a parent is none (Codex round 1 on #861). A tree deeper than 8 levels, in the walk or up from a loaded thread, leaves the pass incomplete. `thread/list` lists no sub-agent thread on 0.157.1, whatever it is asked, and isn't asked (DECISIONS, 2026-11-05, #858). That last pass runs also when the thread's turn ended meanwhile, or its interrupt was refused, which is reported after it. A sub-agent thread that is itself an open session, attached in another topic (`!attach` lists sub-agent threads), is left to that topic's `!stop`, with all below it. The last pass stops again a sub-agent the first one stopped if the thread, still running then, resumed it with a new turn: it skips only the very turns already interrupted. Each sub-agent step has 10 s, and its failure never holds back the thread's stop. Their exec sessions run on: Codex ends them only when a thread shuts down. |
+| `interrupt(id)` | `turn/interrupt` with `{threadId, turnId}` for the turn that is active when it is called: another that begins meanwhile, such as a terminal client's, is left alone, and while it runs so are the thread's sub-agents, which may be its own (#1805). One that an ended turn left running is stopped, a terminal's turn too, as by a `!stop` with no turn running (§7.7). The turn then ends with `turn/completed`, status `interrupted`. It doesn't reach the thread's sub-agents (DECISIONS, 2026-11-05), so their running turns are interrupted too (#660). The stop walks every spawn the events reported (§8.5: an interrupt or a message from another thread makes no sub-agent of it), whatever each sub-agent's state, since a running grandchild can sit under an idle child: breadth first, each thread once, at most 8 levels down. It interrupts a sub-agent only if its turn runs: first the ones the events told of, whose turn ids the daemon sent, so that the thread's answer doesn't call them running; then the thread's own turn; then, walking also the edges of the daemon's loaded threads, any that is `active`, whose turn in progress `thread/turns/list` gives. A running sub-agent's turn keeps its thread loaded, so `thread/loaded/list` (every page) holds it, and its `thread/read` (`includeTurns: false`, which loads nothing) gives its `parentThreadId`, set only on a sub-agent; an unloaded idle sub-agent between it and the thread is read for the next edge up, a level at a time, 8 levels at most. Every loaded thread but a topic's own session is read, 8 reads at a time. Only `parentThreadId` makes an edge: a thread's `sessionId` is its whole tree's, beyond the topic's thread when that is itself an attached sub-agent, and a thread without a parent is none (Codex round 1 on #861). A tree deeper than 8 levels, in the walk or up from a loaded thread, leaves the pass incomplete. `thread/list` lists no sub-agent thread on 0.157.1, whatever it is asked, and isn't asked (DECISIONS, 2026-11-05, #858). That last pass runs also when the thread's turn ended meanwhile, or its interrupt was refused, which is reported after it. A sub-agent thread that is itself an open session, attached in another topic (`!attach` lists sub-agent threads), is left to that topic's `!stop`, with all below it. The last pass stops again a sub-agent the first one stopped if the thread, still running then, resumed it with a new turn: it skips only the very turns already interrupted. Each sub-agent step has 10 s, and its failure never holds back the thread's stop. Their exec sessions run on: Codex ends them only when a thread shuts down. |
 | `stop_subagents(id)` | `!stop` with no turn running (§7.7, #847): `interrupt`'s last pass alone, the walk of the thread's sub-agents with the edges of the daemon's loaded threads, which needs neither a turn nor the thread loaded, and loads nothing: a thread reopened unloaded (§7.8.1) stays so. First `thread/read` with `includeTurns: false`, which loads nothing: a thread `active` runs a turn the core doesn't drive (§8.6), so nothing is stopped (`TurnElsewhere`). It is read again before each sub-agent's interrupt: once a read shows such a turn, the rest are left alone, with `TurnElsewhere` if none was stopped yet, else `unseen` with the number stopped (#1626). The bridge logs how many loaded threads it read, how many were sub-agents, and in how many seconds (`subagent_loaded`). Returns `SubagentStop(stopped)`: how many sub-agent turns it interrupted. The loaded threads, all read, hold every running sub-agent, one no event of this connection told of included (after a bridge restart), so it reports `unseen` only when not all could be read (DECISIONS, 2026-11-05, #858). Each read's edge counts as soon as the read completes, so a read past the budget keeps those found before it (Codex round 2 on #861). Any step that fails, or a tree deeper than the cap, makes the result `unseen` with what it stopped, or raises `BackendUnavailable` if it stopped none: the loaded threads' list or a read, a sub-agent's lookup (`thread/turns/list`), or its `turn/interrupt` refused while its newest turn is still in progress (a refusal after that turn ended is a turn that just ended). On `interrupt`'s path such a failure is logged, and a sub-agent the events track that still runs is in the turn's answer (§8.5's note). |
 | `update_settings(id, s)` | Validate against `model/list` (§7.9: the catalog, kept 5 minutes and read again before a refusal), keep the settings and send them as overrides on the next `turn/start`, where they persist for later turns. After a turn, `!model` and `!effort` name what it was given, whether or not a `thread/settings/updated` follows, until a later change (#1588). `thread/settings/update` (experimental) may be used instead once verified. |
 | `rename(id, name)` | `thread/name/set`. |
@@ -2167,7 +2256,7 @@ The opt-out list keeps traffic small. The bridge does not stream text, and the f
 | `turn/plan/updated` | `PlanUpdated(steps)` |
 | `thread/tokenUsage/updated` | `UsageUpdated`, carrying the thread's cumulative total. The per-turn figure for `TurnCompleted.usage` is the difference between the totals at the turn's end and at its start. |
 | `turn/diff/updated` | Keep the latest diff per turn; attach it to `TurnCompleted.native_diff` |
-| `turn/completed` | `TurnCompleted`: `status` from `turn.status`; `error` from `turn.error` (below); `final_text` = text of the last `agentMessage` item completed in this turn. Do not read `turn.items`: the README says it is currently always empty, so track items yourself. If sub-agents of the thread still run (below), a ⚠️ bridge note follows the text (#660): Codex starts no turn when such a sub-agent finishes, so its answer won't reach Zulip (DECISIONS, 2026-10-25, B2). The note says to ask Codex about it in a new message, or to send `!stop`, which stops it with no turn running (§7.7). |
+| `turn/completed` | `TurnCompleted`: `status` from `turn.status`; `error` from `turn.error` (below); `final_text` = text of the last `agentMessage` item completed in this turn, tracked from the items. Where none came since the connection's start, or since it last left the thread (`thread/unsubscribe`), a later one may have come unheard: then it is that of `turn.items`, if there is one. The end of a turn that completed holds its answer there, for a client that didn't hear it too, and an interrupted turn's holds nothing, as seen at 0.177.3 (#1799; DECISIONS, 2026-12-24). It isn't taken otherwise: by Codex's source, an interim message (`phase: commentary`) that came after the answer is left out of it. If sub-agents of the thread still run (below), a ⚠️ bridge note follows the text (#660): Codex starts no turn when such a sub-agent finishes, so its answer won't reach Zulip (DECISIONS, 2026-10-25, B2). The note says to ask Codex about it in a new message, or to send `!stop`, which stops it with no turn running (§7.7). |
 | `error` | Remember it for the turn's `TurnCompleted`. If the error is not tied to a turn, emit an `error` `Notice` that says Codex reported it (Appendix B.4): its message, redacted, or for a sign-in failure (`AUTH`) the `!login` sentence and nothing of its text (§4.6; #1439). |
 | a server request in a turn of the bridge's: `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` | Declined (`{"decision": "decline"}`), with a line in the journal, which names the request's method and nothing of its content, and an `info` `Notice` that says so in plain words (Appendix B.4): nothing failed for the user. No such turn is told to ask (§7.6), so this is a turn begun before #1520, or a change in Codex |
 | `thread/name/updated` | `SessionChanged(title=…)` |
@@ -2216,7 +2305,7 @@ The values are the pinned schema's (0.177.3), in camelCase; an object variant is
 - A `userMessage` item whose `clientId` is missing or unknown did not come from zab. Emit it as an `ItemCompleted(USER_MESSAGE)` with no `client_id`; the core mirrors it into the topic as `💻 *via terminal:*` followed by the quoted text.
 - A turn started from the TUI still emits `turn/started` to zab when zab is subscribed to the thread: when zab has loaded or resumed it since its start, which after a boot or a wake is at the topic's first message (§8.4). zab handles it like its own turns: status message, then final answer.
 - Both the TUI and zab, subscribed to one thread, received its approval request on 0.157.1 (DECISIONS, "M1 live verification", 2026-09-27). zab answers only requests of turns it started, and declines those (§8.5). A turn started in the TUI asks there, by the TUI's own policy, and zab says nothing of it.
-- If `thread/closed` arrives for a thread with no active turn, or `open_session` left it unloaded (§8.4), its next turn, fork, side question, or `!model` or `!effort` while this process doesn't know the thread's defaults, resumes it first, one at a time. Another client may have loaded it meanwhile, in its own environment: it is checked as a thread with an unknown commit identity (§5.5), and refused if it is loaded. The refusal says what lets it go: quit that client, if any, and wait about a minute after any turn there ends, the app-server unloading a thread no client holds, then `!status`, or the `!attach` or `!fork` again; or restart the app-server when its turns are idle. The loader may also be the bridge before a restart, which the check can't tell apart, and the refusal says so. An unmentioned `!model` or `!effort` is refused quietly instead (§4.5). The identity the bridge loads a thread with is recorded (`applied_git_identity`) only once it has loaded it, never at an unloaded open, so a restart of the bridge alone checks a thread another client loaded first rather than trusting it. The record names the run of the app-server that load was made in (`applied_instance`: the boot's id, and the app-server process's id and start time; #830), and vouches for a thread only in that run: after a boot, or a restart of the daemon alone, every earlier load is gone, so a thread another client loaded before the bridge reopened it is checked too. A record without its run (from before #830, or where the run can't be read) vouches for nothing. A thread the bridge's connection started, forked or resumed is its own load, for the identity it applied. A resume the bridge sent counts as its own load if what followed failed or was cancelled, and the next use resumes again. A load can close before its turn goes out (#1626): where the bridge handles a `thread/closed` after Codex has answered the load and before its last look, just before `turn/start`, the turn isn't sent, its message is held, the topic says that Codex closed the thread, and `!status` tries again.
+- If `thread/closed` arrives for a thread with no active turn, or `open_session` left it unloaded (§8.4), its next turn, fork, side question, or `!model` or `!effort` while this process doesn't know the thread's defaults, resumes it first, one at a time. Another client may have loaded it meanwhile, in its own environment: it is checked as a thread with an unknown commit identity (§5.5), and refused if it is loaded. The refusal says what lets it go: quit that client, if any, and wait about a minute after any turn there ends, the app-server unloading a thread no client holds, then `!status`, or the `!attach` or `!fork` again; or restart the app-server when its turns are idle. The loader may also be the bridge before a restart, which the check can't tell apart, and the refusal says so. An unmentioned `!model` or `!effort` is refused quietly instead (§4.5). The identity the bridge loads a thread with is recorded (`applied_git_identity`) only once it has loaded it, never at an unloaded open, so a restart of the bridge alone checks a thread another client loaded first rather than trusting it. The record names the run of the app-server that load was made in (`applied_instance`: the boot's id, and the app-server process's id and start time; #830), and vouches for a thread only in that run: after a boot, or a restart of the daemon alone, every earlier load is gone, so a thread another client loaded before the bridge reopened it is checked too. It also names the mark that the load has (`applied_mark`; #1794): that decides how a loaded thread is resumed, and which mark it must have (§8.4). A record without its run (from before #830, or where the run can't be read) vouches for nothing. A thread the bridge's connection started, forked or resumed is its own load, for the identity it applied. A resume the bridge sent counts as its own load if what followed failed or was cancelled, and the next use resumes again. Whatever vouches for a thread, a turn runs only on the load's mark (§8.4). A load can close before its turn goes out (#1626): where the bridge handles a `thread/closed` after Codex has answered the load and before its last look, just before `turn/start`, the turn isn't sent, its message is held, the topic says that Codex closed the thread, and `!status` tries again.
 - **The next use of a thread that `open_session` found closing** (§8.4, #1646) first waits, at most 30 s, until `thread/read` says `notLoaded` or `thread/closed` comes. Then it checks and resumes the thread as any unloaded one: no earlier record vouches for whoever loaded it since. One still loaded after the wait is refused as above, no turn started and the message held, and `!status` tries again. A `!fork` doesn't wait: it runs in the bot's message handler (§7.11), where a wait would hold up the bot's other topics. It goes straight to that check, so while the thread is still loaded, closing or another client's, it is refused at once, as above; once the thread is unloaded, the `!fork` sent again works.
 - **Until zab has loaded a thread, a terminal client's turn on it is out of zab's reach:** it reaches no topic, `!stop` and 🛑 can't stop it (`!stop` says that a turn started outside Zulip is running, and stops none of its sub-agents, §7.7).
 
@@ -2406,11 +2495,12 @@ stdin: the turn's text (UTF-8), then EOF; with steering, one stream-json line pe
 - `accounts` maps a name to a `CLAUDE_CONFIG_DIR`. A session records its account at creation.
 - For the CLI's default directory, `~/.claude`, the backend does **not** set `CLAUDE_CONFIG_DIR`: with the variable set, the CLI keeps its global config in `<dir>/.claude.json` rather than `~/.claude.json`, so bridge sessions would not see the MCP servers, settings and onboarding state of the interactive `claude` on the same machine (the workshop VMs). Any other directory is passed as before.
 - Session transcripts live under that account's directory, so a session can only be resumed with the same account in Phase 1. Moving a session between accounts is M4 (§18).
+- **Claude Code deletes a transcript 30 days after its last use** unless its settings say otherwise (`cleanupPeriodDays`): any `claude` of that account does it, a turn's or a terminal's, seconds after it starts if none has within a day. The topic's next message then starts a new conversation. Its agent keeps the topic's files and its own memory (§9.1), which the deletion leaves, and can read the topic's messages with `zab history`. On a workshop's VM the managed settings set 3650 days (#1811): the image and the first boot write them, and every release rollout gives them to a VM without (`workshop/admin/README.md` §2, step 2). On your own machine, set the key in `~/.claude/settings.json` if topics there rest longer. Codex 0.177.3 deletes no rollout by age or by number.
 - The card shows the terminal resume command: `cd <workspace> && CLAUDE_CONFIG_DIR=<dir> claude --settings '{"autoMemoryDirectory":"<dir>/zab-memory/<zab session id>"}' --resume <uuid>` (without the variable for the default directory), shell-quoted. The `--settings` gives a session resumed by hand its topic's own memory (§9.1, #1113), and only that: the commit attribution is off in a turn because the bridge sets the agent's identity, which a terminal doesn't. A session listed for `!attach` has no zab session yet, so its listing's command has no `--settings`; the card of the attached session has it. It carries a warning not to resume the session in a terminal while zab is using it; the two copies of the context would diverge.
 
 ### 9.3 Session ids
 
-- For the first turn, zab chooses a UUID and passes `--session-id`. Later turns pass `--resume <uuid>`.
+- For the first turn, zab chooses a UUID and passes `--session-id`. Later turns pass `--resume <uuid>`; one that finds no transcript passes `--session-id` with the same UUID again (§9.8).
 - The backend reads `session_id` from the `system/init` event and from the `result` event. If it differs from the stored id, emit `SessionChanged(session_id=<old>, new_session_id=<new>)`; the core updates the store.
 - Never pass `--fork-session`, except for a fork's first turn (`!fork`, #202, §8.8): `--resume <cut copy> --fork-session --session-id <child>`. The copy holds the parent's transcript up to the size it had when its running turn started (all of it when idle), with the parent worktree's paths pointing at the child's, under a fresh id derived from the child's. It is deleted once the child has its own transcript. The parent's transcript is never written. The child's auto memory starts as a copy of the parent's (§9.1).
 
@@ -2489,6 +2579,11 @@ With `steer = false`, `capabilities.steer = false` and a turn runs as it did bef
 - `!attach` without an ID lists the sessions that §8.7 says, a topic's worktree's too (#1777). For each session it shows the id, a person's first message (80 characters) and the modification time.
 - `!attach <uuid>` binds the session and posts a recap: a person's last message and the last assistant text, read from the JSONL file.
 - **A person's message** is a prompt, or a message Claude Code took in later, between two loops or during a tool call. Claude Code writes records of its own in the same shapes: a background task's notification, a reminder, a compaction's summary, and a command that it runs itself (`/compact`, or a terminal's `!` command), with its output. Neither the list nor the recap shows those (#1772). A slash command that starts a loop (`/review main.tex`) is a person's message, shown as typed. The record's own fields tell them apart (DECISIONS, 2026-12-23), or its form where it has none: such blocks and no other word. So a message that quotes one is shown. A session without a person's message has none in either.
+- **A transcript that is gone** (#1811). Claude Code deletes one older than `cleanupPeriodDays`, 30 days by default, in a sweep after a start, at most once a day. Each start of a turn's process looks for the session's transcript. Without one the turn starts a new conversation under the same id (a fork before its first turn, from its cut copy, §9.3), and if a turn of the native session has completed, in this topic or in one it was detached from, it says so:
+  - Claude's prompt starts with the note of Appendix A.4;
+  - the turn's status message has a line for the user (Appendix B.2); no message is added. The next turn resumes the new transcript and says nothing; if this one was stopped before it left any, it says the same again.
+
+  The core, which knows of the completed turn, gives the note with the input (`UserInput.if_lost`); the backend, which sees that the transcript is gone, uses it and says so (`TurnStarted.lost`, kept as `turn_lost:{native turn id}`). A session without a completed turn says nothing: its first turn may never have run, and the store can't tell whether a stopped or failed one left a transcript, nor whether an attached session or a fork without a turn of its own here has lost one. Neither text says why the transcript is gone, which zab doesn't know.
 
 ### 9.9 Pitfalls checklist
 
@@ -2521,8 +2616,9 @@ stdin: the frame (`SIDE_QUESTION_FRAME`), then the question
   and the running turn's progress, its tool call in flight reading as never returned. The
   transcript and the running turn are untouched, and a half-written last line is skipped. A fork
   whose first turn hasn't written its own transcript is asked from the cut copy it starts from
-  (§9.3). A session whose first turn still runs has no ended turn: refused. (DECISIONS,
-  2026-11-01.)
+  (§9.3). A session whose first turn still runs has no ended turn: refused, as is one whose
+  transcript is gone (§9.8): "Claude has no completed turn on record here to ask about yet."
+  (DECISIONS, 2026-11-01.)
 - **What it can do.** Answer, with every tool call refused, as far as tested on 2.1.311
   (DECISIONS, 2026-11-21). The ask rule `*` makes every tool use ask for approval, and the
   permission mode `dontAsk` (and `--permission-prompts none`) refuse what asks: the model gets
@@ -3076,7 +3172,7 @@ On a machine where the agent runs under its own account without sudo, real isola
 | `zab dev <subcommand>` | Developer tools, not for users: `claude-turn`, `record-claude`, `scrub` and `record-codex`. `cli.py` dispatches `zab dev *` and `zab setup-repo` / `zab preflight` to modules in `zab/dev/` and `zab/tools/`. |
 | `zab setup-repo OWNER/REPO [--path DIR] [--yes]` | Deploy-key flow for machines without GitHub credentials (the workshop VMs). Details below. |
 | `zab preflight [--json]` | Workshop readiness checks (§13.1). Details below. |
-| `zab history (--list-topics [--match TEXT] \| --channel C --topic T) [--limit N] [--before ID] [--bot NAME]` | An agent's read-only view of another topic, as the session's bot (§5.6, §12.2). |
+| `zab history (--list-topics [--match TEXT] \| --channel C --topic T) [--limit N] [--before ID] [--bot NAME]` | An agent's read-only view of another topic, as the session's bot (§5.6, §12.2). `C` is a channel's id or name, an id first. |
 | `zab share [--days N] PATH… \| --live NAME PATH… \| --list \| --revoke LINK\|NAME` | An agent's share link: some files or folders alone, served by the file server until revoked, or with `--days N` for N days (§10.7, #710, #1595); `--live`, a fixed URL that follows the newest share made under NAME (#1109). |
 | `zab job start [--report \| --no-report] --name NAME -- CMD ARG… \| list [--all] \| status NAME \| log NAME [-n N] \| stop NAME` | An agent's background job, which outlives its turn (§7.14). Linux, under a systemd user manager. `zab job _exec` and `_ended` are its unit's own. |
 | `zab version` | Prints the version. |
@@ -3909,6 +4005,15 @@ Read what the job left, and report the result to the user briefly, as the answer
 - **No log text.** The prompt arrives as the user's message, and a job's output is no more trusted than any tool's: the agent reads the log with its own tools, where its output is a tool result.
 - **A job lost at boot** gets no report turn. Its note, which waits for the next turn a person's message starts (§7.14, *Notes that wait*), has the same first line, ending "was cut off when the VM stopped; zab doesn't restart it. Its log: …", and no request.
 
+### A.4 A conversation that is gone (issue #1811)
+
+Put before the prompt of a Claude turn that finds its session's transcript gone (§9.8), with the channel's id and the topic's name as it is, a "✔ " included, quoted for a shell:
+
+```
+[zab: your own record of this conversation is gone. The command below has the topic's messages, not what you had read in files or seen from commands: read again what you need.]
+zab history --channel 42 --topic='fix parser'
+```
+
 ## Appendix B. Message templates
 
 ### B.1 Card and `!session`
@@ -3969,12 +4074,18 @@ Tokens: in 60 · cache write 15.3k · cache read 179.5k · out 1.4k
 ```
 ````
 
+The status message of a Claude turn that started without the conversation, its transcript gone (§9.8, #1811), says so under these lines, while it runs and when finished, and under the notice of a restart that ended it (§7.8.1):
+
+```
+⚠️ Claude no longer has its own record of this conversation, so this turn starts without it. Claude can read this topic's earlier messages.
+```
+
 Other first-line variants: `⏹ **Stopped**`, `❌ **Failed**` (without the kind, which the note in the answer gives in words, §7.9), `⚠️ **Error**` (the session failed during a running turn) and `**Backend reconnecting**` (§7.8.3). A turn that has ended but whose answer is not yet posted shows how it ended, never the session's `error`.
 
 The status message's first line, alongside the turn's start (running) or duration
 (finished) and action count, shows that turn's model and `effort <value>` on both
 running and final statuses.
-`TurnStarted` optionally carries `model`, `effort`, and `effort_supported`;
+`TurnStarted` optionally carries `model`, `effort`, `effort_supported` and `lost` (§9.8);
 backends may repeat it for the same turn when initialization resolves the values.
 Persist a per-turn snapshot. Later `!model`/`!effort` changes affect `!session` and the
 next turn, never a previous turn's status. Unknown model/effort display as

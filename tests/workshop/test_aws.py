@@ -2282,9 +2282,9 @@ def test_the_ssh_config_names_only_an_address_read_in_this_run(tmp_path, monkeyp
 def test_first_boot_merges_the_managed_settings(tmp_path):
     """AMI v3 (issue #36): the first boot adds the connector switch to an existing managed
     settings file without dropping what is there, and creates the file when it is missing.
-    #882: and `CLAUDE_CODE_CERT_STORE=system`; #1413: and `DISABLE_UPDATES=1`; a rerun changes
-    nothing; a file that isn't a JSON object is refused, not overwritten. build.sh runs the
-    same lines."""
+    #882: and `CLAUDE_CODE_CERT_STORE=system`; #1413: and `DISABLE_UPDATES=1`; #1811: and
+    `cleanupPeriodDays`; a rerun changes nothing; a file that isn't a JSON object is refused,
+    not overwritten. build.sh runs the same lines."""
     snippet = ac.COMMON_FIRST_BOOT.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
     build = (ac_dir().parent / "ami" / "build.sh").read_text()
     assert build.split("managed-settings.json <<'PY'\n", 1)[1].split("\nPY\n", 1)[0] == snippet
@@ -2305,6 +2305,7 @@ def test_first_boot_merges_the_managed_settings(tmp_path):
         },
         "permissions": {"deny": ["Bash(rm *)"]},
         "disableClaudeAiConnectors": True,
+        "cleanupPeriodDays": 3650,
     }
     assert json.loads(path.read_text()) == merged
     assert merge(path).returncode == 0 and json.loads(path.read_text()) == merged  # a rerun
@@ -2317,6 +2318,7 @@ def test_first_boot_merges_the_managed_settings(tmp_path):
             "CLAUDE_CODE_CERT_STORE": "system",
         },
         "disableClaudeAiConnectors": True,
+        "cleanupPeriodDays": 3650,
     }
     for bad in ('{"env": {"OTHER": "x"}', "[]", '{"env": ["x"]}'):
         path.write_text(bad)

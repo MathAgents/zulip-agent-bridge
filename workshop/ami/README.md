@@ -51,7 +51,10 @@ tags ("Build", below).
 - **PARI/GP 2.17.4 from source** into `/usr/local`, with GMP and readline, and the data packages
   elldata, galdata, seadata, galpol and nflistdata, each checked against a recorded sha256
   (DECISIONS D18), from their release (["PARI's data packages"](#paris-data-packages)) or else
-  the PARI site. Ubuntu's `pari-gp` 2.15.4 stays at `/usr/bin/gp`, since GAP's
+  the PARI site. The source comes from the PARI site or, where that gives no copy with the sha256
+  `build.sh` records, from Debian's archive, which has the same file as long as a Debian suite has
+  that version, and then from snapshot.debian.org, which keeps Debian's past files (#1789).
+  Ubuntu's `pari-gp` 2.15.4 stays at `/usr/bin/gp`, since GAP's
   Alnuth package (`gap-alnuth`) depends on it; the `gp` on `PATH` is `/usr/local/bin/gp`.
 - **The wider stack** (#474, DECISIONS D35), so that the image serves more than number theory:
   - from noble: Singular, polymake, Maxima, R with the recommended packages, `r-base-dev`,
@@ -115,7 +118,9 @@ tags ("Build", below).
     `DISABLE_UPDATES=1` (#1413) and turns claude.ai connectors off. By the first, the CLI's
     background update check is off; by the second, `claude update` and `claude install` refuse,
     with `Updates are disabled by your administrator. Contact your IT team to get the latest
-    version.` It also sets `CLAUDE_CODE_CERT_STORE=system` (#882), so the
+    version.` It sets `cleanupPeriodDays` to 3650 (#1811): by default Claude Code deletes a
+    session's transcript, a topic's conversation, 30 days after its last use.
+    It also sets `CLAUDE_CODE_CERT_STORE=system` (#882), so the
     requests that take Claude Code's own CA list trust the system store alone, not also its
     bundled roots, unless the system store is empty. On 2.1.283, the pin before v0.2.22, those
     requests were seen to include the messages API and its settings fetches, and by a reading
@@ -252,8 +257,9 @@ templates, every value shell-quoted. It runs once, as root, at the instance's fi
      launched before #997 keep their 8 GiB file
      (["The image's footprint"](#the-images-footprint) says why 5 GiB);
    - Claude Code's updates off (`DISABLE_AUTOUPDATER`, and `DISABLE_UPDATES` since #1413, in the
-     managed settings), claude.ai connectors off, and its own CA list on the system store
-     (`CLAUDE_CODE_CERT_STORE=system`, #882), merged into the file with every other key kept.
+     managed settings), claude.ai connectors off, its own CA list on the system store
+     (`CLAUDE_CODE_CERT_STORE=system`, #882), and its transcripts kept (`cleanupPeriodDays`
+     3650, #1811), merged into the file with every other key kept.
      A file that isn't a JSON object is left as it is;
    - Codex's update check off, `check_for_update_on_startup = false`, written at the top of
      `config.toml` so that it stays a root key, and the LMFDB server, `[mcp_servers.lmfdb]`;

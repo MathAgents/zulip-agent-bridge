@@ -300,11 +300,12 @@ async def test_a_three_vm_rollout_fits_inline(site):
     # 453 characters a VM since the tools list's two files and step (#475), 488 since the sage
     # wrapper's (#482), 545 since the shared Mathlib's default, which the dry run shows as on a
     # new VM (#704), 562 since every row's idle-stop probe (review of #705), 588 since the apt
-    # source's repair (#947); no row has the waker here, so none has the idle-stop default's
-    # install. 20 lines since the header's `unmentioned:` and `default efforts:` (#1098)
+    # source's repair (#947), 614 since Claude Code's transcripts (#1811); no row has the waker
+    # here, so none has the idle-stop default's install. 20 lines since the header's
+    # `unmentioned:` and `default efforts:` (#1098)
     assert all("scp lean-project; lean-project + shared Mathlib; lean check; " in x for x in vms)
     assert all(line.endswith("; idle-stop probe; staging removed; hold released") for line in vms)
-    assert max(len(line) for line in dry) < 600 and len(dry) < 22
+    assert max(len(line) for line in dry) < 620 and len(dry) < 22
     assert fenced_after(text, "**Status**")[1:] == [  # #995: each left running, as it runs
         f"{s}  active, sign-in pending  0.2.3  15 min     0              left running"
         for s in slugs

@@ -130,7 +130,13 @@ async def _session(bridge: BotBridge, message: dict[str, Any]) -> tuple[dict, Se
             return row, actor
         if time.monotonic() >= deadline:
             raise ValueError(NOT_READY)
-        await asyncio.sleep(1)
+        # nothing in its inbox or the store tells a round of reopens of it (§7.8.1, #1788)
+        actor.asked += 1
+        actor.hurry()
+        try:
+            await asyncio.sleep(1)
+        finally:
+            actor.asked -= 1
 
 
 @contextlib.asynccontextmanager

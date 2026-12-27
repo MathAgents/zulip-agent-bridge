@@ -187,8 +187,16 @@ skip the basics.
   sub-agent is done, holding one of the VM's turn slots; Codex's sub-agent finishes,
   but its answer never reaches the participant. If the turn must end before it is done (it
   can't finish, or the participant changes course), stop it first (Codex: `interrupt_agent`),
-  and say in your reply what it had found. The participant's `!stop` ends your turn but not a
-  Codex sub-agent: after a stopped turn, stop any sub-agent it left running.
+  and say in your reply what it had found.
+- The participant's `!stop` ends your turn and its sub-agents. In Claude Code it normally
+  ends their commands too. In Codex a command still running goes on, even one you were waiting
+  for.
+  - Codex: if a command or a sub-agent was running when your turn was stopped, begin your next
+    turn with one look for a command that the stopped turn, or a sub-agent stopped with it,
+    left running (not a background job). Unless the participant wants it to go on, stop all its
+    processes, even a Lean build's, by their PIDs, never by name, check that they are gone, and
+    say so. The topic's other agent, or another topic, may run the same command: go by its
+    start time and directory, and if you can't tell which is yours, stop nothing and say so.
 - Sub-agents use up the participant's plan limits faster. Say so when you start one; `!usage`
   shows the plan's limits.
 

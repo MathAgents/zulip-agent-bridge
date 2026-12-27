@@ -6,7 +6,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from zab.backends.codex import BOT_KEY, GIT_KEYS, SESSION_KEY, CodexBackend, identity_config
+from backends.test_codex_backend import answers, has_mark
+from zab.backends.codex import (
+    BOT_KEY,
+    GIT_KEYS,
+    SESSION_KEY,
+    CodexBackend,
+    identity_config,
+    load_mark,
+)
 from zab.config import BackendConfig
 from zab.core import types as t
 
@@ -79,13 +87,13 @@ async def test_start_and_cold_resume_send_verified_config():
     b.specs.clear()
     b.resumed.clear()  # a new connection
     b.rpc.call.reset_mock()
-    b.rpc.call.side_effect = [
+    b.rpc.call.side_effect = answers(
         {"config": {}},  # before the check (review of #818, N1)
         {"data": ["other"], "nextCursor": "next"},
         {"data": []},
         {"thread": {"id": "s", "cwd": "/repo"}},
         {"data": []},
-    ]
+    )
     await b._resume("s", spec())
     assert b.rpc.call.call_args_list[3].args[1]["config"] == identity_config(spec())
 
@@ -95,7 +103,7 @@ async def test_loaded_unknown_identity_is_refused_without_interrupting(enabled):
     b = CodexBackend("c", BackendConfig(kind="codex", codex_home="/isolated"))
     b.rpc = AsyncMock()
     b.rpc.up = True
-    b.rpc.call.side_effect = [LOADED, {"config": {}}, {"data": ["s"]}]
+    b.rpc.call.side_effect = [LOADED, {"config": {}}, {"data": ["s"]}, {}]
     with pytest.raises(t.SessionRefused, match="unverified git identity"):
         await b.open_session("s", spec(enabled))
     assert "s" not in b.specs
@@ -103,6 +111,7 @@ async def test_loaded_unknown_identity_is_refused_without_interrupting(enabled):
         "thread/read",
         "config/read",
         "thread/loaded/list",
+        "thread/unsubscribe",  # not held on, or Codex would never unload it (#1794)
     ]
 
 
@@ -121,12 +130,12 @@ async def test_applied_identity_survives_backend_restart_and_settings_change(ena
     assert accepted.extra["applied_git_identity"] == info.settings.extra["applied_git_identity"]
     persisted = json.dumps(asdict(accepted))
     fresh = backend()  # a bridge restart: the same run of the app-server holds it
-    fresh.rpc.call.side_effect = [
+    fresh.rpc.call.side_effect = answers(
         LOADED,  # with this identity
         {"config": {}},
         {"thread": {"id": "s", "cwd": "/repo"}},
         {"data": []},
-    ]
+    )
     reopened = await fresh.open_session(
         "s", replace(spec(enabled), settings=t.SessionSettings(**json.loads(persisted)))
     )
@@ -135,6 +144,7 @@ async def test_applied_identity_survives_backend_restart_and_settings_change(ena
         "thread/read",
         "config/read",
         "thread/resume",
+        "mcpServerStatus/list",
         "thread/turns/list",
     ]
 
@@ -145,13 +155,14 @@ async def test_changed_persisted_identity_still_refuses_loaded_thread():
     record = {"applied_git_identity": "off", "applied_instance": RUN}
     candidate = replace(spec(), settings=t.SessionSettings(extra=record))
     b = backend()
-    b.rpc.call.side_effect = [LOADED, {"config": {}}, {"data": ["s"]}]
+    b.rpc.call.side_effect = [LOADED, {"config": {}}, {"data": ["s"]}, {}]
     with pytest.raises(t.SessionRefused, match="unverified git identity"):
         await b.open_session("s", candidate)
     assert [c.args[0] for c in b.rpc.call.call_args_list] == [
         "thread/read",
         "config/read",
         "thread/loaded/list",
+        "thread/unsubscribe",  # not held on, or Codex would never unload it (#1794)
     ]
 
 
@@ -159,12 +170,12 @@ async def test_auto_fallback_records_off_only_after_cold_resume():
     b = CodexBackend("c", BackendConfig(kind="codex", codex_home="/isolated"))
     b.rpc = AsyncMock()
     b.rpc.up = True
-    b.rpc.call.side_effect = [
+    b.rpc.call.side_effect = answers(
         {"config": {}},
         {"data": []},
         {"thread": {"id": "s", "cwd": "/repo"}},
         {"data": []},
-    ]
+    )
     info = await b._resume("s", spec(False))
     assert info.settings.extra["applied_git_identity"] == "off"
     assert b.rpc.call.call_args_list[2].args[1]["config"] == identity_config(spec(False))
@@ -205,9 +216,10 @@ async def test_identity_preserves_effective_environment_policy(enabled, resume):
             assert set(overrides) == {
                 "shell_environment_policy.exclude",
                 "shell_environment_policy.set",
+                f"mcp_servers.{load_mark(spec(enabled))}",  # with them in one request (#1794)
             }
             return {"thread": {"id": "s", "cwd": "/repo"}}
-        return {"data": []}
+        return has_mark(params) if method == "mcpServerStatus/list" else {"data": []}
 
     b.rpc.call.side_effect = call
     if resume:
@@ -239,7 +251,7 @@ async def test_identity_accepts_null_policy_fields(enabled, resume):
         if method in ("thread/start", "thread/resume"):
             sent.update(params["config"])
             return {"thread": {"id": "s", "cwd": "/repo"}}
-        return {"data": []}
+        return has_mark(params) if method == "mcpServerStatus/list" else {"data": []}
 
     b.rpc.call.side_effect = call
     if resume:
@@ -336,7 +348,7 @@ async def test_start_and_resume_carry_the_specs_bot():
         if method in ("thread/start", "thread/resume"):
             sent.append((method, params["config"]["shell_environment_policy.set"]))
             return {"thread": {"id": "s", "cwd": "/repo"}}
-        return {"data": []}
+        return has_mark(params) if method == "mcpServerStatus/list" else {"data": []}
 
     b.rpc.call.side_effect = call
     info = await b.create_session(session)
@@ -365,7 +377,7 @@ async def test_start_and_resume_carry_the_specs_session():
         if method in ("thread/start", "thread/resume"):
             sent.append((method, params["config"]))
             return {"thread": {"id": "s", "cwd": "/repo"}}
-        return {"data": []}
+        return has_mark(params) if method == "mcpServerStatus/list" else {"data": []}
 
     b.rpc.call.side_effect = call
     info = await b.create_session(replace(spec(), session=first))
@@ -384,8 +396,7 @@ async def test_a_loaded_thread_with_a_known_identity_is_resumed_whatever_its_bot
     """DECISIONS, 2026-10-13: ZAB_BOT is not part of the loaded-thread check. A thread the
     app-server loaded without a bot, whose persisted marker records only the git identity (and
     the app-server's run, #830), is resumed with a bot, not refused; so is one reopened for
-    another bot. Until the app-server restarts its shells keep the old ZAB_BOT, which only sets
-    `zab history`'s default."""
+    another bot. Its load has neither's mark, so each resume brings the environment (#1794)."""
     marker = (
         {"name": "Codex · test", "email": "test-bot@example.zulipchat.com"} if enabled else "off"
     )
@@ -396,6 +407,7 @@ async def test_a_loaded_thread_with_a_known_identity_is_resumed_whatever_its_bot
     )
     b = backend()
     sent: list[str] = []
+    loaded: list[str] = []
 
     async def call(method, params):
         if method == "thread/read":
@@ -404,8 +416,11 @@ async def test_a_loaded_thread_with_a_known_identity_is_resumed_whatever_its_bot
             return {"data": ["s"]}  # loaded: a refusal would follow this call
         if method == "config/read":
             return {"config": {"shell_environment_policy": {"exclude": None, "set": None}}}
-        if method == "thread/resume":
+        if method == "mcpServerStatus/list":  # those of the load, which the resume replaced
+            return {"data": [{"name": name} for name in loaded if name == params["serverName"]]}
+        if method == "thread/resume" and "config" in params:
             sent.append(params["config"]["shell_environment_policy.set"][BOT_KEY])
+            loaded[:] = [k.removeprefix("mcp_servers.") for k in params["config"]]
             return {"thread": {"id": "s", "cwd": "/repo"}}
         return {"data": []}
 

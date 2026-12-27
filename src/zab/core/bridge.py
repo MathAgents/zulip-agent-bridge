@@ -39,6 +39,7 @@ from zab.core.commands import (
 )
 from zab.core.creation import create_session
 from zab.core.detached import forget_undelivered
+from zab.core.detached import recover as recover_detached
 from zab.core.fork import (
     defer_fork,
     drop_pending_fork,
@@ -339,9 +340,14 @@ class BotBridge:
         )
 
     async def report_metrics(self) -> None:
+        """And the later looks at detached sessions' turns whose end may go unheard (§7.8.1)."""
         while True:
             await metrics_sleep(600)
             self.client.metrics.emit()
+            try:
+                await recover_detached(self, again=True)
+            except Exception:  # the store's: the next look tries again
+                logging.getLogger("zab.bridge").exception("Looking at detached turns failed")
 
     async def channel(self, stream_id: int, *, background: bool = False) -> dict[str, Any]:
         """The channel (`streams/{id}`: its privacy), cached; see CHANNEL_TTL."""
@@ -1592,12 +1598,13 @@ class BotBridge:
             for actor in self.actors.values():
                 if actor.row["state"] == "readonly":
                     continue
+                turn = actor.turn or actor.unconfirmed_turn  # which may still run (#1805)
                 if (
-                    actor.turn
-                    and actor.turn["status_message_id"] == event["message_id"]
+                    turn
+                    and turn["status_message_id"] == event["message_id"]
                     and event["emoji_code"] == "1f6d1"
                 ):
-                    actor.put(("!stop", None, actor.turn["native_turn_id"]))
+                    actor.put(("!stop", None, turn["native_turn_id"]))
 
     def note(self, text: str) -> str:
         """`text` as the bridge's own warning in a topic (SPEC §4.9, issue #677)."""
@@ -1613,6 +1620,7 @@ class BotBridge:
         if not deferred and waits(self, message):
             defer_fork(self.store, self.bot.name, message, text, user["full_name"])
             _, actor = parent_of(self, message)
+            actor.hurry()  # its session waits for no other with nothing to do (§7.8.1)
             try:
                 await actor.react(message["id"], "hourglass")
             except Exception as exc:  # the fork waits either way

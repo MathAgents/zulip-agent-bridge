@@ -542,7 +542,7 @@ independently:
    again once 12 minutes have passed since the earlier one was cut off (its `⏱`, or a
    cancel), not at once: the resend's own two-minute wait for the lock covers that minute.
    If it fails the same way, send it once more before calling it stuck.
-   Sign-ins, `~/.codex/config.toml` and Claude's managed settings are not touched. The row
+   Sign-ins, `~/.codex/config.toml` and Claude's managed settings are not touched by it. The row
    notes `agent CLIs: codex 0.157.1 → 0.169.1, claude 2.1.283 → 2.1.311`, and nothing when both
    are current; a failed download or checksum fails the row with `agent CLIs: failed: …;
    nothing changed`, and a note that the release and its config are in and the VM keeps its
@@ -557,6 +557,26 @@ independently:
    with one that no client can use is refused before any file goes to its VM:
    `…/out/alice/codex.zuliprc: the key in [api] is blank, or holds a space`.
    `zulip_provision.py --hold --only <slug>` writes the file again.
+
+   Then, still before the release, a run with one has the VM's Claude Code keep its sessions'
+   transcripts (#1811), which it deletes 30 days after their last use by default: a topic that
+   rested longer would go on without its conversation. As root, `trust_fix_remote.py
+   --keep-transcripts`, sent over stdin, sets `cleanupPeriodDays` to 3650 in
+   `/etc/claude-code/managed-settings.json`, every other key kept, and creates the file where there
+   is none. The first time, the row notes `claude transcripts: kept 3650 days from now on
+   (cleanupPeriodDays was unset)`; then nothing. A note that ends `(there was no
+   managed-settings.json)` means that the image's file was removed on that VM: its other keys
+   are still missing (§10, `claude store`). A transcript that is gone stays gone.
+   `claude transcripts: FAILED: …` is a note too, never a failure of the row, and each later rollout
+   tries again: what isn't a regular file, a link included, or isn't a JSON object, is left as it is
+   (`… left as it is: …`; §10 says how to mend the second), and so is a file that a trust fix may be
+   writing (`a trust fix is running on this VM`). **Not covered:** a participant whose Claude
+   account belongs to an organization that sends managed settings of its own from claude.ai. By
+   default Claude Code takes those alone and ignores the VM's file, but for a few keys, of which
+   this isn't one (`managedSourcesBehavior`, `first-wins`: "How Claude Code combines managed
+   sources", https://code.claude.com/docs/en/managed-settings, read Dec 24, 2026; not tried). By
+   the same documentation, such a participant can set the key in `~/.claude/settings.json`, which
+   holds unless the organization sets it too.
 3. It writes `config.toml` from the workshop profile (SPEC §5.3): `machine = <slug>`,
    `default_project = ~/work/<repo>`, `default_workspace = "worktree"` (each topic works on its
    own branch in a worktree of the checkout), `max_concurrent_turns = 10` (per agent, SPEC
@@ -615,8 +635,8 @@ rollout holds idle stop off the VM while it runs (§8).
 `--dry-run` connects to nothing. It prints one line per VM with each command by name, and the
 files it would send (a bot key with the `out/` directory it comes from), then the table:
 `dry-run alice (203.0.113.5): owner check; staging dir; idle-stop hold; scp config.toml
-alice/codex.zuliprc …; keys; zab installed; config installed; scp agent_clis.py; agent CLIs;
-service install + doctor; …`, after a line with the release's pins, `agent CLIs: codex 0.177.3,
+alice/codex.zuliprc …; keys; claude transcripts; zab installed; config installed; scp agent_clis.py;
+agent CLIs; service install + doctor; …`, after a line with the release's pins, `agent CLIs: codex 0.177.3,
 claude 2.1.311, …`: the dry run can't know each VM's versions, which its row gives once it runs.
 That line
 is what an admin bot's plan shows and hashes (docs/ADMIN.md §2.4, #361). `--dry-run --verbose`
@@ -1669,10 +1689,13 @@ alice        203.0.113.10  20260816ubuntu0.24.04.1, current  0.13.2: would insta
   `unset: would set system; DISABLE_UPDATES unset: would set 1`. Where the key holds another value, it reads that value, as in
   `bundled,system: would set system`. Where there is no file at all, it reads
   `absent: would set system; DISABLE_UPDATES absent: would set 1`, then `absent -> system;
-  DISABLE_UPDATES absent -> 1`: the file step 5 creates holds only those two keys, and the image's other two, `DISABLE_AUTOUPDATER` and `disableClaudeAiConnectors`, are
+  DISABLE_UPDATES absent -> 1`: the file step 5 creates holds only those two keys, and the image's
+  other three, `DISABLE_AUTOUPDATER`, `disableClaudeAiConnectors` and `cleanupPeriodDays`, are
   still missing. The image always writes the file, so it was removed on that VM. Under the
   table, `<slug>: Claude Code's managed settings were missing` gives the command, over the same
-  pinned SSH, that puts the image's file in its place; then the dry run.
+  pinned SSH, that puts the image's file in its place; then the dry run. Where a rollout has
+  created the file since, with `cleanupPeriodDays` alone (§2, step 2), both keys read `unset`
+  instead, without that command: remove the file there, and the dry run gives it.
 - **A VM that can't be reached** reads `not reached: ` and why under `check`: what EC2
   says when its address couldn't be read (#917), such as `not reached: alice's VM i-… is
   stopped: it has an address only while it runs` for a stopped VM named by its instance, or
@@ -1734,9 +1757,10 @@ The last line reads `<n> VM(s) fixed and checked`, and the exit status is 0.
   never writes such a file. Under the table, `<slug>: Claude Code's managed settings, which
   step 5 left as they are:` gives two commands over the same pinned SSH:
   - the look, `sudo cat /etc/claude-code/managed-settings.json`, which prints the file;
-  - the one that puts the image's file in its place, with its four keys:
-    `DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`, `CLAUDE_CODE_CERT_STORE` and `disableClaudeAiConnectors`. Run it only
-    once you know what the file held: anything else in it goes.
+  - the one that puts the image's file in its place, with its five keys:
+    `DISABLE_AUTOUPDATER`, `DISABLE_UPDATES`, `CLAUDE_CODE_CERT_STORE`,
+    `disableClaudeAiConnectors` and `cleanupPeriodDays`. Run it only once you know what the
+    file held: anything else in it goes.
 
   Then the dry run, whose `claude store` reads `system, current`.
 - **`FAILED: claude: agent reads no certificate from /etc/ssl/certs`**, under the table: the

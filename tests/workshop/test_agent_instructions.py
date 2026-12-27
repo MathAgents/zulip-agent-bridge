@@ -353,7 +353,18 @@ def test_the_agents_stay_visible_and_responsive_during_a_turn():
         "A sub-agent doesn't start sub-agents of its own: say so in its task.",
         "Don't end your turn while a sub-agent runs.",
         "stop it first (Codex: `interrupt_agent`), and say in your reply what it had found.",
-        "The participant's `!stop` ends your turn but not a Codex sub-agent",
+        # #660, #847: the bridge stops Codex's sub-agents too, but no command of either (#1808)
+        "The participant's `!stop` ends your turn and its sub-agents.",
+        "In Codex a command still running goes on, even one you were waiting for.",
+        # only when something ran: no search after every `!stop`
+        "Codex: if a command or a sub-agent was running when your turn was stopped, begin your "
+        "next turn with one look for a command that the stopped turn, or a sub-agent stopped "
+        "with it, left running (not a background job).",
+        # "even a Lean build's": the Lean section says never to stop a build
+        "Unless the participant wants it to go on, stop all its processes, even a Lean build's, "
+        "by their PIDs, never by name, check that they are gone, and say so.",
+        "may run the same command: go by its start time and directory, and if you can't tell "
+        "which is yours, stop nothing and say so.",
         "Sub-agents use up the participant's plan limits faster.",
         "`!usage`",
     ):

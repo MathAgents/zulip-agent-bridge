@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from zab.backends import codex
 from zab.backends.codex import CodexBackend, identity_config
 from zab.backends.codex_rpc import RpcError
 from zab.config import BackendConfig
@@ -17,6 +18,21 @@ def backend():
     # Environment-policy RPCs are exercised separately in test_codex_identity.
     b._identity_config = AsyncMock(side_effect=identity_config)
     return b
+
+
+def has_mark(params):
+    """The answer to whether a thread's load has a mark (`load_mark`, #1794): it has."""
+    return {"data": [{"name": params["serverName"]}]}
+
+
+def answers(*results):
+    """The scripted answers in turn, those to `has_mark`'s question beside them."""
+    rest = iter(results)
+
+    async def call(method, params, **_):
+        return has_mark(params) if method == "mcpServerStatus/list" else next(rest)
+
+    return call
 
 
 def loaded(status="idle"):
@@ -95,7 +111,7 @@ async def test_a_turn_whose_early_request_cannot_be_declined_has_started(caplog)
     """Codex round 3 on #1727: a request that came before the answer to `turn/start` is declined
     after it. A connection lost there must not fail the start, or the prompt would be sent again."""
     b = backend()
-    b.settings["s"] = t.SessionSettings(approval="never")
+    b.settings["s"], b.checked["s"] = t.SessionSettings(approval="never"), None
 
     async def call(method, params, **_):
         early = {"id": 7, "method": "item/fileChange/requestApproval"}
@@ -115,7 +131,7 @@ async def test_a_turn_whose_early_request_cannot_be_declined_has_started(caplog)
 @pytest.mark.parametrize("context", ["", "Bridge owner boundary"])
 async def test_resume_gets_summary_and_active_turn(context):
     b = backend()
-    b.rpc.call.side_effect = [
+    b.rpc.call.side_effect = answers(
         loaded("active"),
         {"data": []},  # not loaded by another client: its off identity can be applied
         {"thread": {"id": "s", "cwd": "/repo"}},
@@ -139,7 +155,7 @@ async def test_resume_gets_summary_and_active_turn(context):
                 },
             ]
         },
-    ]
+    )
     info = await b.open_session(
         "s", t.SessionSpec(cwd="/repo", name="topic", context_prompt=context)
     )
@@ -167,11 +183,11 @@ async def test_unavailable_backend_start_does_not_raise(tmp_path):
 @pytest.mark.parametrize("steer", [False, True])
 async def test_attach_context_reaches_first_accepted_input_only(steer):
     b = backend()
-    b.rpc.call.side_effect = [
+    b.rpc.call.side_effect = answers(
         {"data": []},  # the thread is cold; its off identity can be applied
         {"thread": {"id": "s", "cwd": "/repo"}},
         {"data": []},
-    ]
+    )
     # the resume, at the open of a loaded thread or the next use of an unloaded one (#632)
     await b._resume(
         "s",
@@ -210,12 +226,12 @@ async def test_updated_settings_survive_closed_thread_reopen():
     )
     await b.update_settings("s", t.SessionSettings(approval="never", model="new"))
     b.mapper.closed.add("s")
-    b.rpc.call.side_effect = [
+    b.rpc.call.side_effect = answers(
         {"data": []},  # not loaded by another client meanwhile (#632)
         {"thread": {"id": "s", "cwd": "/repo"}},
         {"data": []},
         {"turn": {"id": "t"}},
-    ]
+    )
     await b.start_turn("s", t.UserInput(text="continue", client_id="one"))
     assert b.rpc.call.call_args.args[1]["model"] == "new"
 
@@ -256,6 +272,7 @@ async def test_doctor_warns_on_versions_and_duplicate_processes(monkeypatch, sig
 )
 async def test_next_turn_applies_updated_sandbox(mode, kind):
     b = backend()
+    b.checked["s"] = None
     await b.update_settings("s", t.SessionSettings(approval="never", sandbox=mode))
     b.rpc.call.return_value = {"turn": {"id": "t"}}
     await b.start_turn("s", t.UserInput(text="hello", client_id="one"))
@@ -265,12 +282,12 @@ async def test_next_turn_applies_updated_sandbox(mode, kind):
 
 async def test_resume_restores_only_persisted_owned_turns():
     b = backend()
-    b.rpc.call.side_effect = [
+    b.rpc.call.side_effect = answers(
         loaded("active"),
         {"data": []},  # not loaded by another client: its off identity can be applied
         {"thread": {"id": "s", "cwd": "/repo"}},
         {"data": [{"id": "external", "status": "inProgress"}]},
-    ]
+    )
     await b.open_session(
         "s",
         t.SessionSpec(
@@ -286,7 +303,7 @@ async def test_resume_restores_only_persisted_owned_turns():
 @pytest.mark.parametrize("succeeds", [True, False])
 async def test_requests_during_a_start_are_declined_for_the_confirmed_turn_only(succeeds):
     b = backend()
-    b.settings["s"] = t.SessionSettings(approval="never")
+    b.settings["s"], b.checked["s"] = t.SessionSettings(approval="never"), None
 
     async def call(*args, **_):
         for tid in ("external", "owned"):
@@ -326,6 +343,8 @@ async def test_resume_reconciles_stale_active_without_overwriting_new_notificati
             return loaded("active")
         if method == "thread/resume":
             return {"thread": {"id": "s", "cwd": "/repo"}}
+        if method == "mcpServerStatus/list":
+            return has_mark(params)
         if notification:
             b.mapper.notification(
                 notification,
@@ -374,6 +393,8 @@ async def test_resume_reports_a_turn_that_completed_after_the_list_was_read():
             return {"data": []}
         if method == "thread/resume":
             return {"thread": {"id": "s", "cwd": "/repo"}}
+        if method == "mcpServerStatus/list":
+            return has_mark(params)
         notify(b, ANSWER, DONE)
         return {
             "data": [
@@ -403,6 +424,8 @@ async def test_resume_keeps_the_lists_last_turn_over_an_older_completion():
             return {"data": []}
         if method == "thread/resume":
             return {"thread": {"id": "s", "cwd": "/repo"}}
+        if method == "mcpServerStatus/list":
+            return has_mark(params)
         notify(b, ("turn/started", {"turn": {"id": "t3"}}))
         items = [{"type": "agentMessage", "text": "B"}]
         return {"data": [{"id": "t2", "status": "completed", "items": items}]}
@@ -449,3 +472,40 @@ async def test_lookup_reads_metadata_without_resuming_and_refuses_unknown_ids():
     b.rpc.call.side_effect = RpcError({"code": -32603, "message": "backend failure"})
     with pytest.raises(RpcError):
         await b.lookup_session("s")
+
+
+@pytest.mark.parametrize(
+    "turn, status, pages",
+    [("t9", None, 1), ("t8", "failed", 1), ("t2", "completed", 3), ("x", None, 4)],
+)
+async def test_lookup_of_a_turn_reads_the_list_until_it_comes(monkeypatch, turn, status, pages):
+    """SPEC §7.8.1, #1802: one that runs, one that ended, an old one, and one that isn't there. A
+    list that can't be read is no answer."""
+    monkeypatch.setattr(codex, "THREAD_PAGE", 3)
+    b, asked = backend(), []
+
+    async def call(method, params):
+        if method == "thread/read":
+            return {"thread": {"id": "s", "cwd": "/native"}}
+        assert method == "thread/turns/list" and params["threadId"] == "s"
+        assert (params["limit"], params["sortDirection"]) == (3, "desc")
+        asked.append(start := int(params.get("cursor", 0)))
+        ids = range(9 - start, max(6 - start, -1), -1)
+        states = {9: "inProgress", 8: "failed"}
+        data = [{"id": f"t{n}", "items": [], "status": states.get(n, "completed")} for n in ids]
+        return {"data": data, "nextCursor": str(start + 3) if start < 9 else None}
+
+    b.rpc.call.side_effect = call
+    info = await b.lookup_session("s", turn)
+    assert asked == [0, 3, 6, 9][:pages]
+    assert b.rpc.call.await_count == pages + 1  # the status again for one listed interrupted alone
+    assert info.active_turn_id == (turn if turn == "t9" else None)
+    assert (info.last_turn and (info.last_turn.turn_id, info.last_turn.status)) == (
+        (turn, status) if status else None
+    )
+    b.rpc.call.side_effect = [
+        {"thread": {"id": "s", "cwd": "/native"}},
+        RpcError({"code": -32603, "message": "failed to read thread"}),
+    ]
+    with pytest.raises(RpcError):
+        await b.lookup_session("s", turn)

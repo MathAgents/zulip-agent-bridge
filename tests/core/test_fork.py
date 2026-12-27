@@ -861,6 +861,7 @@ async def restarts(tmp_path, monkeypatch):
             await serving.__aenter__()
             made.append(lambda: serving.__aexit__(None, None, None))
         rig = Restarts(kind, tmp_path, monkeypatch, server)
+        rig.serving = serving if kind == "codex" else None
         made.append(rig.stop)
         return rig
 
@@ -1131,7 +1132,10 @@ async def test_refusals(make_rig, kind, monkeypatch):
     await rig.held("hello")
     worktrees = set(os.listdir(Path(rig.row()["repo_root"]).parent))
     await rig.say("!fork too early")  # the first turn hasn't ended
-    assert rig.posts("topic")[-1] == rig.bridge.note("There is no completed turn to fork from yet.")
+    refused = "There is no completed turn to fork from yet."
+    if kind == "claude":  # which may have lost one (#1811)
+        refused = "Claude has no completed turn on record here to fork from yet."
+    assert rig.posts("topic")[-1] == rig.bridge.note(refused)
     assert set(os.listdir(Path(rig.row()["repo_root"]).parent)) == worktrees  # removed again
     assert len(rig.store.rows("sessions")) == 1
     rig.hold(False, monkeypatch)

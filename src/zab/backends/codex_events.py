@@ -196,6 +196,8 @@ class EventMapper:
         self.active: dict[str, str] = {}
         self.revisions: dict[str, int] = {}
         self.last_text: dict[tuple[str, str], str] = {}
+        # By thread, the turn whose `last_text` came since the last gap (`reconnected`, `_leave`)
+        self.heard: dict[str, str] = {}
         self.diffs: dict[tuple[str, str], str] = {}
         self.errors: dict[tuple[str, str], t.ErrorInfo] = {}
         self.totals: dict[str, dict[str, int]] = {}
@@ -225,6 +227,7 @@ class EventMapper:
         spawned whom is kept. Until one's own `turn/started` comes again (the daemon
         subscribes this connection when it loads it again), a v1 `wait` reporting it running
         doesn't make it so: its end would never come (review round 2)."""
+        self.heard.clear()
         for children in self.subagents.values():
             children.update(dict.fromkeys(children, UNKNOWN_AGENT))
             for child in children:
@@ -305,6 +308,7 @@ class EventMapper:
             item = item_info(p["item"], method == "item/completed")
             if item.kind == t.ItemKind.AGENT_MESSAGE and method == "item/completed":
                 self.last_text[key] = item.text or ""
+                self.heard[sid] = tid
             cls = t.ItemCompleted if method == "item/completed" else t.ItemStarted
             return [cls(session_id=sid, turn_id=tid, item=item)]
         if method == "turn/plan/updated":
@@ -357,6 +361,9 @@ class EventMapper:
                 if sid in children:  # a sub-agent's own turn: an error or a stop sends no activity
                     children[sid] = CHILD_TURN_STATUS.get(turn["status"], children[sid])
             final_text = self.last_text.pop(key, None)
+            if self.heard.get(sid) != tid:  # a later one may have come unheard: the end has the
+                # last answer of a turn that completed, and nothing of any other (#1799)
+                final_text = turn_summary(turn).final_text or final_text
             if running := self.running_subagents(sid):
                 note = subagent_note(len(running))
                 final_text = f"{final_text.rstrip()}\n\n{note}" if final_text else note

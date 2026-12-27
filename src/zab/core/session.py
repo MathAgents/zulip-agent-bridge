@@ -9,6 +9,7 @@ import json
 import logging
 import shlex
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from zab.core.commands import (
     DETACH,
     NO_TURN,
     NO_TURN_NOR_SUBAGENT,
+    STOPPED_AGAIN,
     SUBAGENTS_UNCHECKED,
     TURN_ELSEWHERE,
     UNKNOWN,
@@ -35,6 +37,7 @@ from zab.core.commands import (
     status_login_hint,
     stopped_subagents,
 )
+from zab.core.fork import pending_forks
 from zab.core.jobcontrol import (
     ALL,
     NAME_RE,
@@ -48,7 +51,7 @@ from zab.core.jobcontrol import (
     stop_target,
     stopped,
 )
-from zab.core.peer_context import consume_fork_answers, fork_context, peer_context
+from zab.core.peer_context import consume_fork_answers, fork_context, lost_context, peer_context
 from zab.core.reason import verified_only
 from zab.core.settings import display_setting, effective_settings, reset_fields, with_resets
 from zab.core.store import Store, is_message_id
@@ -162,6 +165,8 @@ START_FAILS = (
     " If a turn still can't start, !queue clear drops every message held here, and the held "
     "commands then run."
 )
+#: A turn has ended, and Zulip refused its answer or its summary (§7.8.2)
+ANSWER_WAITS = f"Answer delivery is pending; {RETRY}."
 #: Under a status message's last edit before its summary (`ZulipClient.edit`, #754).
 PAUSED = (
     "\n\n⏸ *Updates to this message are paused (its edit limit). `!status` shows the turn's "
@@ -230,11 +235,54 @@ class Reopen:
     shares one request per reconnect among the actors of every bot of the backend. Their
     backend calls take turns, as in the pump's own loop before, and the first
     `BackendUnavailable` stops the reopening: the rest are marked backend-down as well.
-    Any other failure, such as `SessionRefused`, puts only its own session in `error`."""
+    Any other failure, such as `SessionRefused`, puts only its own session in `error`.
+
+    The sessions with something to do come first, then the others, each kind in the order it came
+    (`turn`, #1788). In one queue, a message caught up at a start waited for the reopen of every
+    other open session of its agent: its own came last, after the message's own ⏳."""
 
     stopped: bool = False
-    turns: asyncio.Lock = field(default_factory=asyncio.Lock)
     info: t.SessionInfo | None = None  # the last snapshot taken; `!attach` reads its own
+    taken: bool = False
+    first: deque[asyncio.Future[None]] = field(default_factory=deque)
+    rest: deque[asyncio.Future[None]] = field(default_factory=deque)  # with nothing to do
+
+    @contextlib.asynccontextmanager
+    async def turn(self, actor: SessionActor) -> AsyncIterator[None]:
+        """The actor's turn in the round, one at a time. Whoever has it gives it to the next
+        itself (`pass_on`), so that no other can come between: one with something to do, now or
+        once something comes for it (`SessionActor.hurry`), waits for one of `rest` at most, the
+        one whose turn it is."""
+        if self.taken:
+            place = asyncio.get_running_loop().create_future()
+            if actor.has_something():
+                self.first.append(place)
+            else:
+                self.rest.append(place)
+                actor.aside = (self, place)
+            try:
+                await place
+            except asyncio.CancelledError:  # the actor closes
+                if not place.cancelled():  # its turn had just come
+                    self.pass_on()
+                raise
+            finally:
+                actor.aside = None
+        self.taken = True
+        try:
+            yield
+        finally:
+            self.pass_on()
+
+    def pass_on(self) -> None:
+        """The turn to the next that waits, or free."""
+        for queue in (self.first, self.rest):
+            while queue:
+                place = queue.popleft()
+                if not place.done():  # else its actor has closed
+                    place.set_result(None)
+                    return
+        self.taken = False
 
 
 class ReadOnlySession(Exception):
@@ -362,6 +410,9 @@ class SessionActor:
             self.completion = t.TurnCompleted(**payload)
         self.metric_completion_id = self.turn["id"] if self.turn and self.completion else None
         self.ready = True
+        self.asked = 0  # the side questions that wait for the session to open (`btw._session`)
+        # Its place among the sessions of a round that have nothing to do (`Reopen.turn`)
+        self.aside: tuple[Reopen, asyncio.Future[None]] | None = None
         # The commands waiting for the session to open, in the order they came (`defer`):
         # each (command, delivery[, turn_id]), as the inbox has them.
         # Those of a message are in the store, as held messages are (§7.5): a restart keeps them.
@@ -426,10 +477,15 @@ class SessionActor:
         elif isinstance(event, tuple) and not self.ready:
             event = Early(event)
         self.inbox.put_nowait(event)
+        self.hurry()
 
     def ending(self, turn_id: str) -> bool:
         """Whether a `TurnCompleted` of `turn_id` waits in the inbox (#1079)."""
         return turn_id in self.queued_ends
+
+    def undelivered(self) -> bool:
+        """Whether the turn has ended and its answer waits for Zulip (not a stop's own note)."""
+        return self.completion is not None and not self.unconfirmed_turn
 
     def taken(self, event: Any) -> None:
         """`event` left the inbox (`_run`): no longer counted by `ending`."""
@@ -864,6 +920,13 @@ class SessionActor:
         forks, self.fork_answers = fork_context(self)
         return replace(user_input, text=preamble + forks + text, attachments=files)
 
+    def lost_line(self) -> str:
+        """The running turn's line that it started without the conversation, or none (#1811). By
+        the turn's native id: an `!attach` that takes the turn over gives it a new row."""
+        assert self.turn
+        lost = self.store.has(f"turn_lost:{self.turn['native_turn_id']}")
+        return view.lost_line(self.backend.kind) if lost else ""
+
     def schedule(self) -> None:
         if (
             not self.ready
@@ -946,6 +1009,9 @@ class SessionActor:
             snapshot_started = time.time()
             snapshot = await self.manager.snapshot(self.context.workspace)
             turn_input = await self.prepare_input(text, held[-1]["sender"], ids)
+            # only then: a session whose first turn never ran has lost nothing (#1811)
+            if self.store.completed_turn(self.row["backend"], self.row["native_id"]):
+                turn_input = replace(turn_input, if_lost=lost_context(self.row))
             # the gate read, the turn started and its row stored, under the gate's lock: `zab
             # gate close` sees this turn running, or this sees the gate closed (§7.4.1)
             async with self.gate.admit() if self.gate else _open() as admitted:
@@ -1110,6 +1176,8 @@ class SessionActor:
             if event.pgid is not None:
                 self.turn["pgid"] = event.pgid
                 self.store.update("turns", {"id": self.turn["id"]}, pgid=event.pgid)
+            if event.lost:  # here, in a detached session too, whose turn may be attached again
+                self.store.set(f"turn_lost:{event.turn_id}", True)
         if self.row["state"] in ("readonly", "detached"):
             if isinstance(event, t.TurnCompleted):
                 await self.complete(event)
@@ -1151,7 +1219,8 @@ class SessionActor:
                 "turns", session_id=self.row["id"], native_turn_id=event.turn_id
             )[0]
             self.poster.client.metrics.counts["turns_started"] += 1
-            self.state(state="running")
+            if self.ready or self.row["state"] != "error":  # else still to be reopened (#1799)
+                self.state(state="running")
         elif isinstance(event, (t.ItemStarted, t.ItemCompleted)):
             item = event.item
             if item.kind == t.ItemKind.USER_MESSAGE and isinstance(event, t.ItemCompleted):
@@ -1322,7 +1391,7 @@ class SessionActor:
                 # Never pass raw agent output through a failed renderer.
                 key = f"completion_warning:{self.turn['id']}"
                 if not self.store.get(key, False):
-                    await self.post(self.note("Answer delivery is pending; use !status to retry."))
+                    await self.post(self.note(ANSWER_WAITS))
                     self.store.set(key, True)
             except asyncio.CancelledError:
                 cancelled = True
@@ -1340,7 +1409,9 @@ class SessionActor:
                         state="delivery_pending" if failed else event.status.value,
                         ended_at=time.time(),
                     )
-                    self.state(state="error" if failed else "idle")
+                    # one that waits for a `!status` to open it still does (#1799)
+                    unopened = self.row["state"] == "error" and not self.ready
+                    self.state(state="error" if failed or unopened else "idle")
                     if not failed:
                         forget_settled(self.store, self.turn["id"])
                         # Its status message is edited no more: the store forgets its edits (#757).
@@ -1676,6 +1747,7 @@ class SessionActor:
             list(self.notes.values()),
             ended=self.turn.get("ended_at"),
             usage=self.completion.usage if self.completion else None,  # shown once finished
+            line=self.lost_line(),
             **self.store.get(f"turn_settings:{self.turn['id']}", {}),
         )
 
@@ -1741,7 +1813,7 @@ class SessionActor:
             self.store.update(
                 "turns", {"id": self.turn["id"]}, status_message_id=self.turn["status_message_id"]
             )
-        content = notice or self.status_text(state)
+        content = f"{notice}\n{self.lost_line()}".rstrip() if notice else self.status_text(state)
         if content == self.last_status:
             return
         # Final, its last edit: the turn's summary, or the restart notice in its place; not a
@@ -1849,7 +1921,11 @@ class SessionActor:
         elif (
             command == "!stop"
             and turn_id
-            and ((self.turn and turn_id != self.turn["native_turn_id"]) or self.ending(turn_id))
+            and (
+                ((its := self.turn or self.unconfirmed_turn) and turn_id != its["native_turn_id"])
+                or self.ending(turn_id)
+                or self.undelivered()
+            )
         ):
             # a 🛑 on a turn that has ended, held or not: never the stop of the turn that runs
             # now, such as one a prompt held behind it began (review of #1090, N2), nor of one a
@@ -1866,6 +1942,9 @@ class SessionActor:
             # goes where one with no turn goes, never to an interrupt that Codex gives the
             # thread's active turn, a terminal client's newer one (#1227)
             and not self.ending(self.turn["native_turn_id"])
+            # nor one whose answer waits for Zulip (`undelivered`), or whose stop's note does:
+            # it may have ended unheard since (`stop_again`)
+            and not self.completion
         ):
             await self.backend.interrupt(self.row["native_id"])
             await self.status("stopping")
@@ -1881,6 +1960,8 @@ class SessionActor:
             self.stop_timer = asyncio.create_task(timeout())
             if jobs := await self.session_jobs():
                 await self.post(keeps_running(jobs))  # the turn only (§7.14, D44)
+        elif command == "!stop" and self.unconfirmed_turn:
+            await self.stop_again(delivery)
         elif command == "!stop":  # no turn running
             await self.stop_idle(delivery)
         elif is_new(command):
@@ -1949,6 +2030,26 @@ class SessionActor:
         else:
             await self.post(UNKNOWN)
 
+    async def stop_again(self, delivery: Delivery | None) -> None:
+        """`!stop` after a stop whose turn's end never came (SPEC §7.7, #1805): that turn may still
+        run. The backend is asked, as at `!status`. If it is the turn that runs, it is interrupted
+        again, and the session stays as it was, in error, until the turn's end or a `!status`.
+        Else what the backend told is taken up, and no turn of the session runs."""
+        from zab.core.recovery import recover, session_spec
+
+        native_id, late = self.row["native_id"], self.unconfirmed_turn["native_turn_id"]
+        info = await self.backend.open_session(native_id, session_spec(self))
+        if info.active_turn_id == late:
+            # with nothing awaited since that answer: the backend interrupts the turn it named
+            await self.backend.interrupt(native_id)
+            jobs = await self.session_jobs()  # which run on (§7.14, D44)
+            await self.post(STOPPED_AGAIN + ("\n" + keeps_running(jobs) if jobs else ""))
+        else:
+            await recover(self, info)
+            # as if named, since the other bots left it to this one, but not beside another
+            # bot's turn that runs, or may: that one's bot answers (§4.6)
+            await self.stop_idle(delivery if self.turn_here() else None)
+
     async def stop_idle(self, delivery: Delivery | None) -> None:
         """`!stop` with no turn of this session running (SPEC §7.7, #847): the backend stops the
         sub-agents its ended turns left running, where it has any (Codex), and the bot says how
@@ -1986,7 +2087,8 @@ class SessionActor:
         if jobs := await self.session_jobs():
             answer = (answer + "\n" if answer else "") + keeps_running(jobs)
         if answer:
-            await self.post(answer)
+            # Zulip may have refused the warning that said so, too (#1801)
+            await self.post(answer + ("\n" + ANSWER_WAITS if self.undelivered() else ""))
 
     async def stop_jobs(self, target: str, delivery: Delivery | None) -> None:
         """`!stop NAME` and `!stop jobs` (SPEC §4.6, §7.14): stop the session's running job
@@ -2064,12 +2166,42 @@ class SessionActor:
         )
 
     def turn_here(self) -> bool:
-        """Whether a turn of another bot's session in this topic runs."""
+        """Whether a turn of another bot's session in this topic runs, or may still run after a
+        stop that wasn't confirmed: its bot asks again, and answers (`stop_again`)."""
         rows = self.store.rows("sessions", stream_id=self.row["stream_id"], topic=self.row["topic"])
         return any(
             self.store.rows("turns", session_id=row["id"], state="running")
+            or self.store.has(f"unconfirmed_turn:{row['id']}")
             for row in rows
             if row["id"] != self.row["id"] and row["state"] != "detached"
+        )
+
+    def hurry(self) -> None:
+        """Something came for this session: in its round it goes before those that have nothing
+        to do (`Reopen.turn`), from this moment on."""
+        if self.aside:
+            request, place = self.aside
+            self.aside = None
+            if place in request.rest:  # else its turn has come
+                request.rest.remove(place)
+                request.first.append(place)
+
+    def has_something(self) -> bool:
+        """Whether something waits for this session's reopen: a turn to settle or to track, a
+        message or a command, held or still in the inbox, a `!btw`, or a `!fork`
+        (`fork.defer_fork`)."""
+        here = (self.row["stream_id"], self.row["topic"])
+        return bool(
+            self.turn
+            or self.unconfirmed_turn
+            or self.deferred
+            or self.asked
+            or not self.inbox.empty()
+            or self.store.held(self.row["id"])
+            or any(
+                (fork["stream_id"], fork["subject"]) == here
+                for fork in pending_forks(self.store, self.row["bot"])
+            )
         )
 
     async def reopen(self, request: Reopen) -> None:
@@ -2081,7 +2213,7 @@ class SessionActor:
         if self.row["state"] in ("readonly", "detached"):
             return
         try:
-            async with request.turns:
+            async with request.turn(self):
                 if request.stopped:
                     raise t.BackendUnavailable("reopening stopped")
                 info = await self.backend.open_session(self.row["native_id"], session_spec(self))
@@ -2122,7 +2254,8 @@ class SessionActor:
         try:
             if self.completion:
                 note += " · pending answer delivery retried"
-                if self.unconfirmed_turn:  # a stop's own note: the next one asks the backend
+                # a stop's own note, or not open (#1799): the next one asks the backend
+                if self.unconfirmed_turn or not self.ready:
                     reason += "; use !status again"
                 await self.retry_completion()
             elif self.row["state"] == "error" or not self.ready:

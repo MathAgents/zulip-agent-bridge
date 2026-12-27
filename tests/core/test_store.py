@@ -664,6 +664,30 @@ def test_null_predicates_match_and_update(tmp_path):
     store.close()
 
 
+def test_an_update_writes_only_a_row_that_differs(tmp_path):
+    """#1788: rewriting a `state` writes its indexes, and so the disk, whatever it was. A row that
+    holds the values already isn't written, by the count of the rows changed and by the write-ahead
+    log's size, which is what a commit flushes; a row that differs in one column of two is."""
+    store = Store(tmp_path)
+    add_session(store)
+    add_session(store, id="other", native_id="n2", card_message_id=2, topic="t2", state="error")
+    log = tmp_path / "zab.db-wal"
+
+    def written(where, **values):
+        rows, size = store.db.total_changes, log.stat().st_size
+        store.update("sessions", where, **values)
+        assert (log.stat().st_size > size) == (store.db.total_changes > rows)
+        return store.db.total_changes - rows
+
+    assert written({"id": "s"}, state="idle", settings_json="{}") == 0
+    assert written({"id": "s"}, last_sender_id=None, updated_at=0) == 0
+    assert written({"id": "s"}, state="idle", last_sender_id=20) == 1  # from NULL
+    assert written({"id": "s"}, last_sender_id=None) == 1  # and to NULL
+    assert written({"bot": "b"}, state="idle") == 1  # of two rows, the one that differs
+    assert {row["state"] for row in store.rows("sessions")} == {"idle"}
+    store.close()
+
+
 def test_consumed_or_dropped_messages_release_only_their_peer_keys(tmp_path):
     store = Store(tmp_path)
     add_session(store)

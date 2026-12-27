@@ -613,6 +613,7 @@ class StreamParser:
         self._denied: set[str] = set()  # the tool_use_ids of denials already reported
         self._expected_session = session_id
         self.pgid = pgid
+        self.lost = False  # the conversation's transcript is gone: `TurnStarted.lost` (#1811)
         self._cwd = cwd
         self._clock = clock
         self._started = False
@@ -751,6 +752,7 @@ class StreamParser:
             model=self.info.model or self._model,
             effort=self.info.effort,
             effort_supported=self.info.effort_supported,
+            lost=self.lost,
         )
 
     def _system(self, obj: Mapping[str, Any]) -> list[BackendEvent]:

@@ -80,7 +80,8 @@ AGENT=agent
 AGENT_HOME=/home/$AGENT
 
 # PARI/GP source and data packages from https://pari.math.u-bordeaux.fr/pub/pari/ (sha256 recorded
-# on 2026-10-02 from the downloaded files; docs/DECISIONS.md). The data packages are the ones the
+# on 2026-10-02 from the downloaded files; docs/DECISIONS.md), the source from Debian's archive
+# where that site gives no copy with the sha256 (step 3; #1789). The data packages are the ones the
 # Ubuntu pari-* packages used to supply: elldata (Cremona's tables), galdata (polgalois in degree
 # 8-11), seadata (SEA point counting), galpol (galoisgetpol) and nflistdata (nflist).
 # Their names carry no version (packages/<name>.tgz): a new upload replaces the file, and the
@@ -136,12 +137,22 @@ codex_members() {  # Codex package tarball → the members step 5 extracts, one 
   rm -f "$listing"
 }
 as_agent() { sudo -u "$AGENT" -H env HOME="$AGENT_HOME" PATH="$AGENT_HOME/.local/bin:$PATH" "$@"; }
-fetch_checked() {  # sha256 dest url...: download once (first url that answers), verify, fail loudly
+# fetch_checked SHA256 DEST URL...: DEST from the first URL whose file has the SHA-256, unless it is
+# there already; exit 1 when none has (#1789). Each URL gets six tries, 10 s apart, whatever the
+# error, a 404 too: the PARI mirror cut a 57 MB transfer short once (curl 18). A connection attempt
+# ends after 20 s, so a URL on a host that doesn't answer costs 6 x 20 + 5 x 10 s, about 3 minutes
+# (13 without the bound, on Dec 24). A transfer that stalls once connected isn't bounded. A wrong
+# file isn't asked for again: the next URL is tried.
+fetch_checked() {
   local sum=$1 dest=$2 url got
   shift 2
   if [ ! -f "$dest" ] || ! echo "$sum  $dest" | sha256sum --check --status; then
-    for url in "$@"; do  # the PARI mirror cut a 57 MB transfer short once (curl 18): retry
-      if curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 "$url" -o "$dest"; then break; fi
+    for url in "$@"; do
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 --connect-timeout 20 \
+        "$url" -o "$dest" || continue
+      if echo "$sum  $dest" | sha256sum --check --status; then break; fi
+      got=$(sha256sum 2>/dev/null <"$dest") || got=none
+      echo "$url: another file, SHA-256 ${got%% *}, expected $sum" >&2
     done
   fi
   if ! echo "$sum  $dest" | sha256sum --check --status; then  # both digests named (#1413)
@@ -382,9 +393,15 @@ if ! [ -x /usr/local/bin/gp ] || [ "$(/usr/local/bin/gp --version-short 2>/dev/n
   src=$(mktemp -d -p "$SCRATCH" pari-src.XXXXXX)
   # A current release sits in unix/; a superseded one moves to OLD/<major.minor>/, beside unix/
   # (2.17.0 to 2.17.2 are in OLD/2.17/; there is no unix/OLD/, #945). fetch_checked retries the
-  # first URL's 404 for about a minute before it tries the second.
+  # first URL's 404 for about a minute before it tries the second. The third is Debian's copy of
+  # the release's own tarball, the same bytes (its sha256 compared on Dec 24), for when PARI's
+  # site is down, which costs about 6 minutes first (#1789). Debian's pool drops a version once
+  # no suite has it; the fourth is the pool as it was on the date in the URL, which
+  # snapshot.debian.org keeps. A new PARI_VERSION needs a date when Debian had it.
   fetch_checked "$PARI_SHA256" "$src/pari-$PARI_VERSION.tar.gz" \
-    "$PARI_URL/unix/pari-$PARI_VERSION.tar.gz" "$PARI_URL/OLD/${PARI_VERSION%.*}/pari-$PARI_VERSION.tar.gz"
+    "$PARI_URL/unix/pari-$PARI_VERSION.tar.gz" "$PARI_URL/OLD/${PARI_VERSION%.*}/pari-$PARI_VERSION.tar.gz" \
+    "https://deb.debian.org/debian/pool/main/p/pari/pari_$PARI_VERSION.orig.tar.gz" \
+    "https://snapshot.debian.org/archive/debian/20261224T000000Z/pool/main/p/pari/pari_$PARI_VERSION.orig.tar.gz"
   tar -xzf "$src/pari-$PARI_VERSION.tar.gz" -C "$src"
   ( cd "$src/pari-$PARI_VERSION" \
     && ./Configure --prefix=/usr/local --with-gmp --with-readline >/dev/null \
@@ -655,8 +672,11 @@ sudo install -d -m 0755 /etc/claude-code
 # Root CA - G3 among them (#859). On the pin since, 2.1.311, what the setting does is in
 # DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07); a byte search found none of
 # G3's forms in it (DECISIONS 2026-12-07; its SHA-256 is there, on the CLI's own deny list,
-# #1328). Merged into an existing file, every other key kept; one that isn't a JSON object stops
-# the build. The same lines as the first boot's (aws_common.COMMON_FIRST_BOOT).
+# #1328). cleanupPeriodDays (#1811): by default, Claude Code deletes a session's transcript 30
+# days after its last use, and a topic older than that then starts a new conversation; ten years,
+# its documentation's own example for keeping them (0 is refused). Merged into an existing file,
+# every other key kept; one that isn't a JSON object stops the build. The same lines as the first
+# boot's (aws_common.COMMON_FIRST_BOOT).
 sudo python3 - /etc/claude-code/managed-settings.json <<'PY'
 import json, os, sys
 path = sys.argv[1]
@@ -665,6 +685,7 @@ data.setdefault("env", {})["DISABLE_AUTOUPDATER"] = "1"
 data["env"]["DISABLE_UPDATES"] = "1"  # no update but a rollout's (#1413)
 data["env"]["CLAUDE_CODE_CERT_STORE"] = "system"  # Claude Code's own CA list (#882)
 data["disableClaudeAiConnectors"] = True  # claude.ai connectors off (issue #36, DECISIONS)
+data["cleanupPeriodDays"] = 3650  # no transcript deleted at 30 days, its default (#1811)
 with open(path, "w") as f:
     json.dump(data, f)
 PY
@@ -1208,6 +1229,7 @@ check as_agent bash -c "$OSCAR_SMOKE"
 HC_SMOKE='out=$(timeout 900 julia -e "using Oscar, HomotopyContinuation; println(Base.get_extension(Oscar, :HomotopyContinuationExt) !== nothing)" 2>&1) && out=$(tr -d "\r" <<<"$out") && test "$(tail -n1 <<<"$out")" = true && ! grep -q Precompiling <<<"$out"'
 check as_agent bash -c "$HC_SMOKE"
 check bash -c "/opt/certbot/bin/certbot --version 2>&1 | grep -q '$CERTBOT_VERSION' && /opt/certbot/bin/certbot --help all | grep -q -- --ip-address"
+check bash -c 'jq -e ".cleanupPeriodDays == 3650" /etc/claude-code/managed-settings.json'  # #1811
 check bash -c 'jq -e ".disableClaudeAiConnectors == true and .env.DISABLE_AUTOUPDATER == \"1\" and .env.DISABLE_UPDATES == \"1\"" /etc/claude-code/managed-settings.json'
 # #882: the requests that take Claude Code's own CA list trust the system store alone (step 6),
 # which agent reads: a certificate in its bundle, and hashed ones in the directory. An empty or

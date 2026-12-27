@@ -231,7 +231,10 @@ async def test_refusals_and_the_dm(make_rig, kind, monkeypatch):
     await rig.say("@**Test Bot** hello")
     await rig.held("hello")
     await rig.say("!btw too early")  # the first turn hasn't ended
-    await warned(rig, "There is no completed turn to ask about yet.")
+    refused = "There is no completed turn to ask about yet."
+    if kind == "claude":  # which may have lost one (#1811)
+        refused = "Claude has no completed turn on record here to ask about yet."
+    await warned(rig, refused)
     rig.hold(False, monkeypatch)
     await rig.release()
     await rig.turns(1)

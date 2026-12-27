@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 from test_bridge import bridge as bridge
 from test_bridge import user_message
-from test_detached import detach
+from test_detached import detach, listed
 
 from zab.core import detached
 from zab.core import types as t
@@ -47,6 +47,7 @@ async def test_a_session_spec_names_the_bot_whose_session_it_is(bridge):
 async def test_detached_recovery_without_an_actor_names_the_bot(bridge):
     b, fake, backend = bridge
     await detach(b, fake)
+    listed(backend)
     backend.open_session.return_value = replace(
         backend.create_session.return_value,
         last_turn=t.TurnSummary(turn_id="turn1", status=t.TurnStatus.COMPLETED),
@@ -64,7 +65,8 @@ async def test_detached_recovery_of_a_peer_owned_session_names_the_owner(bridge)
     actor, _ = await detach(b, fake, forget=False)
     b.actors.pop("native")
     actor.row = actor.row | {"bot": "peer-bot"}
-    b.peers.append(SimpleNamespace(bot=b.bot, actors={"native": actor}))
+    b.peers.append(SimpleNamespace(bot=b.bot, actors={"native": actor}, attaching={}))
+    listed(backend)
     backend.open_session.return_value = replace(
         backend.create_session.return_value,
         last_turn=t.TurnSummary(turn_id="turn1", status=t.TurnStatus.COMPLETED),

@@ -189,7 +189,8 @@ uv run --with boto3 python workshop/aws/launch.py --roster test-roster.csv \
   (`workshop/ami/README.md`, "First boot"): host name,
   git identity (the roster names and e-mail; a row without an e-mail fails), `~/work`,
   `/etc/zab-participant.json` (slug and checkout), then the post-AMI decisions (a 5 GiB
-  swap file, #997, Claude Code's updates off, `claude update` included (#1413), through
+  swap file, #997, Claude Code's updates off, `claude update` included (#1413), and its
+  transcripts kept past 30 days (#1811), through
   `/etc/claude-code/managed-settings.json`, Codex's `check_for_update_on_startup = false`, the
   LMFDB MCP server for both CLIs; all
   idempotent, mirrored in `workshop/ami/build.sh`). No key import and no cron job:

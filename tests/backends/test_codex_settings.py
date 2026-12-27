@@ -148,7 +148,7 @@ async def test_a_reset_model_no_catalog_names_takes_no_effort_of_the_last_one():
     it is sent the default model at that model's own effort, not at the last model's, which it
     may not take."""
     b = backend()
-    b.settings["s"] = t.SessionSettings(model="hidden")
+    b.settings["s"], b.checked["s"] = t.SessionSettings(model="hidden"), None
     b.defaults["s"] = t.SessionSettings(effort="low")  # as the thread's start reported it
     unread = RpcError(dict(code=-1, message="no list"))
     b.rpc.call.side_effect = unread
@@ -218,6 +218,7 @@ async def test_invalid_new_options_never_create_a_native_thread():
 async def test_effort_update_preserves_terminal_selected_model(explicit):
     b = backend()
     b.settings["s"] = t.SessionSettings(model="main" if explicit else None, approval="never")
+    b.checked["s"] = None
     b.defaults["s"] = t.SessionSettings(model="main", effort="medium")
     b.observed["s"] = t.SessionSettings(model="hidden", effort="low")
     b.rpc.call.return_value = dict(data=MODELS)

@@ -139,7 +139,7 @@ async def attach(bridge: BotBridge, message: dict[str, Any], text: str, channel:
         # What the backend recorded applying to the thread (§5.5) vouched for that binding's
         # load, not for whatever loaded the thread since the detach, perhaps a terminal's
         # client: the open checks it as an unknown identity (#830).
-        for key in ("applied_git_identity", "applied_instance"):
+        for key in ("applied_git_identity", "applied_instance", "applied_mark"):
             settings.extra.pop(key, None)
     elif cached:
         # Listings can omit settings (notably Codex); only populated fields override defaults.

@@ -7,6 +7,7 @@ a fake `Runner`."""
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
@@ -24,6 +25,7 @@ from subprocess import CompletedProcess
 from types import SimpleNamespace
 
 import certifi
+import push_config
 import pytest
 import trust_fix
 import trust_fix_remote
@@ -36,7 +38,7 @@ PROBE = trust_fix.PROBE_CMD
 CLEAN = Path(certifi.where()).read_text()
 #: The uv tools of the fixture's VM: the image's two, and one an agent installed without certifi.
 TOOLS = ("lean-lsp-mcp", "ruff", "zulip-agent-bridge")
-#: Claude Code's managed settings as an image before #882 wrote them, and as one since #1413 does.
+#: Claude Code's managed settings as an image before #882 wrote them, and as one since #1811 does.
 MANAGED_OLD = {"env": {"DISABLE_AUTOUPDATER": "1"}, "disableClaudeAiConnectors": True}
 MANAGED_NEW = {
     "env": {
@@ -45,6 +47,7 @@ MANAGED_NEW = {
         "CLAUDE_CODE_CERT_STORE": "system",
     },
     "disableClaudeAiConnectors": True,
+    "cleanupPeriodDays": 3650,
 }
 CLAUDE_OK = "claude: CLAUDE_CODE_CERT_STORE=system, DISABLE_UPDATES=1, and agent reads {}"
 
@@ -182,6 +185,7 @@ def test_the_remote_pins_are_the_repositorys():
     assert f"sudo python3 - {mod.MANAGED} <<" in build
     assert f'data["env"]["{mod.CERT_STORE}"] = "system"' in build
     assert f"SYSTEM_STORE='{mod.AGENT_READS_STORE}'" in build
+    assert f'data["{mod.CLEANUP}"] = {mod.KEEP_DAYS}  #' in build  # #1811, a rollout's step
     smoke = (ROOT / "workshop" / "ami" / "build_ami.py").read_text()
     grep, ls = mod.AGENT_READS_STORE.split(" && ")
     assert f"store='{grep}'\nstore=\"$store\"' && {ls}'\n" in smoke
@@ -271,6 +275,85 @@ def test_updates_are_turned_off_on_a_vm_that_has_the_store_s_key(remote, tmp_pat
         assert mod.step_claude(True) == f"{cell} -> 1"
         assert json.loads(mod.MANAGED.read_text()) == MANAGED_NEW
         assert mod.step_claude(True) == "system, current" and mod.check_claude()[1]
+
+
+KEPT = "kept 3650 days from now on (cleanupPeriodDays was {})"
+
+
+@pytest.mark.parametrize(
+    ("before", "said", "after"),
+    [
+        (MANAGED_OLD, KEPT.format("unset"), {**MANAGED_OLD, "cleanupPeriodDays": 3650}),
+        ({"cleanupPeriodDays": 14}, KEPT.format("14"), {"cleanupPeriodDays": 3650}),
+        (None, "kept 3650 days from now on (there was no managed-settings.json)",
+         {"cleanupPeriodDays": 3650}),
+        ("no folder", "kept 3650 days from now on (there was no managed-settings.json)",
+         {"cleanupPeriodDays": 3650}),
+        ("{}", KEPT.format("unset"), {"cleanupPeriodDays": 3650}),
+        ({"cleanupPeriodDays": 3650, "x": 1}, "kept 3650 days, current", None),
+        ({"cleanupPeriodDays": 9999}, "kept 9999 days, current", None),
+        ('{"cleanupPeriodDays": 9999.0}', "kept 9999 days, current", None),
+        ('{"cleanupPeriodDays": 1e4}', "kept 10000 days, current", None),
+        ('{"cleanupPeriodDays": Infinity}', KEPT.format("Infinity"), {"cleanupPeriodDays": 3650}),
+        ({"cleanupPeriodDays": "9999"}, KEPT.format('"9999"'), {"cleanupPeriodDays": 3650}),
+        ("[]", "FAILED: {} left as it is: not a JSON object with an object `env`", None),
+        ("{", "FAILED: {} left as it is: Expecting property name enclosed in double quotes: line 1 "
+         "column 2 (char 1)", None),
+        ("a link", "FAILED: {} left as it is: not a regular file", None),
+        ("a directory", "FAILED: {} left as it is: not a regular file", None),
+        ("a pipe", "FAILED: {} left as it is: not a regular file", None),
+        ("a trust fix", "FAILED: a trust fix is running on this VM", None),
+        ("a leftover folder", "FAILED: IsADirectoryError: [Errno 21] Is a directory: '{}.new'",
+         None),
+    ],
+)  # fmt: skip
+def test_a_rollout_has_claude_code_keep_its_transcripts(tmp_path, before, said, after):
+    """#1811: `--keep-transcripts`, the file as `push_config.py` sends it, over stdin: the key set
+    in the managed settings, no other key touched, a missing file created; what can't be merged
+    into or written, or is being rewritten by a trust fix, left as it was (AFTER None), and
+    said. A folder made for it is 0755 whatever the umask, as agent's `claude` reads the file; one
+    that is there keeps its mode."""
+    managed, lock = tmp_path / "claude-code" / "managed-settings.json", tmp_path / "lock"
+    if before != "no folder":
+        managed.parent.mkdir()
+        managed.parent.chmod(0o711)
+    if before == "a link":
+        (tmp_path / "theirs").write_text("{}")
+        managed.symlink_to(tmp_path / "theirs")
+    elif before == "a directory":
+        managed.mkdir()
+    elif before == "a pipe":
+        os.mkfifo(managed)
+    elif before in ("a trust fix", "a leftover folder"):
+        managed.write_text("{}")
+    elif before not in (None, "no folder"):
+        managed.write_text(before if isinstance(before, str) else json.dumps(before))
+    if before == "a leftover folder":  # an exception, which is the line's all the same
+        managed.with_name("managed-settings.json.new").mkdir()
+    script = push_config.TRANSCRIPTS_SCRIPT.read_text()
+    for name, path in ((str(trust_fix_remote.MANAGED), managed), (trust_fix.LOCK, lock)):
+        assert f'"{name}"' in script
+        script = script.replace(f'"{name}"', f'"{path}"')
+    argv = [sys.executable, *push_config.TRANSCRIPTS_CMD.split("/usr/bin/python3 ")[1].split()]
+    was = os.lstat(managed) if os.path.lexists(managed) else None
+    with open(lock, "w") as held:
+        if before == "a trust fix":
+            fcntl.flock(held, fcntl.LOCK_EX)
+        done = subprocess.run(  # noqa: S603
+            argv, input=script, capture_output=True, text=True, check=False, timeout=30,
+            umask=0o077,
+        )  # fmt: skip
+    assert done.stdout == f"claude transcripts: {said.format(managed)}\n", done.stderr
+    assert done.returncode == said.startswith("FAILED: ")
+    if after is None:
+        now = os.lstat(managed)
+        assert (now.st_ino, now.st_mtime_ns) == (was.st_ino, was.st_mtime_ns)
+    else:
+        assert json.loads(managed.read_text()) == after
+        assert managed.stat().st_mode & 0o777 == 0o644
+    assert managed.parent.stat().st_mode & 0o777 == (0o755 if before == "no folder" else 0o711)
+    files = [p.name for p in managed.parent.iterdir() if p == managed or not p.is_dir()]
+    assert files == ["managed-settings.json"]
 
 
 @pytest.mark.parametrize("leftover", ["link", "dangling link", "file"])

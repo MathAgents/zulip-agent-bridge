@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import shlex
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
@@ -64,6 +65,19 @@ def side_message(body: str, address: re.Pattern[str] = ANY_MENTION) -> bool:
         return True
     rest, _ = unaddressed(body, [address, *TYPED_ADDRESSES])
     return btw.is_btw(as_command(rest))
+
+
+def lost_context(row: dict) -> str:
+    """What Claude is told first where its own record of the conversation is gone
+    (`UserInput.if_lost`, #1811; SPEC A.4). The topic's name, anyone's text in a shared channel,
+    is quoted for the shell that the command runs in, and is given as it is, after a `=`: it may
+    start with a dash, and with "✔ ", without which another topic may be found."""
+    return (
+        "[zab: your own record of this conversation is gone. The command below has the topic's "
+        "messages, not what you had read in files or seen from commands: read again what you "
+        "need.]\n"
+        f"zab history --channel {row['stream_id']} --topic={shlex.quote(row['topic'])}\n\n"
+    )
 
 
 FORK_HEADER = (

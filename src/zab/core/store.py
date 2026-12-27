@@ -429,6 +429,12 @@ class Store:
         query = "SELECT id, state, status_message_id FROM turns WHERE session_id=?"
         return [tuple(row) for row in self.db.execute(query, (session_id,))]
 
+    def completed_turn(self, backend: str, native_id: str) -> bool:
+        """Whether a turn of the native session completed, in any topic it was attached to."""
+        query = """SELECT 1 FROM turns WHERE state='completed' AND session_id IN
+            (SELECT id FROM sessions WHERE backend=? AND native_id=?) LIMIT 1"""
+        return self.db.execute(query, (backend, native_id)).fetchone() is not None
+
     def insert(self, table: str, **values: Any) -> int:
         self._validate(table, values)
         columns = ", ".join(values)
@@ -441,16 +447,21 @@ class Store:
         return cursor.lastrowid or 0
 
     def update(self, table: str, where: dict[str, Any], **values: Any) -> None:
+        """Write `values` in the rows matching `where`, but in none that holds them all already:
+        rewriting an indexed column is a flush of the disk, whatever it was, and every session's
+        reopen did it (#1788). SQLite compares the stored row, not a caller's copy, so a row whose
+        earlier write failed is still written."""
         self._validate(table, where)
         self._validate(table, values)
         if not where or not values:
             raise ValueError("update requires predicates and values")
         assignments = ", ".join(f"{name} = ?" for name in values)
         clause = " AND ".join(f"{name} IS ?" for name in where)
+        differs = " OR ".join(f"{name} IS NOT ?" for name in values)
         with self.transaction():
             self.db.execute(
-                f"UPDATE {table} SET {assignments} WHERE {clause}",  # noqa: S608
-                (*values.values(), *where.values()),
+                f"UPDATE {table} SET {assignments} WHERE {clause} AND ({differs})",  # noqa: S608
+                (*values.values(), *where.values(), *values.values()),
             )
 
     @contextmanager

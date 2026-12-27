@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
@@ -30,6 +31,13 @@ def completed(bridge: BotBridge, event: t.TurnCompleted) -> None:
         state="detached",
     ):
         if actor and actor.row["id"] == row["id"]:
+            # Counted once: here too, as a look (`settle`) may have settled the turn before its end
+            # was heard. A failure is the actor's to handle, which counts it next, not the pump's.
+            with contextlib.suppress(Exception):
+                for turn in bridge.store.rows(
+                    "turns", session_id=row["id"], native_turn_id=event.turn_id
+                ):
+                    bridge.store.count_turn(turn["id"], bridge.backend.kind, event.usage)
             continue  # actor completion also releases its slot and clears pending state
         bridge.store.update(
             "turns",
@@ -94,7 +102,34 @@ def forget_undelivered(bridge: BotBridge) -> None:
                 store.delete(mark)
 
 
-async def recover(bridge: BotBridge) -> None:
+def attaching(bridge: BotBridge, sid: str) -> bool:
+    """An `!attach` of the thread is in progress, here or by a peer: its turn is left to that."""
+    return any(sid in peer.attaching for peer in bridge.peers)
+
+
+async def settle(bridge: BotBridge, rows: list[dict]) -> None:
+    """Settle the turns of these detached Codex sessions that have ended, as their end would have,
+    had the bridge heard it: with the status in the list of the thread's turns, `interrupted` where
+    it isn't there (#1802). The read loads nothing."""
+    for row in rows:
+        for turn in bridge.store.rows("turns", session_id=row["id"], state="running"):
+            sid, tid = row["native_id"], turn["native_turn_id"]
+            info = await bridge.backend.lookup_session(sid, tid)
+            if (info and info.active_turn_id) or attaching(bridge, sid):
+                continue
+            status = info.last_turn.status if info and info.last_turn else t.TurnStatus.INTERRUPTED
+            event = t.TurnCompleted(session_id=sid, turn_id=tid, status=status)
+            completed(bridge, event)
+            actor = bridge.actors.get(sid)  # after the read: an `!attach` may have closed it
+            if actor and actor.row["id"] == row["id"]:
+                actor.put(event)
+                await actor.inbox.join()
+
+
+async def recover(bridge: BotBridge, *, again: bool = False) -> None:
+    """The turns still `running` of detached sessions, once the backend is up. Codex's are looked
+    for in their threads first (`settle`): only one that runs is opened, for its end to be heard.
+    `again`: a later look (`BotBridge.report_metrics`), which opens nothing, so Codex's alone."""
     groups: dict[str, list[dict]] = {}
     for row in bridge.store.rows("sessions", bot=bridge.bot.name, state="detached"):
         if bridge.store.rows("turns", session_id=row["id"], state="running"):
@@ -118,20 +153,25 @@ async def recover(bridge: BotBridge) -> None:
                         state="superseded",
                         ended_at=time.time(),
                     )
-        rows = [r for r in rows if bridge.store.rows("turns", session_id=r["id"], state="running")]
-        if not rows:
-            continue
-        actor = bridge.actors.get(native_id)
-        owner = next(
-            (
-                peer.actors[native_id]
-                for peer in bridge.peers
-                if peer.bot.backend == bridge.bot.backend and native_id in peer.actors
-            ),
-            actor,
-        )
         latest = max(rows, key=lambda row: row["updated_at"])
         try:
+            codex = bridge.config.backends[bridge.bot.backend].kind == "codex"
+            if codex:
+                await settle(bridge, rows)
+            rows = [
+                r for r in rows if bridge.store.rows("turns", session_id=r["id"], state="running")
+            ]
+            if again or not rows or (codex and attaching(bridge, native_id)):
+                continue
+            actor = bridge.actors.get(native_id)  # after the read: an `!attach` may have come
+            owner = next(
+                (
+                    peer.actors[native_id]
+                    for peer in bridge.peers
+                    if peer.bot.backend == bridge.bot.backend and native_id in peer.actors
+                ),
+                actor,
+            )
             spec = (
                 session_spec(owner)
                 if owner
@@ -145,6 +185,9 @@ async def recover(bridge: BotBridge) -> None:
                 )
             )
             info = await bridge.backend.open_session(native_id, spec)
+            if codex:  # one that ended since the read; the open tells of the newest alone
+                await settle(bridge, rows)
+                continue  # what is left may still run, and its end is heard; below, Claude's alone
             if actor is not bridge.actors.get(native_id):
                 actor = None  # an attach may have drained and closed it during the query
             if actor and actor.row["state"] == "detached":
@@ -157,7 +200,7 @@ async def recover(bridge: BotBridge) -> None:
                     tid = turn["native_turn_id"]
                     if tid == info.active_turn_id:
                         continue
-                    if bridge.config.backends[bridge.bot.backend].kind == "claude" and turn["pgid"]:
+                    if turn["pgid"]:
                         if is_bridge_child(turn["pgid"]):
                             continue
                         launch, separator, _ = tid.partition(":")
@@ -178,7 +221,7 @@ async def recover(bridge: BotBridge) -> None:
                         ended_at=time.time(),
                     )
         except Exception as exc:
-            # Unknown backend state must continue blocking idle stop; try on next reconnect.
+            # Unknown backend state must continue blocking idle stop; Codex's is read again later.
             logging.getLogger("zab.recovery").warning(
                 "Detached turn recovery failed (%s)",
                 reopen_failure(exc),

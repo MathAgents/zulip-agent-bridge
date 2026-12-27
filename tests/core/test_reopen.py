@@ -1,8 +1,10 @@
 """Reopening inside the actor (SPEC §7.8.1): the snapshot and its recovery are one step."""
 
 import asyncio
+import json
 import logging
-from dataclasses import replace
+import sqlite3
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -309,6 +311,53 @@ async def test_a_round_reopens_one_session_at_a_time(world):
     await settle(*actors)
     assert world.backend.open_session.await_count == 3 and peak == 1
     assert all(actor.ready for actor in actors)
+
+
+async def test_a_reopen_that_changes_nothing_writes_nothing(world):
+    """#1788: each start wrote every session the VM ever had, a flush of the disk each, in the
+    event loop, while the first message waited. By the count of the rows written."""
+    actors = [await world.make(f"s{i}") for i in range(3)]
+    world.backend.open_session.side_effect = lambda native, spec: info(world, native)
+    written = [world.store.db.total_changes]
+    for _ in range(2):  # the first writes the settings in full, which the fixture's rows lack
+        request = Reopen()
+        for actor in actors:
+            actor.ready = False
+            actor.put(request)
+        await settle(*actors)
+        written.append(world.store.db.total_changes)
+    assert written[1] - written[0] == 3 and written[2] == written[1]
+    assert all(actor.ready for actor in actors) and world.backend.open_session.await_count == 6
+
+
+async def test_a_reopen_repairs_a_row_whose_write_failed(world, monkeypatch):
+    """#1788: what is compared is the store's row, never the actor's copy, which `state` changes
+    first: after a write that failed (a full disk), the copy says what the reopen would write, and
+    the store something else."""
+    actor = await world.make("a", state="error")
+    settings = t.SessionSettings(model="gpt-x")
+
+    def full(*args, **values):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(world.store, "update", full)
+        for values in ({"state": "idle"}, {"settings_json": json.dumps(asdict(settings))}):
+            with pytest.raises(sqlite3.OperationalError):
+                actor.state(**values)
+    (row,) = world.store.rows("sessions", id="a")
+    assert actor.row["state"] == "idle" and (row["state"], row["settings_json"]) == ("error", "{}")
+
+    world.backend.open_session.side_effect = lambda native, spec: replace(
+        info(world, native), settings=spec.settings
+    )
+    written = world.store.db.total_changes
+    actor.put(Reopen())
+    await settle(actor)
+    (row,) = world.store.rows("sessions", id="a")
+    assert row["state"] == "idle" and row["settings_json"] == actor.row["settings_json"]
+    assert json.loads(row["settings_json"])["model"] == "gpt-x"
+    assert world.store.db.total_changes - written == 2
 
 
 async def test_reopen_skips_readonly_and_detached_sessions(world):

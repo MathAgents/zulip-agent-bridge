@@ -281,6 +281,10 @@ def test_rollout_vm_sequence_and_quoting(out_dir, monkeypatch):
         "/home/agent/.config/zab/codex.zuliprc && "
     ) in remotes[2]
     assert remotes[2].endswith(f"{STAGING}/claude.zuliprc /home/agent/.config/zab/claude.zuliprc")
+    # Claude Code told to keep its transcripts (#1811), as root, before the new bridge starts one
+    assert remotes.pop(3) == "cd / && sudo /usr/bin/python3 -I - --keep-transcripts"
+    sent = [s for c, s in zip(runner.calls, runner.stdins, strict=True) if s is not None]
+    assert sent == [(pathlib.Path(pc.__file__).parent / "trust_fix_remote.py").read_text()]
     # the upgrade runs as agent from / (ssh starts in the unreadable /home/ubuntu; round 3)
     assert remotes[3] == (
         "sudo -u agent -H bash -lc 'cd / && /home/agent/.local/bin/uv tool install --force "
@@ -545,7 +549,7 @@ def test_rollout_vm_with_wheel_quotes_the_path(out_dir, tmp_path):
     scps = [c for c in runner.calls if c[0] == "scp" and c[-2].endswith(".whl")]
     assert scps[-1][-2] == str(wheel)
     assert scps[-1][-1] == f"ubuntu@{ALICE}:{STAGING}/zulip agent-0.1.0rc1-py3-none-any.whl"
-    upgrade = runner.remotes(ALICE)[3]
+    upgrade = runner.remotes(ALICE)[4]
     quoted = shlex.quote(f"{STAGING}/zulip agent-0.1.0rc1-py3-none-any.whl")
     inner = shlex.quote(f"cd / && /home/agent/.local/bin/uv tool install --force {quoted}")
     assert upgrade == f"sudo chmod 0644 {quoted} && sudo -u agent -H bash -lc {inner}"
@@ -554,6 +558,41 @@ def test_rollout_vm_with_wheel_quotes_the_path(out_dir, tmp_path):
         f"cd / && /home/agent/.local/bin/uv tool install --force {quoted}"
     )
     assert "git+" not in upgrade
+
+
+@pytest.mark.parametrize(
+    ("line", "err", "note"),
+    [
+        ("kept 3650 days, current", "", None),
+        ("kept 3650 days from now on (cleanupPeriodDays was unset)", "", ""),
+        (
+            "FAILED: /etc/claude-code/managed-settings.json left as it is: not a regular file",
+            "",
+            "",
+        ),
+        ("", "sudo: a password is required", "FAILED: sudo: a password is required"),
+        ("", "", "FAILED: no answer"),
+    ],
+)
+def test_the_transcripts_step_notes_what_it_did_and_never_fails_a_row(out_dir, line, err, note):
+    """#1811: quiet where the key was there already; a change or a failure is a note of a row that
+    is `ok` all the same, and the release goes in after it."""
+
+    class Vm(FakeRunner):
+        def __call__(self, argv, **kw):
+            res = super().__call__(argv, **kw)
+            if argv[-1] != pc.TRANSCRIPTS_CMD:
+                return res
+            failed = not line or line.startswith("FAILED")
+            said = f"another line\nclaude transcripts: {line}\n" if line else "another line\n"
+            return ac.RunResult(int(failed), said, err)
+
+    runner = Vm()
+    result = pc.rollout_vm(ALICE_ROW, pc.Options(tag="v0.2.28", out_dir=out_dir), runner)
+    assert result.ok and not result.failures
+    assert result.notes == ([] if note is None else [f"claude transcripts: {note or line}"])
+    remotes = runner.remotes(ALICE)
+    assert " tool install --force " in remotes[remotes.index(pc.TRANSCRIPTS_CMD) + 1]
 
 
 def test_a_tag_installs_from_zab_repo_or_else_the_public_repository(out_dir, monkeypatch):
@@ -569,7 +608,7 @@ def test_a_tag_installs_from_zab_repo_or_else_the_public_repository(out_dir, mon
     assert pc.rollout_vm(row, pc.Options(tag="v9.9.9", out_dir=out_dir), runner).ok
     assert (
         "uv tool install --force git+https://git.example.org/fork/zab@v9.9.9"
-        in (runner.remotes(ALICE)[3])
+        in (runner.remotes(ALICE)[4])
     )
 
 
@@ -837,8 +876,8 @@ def test_main_dry_run_contacts_nothing(roster, out_dir, monkeypatch, capsys):
         f"dry-run alice ({ALICE}): owner check; staging dir; idle-stop hold; scp config.toml "
         "alice/codex.zuliprc alice/claude.zuliprc agent-instructions.md agent_instructions.py "
         "tools_list.py tools-nt-agents-2026-v3.json sage_wrapper.py sage apt_repair.py; keys; "
-        "zab installed; config installed; service install + doctor; sage wrapper; "
-        "tools list; "
+        "claude transcripts; zab installed; config installed; service install + doctor; "
+        "sage wrapper; tools list; "
         "apt source; agent instructions; "
         "scp warm_cache.py zab-warm-cache.service; warm-up on; staging removed; "
         "hold released"

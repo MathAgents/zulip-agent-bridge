@@ -2335,10 +2335,10 @@ class ClaudeBackend:
             session_id = self._aliases[session_id]
         return session_id
 
-    async def lookup_session(self, native_id: str) -> SessionInfo | None:
+    async def lookup_session(self, native_id: str, turn: str | None = None) -> SessionInfo | None:
         """The transcript of `native_id` in any configured account, as a `SessionInfo` with the
         account and cwd it records; None when no account has one. Nothing is opened or created,
-        so `!attach ID` can refuse an unknown id (§9.8; issue #36)."""
+        so `!attach ID` can refuse an unknown id (§9.8; issue #36). No caller gives a `turn`."""
         self._require_up()
         native_id = self._resolve(native_id)
         session = self._sessions.get(native_id)
@@ -2388,7 +2388,7 @@ class ClaudeBackend:
             find_transcript, parent.config_dir, parent.native_id, parent.cwd
         )
         if transcript is None:
-            raise ValueError("There is no completed turn to fork from yet.")
+            raise ValueError("Claude has no completed turn on record here to fork from yet.")
         # The boundary, with no await between this check and the size (codex round 3 on #227):
         # a running turn's start size; else the file as it is, which a turn that is starting
         # can't have grown yet, since its process only starts after it records that same size.
@@ -2416,7 +2416,7 @@ class ClaudeBackend:
         if not await asyncio.to_thread(
             write_fork_copy, transcript, limit, parent.cwd, spec.cwd, dest
         ):
-            raise ValueError("There is no completed turn to fork from yet.")
+            raise ValueError("Claude has no completed turn on record here to fork from yet.")
         child = _Session(
             native_id=child_id,
             cwd=spec.cwd,
@@ -2554,11 +2554,14 @@ class ClaudeBackend:
         turn_id = new_turn_id(session_id)
         session.turn_id = turn_id
         session.task = asyncio.create_task(
-            self._run(session, turn_id, turn_input.text), name=f"claude-turn-{turn_id}"
+            self._run(session, turn_id, turn_input.text, turn_input.if_lost),
+            name=f"claude-turn-{turn_id}",
         )
         return turn_id
 
-    async def _run(self, session: _Session, turn_id: str, text: str) -> None:
+    async def _run(self, session: _Session, turn_id: str, text: str, if_lost: str = "") -> None:
+        """The turn, from its process's start to its events. With `if_lost` the session has had a
+        conversation: without its transcript, `if_lost` comes first in the prompt (#1811)."""
         from zab.backends.claude_stream import StreamParser, run_parsed_turn
 
         # One snapshot for the argv and for what the turn reports: a `!model`/`!effort` during
@@ -2608,10 +2611,12 @@ class ClaudeBackend:
         def on_start(turn: ClaudeTurn) -> None:
             holder.append(turn)
             session.turn = turn
+            parser.lost = gone  # for `TurnStarted`, once the process exists
             if session.interrupting:  # stop or shutdown asked before the process existed
                 session.stop_task = asyncio.create_task(turn.interrupt())
 
         lost_before = 0  # steers written to a try that lost the refresh race: never taken in
+        prompt, gone = text, False
         auth = self._auth.setdefault(session.config_dir, _AuthState())
         logins = auth.logins  # a `!login` completed during the turn: its model isn't kept
         release_auth = _no_op
@@ -2636,6 +2641,12 @@ class ClaudeBackend:
                     for ev in parser.finish(None, "stopped before the process started"):
                         await on_event(ev)
                     return
+                if if_lost and not resume and session.fork_from is None:
+                    # Kept for the next try, which resumes what this one wrote, these words too
+                    prompt, gone = if_lost + text, True
+                    log.warning("claude: turn %s: the session's transcript is gone", turn_id)
+                if stream_input is not None:
+                    stream_input.prompt = prompt
                 argv = build_argv(
                     self.config,
                     settings,
@@ -2659,7 +2670,7 @@ class ClaudeBackend:
                     argv,
                     env=env,
                     cwd=session.cwd,
-                    prompt=text,
+                    prompt=prompt,
                     parser=parser,
                     on_event=on_event,
                     on_raw=raw_log,
@@ -3102,7 +3113,7 @@ class ClaudeBackend:
         # the session's first turn is running: its transcript holds no ended turn yet
         first = session.busy and session.turn_start_size == 0 and session.fork_from is None
         if source is None or first:
-            raise ValueError("There is no completed turn to ask about yet.")
+            raise ValueError("Claude has no completed turn on record here to ask about yet.")
         argv = build_side_argv(
             self.config,
             session.settings,

@@ -346,6 +346,7 @@ else
 fi
 check bash -c '/opt/certbot/bin/certbot --help all | grep -q -- --ip-address'
 check bash -c 'jq -e ".disableClaudeAiConnectors == true" /etc/claude-code/managed-settings.json'
+check bash -c 'jq -e ".cleanupPeriodDays == 3650" /etc/claude-code/managed-settings.json'
 # #882, as build.sh's: Claude Code's own CA list is the system store, which agent reads; neither
 # SSL_CERT_FILE nor CODEX_CA_CERTIFICATE is set for agent (each one set is named).
 managed=/etc/claude-code/managed-settings.json

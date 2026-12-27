@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from websockets.asyncio.client import unix_connect
+from websockets.exceptions import ConnectionClosed
 
 from zab import __version__
 from zab.core.types import BackendUnavailable
@@ -36,8 +37,12 @@ METHODS = frozenset(
         "thread/loaded/list",
         "thread/turns/list",
         "thread/items/list",  # a side question: the running turn so far (#716)
-        "thread/unsubscribe",  # a side question: its ephemeral fork, once answered (#716)
-        "mcpServerStatus/list",  # a side question: its fork's MCP servers are off (#716)
+        # a side question: its ephemeral fork, once answered (#716); and a thread not loaded as the
+        # bridge would (`CodexBackend._leave`, #1794)
+        "thread/unsubscribe",
+        # a side question: its fork's MCP servers are off (#716); and who loaded a thread
+        # (`CodexBackend._loaded_with`, #1794)
+        "mcpServerStatus/list",
         "thread/name/set",
         "turn/start",
         "turn/steer",
@@ -190,12 +195,18 @@ class CodexRpc:
         payload = json.dumps(message)
         if self.trace:
             self.trace("send", message)
-        async with self.send_lock:
-            if self.socket:
-                await self.socket.send(payload)
-            elif self.process and self.process.stdin:
-                self.process.stdin.write((payload + "\n").encode())
-                await self.process.stdin.drain()
+        try:
+            async with self.send_lock:
+                if self.socket:
+                    await self.socket.send(payload)
+                elif self.process and self.process.stdin:
+                    self.process.stdin.write((payload + "\n").encode())
+                    await self.process.stdin.drain()
+        except (ConnectionClosed, OSError) as exc:
+            # The connection ended and `_read` hasn't said so yet. It is the backend that is down,
+            # not the caller's session that failed: as for a request that waits for its answer
+            # then (#1794: a round's reopen put its session in `error`)
+            raise BackendUnavailable("Codex disconnected") from exc
 
     async def call(
         self,

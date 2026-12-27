@@ -3,13 +3,17 @@
 The jobs come through the bridge's `JobControl`; here a fake, which keeps each session's
 running jobs and records the stops it was asked for."""
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 from test_bridge import bridge as bridge
 from test_bridge import user_message
 
 from zab.core import types as t
-from zab.core.commands import NO_TURN, UNKNOWN
+from zab.core.commands import NO_TURN, STOPPED_AGAIN, UNKNOWN
 from zab.core.jobcontrol import NO_JOBS, RunningJob, keeps_running, span, stop_target, stopped
+from zab.core.session import StopTimeout
 
 pytestmark = pytest.mark.integration
 NOW = 1_800_000_000.0
@@ -174,6 +178,23 @@ async def test_stop_during_a_turn_stops_the_turn_and_names_the_jobs(bridge):
     assert jobs.stops == []
     if actor.stop_timer:
         actor.stop_timer.cancel()
+
+
+async def test_a_second_stop_after_an_unconfirmed_one_names_the_jobs(bridge):
+    b, fake, backend = bridge
+    jobs = FakeJobs()
+    await user_message(b, fake, "@**Test Bot** begin")
+    actor = b.actors["native"]
+    actor.jobs = jobs
+    jobs.add(actor.row["id"], "rank-search", 41)
+    turn_id = actor.turn["native_turn_id"]
+    actor.put(StopTimeout(turn_id))
+    await actor.inbox.join()
+    backend.open_session = AsyncMock(return_value=SimpleNamespace(active_turn_id=turn_id))
+    await user_message(b, fake, "!stop")
+    backend.interrupt.assert_awaited_once()
+    assert last(fake) == STOPPED_AGAIN + "\n" + keeps_running(jobs.running(actor.row["id"]))
+    assert jobs.stops == []
 
 
 async def test_stop_without_jobs_answers_as_before(bridge):

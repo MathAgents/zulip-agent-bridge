@@ -42,7 +42,7 @@ async def bridge(tmp_path):
         settings=t.SessionSettings(),
         resume_hint="codex resume native",
     )
-    backend.lookup_session.side_effect = lambda sid: backend.create_session.return_value
+    backend.lookup_session.side_effect = lambda sid, turn=None: backend.create_session.return_value
     backend.start_turn.side_effect = ["turn1", "turn2"]
     manager = AsyncMock()
     manager.prepare.return_value = t.PreparedWorkspace(
@@ -1268,7 +1268,7 @@ async def test_concrete_claude_attach_validates_transcript_and_account(bridge, t
 async def test_reattach_restart_preserves_a_running_turns_ownership(bridge, tmp_path, owned):
     """A turn that runs across a restart, begun while Codex could still ask (#1520): a request of
     the bridge's own is declined, and one of a terminal's turn is left to its terminal."""
-    from zab.backends.codex import CodexBackend
+    from zab.backends.codex import CodexBackend, load_mark
     from zab.core.recovery import session_spec
 
     b, fake, backend = bridge
@@ -1301,6 +1301,7 @@ async def test_reattach_restart_preserves_a_running_turns_ownership(bridge, tmp_
             {"config": {}},
             {"data": [], "nextCursor": None},
             {"thread": {"id": "native", "cwd": str(tmp_path)}},
+            {"data": [{"name": load_mark(session_spec(actor))}]},  # loaded as given (#1794)
             {"data": [{"id": "turn1", "status": "inProgress"}]},
         ]
         actor.backend = fresh

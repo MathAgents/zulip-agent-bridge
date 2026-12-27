@@ -177,8 +177,9 @@ class Runtime:
                         actor.put(event)
 
     async def finish_recovery(self, bridge: BotBridge, actors: list[SessionActor]) -> None:
-        for actor in actors:
-            await actor.inbox.join()
+        # side by side: each until its session has reopened, not until the end of what one of the
+        # first then does, such as a turn's wait for a Codex thread that closes (#1646)
+        await asyncio.gather(*(actor.inbox.join() for actor in actors))
         await detached.recover(bridge)
         await bridge.retry_renames()
         await bridge.recover_pending_creations()

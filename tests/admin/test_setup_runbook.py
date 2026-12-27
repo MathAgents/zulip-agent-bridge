@@ -378,7 +378,7 @@ def test_no_step_sends_the_organizer_to_the_e_mail_setting():
     ), listed
 
 
-# --------------------------------------------------- the whole document, on a v0.2.27 server
+# --------------------------------------------------- the whole document, on a v0.2.28 server
 
 #: The runbook's stand-ins, by a value each command of the test fleet takes (`FLEET`).
 STAND_INS = {
@@ -495,7 +495,7 @@ def rolled_out(tmp_path, vm: Vm):
            "zulip_user_id": "101", "ip": "198.51.100.1", "host": "ws-alice"}  # fmt: skip
     pin = PUSH.agent_clis.Pins(pins.CODEX_VERSION, pins.CODEX_PACKAGE_SHA256,
                                pins.CLAUDE_VERSION, pins.CLAUDE_SHA256)  # fmt: skip
-    opts = PUSH.Options(tag="v0.2.27", out_dir=tmp_path, agent_pins=pin, idle_stop_default=60,
+    opts = PUSH.Options(tag="v0.2.28", out_dir=tmp_path, agent_pins=pin, idle_stop_default=60,
                         lean_shared_default=True, has_waker={"alice": SPARE[0]})  # fmt: skip
     return PUSH.rollout_vm(row, opts, vm)
 
@@ -565,12 +565,12 @@ def test_step_10_reads_a_reruns_plan_as_the_bot_writes_it():
     assert planning._power("stopped") == "start, then stop" == planning.START_THEN_STOP
     assert planning._power("inactive") == "left running" and planning._power("unreachable") == "?"
     assert "`left running` or `start, then stop` under `power`" in step
-    image = f"{STATUS.MARK}VERSION\n0.2.27\n\n{STATUS.MARK}SERVICE\ninactive\n\n{STATUS.MARK}END\n"
+    image = f"{STATUS.MARK}VERSION\n0.2.28\n\n{STATUS.MARK}SERVICE\ninactive\n\n{STATUS.MARK}END\n"
     row = {"slug": "alice", "ip": "198.51.100.1"}
     read = STATUS.gather_vm(row, lambda argv, **kw: PUSH.RunResult(0, image, ""))
-    assert (read.bridge, read.zab_version, read.running_turns) == ("inactive", "0.2.27", None)
+    assert (read.bridge, read.zab_version, read.running_turns) == ("inactive", "0.2.28", None)
     assert planning._turns(read.running_turns, str) == "?"
-    assert "no configuration reads `inactive`, `0.2.27`, `?`" in step
+    assert "no configuration reads `inactive`, `0.2.28`, `?`" in step
     assert f"`{POWER.STOPPED_AGAIN}` under `power`" in step
     assert f"… {POWER.NOT_STOPPED_AGAIN.removeprefix('started, ')} (…): !stop <slug>" in step
 
@@ -670,7 +670,7 @@ def test_a_named_rollout_is_sent_again_by_its_names():
     """Step 10's `all` is the first rollout's, before anyone works there: a late joiner's (step
     19) never goes again as `all`, which would interrupt every participant's turns."""
     assert "is sent again with the same names, never as `all`" in section("### 10.", "### 11.")
-    row = "| `!rollout v0.2.27 <slugs>` |"
+    row = "| `!rollout v0.2.28 <slugs>` |"
     (named,) = [line for line in document().split("\n") if line.startswith(row)]
     assert "a rerun names the same `<slugs>`, never `all`" in named
     # and after step 7's refused row, whose text goes on with `all` (Codex on ed8ab25a)
@@ -690,7 +690,7 @@ def test_a_named_launch_is_sent_again_by_its_names(wheels):
     assert len(table) == 6, table
     fleet = replace(FLEET, workshop=replace(HARVARD, alerts_channel=44))
     for sent in table:  # each parses and builds, for the rows it names alone
-        sent = sent.replace("v0.2.27", "v0.2.2").replace("<slugs>", "alice bob")
+        sent = sent.replace("v0.2.28", "v0.2.2").replace("<slugs>", "alice bob")
         assert make(sent, fleet, wheels).targets == ("alice", "bob"), sent
 
 
@@ -827,7 +827,7 @@ def test_steps_10_and_11_quote_what_the_vms_run_with():
         return kept.on_vms({"vms": [{"slug": s, **vm} for s in ("alice", "bob")]}, ("alice", "bob"))
 
     fresh = seen(bridge="inactive")
-    (said,) = kept.overwritten(fresh, {}, {"rows": {}, "defaults": DEFAULTS}, release="v0.2.27")
+    (said,) = kept.overwritten(fresh, {}, {"rows": {}, "defaults": DEFAULTS}, release="v0.2.28")
     assert said.replace("alice, bob", "<every slug>") in lines, said
     record = {s: kept.written(None, {}, DEFAULTS, "P-9") for s in ("alice", "bob")}
     (said,) = kept.compared(seen(bridge="active", settings={"running": DEFAULTS}), record)

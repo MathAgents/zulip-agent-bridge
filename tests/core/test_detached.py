@@ -26,19 +26,27 @@ async def detach(bridge, fake, *, forget=True):
     return actor, turn
 
 
+def listed(backend, **turn) -> t.SessionInfo:
+    """What the list of the thread's turns says of the one asked for (`lookup_session`): by
+    default, that it runs."""
+    turn = turn or {"active_turn_id": "turn1"}
+    info = replace(backend.create_session.return_value, **turn)
+    backend.lookup_session.side_effect = lambda sid, turn=None: info
+    return info
+
+
 @pytest.mark.parametrize("state", ["completed", "interrupted", "running", "unavailable"])
 async def test_recovery_settles_detached_rows_without_posting(bridge, state):
     b, fake, backend = bridge
     actor, turn = await detach(b, fake)
-    info = replace(backend.create_session.return_value)
-    if state == "running":
-        info.active_turn_id = "turn1"
+    backend.lookup_session.reset_mock()
+    if state in ("running", "unavailable"):
+        backend.open_session.return_value = listed(backend)
     elif state == "completed":
-        info.last_turn = t.TurnSummary(turn_id="turn1", status=t.TurnStatus.COMPLETED)
+        last = t.TurnSummary(turn_id="turn1", status=t.TurnStatus.COMPLETED)
+        listed(backend, last_turn=last)
     if state == "unavailable":
         backend.open_session.side_effect = t.BackendUnavailable("offline")
-    else:
-        backend.open_session.return_value = info
     messages = dict(fake.messages)
     runtime = Runtime.__new__(Runtime)
     await runtime.finish_recovery(b, [])
@@ -47,6 +55,10 @@ async def test_recovery_settles_detached_rows_without_posting(bridge, state):
     assert (row["ended_at"] is None) == (state in ("running", "unavailable"))
     assert b.store.rows("sessions", id=actor.row["id"])[0]["state"] == "detached"
     assert fake.messages == messages
+    # before the open, which only a turn that runs needs, and after it
+    reads = [call.args for call in backend.lookup_session.await_args_list]
+    assert reads == [("native", "turn1")] * (1 + (state == "running"))
+    assert backend.open_session.await_count == (state in ("running", "unavailable"))
     backend.interrupt.assert_not_awaited()
     if state == "running":
 
@@ -69,6 +81,7 @@ async def test_a_detached_turns_refused_reopen_is_named_in_the_log(bridge, caplo
     refused = RpcError({"code": -32603, "message": "error resuming thread: no"})
     refused.method = "thread/resume"
     backend.open_session.side_effect = refused
+    listed(backend)
     await detached.recover(b)
     assert b.store.rows("turns", id=turn["id"])[0]["state"] == "running"
     named = "RpcError method=thread/resume code=-32603: error resuming thread: no"
@@ -79,8 +92,9 @@ async def test_damaged_settings_of_a_detached_session_dont_end_the_recovery(brid
     """#1628, Codex on #1739: a turn ran when its session was detached. Its settings, read for the
     query, ended the bot's recovery at each start, before its renames, its new topics cut short, its
     forks and its missed reactions, and `Runtime.close` raised that before it closed a bridge."""
-    b, fake, _ = bridge
+    b, fake, backend = bridge
     actor, turn = await detach(b, fake)
+    listed(backend)  # one that has ended is settled without them
     b.store.update("sessions", {"id": actor.row["id"]}, settings_json="{")
     await Runtime.__new__(Runtime).finish_recovery(b, [])
     assert b.store.rows("turns", id=turn["id"])[0]["state"] == "running"
@@ -128,6 +142,7 @@ async def test_detached_actor_recovery_does_not_adopt_a_later_terminal_turn(brid
     assert b.store.rows("turns", id=turn["id"])[0]["state"] == "interrupted"
     assert actor.turn is None and not actor.slot_owned
     assert fake.messages == messages
+    backend.open_session.assert_not_awaited()  # its actor had settled it by then
 
 
 @pytest.mark.parametrize("live_child", [False, True])
@@ -160,11 +175,14 @@ async def test_recovery_uses_the_current_peer_owner_settings(bridge):
     # The old detached row still records the original settings.
     b.actors.pop("native")
     actor.row = actor.row | {"settings_json": json.dumps({"model": "current-owner-model"})}
-    b.peers.append(SimpleNamespace(bot=b.bot, actors={"native": actor}))
-    backend.open_session.return_value = replace(
-        backend.create_session.return_value,
-        last_turn=t.TurnSummary(turn_id="turn1", status=t.TurnStatus.COMPLETED),
-    )
+    b.peers.append(SimpleNamespace(bot=b.bot, actors={"native": actor}, attaching={}))
+    listed(backend)
+
+    async def opened(*args):  # and ends before the open has read it
+        last = t.TurnSummary(turn_id="turn1", status=t.TurnStatus.COMPLETED)
+        return listed(backend, active_turn_id=None, last_turn=last)
+
+    backend.open_session.side_effect = opened
     try:
         await detached.recover(b)
         assert backend.open_session.call_args.args[1].settings.model == "current-owner-model"

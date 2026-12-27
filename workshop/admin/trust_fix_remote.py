@@ -70,6 +70,11 @@ removed before the lock goes, by this process alone.
 
 The last line printed is a JSON object: each step's outcome, the check's lines, `left`, and
 `ok`, whether the check passed but for what is left.
+
+**`--keep-transcripts`** is a rollout's step, not one of the trust fix's (#1811;
+`push_config.transcripts_step`): `cleanupPeriodDays` in the same managed settings, by step 5's
+code and under the same lock, and nothing else (`keep_transcripts`). The trust fix itself neither
+sets nor checks that key: every release rollout does.
 """
 
 import base64
@@ -79,6 +84,7 @@ import json
 import os
 import platform
 import pwd
+import stat
 import subprocess
 import sys
 import tarfile
@@ -127,6 +133,10 @@ VERSION_PY = "import importlib.metadata as m; print(m.version('certifi'))"
 MANAGED = Path("/etc/claude-code/managed-settings.json")
 CERT_STORE, UPDATES = "CLAUDE_CODE_CERT_STORE", "DISABLE_UPDATES"
 WANTED = {CERT_STORE: "system", UPDATES: "1"}
+#: `--keep-transcripts` (#1811): the days after which Claude Code deletes a transcript, 30 unless
+#: set, as build.sh and the first boot set them.
+KEEP, CLEANUP, KEEP_DAYS = "--keep-transcripts", "cleanupPeriodDays", 3650
+TRANSCRIPTS = "claude transcripts: "  # its line's start
 #: As agent: a certificate in the system bundle, and hashed ones beside it. The image's smoke
 #: test runs the same (build.sh's `SYSTEM_STORE`).
 AGENT_READS_STORE = (
@@ -376,11 +386,9 @@ def env_shown(data: dict | None, key: str) -> str:
 
 def step_claude(apply: bool) -> str:
     """Step 5: `WANTED` in the managed settings' `env`, CLAUDE_CODE_CERT_STORE=system (#882) and
-    DISABLE_UPDATES=1 (#1413), every other key kept, the file replaced whole (0644, root's); a
-    file that isn't valid is left as it is. The cell is CLAUDE_CODE_CERT_STORE's, then, only
-    where DISABLE_UPDATES has to change, `; DISABLE_UPDATES …`.
-    The new file is written beside it under a fixed name, created afresh: a leftover there, a
-    link included, is removed first and never followed."""
+    DISABLE_UPDATES=1 (#1413), every other key kept (`write_managed`); a file that isn't valid is
+    left as it is. The cell is CLAUDE_CODE_CERT_STORE's, then, only where DISABLE_UPDATES has to
+    change, `; DISABLE_UPDATES …`."""
     try:
         data = managed_settings()
     except ValueError as exc:
@@ -395,7 +403,19 @@ def step_claude(apply: bool) -> str:
         return cell if updates_ok else f"{cell}; {UPDATES} {updates}: would set 1"
     data = data or {}
     data.setdefault("env", {}).update(WANTED)
-    MANAGED.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    write_managed(data)
+    now = managed_settings()
+    cell = "system, current" if store_ok else f"{store} -> {env_shown(now, CERT_STORE)}"
+    return cell if updates_ok else f"{cell}; {UPDATES} {updates} -> {env_shown(now, UPDATES)}"
+
+
+def write_managed(data: dict) -> None:
+    """DATA as the managed settings, the file replaced whole (0644, root's). The new file is
+    written beside it under a fixed name, created afresh: a leftover there, a link included, is
+    removed first and never followed."""
+    if not MANAGED.parent.is_dir():
+        MANAGED.parent.mkdir(mode=0o755, parents=True)
+        MANAGED.parent.chmod(0o755)  # whatever the umask: agent's `claude` reads the file
     new = MANAGED.with_name(f"{MANAGED.name}.new")
     try:
         new.unlink()  # a killed run's, or anything else's: removed, not written through
@@ -408,9 +428,31 @@ def step_claude(apply: bool) -> str:
         os.fchmod(f.fileno(), 0o644)  # whatever the umask
         os.fsync(f.fileno())
     new.replace(MANAGED)  # whole, as Claude Code reads it
-    now = managed_settings()
-    cell = "system, current" if store_ok else f"{store} -> {env_shown(now, CERT_STORE)}"
-    return cell if updates_ok else f"{cell}; {UPDATES} {updates} -> {env_shown(now, UPDATES)}"
+
+
+def keep_transcripts() -> str:
+    """`--keep-transcripts` (#1811): `KEEP_DAYS` in the managed settings, every other key kept; a
+    missing file created; under LOCK, since a trust fix may be rewriting the same file. What isn't
+    a regular file with a JSON object is left as it is, a link too, which somebody put there. The
+    line says what the file had, or `FAILED: ` and why nothing was set."""
+    if take_lock() is None:
+        return "FAILED: a trust fix is running on this VM"
+    try:
+        # before the read, which would wait on a named pipe for ever, the lock held
+        if os.path.lexists(MANAGED) and not stat.S_ISREG(MANAGED.lstat().st_mode):
+            raise ValueError("not a regular file")
+        data = managed_settings()
+    except ValueError as exc:
+        return f"FAILED: {MANAGED} left as it is: {exc}"
+    have = (data or {}).get(CLEANUP)
+    # a longer period is somebody's own, `9999.0` too; Python reads `Infinity`, which isn't JSON
+    if isinstance(have, int | float) and have >= KEEP_DAYS and have % 1 == 0:
+        return f"kept {int(have)} days, current"
+    write_managed({**(data or {}), CLEANUP: KEEP_DAYS})
+    if data is None:  # the image writes it: its other keys are missing there too
+        return f"kept {KEEP_DAYS} days from now on (there was no {MANAGED.name})"
+    was = "unset" if have is None else json.dumps(have)[:40]
+    return f"kept {KEEP_DAYS} days from now on ({CLEANUP} was {was})"
 
 
 def check_claude() -> tuple[str, bool]:
@@ -543,8 +585,12 @@ def take_lock() -> int | None:
 
 
 def main(argv: list[str]) -> int:
+    if argv == [KEEP]:  # a rollout's, which holds idle stop itself (`HOLDING` stays False)
+        said = guarded(keep_transcripts)
+        print(TRANSCRIPTS + said)
+        return int(said.startswith("FAILED: "))
     if argv not in ([], ["--apply"], ["--apply", PIPS]):
-        print(f"usage: trust_fix_remote.py [--apply [{PIPS}]]", file=sys.stderr)
+        print(f"usage: trust_fix_remote.py [--apply [{PIPS}] | {KEEP}]", file=sys.stderr)
         return 2
     apply = "--apply" in argv
     if (lock := take_lock()) is None:  # a dry run too: it would read stores being changed

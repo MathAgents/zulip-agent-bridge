@@ -154,7 +154,7 @@ MANAGED_LOOK = f"sudo cat {MANAGED}"
 MANAGED_IMAGE = (
     '{"env": {"DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1",'
     ' "CLAUDE_CODE_CERT_STORE": "system"},'
-    ' "disableClaudeAiConnectors": true}'
+    ' "disableClaudeAiConnectors": true, "cleanupPeriodDays": 3650}'
 )
 MANAGED_PUT = f"echo '{MANAGED_IMAGE}' | sudo install -m 0644 /dev/stdin {MANAGED}"
 #: A token in a conda channel's URL (`…/t/<token>/…`), which a conda error can quote.

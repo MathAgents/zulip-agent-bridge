@@ -146,6 +146,11 @@ class UserInput:
     client_id: str  # uuid4 chosen by the core; Codex echoes it as clientId (§8.6)
     attachments: list[Attachment] = field(default_factory=list)
     sender: str = ""  # display name of the Zulip sender
+    # Issue #1811: what to tell the agent before `text` if its own record of the conversation is
+    # gone when the turn starts; "" where the core knows of no completed turn, so that a missing
+    # record is no loss. A backend that then starts afresh puts it first and sets
+    # `TurnStarted.lost`; one that never does (Codex) ignores it, as `steer` does.
+    if_lost: str = ""
 
 
 # ---------------------------------------------------------------------------- items and results
@@ -275,6 +280,9 @@ class TurnStarted(BackendEvent):
     model: str | None = None
     effort: str | None = None  # None = unknown default, not an inferred numeric level
     effort_supported: bool | None = None  # False omits effort; None means unknown
+    # The agent's record of the conversation is gone, so the turn starts afresh, its prompt
+    # with the input's `if_lost` first (#1811)
+    lost: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -476,11 +484,15 @@ class Backend(Protocol):
         """
         ...
 
-    async def lookup_session(self, native_id: str) -> SessionInfo | None:
+    async def lookup_session(self, native_id: str, turn: str | None = None) -> SessionInfo | None:
         """Find a native session in the backend's own records (rollouts, transcripts) without
         opening or creating anything: its real cwd and account, plus preview and last turn
         when known. None when no record exists, so `!attach ID` can refuse an unknown id
         instead of binding a fresh session to the topic (§8.7, §9.8).
+
+        `turn`, which the core gives for a Codex session alone (§7.8.1): the id of the turn to
+        report, however many came after it, as `active_turn_id` while it may still run, else as
+        `last_turn`; neither where the session doesn't have it.
         """
         ...
 

@@ -157,6 +157,93 @@ needs_gnu = pytest.mark.skipif(
 )
 
 
+PARI = "https://pari.math.u-bordeaux.fr/pub/pari"
+
+
+@needs_gnu
+@pytest.mark.parametrize(
+    ("answers", "asked", "source"),
+    [
+        ({"unix": "pinned"}, 1, "unix"),
+        ({"debian": "pinned"}, 3, "debian"),  # PARI's site doesn't answer
+        ({"unix": "wrong", "snapshot": "pinned"}, 4, "snapshot"),
+        ({"unix": "wrong", "OLD": "wrong", "debian": "wrong"}, 4, None),
+    ],
+)
+def test_paris_source_comes_from_the_first_site_that_has_the_pinned_file(
+    tmp_path, answers, asked, source
+):
+    """#1789: step 3's own call of `fetch_checked`, with a stand-in curl whose sites each serve
+    the pinned file, serve another, or don't answer (curl's exit 28). PARI's site is asked first
+    and Debian's snapshot last, each with a bound on the connection attempt; a wrong file is named
+    with its SHA-256 and the next site asked; and where no site has the pinned file, the build
+    stops with both digests and every URL, before anything uses what came."""
+    text = BUILD_SH.read_text()
+    (url,) = re.findall(r'^PARI_URL="(.*)"$', text, re.M)
+    assert url == PARI
+    start = text.index('fetch_checked "$PARI_SHA256"')
+    call = text[start : text.index("  tar -xzf", start)]
+    sites = tmp_path / "sites"
+    sites.mkdir()
+    for site, what in answers.items():
+        (sites / site).write_text(what if what == "pinned" else f"an error page of {site}")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "curl").write_text(
+        '#!/bin/bash\necho "$*" >> "$CURL_LOG"\nurl= out=\n'
+        "while [ $# -gt 0 ]; do\n"
+        "  case $1 in -o) out=$2; shift ;; https://*) url=$1 ;; esac; shift\ndone\n"
+        "case $url in */unix/*) site=unix ;; */OLD/*) site=OLD ;; *//deb.*) site=debian ;;\n"
+        "  *) site=snapshot ;; esac\n"
+        '[ -e "$SITES/$site" ] || exit 28\ncat "$SITES/$site" > "$out"\n'
+    )
+    (stubs / "curl").chmod(0o755)
+    pin = hashlib.sha256(b"pinned").hexdigest()
+    res = subprocess.run(  # noqa: S603
+        ["bash", "-c", f"set -euo pipefail\n{fetch_checked()}\n{call}\ntouch used\n"],  # noqa: S607
+        cwd=tmp_path,
+        env={
+            "PATH": f"{stubs}:/usr/bin:/bin",
+            "CURL_LOG": str(tmp_path / "curl.log"),
+            "SITES": str(sites),
+            "src": str(tmp_path),
+            "PARI_URL": PARI,
+            "PARI_VERSION": "2.17.4",
+            "PARI_SHA256": pin,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    urls = [
+        f"{PARI}/unix/pari-2.17.4.tar.gz",
+        f"{PARI}/OLD/2.17/pari-2.17.4.tar.gz",
+        "https://deb.debian.org/debian/pool/main/p/pari/pari_2.17.4.orig.tar.gz",
+        "https://snapshot.debian.org/archive/debian/20261224T000000Z/pool/main/p/pari/"
+        "pari_2.17.4.orig.tar.gz",
+    ]
+    calls = (tmp_path / "curl.log").read_text().splitlines()
+    assert [re.findall(r"https://\S+", c) for c in calls] == [[u] for u in urls[:asked]]
+    assert all(" --connect-timeout 20 " in c and " --retry 5 " in c for c in calls)
+    wrong = {
+        site: hashlib.sha256(f"an error page of {site}".encode()).hexdigest()
+        for site, what in answers.items()
+        if what == "wrong"
+    }
+    for site, digest in wrong.items():
+        named = f"{urls[['unix', 'OLD', 'debian'].index(site)]}: another file, SHA-256 {digest}"
+        assert f"{named}, expected {pin}\n" in res.stderr
+    if source:
+        assert res.returncode == 0, res.stderr
+        assert (tmp_path / "pari-2.17.4.tar.gz").read_text() == "pinned"
+        assert (tmp_path / "used").exists() and "mismatch" not in res.stderr
+    else:
+        assert res.returncode == 1 and not (tmp_path / "used").exists()
+        last = res.stderr.splitlines()[-1]
+        assert last.startswith("checksum mismatch or download failed: " + " ".join(urls))
+        assert last.endswith(f"SHA-256 {wrong['debian']}, expected {pin}")
+
+
 @needs_gnu
 def test_step_4_places_the_checked_uv_and_runs_no_other(tmp_path):
     """Step 4 downloads the pin's tarball alone, and places its `uv` and `uvx`, mode 0755, over

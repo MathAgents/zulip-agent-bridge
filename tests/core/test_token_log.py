@@ -14,6 +14,7 @@ import pytest
 from test_bridge import bridge as bridge
 from test_bridge import user_message
 from test_completion_delivery import restarted
+from test_detached import listed
 from test_session import actor as actor
 from test_session import refuse_first, send
 from test_store import store_757
@@ -160,6 +161,55 @@ async def test_a_detached_sessions_turn_is_counted_once_by_its_actor(bridge):
     assert held.row["state"] == "detached"
     assert b.store.rows("turns")[0]["state"] == "completed"
     assert last_hour(b.store)["claude"] == ONE
+
+
+async def test_a_detached_turn_that_a_look_settles_first_is_counted_at_its_end(bridge):
+    """The list of the thread's turns can show the end before Codex tells it (#1802, Codex round 1
+    on #1804): the look, which has no counts, clears the actor's turn, and the end comes then."""
+    b, fake, backend = bridge
+    backend.kind = "codex"
+    await user_message(b, fake, "@**Test Bot** begin")
+    await user_message(b, fake, "!detach")
+    listed(backend, last_turn=t.TurnSummary(turn_id="turn1", status=t.TurnStatus.COMPLETED))
+    await detached.recover(b, again=True)
+    held = b.actors["native"]
+    assert held.turn is None and last_hour(b.store)["codex"]["turns"] == 0
+    for _ in range(2):
+        detached.completed(b, ended())
+        held.put(ended())
+    await held.inbox.join()
+    assert last_hour(b.store)["codex"] == ONE
+
+
+async def test_a_count_that_fails_beside_a_detached_sessions_actor_is_the_actors(
+    bridge, monkeypatch
+):
+    """The pump counts first (above): the store's error there would end it, and the bridge with it
+    (Codex round 2 on #1804). The actor gets the end all the same, and counts the turn."""
+    b, fake, backend = bridge
+    backend.kind = "codex"
+    await user_message(b, fake, "@**Test Bot** begin")
+    await user_message(b, fake, "!detach")
+    held, real, failed = b.actors["native"], b.store.set, []
+
+    def once(key, value):
+        if key.startswith("turn_tokens:") and not failed:
+            failed.append(key)
+            raise sqlite3.OperationalError("disk I/O error")
+        real(key, value)
+
+    monkeypatch.setattr(b.store, "set", once)
+    runtime = Runtime.__new__(Runtime)
+    runtime.bridges = [b]
+
+    async def events():
+        yield ended()
+
+    backend.events = events
+    await runtime.pump("codex", backend)
+    await held.inbox.join()
+    assert failed and b.store.rows("turns")[0]["state"] == "completed"
+    assert last_hour(b.store)["codex"] == ONE
 
 
 async def test_a_turn_that_ends_while_another_bot_attaches_it_is_counted_once(bridge):
