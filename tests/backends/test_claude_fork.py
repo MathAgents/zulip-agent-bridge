@@ -267,7 +267,7 @@ def test_build_argv_for_a_forks_first_turn():
     argv = cb.build_argv(
         cb.ClaudeConfig(), cb.SessionSettings(), session_id="X", resume=False, fork_from="Q"
     )
-    assert argv[-5:] == ["--resume", "Q", "--fork-session", "--session-id", "X"]
+    assert argv[7:12] == ["--resume", "Q", "--fork-session", "--session-id", "X"]
     assert "--fork-session" not in cb.build_argv(
         cb.ClaudeConfig(), cb.SessionSettings(), session_id="X", resume=True
     )

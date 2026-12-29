@@ -558,6 +558,7 @@ SHAPES = {
         [[], [[5, ["Claude · X"], 1800000000.5]]],
         [{}, [5], [[5, ["x"]]], [["5", ["x"], 1]], [[5, "x", 1]], [[5, ["x"], None]]],
     ),
+    "turn_moved:1": (["changed by Codex to ` gpt `"], [["x"], 1]),
     "turn_sender:1": (["Owner"], [["Owner"]]),
     "turn_settings:1": (
         [dict(model="m", effort="high", effort_supported=None)],

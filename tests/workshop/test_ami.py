@@ -702,8 +702,9 @@ def no_plugins_probe() -> str:
     return m.group(1)
 
 
-#: `claude plugin list --json` on a fresh install of 2.1.337 (Dec 7): its built-in plugins only.
-#: The pin, 2.1.311, lists none: `[]` on an instance from #1306's check image
+#: `claude plugin list --json` on a fresh install of 2.1.337 (Dec 7), one of the five it lists:
+#: built-in plugins only. The pin, 2.1.358, lists eight, each `…@builtin` too (#1939); 2.1.311
+#: listed none, `[]` on an instance from #1306's check image
 BUILTINS = '[{"id": "cc-plugin-agents-md@builtin", "enabled": true, "defaultEnabled": true}]'
 
 #: A system Python without `tomllib` (before 3.11), as the probe would run on another base
@@ -1168,7 +1169,7 @@ def test_smoke_covers_the_v2_additions():
     smoke = BUILD_SH.read_text().split("smoke test (workshop/ami/README.md)", 1)[1]
     for needle in (
         'codex-code-mode-host" --help',
-        "mcp get lean-lsp",
+        "cd ~ && $AGENT_HOME/.local/bin/claude mcp get lean-lsp",  # `/` isn't trusted
         "latexmk -pdf",
         "Smoke.lean) && grep -qx 1024",  # lean's own exit status counts
         "comparator-run config.json",

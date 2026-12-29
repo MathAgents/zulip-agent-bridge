@@ -92,6 +92,7 @@ from admin_common import (
     start_stopped_line,
     stderr_line,
     subprocess_runner,
+    uv_said,
 )
 
 REMOTE = pathlib.Path(__file__).resolve().parent / "trust_fix_remote.py"
@@ -159,13 +160,21 @@ MANAGED_IMAGE = (
 MANAGED_PUT = f"echo '{MANAGED_IMAGE}' | sudo install -m 0644 /dev/stdin {MANAGED}"
 #: A token in a conda channel's URL (`…/t/<token>/…`), which a conda error can quote.
 CONDA_TOKEN = re.compile(r"(/t/)[A-Za-z0-9_-]{6,}(?=/)")
+#: uv's error in a step's text, as uv wrote it, its newlines too, between the marks that
+#: `trust_fix_remote.tail` sets (#1934)
+UV_ERROR = re.compile(r"\x02([^\x02\x03]*)\x03")
 
 
 def scrub(text: str) -> str:
     """VM text as the table and the summary show it: one line, every character that doesn't
     print escaped (a newline in a file name would forge a line: review round 2 on #856, B1),
-    `admin_common.redact`'s tokens and a conda channel's redacted."""
-    text = CONDA_TOKEN.sub(r"\1[redacted]", redact(text))
+    `admin_common.redact`'s tokens and a conda channel's redacted, and then uv's errors in one
+    line each (`uv_said`), as in a rollout's row."""
+
+    def clean(part: str) -> str:
+        return CONDA_TOKEN.sub(r"\1[redacted]", redact(part))
+
+    text = clean(UV_ERROR.sub(lambda m: uv_said(clean(m[1])), text))
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
 
 

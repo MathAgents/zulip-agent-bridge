@@ -539,8 +539,9 @@ def is_spare_name(name: str) -> bool:
 #: - Claude Code's updates off through the managed settings file, which the participant's own
 #:   settings cannot override and which the CLI reads under `zab.service` too: its background
 #:   check (`DISABLE_AUTOUPDATER`), and `claude update` and `claude install` (`DISABLE_UPDATES`,
-#:   #1413; verified on 2.1.311: both refuse, and `claude doctor` reports "Auto-updates: disabled
-#:   (set by env: DISABLE_UPDATES)"). A rollout brings the CLI to a release's pin all the same.
+#:   #1413; verified on 2.1.311 and 2.1.358: both refuse, and `claude doctor` reports
+#:   "Auto-updates: disabled (set by env: DISABLE_UPDATES)"). A rollout brings the CLI to a
+#:   release's pin all the same.
 #:   The same file sets `CLAUDE_CODE_CERT_STORE=system` (#882): the requests that take Claude
 #:   Code's own CA list trust the system store alone, not also its bundled roots, unless it is
 #:   empty. On 2.1.283 a plain `fetch` got those, by a reading of its bundle; for 2.1.311,

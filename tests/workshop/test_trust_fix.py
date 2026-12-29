@@ -462,6 +462,33 @@ def test_certifi_goes_in_by_its_hashes_as_the_environments_owner(remote, tmp_pat
     assert mod.step_certifi(tmp_path / "none", owner, True, uv_ok=True) == "absent"
 
 
+@pytest.mark.parametrize("label", ["token=", "https://conda.example.org/t/"])
+def test_a_token_in_uvs_error_is_redacted_before_the_error_is_cut(label):
+    """Codex on #1935: cut on the VM, an error whose kept end began right after `token=` showed
+    the token, which the table's redaction knows by that label. At every place of the cut."""
+    secret = "A1b2C3d4" * 5
+    for pad in range(120, 200):
+        err = (
+            f"error: Failed to fetch\n  cause: {'x' * 200}\n  cause: {label}{secret}/ {'y' * pad}\n"
+        )
+        said = trust_fix_remote.tail(CompletedProcess([], 2, "", err))
+        report = json.dumps({"ok": False, "steps": {"venv": f"FAILED: 1 -> 2: {said}"}})
+        result = trust_fix.FixResult("alice", "-", report=trust_fix.parse_report(report))
+        (cell,) = [c for c in result.row() if c.startswith("FAILED: 1 -> 2: error: Failed to")]
+        assert "C3d4" not in cell and cell.endswith("yyy") and len(cell) <= 296
+
+
+def test_an_error_far_past_uvs_is_not_quoted_nor_cut_on_the_vm():
+    """Codex on #1935: cut there, a private key lost its `END`, and showed."""
+    key = "-----BEGIN PRIVATE KEY-----\n" + "b3Blbn\n" * 600 + "-----END PRIVATE KEY-----"
+    said = trust_fix_remote.tail(CompletedProcess([], 2, "", f"error: x\n{key}\n"))
+    assert said == "uv's error, 4262 characters, is too long to show"
+    assert trust_fix_remote.tail(CompletedProcess([], 7, "", " \n")) == "exit 7"
+    # and the marks are its own, none of uv's
+    said = trust_fix_remote.tail(CompletedProcess([], 2, "", "error: \x02a\x03 b"))
+    assert said == "\x02error: a b\x03"
+
+
 def test_apt_and_conda_go_through_the_system_store(remote, tmp_path, monkeypatch):
     mod, vm = remote.mod, FakeVM(remote.mod, tmp_path)
     monkeypatch.setattr(mod, "run", vm)

@@ -812,8 +812,8 @@ START_AT_ONCE = 8
 ROLLOUT_FLOOR_S, ROLLOUT_ROW_S = 1800, 60
 STARTS_STOPPED = (
     "**Stopped VMs** (`power` in the status table): each is started for its row at the apply, "
-    f"at most {START_AT_ONCE} at a time, then stopped again as soon as its row is done, unless "
-    "it was used since its start (a turn or a message taken in since then, or a background job "
+    f"at most {START_AT_ONCE} at a time, then stopped again once its row is done, unless "
+    "it was used since its start (a turn or a message since then, or a background job "
     "or a login still open) or its use can't be read: then it is left running, for its idle "
     "stop where that is on, and otherwise until `!stop`. A VM running stays running. Decided at "
     "the apply, VM by VM, from EC2's state then; the result's `power` column says what became "
@@ -876,7 +876,8 @@ def _build_rollout(j: _Job) -> tuple[Step, ...]:
     the rows whose waker is on are read from its config (`waker_rows`) and named, so that one
     opted in or out between plan and apply makes the plan STALE. A stopped VM is started for
     its row and stopped again (#995, `STARTS_STOPPED`), so the deadline grows with the rows.
-    First, the waker's copies of the keys of the rows whose waker is on (`_waker_refresh`)."""
+    First, the waker's copies of the keys of the rows whose waker is on (`_waker_refresh`). Its
+    lines of `--auto-result` are the result's summary (#1938, `zab.admin.rolled`)."""
     c = j.command
     if {"if-idle", "restart-codex"} <= c.keywords:  # push_config.py refuses them too
         raise ActionError(
@@ -890,7 +891,7 @@ def _build_rollout(j: _Job) -> tuple[Step, ...]:
     defaults = _defaults(j, lean=lean, idle=idle, woken=woken or {})
     power = _starts_stopped(j, START_AT_ONCE)
     flags = (j.flags(), _kept(j))
-    push = _push(j, j.wheel(c.version), *flags, defaults, power, _only(j.slugs))
+    push = _push(j, j.wheel(c.version), *flags, defaults, power, "--auto-result", _only(j.slugs))
     j.notes += [*_default_notes(j, lean=lean, idle=idle, woken=woken), STARTS_STOPPED]
     j.notes += [IF_IDLE] * ("if-idle" in c.keywords)
     j.timeout = float(max(ROLLOUT_FLOOR_S, len(j.slugs) * ROLLOUT_ROW_S))

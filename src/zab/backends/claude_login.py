@@ -1,16 +1,20 @@
 """`!login` for Claude (issue #36, Drew's onboarding plan of Sun Oct 4): `claude auth login` in a
 pseudo-terminal, driven from the owner's DM.
 
-The CLI (2.1.282 to 2.1.289, probed on the development machine) prints
+The CLI prints (2.1.358, by its strings and 2.1.337's code; not run)
 
     Opening browser to sign in…
-    If the browser didn't open, visit: <OSC 8 link to https://claude.com/cai/oauth/authorize?…>
+    If the browser didn't open, visit:
+    <OSC 8 link to https://claude.ai/oauth/authorize?…>
     Paste code here if prompted >
 
-then reads the code from the terminal. A bad code ends with `Login failed: Request failed with
-status code 400` and exit 1; a good one exits 0. Success is confirmed with `claude auth status`
-(`loggedIn`), never from credential files (§12). The pasted code is a secret: it is written to the
-terminal only, never logged, stored or echoed back, and stripped from anything relayed.
+then reads the code from the terminal. A bad code ends with `Couldn't log in: <reason>` and exit
+1; a good one exits 0. 2.1.282 to 2.1.289, probed on the development machine, printed a longer
+link, to https://claude.com/cai/oauth/authorize, after `visit:` on its line, and `Login failed:
+Request failed with status code 400`. Either form is read (#1939). Success is confirmed with
+`claude auth status` (`loggedIn`), never from credential files (§12). The pasted code is a secret:
+it is written to the terminal only, never logged, stored or echoed back, and stripped from anything
+relayed.
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ _ANSI = re.compile(r"\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]")
 # A plain URL counts only once whitespace follows it: terminal reads can split it anywhere, and
 # an OSC 8 link counts only with its terminator (codex review on #89).
 _URL = re.compile(r"https://\S*oauth/authorize\S*(?=\s)")
-_FAILED = re.compile(r"(Login failed[^\r\n]*|Error[^\r\n]*)")
+_FAILED = re.compile(r"((?:Couldn't log in|Login failed|Error)[^\r\n]*)")
 INSTRUCTIONS = (
     "To connect your Claude subscription: open this link, sign in, then paste the code it shows "
     "here (in this DM)."

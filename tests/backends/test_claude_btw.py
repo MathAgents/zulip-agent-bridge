@@ -64,6 +64,7 @@ def test_every_flag_of_the_side_question_is_in_the_pinned_help():
         "disableAllHooks": True,  # no hooks: no session of its own
         "permissions": {"ask": ["*"]},  # every tool use asks, and the prompts are refused
         "sandbox": {"autoAllowBashIfSandboxed": False},  # no sandbox allow (review of #1104)
+        **cb.ISOLATED,  # the turn's (#1943)
     }
     assert argv[argv.index("--permission-prompts") + 1] == "none"
     assert argv.count("--permission-mode") == 1  # the side question's, not the session's
@@ -144,6 +145,8 @@ def test_the_side_question_sends_the_request_of_a_turn(attribution, steer):
     side_flags, side_settings = request_shaping(side, SIDE_ONLY)
     assert side_flags == turn_flags
     assert "--append-system-prompt" in side_flags  # what a compaction renders again
+    assert set(cb.ACCOUNT_TOOLS) < set(side_flags)  # #1943
+    assert cb.ISOLATED.items() <= turn_settings.items()
     assert turn.count("--settings") == side.count("--settings") == 1  # one, merged (#1113)
     # the commit attribution and the memory directory, whose MEMORY.md is in the system prompt
     assert turn_settings.items() <= side_settings.items()

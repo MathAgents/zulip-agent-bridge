@@ -34,7 +34,8 @@ R claude --version
 R zab version
 ```
 
-`claude --version` prints the pin, `2.1.311 (Claude Code)`. (Where the row names the VM by its
+`claude --version` prints the pin, such as `2.1.358 (Claude Code)`. Where the commands below have
+2.1.311, the version last recorded, write the pin. (Where the row names the VM by its
 address alone, leave `-o HostKeyAlias=…` out.)
 
 ## 2. The names to replace

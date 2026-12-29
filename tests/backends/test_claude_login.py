@@ -1,5 +1,6 @@
 """`ClaudeBackend.login` (issue #36 `!login`): `claude auth login` in a pseudo-terminal, against
-the fake `claude`, which prints what the real CLI prints (2.1.282 to 2.1.289)."""
+the fake `claude`, which prints what the real CLI prints (2.1.358, #1939; an older CLI's words are
+`test_url_extraction_and_failure_reason`'s)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import pytest
 
 from backends.claude_backend_helpers import calls, make_backend
 from zab.backends import claude_login as cl
+from zab.testing.fake_claude import LOGIN_URL
 
 pytestmark = pytest.mark.integration
 
@@ -52,8 +54,7 @@ async def test_login_sends_the_url_takes_the_code_and_confirms(signed_out, caplo
     dm = Dm(f"  `{GOOD}`  ")  # pasted with stray backticks and spaces
     assert await asyncio.wait_for(backend.login(None, dm.send, dm.receive), 30) is True
     assert len(dm.sent) == 1 and cl.INSTRUCTIONS in dm.sent[0]
-    url = dm.sent[0].splitlines()[-1]
-    assert url == "https://claude.com/cai/oauth/authorize?" + url.split("?", 1)[1]
+    assert dm.sent[0].splitlines()[-1] == LOGIN_URL
     assert "\x1b" not in dm.sent[0]  # the OSC 8 wrapper is gone
     assert dm.timeouts and 590 < dm.timeouts[0] <= 600
     assert (await status(backend))["claude account test"] is True
@@ -69,7 +70,7 @@ async def test_a_bad_code_fails_cleanly_and_never_echoes_the_code(signed_out, ca
     wrong = "wrong-code#not-it"
     dm = Dm(wrong)
     assert await asyncio.wait_for(backend.login("test", dm.send, dm.receive), 30) is False
-    assert "Sign-in failed: Login failed: Request failed with status code 400" in dm.sent[-1]
+    assert "Sign-in failed: Couldn't log in: Request failed with status code 400" in dm.sent[-1]
     assert all(wrong not in m for m in dm.sent) and wrong not in caplog.text
     assert (await status(backend))["claude account test"] is False
 
@@ -126,6 +127,11 @@ async def test_the_default_account_leaves_claude_config_dir_unset(tmp_path, home
 
 
 def test_url_extraction_and_failure_reason():
+    """On what 2.1.282 to 2.1.289 printed, as an older CLI on a machine of one's own does, and
+    #1939's two differences on 2.1.358's: the short link, bare too, and the new words."""
+    assert cl.extract_url(f"visit:\r\n{LOGIN_URL}\r\nPaste") == LOGIN_URL
+    echoed = "SECRET#1\r\nSigning in…\r\nCouldn't log in: Invalid code\r\nMore.\r\n"
+    assert cl._failure_reason(echoed, "SECRET#1") == "Couldn't log in: Invalid code"
     real = (
         "Opening browser to sign in…\r\nIf the browser didn't open, visit: "
         "\x1b]8;;https://claude.com/cai/oauth/authorize?code=true&state=abc\x07\x1b[94m"
@@ -174,7 +180,7 @@ async def test_a_url_split_across_terminal_reads_is_sent_whole(signed_out, monke
     dm = Dm(GOOD)
     backend = make_backend(signed_out)
     assert await asyncio.wait_for(backend.login(None, dm.send, dm.receive), 30) is True
-    assert dm.sent[0].splitlines()[-1].endswith("&state=fake-state")
+    assert dm.sent[0].splitlines()[-1] == LOGIN_URL
 
 
 def test_partial_urls_are_not_taken():

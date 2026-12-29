@@ -333,7 +333,7 @@ class CodexBackend:
                             ):
                                 if event.item.client_id not in self.client_ids:
                                     event = replace(event, item=replace(event.item, client_id=None))
-                            if isinstance(event, t.TurnStarted):
+                            if isinstance(event, t.TurnStarted) and not event.moved:
                                 observed = self.observed.get(event.session_id)
                                 if observed:
                                     event = replace(

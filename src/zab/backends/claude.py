@@ -120,6 +120,44 @@ MCP_STARTUP_WAIT_MS = 30_000
 #: such a model only with this variable set to a true value ("1", "true", "yes", "on"), unless
 #: `CLAUDE_CODE_ENABLE_TASKS` is false, which offers the older `TodoWrite` instead.
 TODO_TOOLS_ENV = "CLAUDE_CODE_ENABLE_TODO_TOOLS"
+#: Lets a turn go on with a session that began on another account (#1939): after a sign-in with
+#: another one, Claude Code 2.1.358's `-p --resume` would stop with an error (its changelog;
+#: "rolling out", so on some accounts first), and every topic from before the sign-in with it.
+#: The variable, not `--allow-account-switch`, its flag for the same: an older CLI, as on a VM
+#: whose agent CLIs' step failed, refuses a flag it doesn't know and ignores a variable.
+ACCOUNT_SWITCH_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+#: What reaches the signed-in account beyond this machine, denied (`--disallowedTools`) unless
+#: `claudeai_connectors` is set (#1943, SPEC §9.1), for the connectors' reason: others than the
+#: owner can ask the agent, and `bypassPermissions` asks nobody. The first rule covers every
+#: tool named as that server's. In 2.1.358 that is `…__list_events`, which reads a cloud
+#: session and is there though no such server is. `RemoteTrigger` reads, creates and runs the
+#: account's cloud scheduled tasks, on 2.1.311 too. The third refuses a sub-agent in a new
+#: cloud session, and `Agent` stays. `ShareOnboardingGuide`, of Team and Enterprise plans, puts
+#: `ONBOARDING.md` at a link for the organization, or deletes such a guide. `SavePlugin` and
+#: `PublishPlugin` send a plugin's folder to the account or its organization, once the person
+#: has said yes, which nobody can from a topic. Refused anyway, but the refusal quotes their
+#: question, which names the account's organization, and with it the topic would read it. A rule
+#: for a server or a tool that a CLI doesn't know, as 2.1.311 doesn't `SavePlugin`, does
+#: nothing, and with stream-json output says nothing.
+ACCOUNT_TOOLS = (
+    "mcp__claude-code-remote",
+    "RemoteTrigger",
+    "Agent(isolation:remote)",
+    "ShareOnboardingGuide",
+    "SavePlugin",
+    "PublishPlugin",
+)
+#: The settings beside `ACCOUNT_TOOLS`, unless `claudeai_connectors` too. `SendMessage` stays,
+#: for the turn's own sub-agents, but it can also put a message into a session of the account in
+#: the cloud or on another machine, by that session's id. With `isolatePeerMachines` Claude Code
+#: asks before that, in `bypassPermissions` too (its documentation), so `--permission-prompts
+#: none` refuses it. The override hides Claude Code's own skill `schedule`, which works with
+#: `RemoteTrigger`: by its alias, so that a person's own skill named `schedule` stays (one
+#: named `routines` goes too). Claude Code merges it with the person's own overrides.
+ISOLATED: dict[str, Any] = {
+    "isolatePeerMachines": True,
+    "skillOverrides": {"routines": "off"},
+}
 #: With a `git_identity` the author already says it was Claude, so Claude Code's own commit
 #: attribution (a `Co-Authored-By: Claude … <noreply@anthropic.com>` trailer, which GitHub shows
 #: as a second author) is turned off for the turn. The object form, which every version since
@@ -227,7 +265,8 @@ class ClaudeConfig:
     disallowed_tools: list[str] = field(default_factory=list)
     # The claude.ai connectors of the signed-in account (Gmail, Drive, …) are off in bridge
     # turns unless this is set: unattended `bypassPermissions` agents must not reach a
-    # participant's mail (PM on issue #36; DECISIONS). User-scope MCP servers are unaffected.
+    # participant's mail (PM on issue #36; DECISIONS), nor the account's cloud sessions
+    # (`ACCOUNT_TOOLS`, `ISOLATED`, #1943). User-scope MCP servers are unaffected.
     claudeai_connectors: bool = False
     # The task tools, whose calls are the status message's plan, which Claude Code 2.1.311 no
     # longer offers in `-p` for current models; off until a live check shows the variable at
@@ -304,10 +343,18 @@ def check_model_name(model: str) -> None:
 
 
 def model_flag(settings: SessionSettings) -> str | None:
-    """What a process of the session gets as `--model` (§7.9); None: no flag. A model reset by
-    `!model ""` is asked for by name, `default`, until a turn has completed on it: without a flag,
-    `--resume` runs on the model the transcript was saved with (#1588)."""
-    return settings.model or ("default" if "model" in reset_fields(settings) else None)
+    """What a process of the session gets as `--model` (§7.9); None: no flag, and `--resume` runs
+    on the model of the transcript's last answer. A session with no model of its own has a mark
+    (`reset_fields`) while that answer may be another model's than the one it is to run on:
+    - `!model ""` sets it, to None for `default` (#1588), and so does the end of a turn in which
+      another model answered, to the name of the turn's own (#1941);
+    - while it stands, every turn, `!btw` and model check asks for the mark's model by name;
+    - one event ends it: a turn that asked for that model completes, and it has answered there.
+    So it outlasts a command that no model answers, such as `/compact`, a failed or a stopped
+    turn, and a restart between turns; a fork takes it along, a new session has none. A name that
+    can't be had gives way to `default`. A `!model` during a turn is not that turn's to undo."""
+    reset = reset_fields(settings)
+    return settings.model or (reset["model"] or "default" if "model" in reset else None)
 
 
 def check_effort(effort: str) -> str:
@@ -343,15 +390,20 @@ def copy_memory(source: str, dest: str) -> None:
     shutil.copytree(source, dest, symlinks=True)
 
 
-def turn_settings(memory: str = "", commit_attribution: bool = True) -> dict[str, Any]:
+def turn_settings(
+    memory: str = "", commit_attribution: bool = True, isolated: bool = False
+) -> dict[str, Any]:
     """The `--settings` of a session's process, a turn's and a side question's: its own memory
-    directory, and with `commit_attribution=False` `NO_COMMIT_ATTRIBUTION`. One flag carries
-    them all, so none of them depends on how the CLI would combine two."""
+    directory, with `commit_attribution=False` `NO_COMMIT_ATTRIBUTION`, and with `isolated`
+    `ISOLATED`. One flag carries them all, so none of them depends on how the CLI would combine
+    two."""
     settings: dict[str, Any] = {}
     if memory:
         settings["autoMemoryDirectory"] = memory
     if not commit_attribution:
         settings.update(json.loads(NO_COMMIT_ATTRIBUTION))
+    if isolated:
+        settings.update(ISOLATED)
     return settings
 
 
@@ -384,7 +436,8 @@ def build_argv(
     One `--settings` (`turn_settings`), when there is anything to set: `memory`, the session's
     auto-memory directory (`memory_dir`, #1113), which the backend always passes; and with
     `commit_attribution=False` (a session with a `git_identity`, issue #214)
-    `NO_COMMIT_ATTRIBUTION`. Without either the argv has no `--settings`.
+    `NO_COMMIT_ATTRIBUTION`; and `ISOLATED` unless `claudeai_connectors`. Without any of them
+    the argv has no `--settings`.
 
     `--permission-prompts none` makes anything that would prompt be denied instead of hanging
     the headless process (DECISIONS, §9.1 permission modes). Settings that are None or empty
@@ -409,7 +462,8 @@ def build_argv(
     if config.steer:
         argv += ["--input-format", "stream-json", "--replay-user-messages"]
     argv += _request_flags(config, settings, context_prompt)
-    if flag_settings := turn_settings(memory, commit_attribution):
+    isolated = not config.claudeai_connectors
+    if flag_settings := turn_settings(memory, commit_attribution, isolated):
         argv += ["--settings", _settings_json(flag_settings)]
     return argv
 
@@ -429,8 +483,9 @@ def _request_flags(
         argv += ["--effort", settings.effort]
     if config.allowed_tools:
         argv += ["--allowedTools", *config.allowed_tools]
-    if config.disallowed_tools:
-        argv += ["--disallowedTools", *config.disallowed_tools]
+    account = () if config.claudeai_connectors else ACCOUNT_TOOLS
+    if denied := [*account, *config.disallowed_tools]:
+        argv += ["--disallowedTools", *denied]
     if context_prompt:
         argv += ["--append-system-prompt", context_prompt]
     return argv
@@ -467,11 +522,16 @@ SIDE_QUESTION_SETTINGS: dict[str, Any] = {
 SIDE_QUESTION_MODE = "dontAsk"
 
 
-def side_question_settings(commit_attribution: bool = True, memory: str = "") -> str:
+def side_question_settings(
+    commit_attribution: bool = True, memory: str = "", isolated: bool = False
+) -> str:
     """The side question's `--settings` JSON, with the turn's (`turn_settings`): its commit
-    attribution, a setting that shapes the system prompt a compaction renders again, and its
-    memory directory, whose `MEMORY.md` the system prompt carries (#1113)."""
-    return _settings_json(SIDE_QUESTION_SETTINGS | turn_settings(memory, commit_attribution))
+    attribution, a setting that shapes the system prompt a compaction renders again, its memory
+    directory, whose `MEMORY.md` the system prompt carries (#1113), and `ISOLATED`, on which
+    Claude Code's words about `SendMessage` can depend (#1943)."""
+    return _settings_json(
+        SIDE_QUESTION_SETTINGS | turn_settings(memory, commit_attribution, isolated)
+    )
 
 
 def build_side_argv(
@@ -506,7 +566,8 @@ def build_side_argv(
         "--no-session-persistence",
     ]
     argv += _request_flags(config, replace(settings, approval=SIDE_QUESTION_MODE), context_prompt)
-    argv += ["--settings", side_question_settings(commit_attribution, memory)]
+    isolated = not config.claudeai_connectors
+    argv += ["--settings", side_question_settings(commit_attribution, memory, isolated)]
     return argv
 
 
@@ -562,6 +623,9 @@ def turn_env(
     With `task_tools`, `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` offers the task tools, the plan's source
     (`TODO_TOOLS_ENV`, #1065); without it an inherited value is removed, so the CLI's own choice
     applies. A turn and `!btw` pass the same, as a side question needs a turn's tools (#1096).
+
+    `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` always: a session goes on whatever account it began
+    on (`ACCOUNT_SWITCH_ENV`, #1939).
     """
     del nested_ok
     env = dict(os.environ if base is None else base)
@@ -579,6 +643,7 @@ def turn_env(
         env[MCP_STARTUP_WAIT_ENV] = str(MCP_STARTUP_WAIT_MS)
     if task_tools:
         env[TODO_TOOLS_ENV] = "1"
+    env[ACCOUNT_SWITCH_ENV] = "1"
     if git_identity is not None:
         env["GIT_AUTHOR_NAME"] = env["GIT_COMMITTER_NAME"] = git_identity.name
         env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = git_identity.email
@@ -1859,7 +1924,7 @@ class _Session:
     # made by `create_session` and its settings not yet accepted: the model it was made with, a
     # configured default above all, hasn't been tried (#1074, `update_settings`)
     unchecked: bool = False
-    # a completed turn has cleared a reset's mark, reported by `SessionChanged` (#1588)
+    # a turn has changed the mark (`model_flag`), reported by `SessionChanged` (#1588)
     announced: bool = False
     turn: Any = None  # the running ClaudeTurn, once its process exists
     turn_id: str | None = None
@@ -2769,19 +2834,30 @@ class ClaudeBackend:
             if session.fork_from:
                 await asyncio.to_thread(self._drop_fork_copy, session)
             session.plan = dict(parser.plan)  # the plan outlives the turn (issue #36)
-            if (
-                parser.info.model
-                and not parser.info.model_unavailable
-                # no `!model` during the turn
-                and model_flag(session.settings) == model_flag(settings)
-            ):
+            # no `!model` during the turn
+            same = model_flag(session.settings) == model_flag(settings)
+            if parser.info.model and not parser.info.model_unavailable and same:
                 session.resolved_model = parser.info.model
                 session.effort_supported = parser.info.effort_supported
                 if auth.logins == logins:  # resolved under the account's current sign-in
                     session.turn_model = parser.info.model
-            if (
-                reset_fields(settings)
+            if parser.models.others and same and not settings.model:
+                # the transcript now names the other model, which later turns would resume on
+                session.settings = with_resets(session.settings, {"model": parser.info.model})
+                session.announced = True
+                self._announce(session)
+            elif parser.info.model_unavailable and same and reset_fields(settings).get("model"):
+                # the model that the mark names is gone: the next turn asks for the default, and
+                # nothing known of the one that is gone is said of it
+                session.settings = with_resets(session.settings, {"model": None})
+                session.resolved_model = session.turn_model = session.effort_supported = None
+                session.announced = True
+                self._announce(session)
+            elif (
+                same  # a `!model ""` during the turn is for the next one
+                and reset_fields(settings)
                 and reset_fields(session.settings)
+                and parser.models.answered  # not `/compact` alone
                 and any(
                     isinstance(ev, TurnCompleted) and ev.status is TurnStatus.COMPLETED
                     for ev in completion
@@ -2946,9 +3022,13 @@ class ClaudeBackend:
             account=session.settings.account,
             extra=dict(settings.extra),
         )
+        # Neither a model nor a mark for one: the core never takes a mark back (`!model ""`
+        # sets one), so it sent this before it read of the mark that a turn's end just set
+        # (#1941). That one stays, as in a fork.
+        marked = {} if accepted.model else reset_fields(session.settings)
+        marked |= reset_fields(accepted)
         # no mark for the effort: a turn without `--effort` runs on the agent's own
-        reset = "model" in reset_fields(accepted)
-        accepted = with_resets(accepted, {"model": None} if reset else {})
+        accepted = with_resets(accepted, {k: v for k, v in marked.items() if k == "model"})
         flag, known = model_flag(accepted), model_flag(session.settings)
         resolved, supported = session.resolved_model, session.effort_supported
         check = None
@@ -3102,6 +3182,8 @@ class ClaudeBackend:
         it the §9.6 way. The answer is the last non-empty `result`: resuming a session that runs a
         background command adds a `result` of its own for that command's notification.
         """
+        from zab.backends import claude_stream as cs
+
         self._require_up()
         session = self._sessions.get(self._resolve(native_id))
         if session is None:
@@ -3130,17 +3212,17 @@ class ClaudeBackend:
         release = _no_op
         holder: list[ClaudeTurn] = []
         task: asyncio.Task[tuple[int, str]] | None = None
+        models = cs.AnsweringModels()
 
         def on_object(obj: dict[str, Any]) -> None:
-            from zab.backends.claude_stream import api_error, model_answered
-
             nonlocal code, said, held
+            models.observe(obj)
             if obj.get("type") == "result":
                 results.append(obj)
                 held = code, said
             elif obj.get("type") == "assistant":
-                code, said = api_error(obj, code, said)
-            if model_answered(obj):
+                code, said = cs.api_error(obj, code, said)
+            if cs.model_answered(obj):
                 release()
 
         try:
@@ -3182,15 +3264,14 @@ class ClaudeBackend:
         answers = [r.get("result") for r in results if not r.get("is_error")]
         answer = next((a for a in reversed(answers) if isinstance(a, str) and a.strip()), "")
         if answer or (results and not results[-1].get("is_error")):
-            return answer
-        from zab.backends.claude_stream import result_error
+            return models.noted(answer)
 
         last = results[-1] if results else {}
         # The model answered after the last result: that one still failed on the error it came
         # with, as a turn's parser reads it (#1565)
         if code is None and said is None:
             code, said = held
-        error = result_error(last, code, said, stderr=stderr)  # as a turn's, and stderr (§9.10)
+        error = cs.result_error(last, code, said, stderr=stderr)  # as a turn's, and stderr (§9.10)
         if error.kind == ErrorKind.AUTH:
             raise ValueError(
                 "This agent isn't connected to your Claude subscription yet: send me !login in "

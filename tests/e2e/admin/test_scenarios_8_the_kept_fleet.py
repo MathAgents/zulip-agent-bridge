@@ -778,7 +778,9 @@ async def test_a37_one_rollout_of_every_workshop(
     rows; each workshop's part posts its own result, every row installed, started and stopped
     again; then the line for both, `2 of 2 workshops done`; in the audit log each part's
     `apply_start` and `apply_end` as its workshop's own `!rollout <rc> all`, then `plan_end`,
-    so that the bots record the release for each workshop and each of its rows; and
+    so that the bots record the release for each workshop and each of its rows; the last
+    message says that nothing is left to do, and each part attaches its output under its
+    workshop's name (`every.left_to_do`, #1938); and
     zab-admin-e2e, whose zab-test-b is left out, gains no setting of zab-test-a's own
     (`none_gained`, #1559), as its part of the plan said before the approval (`said_so`)."""
     if why := first_workshop_gone(aws):
@@ -814,6 +816,7 @@ async def test_a37_one_rollout_of_every_workshop(
         summary = done.summary
         assert summary and (summary.mark, summary.done, summary.total, summary.others) == (
             "✅", 2, 2, ""), done.last.split("\n")[0]  # fmt: skip
+        every.left_to_do(done, plan.id, EVERY, {})
         ledger = every.applied(records(server, seq), plan.id, EVERY, verb="rollout",
                                words=(version, "all"))  # fmt: skip
         for ws, slugs in EVERY.items():  # what the bots read of it: each row's release (#1221)
@@ -850,8 +853,10 @@ async def test_a37_if_idle_skips_the_busy_vm_and_goes_on(
     whether its boot's load let it be rolled out or not (ORGANIZERS §3.5), its cells noted; a
     skip of another kind, such as a gate that is missing or didn't close, fails (`boot_skip`).
     Each part reaches its own row alone, and its result is named by its workshop's own `!rollout
-    <rc> all if-idle` and says where its commands go (#1316's review, N3; Codex round 6). Then
-    zab-test-a's bridge is the same, its job still runs, and no gate, hold or timer is left."""
+    <rc> all if-idle` and says where its commands go (#1316's review, N3; Codex round 6). The
+    last message lists zab-test-a, and zab-test-c if it was skipped, each with the command to
+    send to its workshop's own bot (#1938). Then zab-test-a's bridge is the same, its job still
+    runs, and no gate, hold or timer is left."""
     t, t2, admins = talks(tester, tester2, rigged, f"e2e-A37-if-idle-{nonce}")
     version, rows_of = rigged.release, EVERY
     job, ip = "", ""
@@ -902,6 +907,8 @@ async def test_a37_if_idle_skips_the_busy_vm_and_goes_on(
         summary = done.summary
         assert summary and (summary.mark, summary.done, summary.total, summary.others) == (
             "✅", 2, 2, ""), done.last.split("\n")[0]  # fmt: skip
+        left = {E2E.name: (A,)} | ({E2E2.name: (SLUG,)} if cells["install"] == "skipped" else {})
+        every.left_to_do(done, plan.id, rows_of, left, f"!rollout {version} {{}} if-idle")
         every.applied(records(server, seq), plan.id, rows_of, verb="rollout",
                       words=(version, "all", "if-idle"))  # fmt: skip
         after = read(server, ip)

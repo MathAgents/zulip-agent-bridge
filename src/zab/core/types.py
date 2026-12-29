@@ -283,6 +283,9 @@ class TurnStarted(BackendEvent):
     # The agent's record of the conversation is gone, so the turn starts afresh, its prompt
     # with the input's `if_lost` first (#1811)
     lost: bool = False
+    # Repeated for this turn, with this alone: the agent's program had another model answer than
+    # the turn's (#1941). Markdown that the status shows after the model (`moved_to`)
+    moved: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

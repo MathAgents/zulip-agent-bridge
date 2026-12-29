@@ -137,6 +137,17 @@ def test_unknown_usage_and_retry_error(status):
     assert bool(event.error) == (status == "failed")
 
 
+@pytest.mark.parametrize("name", ["gpt-a", "GPT-A", "gpt-a-2026-12-01", "gpt-a-20261201"])
+def test_the_servers_name_of_the_same_model_is_no_change(name):
+    """Codex 0.180.0 reports each name that isn't the request's as a reroute, with the same
+    reason (#1941): one that only adds a date says nothing, another gives no reason."""
+    reason = "highRiskCyberActivity"
+    names = {"threadId": "s", "turnId": "t", "fromModel": "gpt-a", "reason": reason}
+    assert EventMapper().notification("model/rerouted", names | {"toModel": name}) == []
+    (event,) = EventMapper().notification("model/rerouted", names | {"toModel": "gpt-a-mini"})
+    assert event.moved == "changed by Codex to ` gpt-a-mini `"
+
+
 def test_an_error_outside_a_turn_is_a_notice_that_names_codex():
     """§8.5: an `error` not tied to a turn is a Notice, which says who reports it (#677)."""
     (notice,) = EventMapper().notification(

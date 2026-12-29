@@ -497,6 +497,60 @@ class TurnInfo:
     denials: list[str] = field(default_factory=list)
 
 
+_VERSION_RE = re.compile(r"claude-([a-z]+-\d{1,2}(?:-\d{1,2})?)(?!\d)")
+
+
+def model_version(name: Any) -> str | None:
+    """`opus-5-5` from `claude-opus-5-5`, with a `[1m]`, a date or a provider's own parts around
+    it: names of one model give the same. None for an alias, `<synthetic>` and any other name,
+    which can't be compared."""
+    found = _VERSION_RE.search(name) if isinstance(name, str) else None
+    return found[1].removesuffix("-0") if found else None
+
+
+class AnsweringModels:
+    """The models that a process's main loop ran on beside the one it began with (#1941, SPEC
+    §9.4). Claude Code goes on with another when its safeguards flag the conversation, and keeps
+    it: a later loop's `init` names that one. A sub-agent's own model is none of these."""
+
+    def __init__(self) -> None:
+        self.asked: Any = None  # the model of the first `system/init`
+        self.others: dict[str, str] = {}  # version → the name the CLI gave it, in order
+        self.answered = False  # whether a model has answered at all: `asked`, if not `others`
+        self._flagged: dict[str | None, str] = {}  # version → what the safeguards named, or ""
+
+    def observe(self, obj: Mapping[str, Any]) -> None:
+        kind, subtype, name = obj.get("type"), obj.get("subtype"), None
+        if obj.get("parent_tool_use_id"):
+            return
+        if kind == "assistant" and isinstance(message := obj.get("message"), Mapping):
+            name = message.get("model")
+        elif kind == "system" and subtype == "init":
+            name = obj.get("model")
+            self.asked = self.asked or name
+        elif kind == "system" and subtype == "model_refusal_fallback":
+            if obj.get("scope") != "local":  # a sub-agent's, or Claude Code's own side question's
+                why = str(obj.get("api_refusal_category") or "")
+                self._flagged[model_version(obj.get("fallback_model"))] = why
+        version, asked = model_version(name), model_version(self.asked)
+        if version and asked and version != asked:
+            self.others.setdefault(version, str(name))
+        if kind == "assistant" and name not in (None, "", "<synthetic>") and model_answered(obj):
+            self.answered = True
+
+    def words(self) -> str:
+        """`TurnStarted.moved`, or "" while the model asked for has answered alone."""
+        models = {name: self._flagged.get(version) for version, name in self.others.items()}
+        return view.moved_to("Claude Code", models) if models else ""
+
+    def noted(self, answer: str) -> str:
+        """A side question's answer (§9.10), which has no status to say it in."""
+        if not answer or not (words := self.words()):
+            return answer
+        told = f"The model of this answer, {view.code(str(self.asked))}, was {words}."
+        return f"{answer.rstrip()}\n\n{view.bridge_note('claude', told, 'info')}"
+
+
 #: The states of an MCP server in `system/init`'s `mcp_servers` that hold no turn up: one that
 #: answers, and one turned off on purpose. Claude Code (2.1.330, 2.1.335) knows `connected`,
 #: `failed`, `needs-auth`, `pending` and `disabled`; any other, or one not known, is logged
@@ -606,6 +660,8 @@ class StreamParser:
         self._loop_text: str | None = None  # the last agent text since the previous result
         self._loop_open = False  # multi_result: a loop started after the last result
         self._usage_total: TokenUsage | None = None  # multi_result: summed over the results
+        self.models = AnsweringModels()
+        self._moved = ""  # its words, as last reported
         self._calls: dict[str, _Call] = {}  # by message id, until the first result
         self._restored_models: dict[str, list[int]] | None = None  # `_restored`, at that result
         self._providers: set[str] = set()  # third-party providers already reported
@@ -663,10 +719,10 @@ class StreamParser:
         kind = obj.get("type")
         try:
             if kind == "system":
-                return self._system(obj)
+                return [*self._system(obj), *self._answering(obj)]
             if kind == "assistant":
                 self._count_call(obj)
-                return self._assistant(obj)
+                return [*self._assistant(obj), *self._answering(obj)]
             if kind == "user":
                 return self._user(obj)
             if kind == "result":
@@ -755,6 +811,15 @@ class StreamParser:
             lost=self.lost,
         )
 
+    def _answering(self, obj: Mapping[str, Any]) -> list[BackendEvent]:
+        """Another model than the turn's answered, or why it did is now known (#1941)."""
+        self.models.observe(obj)
+        if (words := self.models.words()) == self._moved:
+            return []
+        self._moved = words
+        sid, turn_id = self.info.session_id, self.info.turn_id
+        return [TurnStarted(session_id=sid, turn_id=turn_id, moved=words)]
+
     def _system(self, obj: Mapping[str, Any]) -> list[BackendEvent]:
         if self._tasks.observe(obj):
             # The CLI lists the running tasks and drops a finished one (2.1.283, checked live for
@@ -780,10 +845,11 @@ class StreamParser:
         if self._multi and self._completed:
             self._loop_open = True  # a steer started a further loop
         events: list[BackendEvent] = []
-        model = obj.get("model")
+        model = self.models.asked or obj.get("model")  # the turn's, whatever a later loop's is
         self.info.model = model if isinstance(model, str) and model else None
-        active = obj.get("per_turn_effort_active")
-        self.info.effort_supported = active if isinstance(active, bool) else None
+        if obj.get("model") == model:  # not of the model that a later loop fell back to
+            active = obj.get("per_turn_effort_active")
+            self.info.effort_supported = active if isinstance(active, bool) else None
         # One TurnStarted if the spawn callback has not sent it yet; otherwise a repeat for the
         # same turn, now with the model, which the core folds into the turn's snapshot (B.2).
         events.extend(self._start() if not self._started else [self._turn_started()])

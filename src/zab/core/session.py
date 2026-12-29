@@ -1178,6 +1178,9 @@ class SessionActor:
                 self.store.update("turns", {"id": self.turn["id"]}, pgid=event.pgid)
             if event.lost:  # here, in a detached session too, whose turn may be attached again
                 self.store.set(f"turn_lost:{event.turn_id}", True)
+            if event.moved:  # shown at the next edit, never by one of its own (#754, #1941)
+                self.store.set(f"turn_moved:{event.turn_id}", event.moved)
+                return
         if self.row["state"] in ("readonly", "detached"):
             if isinstance(event, t.TurnCompleted):
                 await self.complete(event)
@@ -1748,6 +1751,7 @@ class SessionActor:
             ended=self.turn.get("ended_at"),
             usage=self.completion.usage if self.completion else None,  # shown once finished
             line=self.lost_line(),
+            moved=self.store.get(f"turn_moved:{self.turn['native_turn_id']}", ""),
             **self.store.get(f"turn_settings:{self.turn['id']}", {}),
         )
 

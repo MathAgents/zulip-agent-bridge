@@ -28,6 +28,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from itertools import dropwhile, takewhile
 from typing import Any, Protocol, TypeVar
 
 AWS_DIR = pathlib.Path(__file__).resolve().parents[1] / "aws"
@@ -122,6 +123,7 @@ __all__ = [
     "start_stopped_line",
     "stderr_line",
     "subprocess_runner",
+    "uv_said",
     "validate_row",
     "vm_in_use",
     "work_repo",
@@ -1175,17 +1177,40 @@ def start_stop(
 
 # -------------------------------------------------------------------------------------- hygiene
 
+#: The rest of a token, and a JWT glued behind it: the parts of `zab.render.redact`'s patterns.
+_WORD = "[A-Za-z0-9_-]"
+_CHAR = rf"(?:(?!ZULIP_API_KEY[ \t]*=|-u[ \t]|--user[ \t]){_WORD})"
+_GLUED_JWT = rf"(?:\.eyJ{_CHAR}++(?:\.{_CHAR}*+)++)?"
+_TAIL = _CHAR + "*+" + _GLUED_JWT
+#: What `redact` masks, group 1 kept. The bots' rules (`zab.render.redact`, `zab.admin.scrub`)
+#: that know a secret by what stands before or around it, and their JWT and AWS rules, are copied
+#: word for word, a test holds it: VM text reaches status.py's cells (`first_line`), and these
+#: scripts import nothing from `zab` (the review of #380). Those first, as there, since a rule that
+#: knows a token by its form could leave its rest (`Bearer sk-….rest`). Not copied: the zuliprc
+#: line's, which the last rule here covers.
 _SECRET_RES = (
+    re.compile(
+        r"-----BEGIN (?P<kind>[A-Z ]*)PRIVATE KEY-----"
+        r".*?(?:-----END (?P=kind)PRIVATE KEY-----|\Z)",
+        re.DOTALL,
+    ),
+    re.compile(
+        r"-----BEGIN PGP PRIVATE KEY BLOCK-----.*?(?:-----END PGP PRIVATE KEY BLOCK-----|\Z)",
+        re.DOTALL,
+    ),
+    re.compile(r"(ZULIP_API_KEY[ \t]*=[ \t]*)[\"']?[A-Za-z0-9]{32}" + _TAIL + "[\"']?"),
+    re.compile(r"((?:-u|--user)[ \t]+[\"']?[^\s\"':]+:)[A-Za-z0-9]{32}" + _TAIL),
+    re.compile(
+        r"((?i:bearer|authorization[^A-Za-z0-9]+(?:b[\\\"']+)?basic)[ \t]+)"
+        r"(?=[a-z._~+/=\\-]*[A-Z0-9])"
+        r"(?:[A-Za-z0-9._~+/=-]|\\++(?:/|u00(?:2[Bb]|2[Ff]|3[Dd]))){20,}+"
+    ),
     re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"),
     re.compile(r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{50,}"),
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}" + _TAIL),
     re.compile(r"AKIA[0-9A-Z]{16}"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-    # The admin bots' JWT and AWS secret rules (`zab.render.redact`, `zab.admin.scrub`), copied:
-    # VM text reaches status.py's cells (`first_line`), and these scripts import nothing from
-    # `zab` (the review of #380). Before the `key=` rule, which would take 32 characters of an
-    # `aws_secret_access_key=` and leave the rest.
     re.compile(
         r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![A-Za-z0-9_-])"
     ),
@@ -1194,6 +1219,9 @@ _SECRET_RES = (
         r"[\"']?[ \t]*[:=][ \t]*[\"']?)[A-Za-z0-9/+=]{16,}"
     ),
     re.compile(r"(?<![A-Za-z0-9])((?i:token)[\"']?[ \t]*[:=][ \t]*[\"']?)[A-Za-z0-9/+=]{16,}"),
+    # The `key` rules after the AWS ones: they would take 32 characters of an
+    # `aws_secret_access_key=` and leave the rest.
+    re.compile(r"(?i)(key[\"']?[ \t]*[:=][ \t]*[\"']?)[A-Za-z0-9]{32}(?![A-Za-z0-9])"),
     re.compile(r"(?i)(key\s*=\s*)[A-Za-z0-9]{32}"),
 )
 
@@ -1235,12 +1263,25 @@ def redact(text: str) -> str:
 
 def first_line(text: str, limit: int = 160) -> str:
     """The first non-empty line, for a table cell: stripped of invisible characters and
-    redacted (`redact`), and only then shortened, so no cut splits a token they would join."""
-    for line in text.splitlines():
+    redacted (`redact`), and only then shortened, so no cut splits a token they would join. Nor
+    does a character among them that `splitlines` takes for a line's end, U+2028 say (#1934)."""
+    for line in text.split("\n"):
         line = redact(line).strip()
         if line:
             return line if len(line) <= limit else line[: limit - 1] + "…"
     return ""
+
+
+def uv_said(text: str) -> str:
+    """What a failed uv says in `text` (#1934): its lines from the first that starts `error:`, its
+    causes among them, to a `hint:`, joined in one of at most 280 characters (within
+    `--auto-result`'s 300 with `uv tool install: `); "" without such a line. Redacted first, as uv
+    wrote it: choosing, joining and cutting lines can each part a secret from the label or the end
+    that `redact` knows it by. Cut in its middle, as the last cause names the reason."""
+    lines = dropwhile(lambda x: not x.startswith("error:"), redact(text).split("\n"))
+    said = takewhile(lambda x: not x.startswith("hint:"), map(str.strip, lines))
+    line = "; ".join(filter(None, said))
+    return line if len(line) <= 280 else f"{line[:93]}…{line[-186:]}"
 
 
 # ---------------------------------------------------------------------------------- roster etc.

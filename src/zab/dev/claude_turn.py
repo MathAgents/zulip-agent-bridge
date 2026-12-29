@@ -46,6 +46,8 @@ _PLAN = {"pending": "☐", "in_progress": "◐", "completed": "☑"}
 
 def format_event(ev: BackendEvent) -> str:
     """One human-readable line per event, in the spirit of the status message (Appendix B.2)."""
+    if isinstance(ev, TurnStarted) and ev.moved:
+        return f"▶ model {ev.moved}"
     if isinstance(ev, TurnStarted):
         return f"▶ turn {ev.turn_id} (pgid {ev.pgid})"
     if isinstance(ev, ItemStarted):

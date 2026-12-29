@@ -57,6 +57,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -70,6 +71,7 @@ from zab.admin import (
     kept,
     monthend,
     newworkshop,
+    rolled,
     setserver,
     setworkshop,
     upgradefiles,
@@ -1111,11 +1113,27 @@ class Planning:
                     "Its schedule may be stored already: `!month-end show` says, and if it "
                     "isn't, request again."
                 )
+            if left := await self._rolled(plan):
+                check = f"What it did to each row, and what to send:\n{left}"
             lead = "." if schedule is not None else ": nothing resumes on its own."
             said = f"⏹ {plan.name} was interrupted by a restart of the bots{lead} {check}"
             if ends:  # a long report attached, a summary in its place (Codex round 1, rework)
                 said = await self._fitted(plan, said, ends)
             await self._say(plan, said, head)  # a month-end run's rows: taken up (round 2, N7)
+
+    async def _rolled(self, plan: Plan) -> str:
+        """An interrupted rollout's summary (#1938), as the runner saved it when the bot stopped
+        (`Runner._told`), "" without one: after a kill, say."""
+        path = Path(self.server.paths.layout.runs) / plan.name / rolled.SAVED
+        try:
+            whole = await asyncio.to_thread(path.read_text, encoding="utf-8")
+        except (OSError, ValueError):
+            return ""
+        if (bot := self._bot(plan)) is None:
+            return whole
+        most = bot.client.limits.get("max_message_length", 10000) - REPORT_ROOM
+        name = f"{plan.name}-{rolled.SAVED}"
+        return await rolled.posted(whole, most, partial(self._attach, bot, name, whole))
 
     async def _fitted(self, plan: Plan, said: str, ends: Mapping[str, RowEnd]) -> str:
         """An interrupted `!retire`'s message, as one Zulip message holds it: whole when it

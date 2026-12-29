@@ -170,7 +170,7 @@ def test_render_config_toml_round_trips_and_matches_the_profile(tmp_path):
     assert data["backends"]["codex"]["binary"] == "/home/agent/.local/bin/codex"
     assert data["backends"]["claude"]["defaults"] == {
         "approval": "bypassPermissions",
-        "model": "claude-fable-5-2",  # the full name: Claude Code 2.1.311's `fable` is 5.1
+        "model": "claude-fable-5-2",  # the full name: what `fable` means moves with Claude Code
         "effort": "medium",
     }
     assert data["backends"]["claude"]["accounts"] == {"main": "~/.claude"}
@@ -286,10 +286,12 @@ def test_rollout_vm_sequence_and_quoting(out_dir, monkeypatch):
     sent = [s for c, s in zip(runner.calls, runner.stdins, strict=True) if s is not None]
     assert sent == [(pathlib.Path(pc.__file__).parent / "trust_fix_remote.py").read_text()]
     # the upgrade runs as agent from / (ssh starts in the unreadable /home/ubuntu; round 3)
-    assert remotes[3] == (
-        "sudo -u agent -H bash -lc 'cd / && /home/agent/.local/bin/uv tool install --force "
-        "git+https://github.com/MathAgents/zulip-agent-bridge@v0.1.0rc1'"
-    )
+    # the old release set aside around it (`INSTALL_SH`, #1934)
+    tag = "git+https://github.com/MathAgents/zulip-agent-bridge@v0.1.0rc1"
+    (*head, inner) = shlex.split(remotes[3])
+    assert head == ["sudo", "-u", "agent", "-H", "bash", "-lc"]
+    install = ["/home/agent/.local/bin/uv", "tool", "install", "--force", tag]
+    assert inner == "cd / && " + shlex.join(["bash", "-c", pc.INSTALL_SH, "zab-install", *install])
     assert remotes.pop(4) == (
         "sudo install -d -o agent -g agent -m 0700 /home/agent/.config/zab && sudo install -o "
         f"agent -g agent -m 0600 {STAGING}/config.toml /home/agent/.config/zab/config.toml"
@@ -551,12 +553,10 @@ def test_rollout_vm_with_wheel_quotes_the_path(out_dir, tmp_path):
     assert scps[-1][-1] == f"ubuntu@{ALICE}:{STAGING}/zulip agent-0.1.0rc1-py3-none-any.whl"
     upgrade = runner.remotes(ALICE)[4]
     quoted = shlex.quote(f"{STAGING}/zulip agent-0.1.0rc1-py3-none-any.whl")
-    inner = shlex.quote(f"cd / && /home/agent/.local/bin/uv tool install --force {quoted}")
-    assert upgrade == f"sudo chmod 0644 {quoted} && sudo -u agent -H bash -lc {inner}"
+    assert upgrade.startswith(f"sudo chmod 0644 {quoted} && sudo -u agent -H bash -lc 'cd / && ")
     # the inner command, once the outer shell has unquoted it, is itself well quoted
-    assert shlex.split(upgrade)[-1] == (
-        f"cd / && /home/agent/.local/bin/uv tool install --force {quoted}"
-    )
+    inner = shlex.split(upgrade)[-1]
+    assert inner.endswith(f" /home/agent/.local/bin/uv tool install --force {quoted}")
     assert "git+" not in upgrade
 
 
@@ -1132,21 +1132,34 @@ def test_the_strip_and_the_patterns_are_the_admin_bots():
     assert ac.redact("tokens: 12345678901234567890 and max_tokens=12") == (
         "tokens: 12345678901234567890 and max_tokens=12"  # not a token's value
     )
+    # an HTTP credential whole, whatever its form; a key without its END; a key after a user
+    assert ac.redact(f"b'Bearer sk-{'a1B2' * 6}.rest'") == "b'Bearer [redacted]'"
+    assert ac.redact("-----BEGIN PRIVATE KEY-----\nb3Blbn\n") == "[redacted]"
+    assert ac.redact(f"curl -u bot@example.org:{'k' * 32} x") == (
+        "curl -u bot@example.org:[redacted] x"
+    )
 
 
 def test_the_copied_rules_are_the_admin_bots_word_for_word():
-    """#347 (the approval of #380): `_SECRET_RES` copies the JWT rule of `zab.render.redact`
-    and the AWS secret rules of `zab.admin.scrub`, since these scripts import nothing from
-    zab; the examples above test them, this keeps them from drifting. The bots' named group
-    `prefix` is a plain group here: `redact` keeps group 1."""
+    """#347 (the approval of #380), #1934: `_SECRET_RES` copies each rule of `zab.render.redact`
+    and `zab.admin.scrub` that knows a secret by what stands before or around it (`prefix`, a
+    BEGIN line), and their JWT and AWS key rules, since these scripts import nothing from zab. A
+    new rule of the kind there, or one that drifts, fails here. The bots' named group `prefix` is
+    a plain group here: `redact` keeps group 1."""
     from zab.admin import scrub
     from zab.render import redact as bots
 
     copied = {(p.pattern, p.flags) for p in ac._SECRET_RES}
-    (jwt,) = [p for p, label in bots.SECRET_PATTERNS if label == "[redacted jwt]"]
-    assert (jwt.pattern, jwt.flags) in copied
-    for rule in (scrub._AWS_SECRET, scrub._AWS_TOKEN):
-        assert (rule.pattern.replace("(?P<prefix>", "(", 1), rule.flags) in copied, rule.pattern
+    rules = dict([*scrub._PATTERNS, *bots._SECRET_PATTERNS])
+    (line,) = [p for p in rules if p.pattern.startswith("^")]  # a zuliprc's whole line only
+    assert ac.redact(f"+ key = {'k' * 32} ") == "+ key = [redacted] "  # here, anywhere
+    form = {"[redacted jwt]", "[redacted aws access key]"}
+    named = [p for p in rules if re.search("<prefix>|BEGIN", p.pattern) and p is not line]
+    known = [*named, *(p for p, label in rules.items() if label in form)]
+    assert {bots._AUTHORIZATION, scrub._AWS_SECRET, scrub._ZULIP_KEY_ANYWHERE} < set(known)
+    missing = [p.pattern for p in known
+               if (p.pattern.replace("(?P<prefix>", "(", 1), p.flags) not in copied]  # fmt: skip
+    assert not missing
 
 
 def test_load_zuliprc_requires_https(tmp_path):
@@ -4603,19 +4616,43 @@ def test_auto_result_is_bounded_and_redacted():
     assert got["doctor"] == ["n" * 79 + "…"] and got["before"] is None
 
 
-def test_auto_result_needs_if_idle_and_comes_last(roster, out_dir, monkeypatch, capsys):
-    args = ["--roster", str(roster), "--out-dir", str(out_dir), "--tag", "v0.1.0rc4",
-            "--known-hosts", KH, "--auto-result"]  # fmt: skip
+def auto_rows(out: str, *, first: bool = True) -> list[dict]:
+    """The rows' lines of `--auto-result` in `out`, by slug: together, before the table if they
+    came `first`, after it if not."""
+    lines = out.splitlines()
+    at = [n for n, line in enumerate(lines) if line.startswith(pc.AUTO)]
+    table = next(n for n, line in enumerate(lines) if line.startswith("participant"))
+    assert at == list(range(at[0], at[0] + len(at))) and (at[0] < table) is first
+    rows = [json.loads(lines[n].removeprefix(pc.AUTO)) for n in at]
+    return sorted(rows, key=lambda row: row["slug"])
+
+
+def test_auto_result_needs_a_release_and_comes_last(roster, out_dir, monkeypatch, capsys):
+    """Every rollout's (#1938), with `--if-idle` or without; none in a dry run, whose rows' ends
+    aren't known; a row's `needs` and command by the run's own words. It comes last of what a row
+    does, one a row, before the table; one for a row that raised too."""
+    base = ["--roster", str(roster), "--out-dir", str(out_dir), "--known-hosts", KH]
+    args = [*base, "--tag", "v0.1.0rc4", "--auto-result"]
     with pytest.raises(SystemExit):
-        pc.main(args)
-    assert "--auto-result needs --if-idle" in capsys.readouterr().err
+        pc.main([*base, "--auto-result"])
+    assert "--auto-result needs a release" in capsys.readouterr().err
     monkeypatch.setattr(pc, "subprocess_runner", Checks({BOB: [use(turns=1)]}))
-    assert pc.main([*args, "--if-idle", "10"]) == 0
-    lines = capsys.readouterr().out.rstrip("\n").splitlines()
-    assert [json.loads(x.removeprefix(pc.AUTO))["outcome"] for x in lines[-2:]] == [
-        "updated", "skipped",
-    ]  # fmt: skip
-    assert all(x.startswith(pc.AUTO) for x in lines[-2:]) and pc.AUTO not in "".join(lines[:-2])
+    outcomes = {(): ["updated"] * 2, ("--if-idle", "10"): ["updated", "skipped"]}
+    for words, ends in outcomes.items():
+        assert pc.main([*args, *words]) == 0
+        rows = auto_rows(capsys.readouterr().out)
+        assert [r["outcome"] for r in rows] == ends
+        sent = [n["send"] for r in rows for n in r["needs"]]
+        assert sent == ["!rollout v0.1.0rc4 {} if-idle"] * ends.count("skipped")
+    assert pc.main([*args, "--dry-run"]) == 0 and pc.AUTO not in capsys.readouterr().out
+
+    def raises(row, opts, runner):
+        raise RuntimeError(f"lost {row['github']}")
+
+    monkeypatch.setattr(pc, "rollout_vm", raises)
+    assert pc.main(args) == 1
+    rows = auto_rows(capsys.readouterr().out, first=False)
+    assert [r["reason"] for r in rows] == ["RuntimeError: lost alice", "RuntimeError: lost bob"]
 
 
 class CutOnce:

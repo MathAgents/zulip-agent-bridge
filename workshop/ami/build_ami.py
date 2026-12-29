@@ -265,7 +265,8 @@ as_lean() {
 host='h=$(dirname "$(readlink -f ~/.local/bin/codex)")/codex-code-mode-host'
 check as_agent bash -c "$host"' && test -x "$h" && "$h" --help'
 check as_agent grep -q '^\[mcp_servers\.lean-lsp\]' /home/agent/.codex/config.toml
-check as_agent bash -c "claude mcp get lean-lsp 2>/dev/null | grep -q 'Status: .*Connected'"
+# from agent's home, as in build.sh: in `/`, not a trusted folder, 2.1.358 doesn't start the server
+check as_agent bash -c "cd ~ && claude mcp get lean-lsp 2>/dev/null | grep -q 'Status: .*Connected'"
 check as_agent bash -lc 'command -v lean && command -v lake && command -v comparator-run'
 check as_agent bash -ic 'command -v lean && command -v lake' </dev/null
 check as_agent test -s /home/agent/.claude/CLAUDE.md

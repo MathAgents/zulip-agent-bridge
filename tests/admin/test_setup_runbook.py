@@ -29,7 +29,7 @@ from types import SimpleNamespace
 import pytest
 
 from zab import pins
-from zab.admin import autogrow, kept, planning, reads, wakerdown
+from zab.admin import autogrow, kept, planning, reads, rolled, wakerdown
 from zab.admin.actions import Fleet
 from zab.admin.approvals import Approvals, requirement
 from zab.admin.fleet import read_roster, read_spares, scope_label
@@ -378,7 +378,7 @@ def test_no_step_sends_the_organizer_to_the_e_mail_setting():
     ), listed
 
 
-# --------------------------------------------------- the whole document, on a v0.2.28 server
+# --------------------------------------------------- the whole document, on a v0.2.29 server
 
 #: The runbook's stand-ins, by a value each command of the test fleet takes (`FLEET`).
 STAND_INS = {
@@ -456,6 +456,10 @@ def same(shown_line: str, said: str) -> bool:
     return len(shown_line) > 20 and re.fullmatch(".*".join(parts), said) is not None
 
 
+#: What the agent CLIs' step prints on a VM of the Nov 18 image, whose versions these are
+MOVED = f"agent CLIs: codex 0.169.1 → {pins.CODEX_VERSION}, claude 2.1.311 → {pins.CLAUDE_VERSION}"
+
+
 class Vm:
     """One VM behind `push_config.py`'s runner: every remote command answers, but the ones that
     hold `fail`, which fail."""
@@ -479,7 +483,7 @@ class Vm:
             PUSH.IDLE_STOP_PROBE_CMD: f"{self.timer}\n{PUSH.INSTANCE_MARK}{SPARE[0]}\n",
         }
         if "agent_clis.py" in remote and argv[0] == "ssh":
-            return PUSH.RunResult(0, "agent CLIs: codex 0.169.1 → 0.177.3, claude current\n", "")
+            return PUSH.RunResult(0, f"{MOVED}\n", "")
         if "sage_wrapper.py" in remote and argv[0] == "ssh":
             return PUSH.RunResult(0, "sage: unchanged: the image's\n", "")
         return PUSH.RunResult(0, answers.get(remote, ""), "")
@@ -495,7 +499,7 @@ def rolled_out(tmp_path, vm: Vm):
            "zulip_user_id": "101", "ip": "198.51.100.1", "host": "ws-alice"}  # fmt: skip
     pin = PUSH.agent_clis.Pins(pins.CODEX_VERSION, pins.CODEX_PACKAGE_SHA256,
                                pins.CLAUDE_VERSION, pins.CLAUDE_SHA256)  # fmt: skip
-    opts = PUSH.Options(tag="v0.2.28", out_dir=tmp_path, agent_pins=pin, idle_stop_default=60,
+    opts = PUSH.Options(tag="v0.2.29", out_dir=tmp_path, agent_pins=pin, idle_stop_default=60,
                         lean_shared_default=True, has_waker={"alice": SPARE[0]})  # fmt: skip
     return PUSH.rollout_vm(row, opts, vm)
 
@@ -536,14 +540,25 @@ def test_step_10s_notes_are_the_first_rollouts_and_a_reruns(tmp_path):
     once its timer is on, a rerun's row has no idle-stop note."""
     first = rolled_out(tmp_path, Vm())
     assert first.ok and first.sign_in_pending, first.failures
-    assert first.notes == ["agent CLIs: codex 0.169.1 → 0.177.3, claude current",
-                           "idle stop: after 60 min"]  # fmt: skip
+    assert first.notes == [MOVED, "idle stop: after 60 min"]
     step = section("### 10.", "### 11.")
-    assert f"`note: {first.notes[0].replace('0.169.1', '<old>')}`" in step
+    note = first.notes[0].replace("0.169.1", "<old>").replace("2.1.311", "<old>")
+    assert f"`note: {note}`" in step
     assert f"`note: {first.notes[1]}`" in step
     again = rolled_out(tmp_path, Vm(timer=PUSH.IDLE_STOP_ON))
     assert again.ok and not any(n.startswith("idle stop") for n in again.notes), again.notes
     assert "a row whose idle stop was on already has no `note: idle stop: …`" in step
+
+
+def test_step_10s_check_is_the_results_summary():
+    """#1938: the line under the headline of a first rollout that needs nothing, each row's sign-in
+    pending; and how an interrupted rollout's message goes on (hazard 1)."""
+    said = rolled.text([rolled.Rolled(HARVARD.name, "done", 42, 42, 42)], own=True)
+    step = section("### 10.", "### 11.")
+    assert said.startswith("**Nothing is left to do.** ") and said.replace("42", "<n>") in step
+    goes_on = "What it did to each row, and what to send:"
+    assert f'check = f"{goes_on}' in Path(planning.__file__).read_text()
+    assert f"`{goes_on}`" in section("1. **Restarts of the bots.**", "2. **Zulip's edit rate.**")
 
 
 def test_step_10_reads_a_reruns_plan_as_the_bot_writes_it():
@@ -565,12 +580,12 @@ def test_step_10_reads_a_reruns_plan_as_the_bot_writes_it():
     assert planning._power("stopped") == "start, then stop" == planning.START_THEN_STOP
     assert planning._power("inactive") == "left running" and planning._power("unreachable") == "?"
     assert "`left running` or `start, then stop` under `power`" in step
-    image = f"{STATUS.MARK}VERSION\n0.2.28\n\n{STATUS.MARK}SERVICE\ninactive\n\n{STATUS.MARK}END\n"
+    image = f"{STATUS.MARK}VERSION\n0.2.29\n\n{STATUS.MARK}SERVICE\ninactive\n\n{STATUS.MARK}END\n"
     row = {"slug": "alice", "ip": "198.51.100.1"}
     read = STATUS.gather_vm(row, lambda argv, **kw: PUSH.RunResult(0, image, ""))
-    assert (read.bridge, read.zab_version, read.running_turns) == ("inactive", "0.2.28", None)
+    assert (read.bridge, read.zab_version, read.running_turns) == ("inactive", "0.2.29", None)
     assert planning._turns(read.running_turns, str) == "?"
-    assert "no configuration reads `inactive`, `0.2.28`, `?`" in step
+    assert "no configuration reads `inactive`, `0.2.29`, `?`" in step
     assert f"`{POWER.STOPPED_AGAIN}` under `power`" in step
     assert f"… {POWER.NOT_STOPPED_AGAIN.removeprefix('started, ')} (…): !stop <slug>" in step
 
@@ -670,7 +685,7 @@ def test_a_named_rollout_is_sent_again_by_its_names():
     """Step 10's `all` is the first rollout's, before anyone works there: a late joiner's (step
     19) never goes again as `all`, which would interrupt every participant's turns."""
     assert "is sent again with the same names, never as `all`" in section("### 10.", "### 11.")
-    row = "| `!rollout v0.2.28 <slugs>` |"
+    row = "| `!rollout v0.2.29 <slugs>` |"
     (named,) = [line for line in document().split("\n") if line.startswith(row)]
     assert "a rerun names the same `<slugs>`, never `all`" in named
     # and after step 7's refused row, whose text goes on with `all` (Codex on ed8ab25a)
@@ -690,7 +705,7 @@ def test_a_named_launch_is_sent_again_by_its_names(wheels):
     assert len(table) == 6, table
     fleet = replace(FLEET, workshop=replace(HARVARD, alerts_channel=44))
     for sent in table:  # each parses and builds, for the rows it names alone
-        sent = sent.replace("v0.2.28", "v0.2.2").replace("<slugs>", "alice bob")
+        sent = sent.replace("v0.2.29", "v0.2.2").replace("<slugs>", "alice bob")
         assert make(sent, fleet, wheels).targets == ("alice", "bob"), sent
 
 
@@ -827,7 +842,7 @@ def test_steps_10_and_11_quote_what_the_vms_run_with():
         return kept.on_vms({"vms": [{"slug": s, **vm} for s in ("alice", "bob")]}, ("alice", "bob"))
 
     fresh = seen(bridge="inactive")
-    (said,) = kept.overwritten(fresh, {}, {"rows": {}, "defaults": DEFAULTS}, release="v0.2.28")
+    (said,) = kept.overwritten(fresh, {}, {"rows": {}, "defaults": DEFAULTS}, release="v0.2.29")
     assert said.replace("alice, bob", "<every slug>") in lines, said
     record = {s: kept.written(None, {}, DEFAULTS, "P-9") for s in ("alice", "bob")}
     (said,) = kept.compared(seen(bridge="active", settings={"running": DEFAULTS}), record)

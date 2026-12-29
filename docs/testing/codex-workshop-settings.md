@@ -114,6 +114,15 @@ Its app-server schema is `docs/protocol/codex-0.177.3`: the plain `codex app-ser
 generate-json-schema` of the test VM's 0.177.3 wrote those 333 files byte for byte, and the
 contract tests take it (DECISIONS, 2026-12-12, #1517).
 
+## 0.180.0
+
+Read on 2026-12-27 from the source at `rust-v0.180.0`, not run (#1939; SPEC §8.3). Against
+0.177.3's, its `codex-rs/core/config.schema.json` has the same root keys, and the keys the image
+and a rollout write are unchanged; its `get_upgrade_version` still returns first when
+`check_for_update_on_startup` is false. So the lines above serve 0.180.0 too. Its bundled model
+catalog is 0.177.3's, byte for byte. Its app-server schema, `docs/protocol/codex-0.180.0`, is the
+one committed at that tag, not generated here; the live check generates it on the test VM.
+
 ## Sources
 
 - [0.157.1 config schema](https://github.com/openai/codex/blob/rust-v0.157.1/codex-rs/core/config.schema.json)
@@ -122,5 +131,7 @@ contract tests take it (DECISIONS, 2026-12-12, #1517).
 - [0.169.1 startup update check](https://github.com/openai/codex/blob/rust-v0.169.1/codex-rs/tui/src/updates.rs)
 - [0.177.3 config schema](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/config.schema.json)
 - [0.177.3 startup update check](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/tui/src/updates.rs)
+- [0.180.0 config schema](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)
+- [0.180.0 startup update check](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs)
 - [OpenAI configuration reference](https://developers.openai.com/codex/config-reference/)
 - [OpenAI MCP configuration](https://developers.openai.com/codex/mcp/)

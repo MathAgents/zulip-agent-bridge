@@ -1,11 +1,11 @@
-"""The upgrade runbook's newest section, `docs/runbooks/upgrades.md`'s `## 0.2.28` (#1810), quotes
+"""The upgrade runbook's newest section, `docs/runbooks/upgrades.md`'s `## 0.2.29` (#1939), quotes
 what the driver, the bots and the scripts say, and gives commands to paste. Here the lines it
 quotes are the code's: printed by it where a call does, and otherwise matched with the strings of
 its source. In a quoted span, `…` and a `<placeholder>` stand for any text. Each command it sends
 parses with the bots' grammar.
 
-Steps 1 and 2's plan run v0.2.27's code, which no test here can run: its lines are held to this
-tree's, which had the same driver and plan helper when the section was written.
+Step 1 runs v0.2.28's code, which no test here can run: its lines are held to this tree's, which had
+the same driver when the section was written.
 
 The runbooks are private (#773), so the exported suite skips this module; and a release's section
 is a record once a later one is written above it, so it is held only while it is the newest."""
@@ -17,22 +17,21 @@ import textwrap
 
 import push_config as pc
 import pytest
-import trust_fix_remote
 
 from zab import pins
-from zab.admin import actions, fileshost, ghtoken, grammar, tagcheck, upgradehelper
-from zab.backends import codex
+from zab.admin import fileshost, grammar, kept, rolled
+from zab.backends import claude
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 RUNBOOK = ROOT / "docs" / "runbooks" / "upgrades.md"
 if not RUNBOOK.exists():
     pytest.skip("docs/runbooks/ is private: the exported tree has none", allow_module_level=True)
 HEAD, SECTION = RUNBOOK.read_text().split("\n## ", 2)[1].split("\n", 1)
-if HEAD != "0.2.28":
+if HEAD != "0.2.29":
     pytest.skip(f"the newest section is {HEAD}'s", allow_module_level=True)
 
-#: v0.2.27's public commit, and its tag object there, which the section names
-PUBLIC, TAG = "9312cb7dd6f69a6dc8bd9a4d4f9aef92fd40bb62", "2221a7083a85532e64041cd3f3c4c50b252796d2"
+#: v0.2.27's public commit, which the files host stays at
+PUBLIC = "9312cb7dd6f69a6dc8bd9a4d4f9aef92fd40bb62"
 
 #: The section's fenced blocks (their language, their text without its indent), and its prose.
 _FENCE = re.compile(r"(?ms)^( *)```(\w*)\n(.*?)^\1```$")
@@ -105,9 +104,9 @@ def test_the_drivers_lines_are_its_sources():
         assert words in line and words in deploy, line
     assert "(<n> paths of workshop/adminserver/release-paths)" in sha
     # the export's, whose name comes from another string, and the prompt, which ends in a blank
-    ended = "Type v0.2.28 to sign it on <first 12 of C> and publish it:"
+    ended = "Type v0.2.29 to sign it on <first 12 of C> and publish it:"
     assert set(files[2:]) <= {"tests: passed (tests.log)", ended,
-                              "manifest: /home/<you>/zab-public/v0.2.28/manifest.txt"}  # fmt: skip
+                              "manifest: /home/<you>/zab-public/v0.2.29/manifest.txt"}  # fmt: skip
 
 
 def test_where_the_driver_stops_is_quoted():
@@ -118,115 +117,134 @@ def test_where_the_driver_stops_is_quoted():
         assert says("workshop/adminserver/upgrade.py", said) and said in PROSE, said
 
 
-def test_the_upgrades_plan_and_result_are_the_helpers():
-    """Step 2's plan, line by line, and what its result says of the wheel."""
-    key = "ED25519 key SHA256:gTGOWot/5rxMwPKceRsy7CGeDWQMLK/LvuDeq0xzQds"
-    old = tagcheck.Tag("v0.2.27", TAG, PUBLIC, "you", key)
-    new = tagcheck.Tag("v0.2.28", "b" * 40, "b" * 40, "you", key)
-    review = upgradehelper.Review("0" * 64, "1" * 64, 69, ("M pyproject.toml", "M uv.lock"), "")
+def test_the_upgrades_plan_and_result_are_the_bots():
+    """Step 2: the line of the plan that a person reads, and the result's headline."""
     source = strings("src/zab/admin/upgradehelper.py")
-    policy, files = block("!upgrade-server v0.2.28, from ")[5:7]
-    assert all(any(p.fullmatch(line) for p in source) for line in (policy, files))
-    plan = upgradehelper.plan_text(old, new, review, [], policy, files).split("\n\n")[0]
-    said = plan.splitlines()
-    assert len(said) == len(block("!upgrade-server v0.2.28, from "))
-    for line in said:
-        assert quoted(line), line
-    words = " is installed and current, with its fleet wheel"
-    assert says("src/zab/admin/upgradehelper.py", words) and words in PROSE
+    assert any(p.fullmatch("render_policy.py: unchanged since v0.2.28") for p in source)
+    assert "render_policy.py: unchanged since v0.2.28" in SPANS
+    assert "every step exited 0" in PROSE + block("✅ **P-<n>** · `!upgrade-server ")[0]
+    assert "every step exited 0" in (ROOT / "src/zab/admin/runner.py").read_text()
 
 
-def test_the_privileged_files_are_listed_twice_alike():
-    """Step 1's `P` lines and the plan's: the same two files, there and privileged, and each with
-    what its diff shows."""
-    lists = [re.findall(r"(?m)^ *P [AM] (\S+)$", text) for _, text in BLOCKS]
-    first, second = [found for found in lists if found]
-    assert first == second == ["pyproject.toml", "uv.lock"]
+def test_the_privileged_files_are_the_ones_to_read():
+    """Step 1's `P` lines: two files, there and privileged, each with what its diff shows."""
+    (listed,) = filter(None, (re.findall(r"(?m)^ *P [AM] (\S+)$", text) for _, text in BLOCKS))
+    assert listed == ["pyproject.toml", "uv.lock"]
     paths = (ROOT / "workshop/adminserver/privileged-paths").read_text().splitlines()
-    assert set(first) <= set(paths)
+    assert set(listed) <= set(paths)
     assert "**Read the 2 `P` files' diffs:** `pyproject.toml`, one line" in PROSE
 
 
-def test_versions_lines_are_the_bots():
-    """A files host at the release before, whose code is the server's, is up to date; and the
-    token's line."""
-    status = fileshost.Status("v0.2.27", PUBLIC, "t", "P-7", "done", "")
-    assert quoted(fileshost.line(status, "t"))
-    assert quoted(ghtoken.line(ghtoken.Expiry(2e9), 1.9e9))
+def test_versions_line_is_the_bots():
+    """A files host two releases before, whose code is the server's, is up to date."""
+    assert quoted(fileshost.line(fileshost.Status("v0.2.27", PUBLIC, "t", "P-7", "done", ""), "t"))
 
 
-def test_the_rollouts_notes_are_quoted():
-    """Step 5: the note where nothing changes, the notes that stop it, and what `if-idle` takes for
-    a load."""
-    source = (ROOT / "src/zab/admin/kept.py").read_text()
-    for head in ("**Changes:**", "**Not confirmed**", "**No readable rollout on record**",
-                 "**Set back before 0.2.24:**", "**A later VM is refused ", "also overwrites",
-                 "**Unreadable, so not compared**", "**In the config, not in effect yet:**",
-                 "**Not passed on**"):  # fmt: skip
-        assert head in source and head in PROSE, head
-    assert "no change on any row from the record" in source
-    assert (
-        "**Settings** (kept since 0.2.24, #1147): no change on any row from the record. …" in SPANS
-    )
-    assert "a load under 0.5" in actions.IF_IDLE and "load at 0.5 or more" in PROSE
+def test_the_rollouts_note_is_quoted():
+    """Step 4's plan: the note where nothing changes, one a workshop."""
+    note = "**Settings** (kept since 0.2.24, #1147): no change on any row from the record. …"
+    assert "no change on any row from the record" in (ROOT / "src/zab/admin/kept.py").read_text()
+    assert says("src/zab/admin/fleetwide.py", ":** ") and f"**<workshop>:** {note}" in SPANS
 
 
-def test_the_skips_are_quoted():
-    """Step 5: how the reasons end that no later `if-idle` gets past, a started VM left running, and
-    the note on the Codex daemon."""
-    for reason in (pc.NO_GATE, pc.NO_GATED_BRIDGE, pc.DAEMON_RESTARTS):
-        assert reason.endswith("use !rollout without if-idle")
-    assert "row whose reason ends `use !rollout without if-idle`" in PROSE
-    assert "`started, left running: …`" in PROSE
-    assert says("workshop/aws/power.py", "started, left running: ")
-    source = (ROOT / "workshop/admin/push_config.py").read_text()
-    assert "codex daemon kept: " in source and "`note: codex daemon kept: …`" in PROSE
-    assert "so nothing runs" in SPANS and says("src/zab/admin/actions.py", "nothing runs")
-    assert "nothing to select" in SPANS and says("src/zab/admin/grammar.py", "nothing to select")
+def test_a_plan_that_would_overwrite_a_vms_own_setting_is_rejected():
+    """The record alone makes that note (Codex on #1951), so step 4 names the words of those on
+    what the VMs run with (#1163)."""
+    ours = {"steer": "on", "multi-party": "on", "raw-log": "off", "unmentioned": "last",
+            "claude-effort": "medium"}  # fmt: skip
+    off = ours | {"multi-party": "off"}
+    record = {"alice": {key: kept.Setting(value, False, "P-1") for key, value in ours.items()}}
+    same = kept.notes({}, kept.Resolved({"alice": {}}, {}, ()), record, {}, ours)
+    assert "no change on any row from the record" in same[0] and len(same) == 1
+    for vm, words in (
+        (kept.OnVm(running=off, file=off), "also overwrites"),
+        (kept.OnVm(running=ours, file=off), "**In the config, not in effect yet:**"),
+        (kept.OnVm(running=off | {"multi-party": kept.UNREADABLE}, file=ours),
+         "**Unreadable, so not compared**"),
+    ):  # fmt: skip
+        said = kept.overwritten({"alice": vm}, record, {"rows": {}, "defaults": ours})
+        assert words in " ".join(said) and words in SPANS, words
+    fine = kept.overwritten({"alice": kept.OnVm(running=ours, file=ours)}, record,
+                            {"rows": {}, "defaults": ours})  # fmt: skip
+    assert len(fine) == 1 and "this rollout overwrites nothing on the row read" in fine[0]
+    for state in ("stopped", "unreachable"):  # nothing read of it: usual, and no reason to reject
+        vms = {"alice": kept.on_vm({"bridge": state})}
+        (usual,) = kept.overwritten(vms, record, {"rows": {}, "defaults": ours})
+        assert usual.startswith("**Not compared** (") and "**Not compared**" in SPANS
 
 
-def test_the_transcripts_notes_are_quoted(tmp_path, monkeypatch):
-    """#1811: what a row notes the first time, where the file was missing, and where it failed."""
-    said, managed = trust_fix_remote.keep_transcripts, tmp_path / "managed-settings.json"
-    monkeypatch.setattr(trust_fix_remote, "MANAGED", managed)
-    monkeypatch.setattr(trust_fix_remote, "take_lock", lambda: 7)
-    note = f"note: {trust_fix_remote.TRANSCRIPTS}"
-    missing = "(there was no managed-settings.json)"
-    assert said().endswith(missing) and missing in SPANS
-    managed.write_text("{}")
-    unset = said()
-    assert quoted(note + unset) and "cleanupPeriodDays was unset" in unset
-    assert said().endswith(", current")  # which a row doesn't note
-    managed.write_text("not JSON")
-    assert said().startswith("FAILED: ") and f"{note}FAILED: …" in SPANS
+def test_with_if_idle_no_vm_would_get_the_release(monkeypatch):
+    """Why step 4 has no `if-idle`: it skips a VM with v0.2.28's Codex, however idle."""
+    was = pc.DaemonRead(link="/home/agent/.local/lib/codex-0.177.3/bin/codex")
+    monkeypatch.setattr(pc, "parse_daemon_read", lambda _: was)
+    new = pc.agent_clis.Pins("0.180.0", "0" * 64, "2.1.358", "0" * 64)
+    row, opts = pc.VmResult("alice", "198.51.100.1"), pc.Options(agent_pins=new)
+    pc.codex_stays(row, opts, lambda *_, **kw: pc.RunResult(0, "", ""), lambda cmd: [cmd], "")
+    assert row.skipped.startswith("Codex 0.177.3, and this release's 0.180.0 would restart its")
+    assert "with `if-idle` the release would go in on no VM" in PROSE
+    assert not any("if-idle" in text for _, text in BLOCKS)
+    assert f"Codex {pins.CODEX_VERSION} and Claude Code {pins.CLAUDE_VERSION}, in place of" in PROSE
 
 
-def test_what_a_codex_topic_says_over_the_update_is_quoted():
-    """The organizers' message, by the words of the held topic's `!status`, and the pins that don't
-    move."""
-    assert "unverified git identity" in codex.REFUSED
-    assert '**A topic that says "unverified git identity":**' in SECTION
-    stop = "No stop confirmation after 30 seconds."
-    assert stop in SECTION and stop in (ROOT / "src/zab/core/session.py").read_text()
-    assert f"Codex {pins.CODEX_VERSION} and Claude Code {pins.CLAUDE_VERSION}, so" in PROSE
+def test_the_last_message_is_quoted():
+    """Step 4's end: the headline of an `every-workshop` run, and what the summary under it says
+    (#1938), in the order it says it."""
+    assert says("src/zab/admin/runner.py", " workshops done in ")
+    assert quoted("✅ **P-9** · `!rollout v0.2.29 every-workshop`: 6 of 6 workshops done in 41 min")
+    need = rolled.Need("alice", "disk: …", "!rollout v0.2.29 {}", pc.WHEN_FIXED)
+    fine = rolled.Rolled("harvard-2026", "done", 1, 1)
+    left = rolled.Rolled("mit-2027", "failed", 1, 0, 0, (need,))
+    ended = rolled.Rolled("mit-2027", "failed", 1, 1)
+    for parts, words in (
+        ((fine, fine), "**Nothing is left to do.**"),
+        ((fine, left), "**<n> of <n> rows need something,** listed here."),
+        ((fine, ended), "But the run of <workshop> didn't end well: its result says why."),
+    ):
+        said = rolled.text(parts, own=False).replace("1 of 2 rows needs", "<n> of <n> rows need")
+        assert words in said.replace("run of mit-2027", "run of <workshop>"), said
+        assert words in SPANS, words
+    one = rolled.text((fine, left), own=False)
+    assert "1 of 2 rows needs something" in one and "`rows needs something`" in PROSE
+    assert "The release went in on 1 of 2" in one
+    waits = rolled.text((rolled.Rolled("mit-2027", "done", 2, 2, 2),), own=False)
+    assert quoted(waits.split("on 2 of 2. ")[1]) and waits.startswith("**Nothing is left to do.**")
+    assert "agent CLIs: failed: download …" in SPANS
+    assert "call the deployer" in pc.WHEN_FIXED and "`call the deployer`" in PROSE
+    for words, when in (
+        ("Once the cause is fixed", pc.WHEN_FIXED),
+        ("Now, or once the cause of the failure is fixed", rolled.WHEN_NOT_REACHED),
+        ("Later, …", pc.WHEN_START),
+        ("Once the disk has room", pc.WHEN_ROOM),
+        ("Once the roster is fixed", pc.WHEN_ROSTER),
+    ):
+        assert when.startswith(words.removesuffix("…")) and words in SPANS, words
+    assert rolled.WHEN_UNREAD == "After a look at `!status`"
+    assert "or a look at `!status` first: send it 15 minutes later" in PROSE
+    assert says("src/zab/admin/planning.py", " was interrupted by a restart of the bots")
+    assert "⏹ P-<n> was interrupted by a restart of the bots: …" in SPANS
+
+
+def test_the_organizers_text_is_the_codes():
+    """How a turn that was cut off ends, and what a topic lost (#1943)."""
+    ended = "⏹ interrupted by bridge restart; send a message to continue"
+    assert says("src/zab/core/recovery.py", ended)
+    said = " ".join(block("**v0.2.29 is on your workshop's VMs.**"))
+    assert f"`{ended}`" in said
+    assert "`/schedule` doesn't make" in said and "RemoteTrigger" in claude.ACCOUNT_TOOLS
 
 
 def test_each_command_it_sends_parses():
-    """Each `!` command of a block of its own, as the bot that gets it reads it."""
-    roster = grammar.Roster(("alice", "bob"), ("zab-spare-1",))
+    """Each `!` command of a block of its own, as the server's bot reads it."""
     release = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+")
-    fill = {"<REVIEW_SHA256>": "0" * 64, "P-<n>": "P-7", "<hash6>": "0a1b2c", "<n>": "2",
-            "<slug> <slug>": "alice bob", "<slug>": "alice", "<your slug>": "alice"}  # fmt: skip
-    seen = set()
-    for _, text in BLOCKS:
-        for line in text.splitlines():
-            if not line.startswith("!") or ", from " in line:
-                continue  # not a command, or the first line of a plan
-            for old, new in fill.items():
-                line = line.replace(old, new)
-            where = None if line.startswith("!upgrade-server") else roster
-            got = grammar.parse(line, grammar.Context(901, "Workshop admin", release, where))
-            assert isinstance(got, grammar.Command), (line, got)
-            seen.add(line.replace("alice", "<slug>"))
-    assert {"!version", "!status all", "!rollout v0.2.28 all if-idle", "!rollout v0.2.28 <slug>",
-            "!trust-fix all"} <= seen  # fmt: skip
+    sent = [text.strip() for _, text in BLOCKS if text.startswith("!")]
+    assert sent == ["!upgrade-server v0.2.29 sha256=<REVIEW_SHA256>", "!version",
+                    "!rollout v0.2.29 every-workshop"]  # fmt: skip
+    for line in sent:
+        line = line.replace("<REVIEW_SHA256>", "0" * 64)
+        got = grammar.parse(line, grammar.Context(901, "Workshop admin", release, None))
+        assert isinstance(got, grammar.Command), (line, got)
+    # to a workshop's own bot, for a spare (`fleet.Ledger._applied`), once its VMs have the Codex
+    assert "!rollout v0.2.29 all if-idle" in SPANS
+    own = grammar.Context(901, "Workshop admin · w", release, grammar.Roster(("alice",)))
+    got = grammar.parse("!rollout v0.2.29 all if-idle", own)
+    assert isinstance(got, grammar.Command) and got.selection.all

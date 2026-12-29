@@ -50,8 +50,11 @@ LEAKS = (
     ),
     ("a Zulip site", r"(?i)zulipchat"),
     (
-        "an MCP tool's name",  # it holds its server's, the account's; not Claude's own apps'
-        r"mcp__(?!(?:claude-in-chrome|Claude_Browser|computer-use|remote-devices)(?:__|[^\w-]))",
+        # it holds its server's, the account's; not Claude's own, `claude-code-remote` in each
+        # recording's argv (#1943)
+        "an MCP tool's name",
+        r"mcp__(?!(?:claude-in-chrome|Claude_Browser|computer-use|remote-devices"
+        r"|claude-code-remote)(?:__|[^\w-]))",
     ),
     ("an e-mail address", r"\S(?:@|%40)(?!example\.com\b|anthropic\.com\b)[\w-]+\.[A-Za-z]{2,}"),
     (

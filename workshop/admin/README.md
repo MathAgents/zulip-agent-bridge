@@ -502,7 +502,23 @@ independently:
    unless both name this participant, fails the row and copies nothing. A spare is accepted only
    for a row named in `--adopt-spare <slug>` (repeatable), which rewrites the record and the
    hostname for the new owner first, and gives `agent` the row's git name and e-mail.
-1. It upgrades zab as `agent` (`uv tool install --force`, from the wheel or the tag).
+   The same read gives the free space of `agent`'s home and the files the agent CLIs' links go to
+   (#1934). A row with too little free space fails here, before any change, and before
+   `--if-idle` looks whether the VM is in use: it needs 100 MB, or 1000 MB unless both links are
+   seen to go to the release's pins, to files that are there (step 1). With a Codex seen at
+   another version, `--if-idle` asks 100 MB alone, since it then skips the row. `ROOM_MB` in
+   `push_config.py` has the measurements. A VM whose free space can't be read isn't refused for
+   that.
+1. It upgrades zab as `agent` (`uv tool install --force`, from the wheel or the tag). By itself,
+   uv first removes the old release, and stops halfway if a `zab` that starts meanwhile writes its
+   byte code there (#1934). So the old release's environment is first renamed to
+   `~/.local/share/uv/zab-before`. After a failed install it is renamed back, and the install is
+   tried once more, unless `ssh` itself failed or timed out: the first may then still run on the
+   VM, under its lock, `~/.local/share/uv/zab-before.lock`. The row quotes uv's `error:` line with
+   its causes, and says whether a `zab` runs on the VM and what to send. A bridge that runs
+   during the install (without `--if-idle`) goes on; a part of zab that it first loads in these
+   seconds isn't there, as before #1934. After a failure its files are back; after a success step
+   4 restarts it.
    Once the release and its `config.toml` (step 3) are in, and before the services and the
    doctor (step 4), it brings the agents' CLIs to the pins of the release it installs (SPEC §8.3), its `src/zab/pins.py`, read from the wheel or the tag (a
    release before v0.2.22 has none, and the CLIs stay as they are). As `agent`,
@@ -636,8 +652,8 @@ rollout holds idle stop off the VM while it runs (§8).
 files it would send (a bot key with the `out/` directory it comes from), then the table:
 `dry-run alice (203.0.113.5): owner check; staging dir; idle-stop hold; scp config.toml
 alice/codex.zuliprc …; keys; claude transcripts; zab installed; config installed; scp agent_clis.py;
-agent CLIs; service install + doctor; …`, after a line with the release's pins, `agent CLIs: codex 0.177.3,
-claude 2.1.311, …`: the dry run can't know each VM's versions, which its row gives once it runs.
+agent CLIs; service install + doctor; …`, after a line with the release's pins, `agent CLIs: codex 0.180.0,
+claude 2.1.358, …`: the dry run can't know each VM's versions, which its row gives once it runs.
 That line
 is what an admin bot's plan shows and hashes (docs/ADMIN.md §2.4, #361). `--dry-run --verbose`
 prints every `ssh` and `scp` command whole instead.
@@ -929,17 +945,23 @@ and its limits; `--uninstall` removes it.
     skipped for its daemon goes out without `--if-idle`. What these checks see is what the VM's
     own login shell shows them, before the release and the agent CLIs' step; whether the
     daemon restarts is the install's own decision, above.
-  - `--auto-result` (#996) is for an automatic update of idle VMs by the admin server, which
-    isn't built (decided Dec 23: not now), so nothing there passes it. It prints last one line per
-    row, `auto result: ` and JSON: its `outcome` (`updated`; `skipped`, in use or `unread`;
-    `refused`, which trying again won't change: no gate, a bridge without it, sign-ins unknown,
-    `codex-restart`, `codex-kept` (installed but for its Codex daemon's unit, `installed`
-    true), or `roster`; `failed`) with its `kind` (for a failure, its step:
+  - `--auto-result` (#996, #1938) prints one line per row, for the admin bot, whose every
+    `!rollout` passes it, with `--if-idle` or without: `auto result: ` and JSON, from which the
+    bot writes what the result begins with (ADMIN §2.4 step 5). Each comes as its row ends, once
+    its VM is stopped again, so that a kill of the script leaves those of the rows it was done
+    with. It needs a release, and prints none in a dry run. The line has the row's `needs`, what it needs from a person, each with
+    `why`, the bot's command to `send` (`{}` for the row) and `when`; none for a row with nothing
+    to do (`push_config.needs`, where that alone is decided); `pending`, whether it waits for its
+    participant's sign-in or for them to join Zulip; its `outcome` (`updated`; `skipped`, in use or
+    `unread`; `refused`, which trying again won't change: no gate, a bridge without it, sign-ins
+    unknown, `codex-restart`, `codex-kept` (installed but for its Codex daemon's unit,
+    `installed` true), or `roster`; `failed`) with its `kind` (for a failure, its step:
     `before-release`, `release`, `config`, `agent-clis`, `service`, `doctor`, `reopen`) and
     `reason`; `installed`; `active`, the bridge's state at the end of a run that stopped it;
     the doctor's failing checks; `before`, the zab read before the gate; and `later`, the later
-    steps' failures, which the update doesn't count. Every text is cut and redacted. It needs
-    `--if-idle`.
+    steps' failures, which `outcome` doesn't count. Every text is cut and redacted. The outcomes
+    were made for an automatic update of idle VMs by the admin server, which isn't built (decided
+    Dec 23: not now).
     - **A row refused before any connection** (#917, §4's "One VM, one row"; it is a failure
       in the run's table and exit code, as before) is, in its line, `skipped` with kind
       `unread` when its VM can't be told now: EC2's read failed, or its region's, or the VM is
@@ -950,9 +972,8 @@ and its limits; `--uninstall` removes it.
       refusal of its address stays `failed`, `before-release`.
     - **A run refused before any row** (a roster with an `instance` but no `--region` or
       `--scope-tag`, no boto3, or the roster not reading again) exits 2 with no `auto result:`
-      line at all: a reader counts each row it named as unread, and quotes the run's last
-      line on stderr.
-  - It needs a release, and neither `--adopt-spare` nor `--lean-reclaim apply`, whose own
+      line at all: the bot's summary lists each row it named as `not reached`, with the exit.
+  - `--if-idle` needs a release, and neither `--adopt-spare` nor `--lean-reclaim apply`, whose own
     check and stop of the bridge would come after the gate is open again.
 - `--lean-shared` (#205) makes `~/lean/workspace`'s Mathlib the VM's one shared, read-only copy
   that Lean projects link to; harmless where it is shared already. `--lean-reclaim report|apply`
@@ -1560,8 +1581,9 @@ On an image built before #882, **Claude Code's managed settings**,
 `/etc/claude-code/managed-settings.json`, lack `CLAUDE_CODE_CERT_STORE=system`. The requests
 that take Claude Code's own CA list then trust its bundled roots as well as the system store.
 Those images' Claude Code, 2.1.283, has G3 among its bundled roots (#859), until a rollout of
-v0.2.22 or later brings it to the pin, 2.1.311, in which a byte search found none of G3's forms
-(DECISIONS, 2026-12-07).
+v0.2.22 or later brings it to that release's pin: 2.1.311, and 2.1.358 since v0.2.29, in neither
+of which a byte search found any of G3's forms (DECISIONS, 2026-12-07 and #1939's G3 row of
+2026-12-27).
 
 On an image built before #1413, those settings also lack `DISABLE_UPDATES=1`, by which `claude
 update` and `claude install` refuse: there an agent can move the VM's Claude Code off the
@@ -1601,16 +1623,18 @@ nothing. A dry run unless `--apply`.
 `api.anthropic.com`. Those requests then trust the system store alone, unless it is empty (step
 6). By a reading of 2.1.283's bundle, a request that doesn't take the list, such as a plain
 `fetch`, gets the bundled roots, G3 among them; which of its requests those are wasn't
-established. The rollout moves Claude Code to the pin, 2.1.311 since v0.2.22, in whose binary a
-byte search found none of G3's forms (#859; DECISIONS, 2026-12-07). What the setting does on
-2.1.311 is in DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07). The step doesn't
+established. The rollout moves Claude Code to the release's pin, 2.1.311 from v0.2.22 and 2.1.358
+from v0.2.29, in neither of whose binaries a byte search found any of G3's forms (#859 and #1939's
+G3 row; DECISIONS, 2026-12-07 and 2026-12-27). What the setting does on 2.1.311 is in DECISIONS'
+verification log, #1328's T1 and T2 row (2026-12-07). The step doesn't
 touch Codex: with no CA variable set, as on the image, each of its API connections probed reached
 its host only through the system store, on 0.157.1 (#859), on 0.169.1 (the same T1 and T2 row)
-and on 0.177.3, the pin since v0.2.26 (DECISIONS, #1532's row of 2026-12-24), in whose package
-none of G3's forms searched was found (#1517's G3 row of 2026-12-12). Claude Code processes
-started after the step read the setting, the bridge's turns and
-interactive sessions alike (seen on 2.1.283). It isn't known whether a `claude` already running
-picks it up, so restart one.
+and on 0.177.3, the pin from v0.2.26 to v0.2.28 (DECISIONS, #1532's row of 2026-12-24), in whose
+package none of G3's forms searched was found (#1517's G3 row of 2026-12-12), nor in that of
+0.180.0, the pin since, whose connections weren't probed (#1939's G3 row of 2026-12-27). Claude
+Code processes started after the step read the setting, the bridge's turns and interactive
+sessions alike (seen on 2.1.283). It isn't known whether a `claude` already running picks it up,
+so restart one.
 
 **Through the admin bot** (#992; ORGANIZERS §4.4), in the workshop's organizers channel, with
 no shell on the server: `!trust-fix all`, or slugs. Its plan's dry run is this script's run

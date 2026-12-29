@@ -74,7 +74,8 @@ class BackendConfig:
         default_factory=lambda: ["Read", "Glob", "Grep", "Edit", "Write"]
     )
     disallowed_tools: list[str] = field(default_factory=list)
-    # Claude: the signed-in account's claude.ai connectors in bridge turns (off, issue #36)
+    # Claude: the signed-in account's claude.ai connectors (issue #36) and cloud sessions
+    # (#1943) in bridge turns: off
     claudeai_connectors: bool = False
     # Claude: messages sent during a turn steer it (stream-json input, issue #36); on unless
     # `steer = false` (Drew, Oct 15, issue #310). Codex always steers and ignores the key

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from zab.core import presentation as view
@@ -24,6 +25,8 @@ KINDS = {
 }
 
 
+#: The date that a server's name for a model can add to the request's.
+_DATED = re.compile(r"-\d{4}-?\d{2}-?\d{2}$")
 #: A sub-agent's `CollabAgentStatus` values while it runs (0.157.1).
 RUNNING_AGENT = frozenset({"pendingInit", "running"})
 #: zab's own status for a sub-agent whose state was lost with the daemon's connection.
@@ -56,8 +59,9 @@ def subagent_note(count: int) -> str:
 
 #: Every `CodexErrorInfo` code of the pinned schema, `docs/protocol/codex-<PIN>`, to its kind
 #: (#1521; SPEC §7.9, §8.5): its string values, and its object variants by their one key. Each
-#: is decided: a test fails on a committed schema that adds one. The spend limits of 0.177.3 are
-#: `USAGE_LIMIT`, as Codex's other limits are. A refusal by a policy (`cyberPolicy`, 0.177.3's
+#: is decided: a test fails on a committed schema that adds one. The spend limits of 0.177.3 and
+#: 0.180.0's (`gatewaySpendLimitExceeded`, an organization's gateway, #1939) are `USAGE_LIMIT`,
+#: as Codex's other limits are. A refusal by a policy (`cyberPolicy`, 0.177.3's
 #: `bioPolicy`), a bad request, and any code the contract has no kind for are
 #: `OTHER`, whose note is Codex's own message; so is a code no committed schema has, which the
 #: schema's open variant (any string or object) allows, and `other` itself, but for an answer
@@ -72,6 +76,7 @@ ERROR_KINDS = {
     "apiKeySpendLimitExceeded": t.ErrorKind.USAGE_LIMIT,
     "projectSpendLimitExceeded": t.ErrorKind.USAGE_LIMIT,
     "organizationSpendLimitExceeded": t.ErrorKind.USAGE_LIMIT,
+    "gatewaySpendLimitExceeded": t.ErrorKind.USAGE_LIMIT,
     "rateLimitExceeded": t.ErrorKind.USAGE_LIMIT,
     "flexUnavailable": t.ErrorKind.OTHER,
     "serverOverloaded": t.ErrorKind.NETWORK,
@@ -302,6 +307,14 @@ class EventMapper:
             if sid in self.totals:
                 self.baselines[sid, tid] = self.totals[sid].copy()
             return [t.TurnStarted(session_id=sid, turn_id=tid)]
+        if method == "model/rerouted":  # the server answered with another model (#1941)
+            # Codex sends it whenever the server's name for the model isn't the request's,
+            # and gives each the one reason it has, `highRiskCyberActivity` (0.180.0's
+            # source): the difference shows no flag, so none is said
+            if _DATED.sub("", p["toModel"]).casefold() == p["fromModel"].casefold():
+                return []
+            moved = view.moved_to("Codex", {p["toModel"]: None})
+            return [t.TurnStarted(session_id=sid, turn_id=tid, moved=moved)]
         if method in ("item/started", "item/completed"):
             if p["item"].get("type") in ("collabAgentToolCall", "subAgentActivity"):
                 self._subagent_item(sid, p["item"])

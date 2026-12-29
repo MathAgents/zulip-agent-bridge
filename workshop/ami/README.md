@@ -73,7 +73,7 @@ tags ("Build", below).
 - **For `agent`:**
   - `uv`, and `~/venv`, pinned with hashes (`files/venv-requirements.txt`, compiled from
     `venv-requirements.in`, which lists the packages and says why each is pinned);
-  - **the Codex CLI**, pinned ([SPEC §8.3](../../docs/SPEC.md#83-version-pinning)): the release package of `rust-v0.177.3` (`src/zab/pins.py`), sha256-pinned,
+  - **the Codex CLI**, pinned ([SPEC §8.3](../../docs/SPEC.md#83-version-pinning)): the release package of `rust-v0.180.0` (`src/zab/pins.py`), sha256-pinned,
     in `~agent/.local/lib/codex-<version>`, with `~/.local/bin/codex` a link to its `bin/codex`,
     and the sha256 the download was checked against in
     `~agent/.local/lib/codex-<version>/codex-package.sha256`. The package carries
@@ -125,11 +125,11 @@ tags ("Build", below).
     bundled roots, unless the system store is empty. On 2.1.283, the pin before v0.2.22, those
     requests were seen to include the messages API and its settings fetches, and by a reading
     of its bundle a request without that list, such as a plain `fetch`, got the bundled roots,
-    emSign ECC Root CA - G3 among them (#859). On the pin since, 2.1.311, what the setting does
-    was probed on the test VM: DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07).
-    A byte search found none of G3's forms in 2.1.311 (DECISIONS 2026-12-07); G3's SHA-256 is
-    there twice, as the first entry of the CLI's own root deny list (#1328), so a grep for that
-    fingerprint finds it.
+    emSign ECC Root CA - G3 among them (#859). On 2.1.311, the pin from v0.2.22 to v0.2.28, what
+    the setting does was probed on the test VM: DECISIONS' verification log, #1328's T1 and T2 row
+    (2026-12-07). A byte search found none of G3's forms in 2.1.311 (DECISIONS 2026-12-07), nor in
+    2.1.358, the pin since (#1939's G3 row of 2026-12-27); G3's SHA-256 is in both, on the CLI's
+    own root deny list (#1328), so a grep for that fingerprint finds it.
     The LMFDB server is added at user scope. The bridge sets its own
     permission mode ([SPEC §9.5](../../docs/SPEC.md#95-permissions)). Both CLIs are upgraded by a rollout
     of a release whose pins are the new versions ([SPEC §8.3](../../docs/SPEC.md#83-version-pinning)):
@@ -499,10 +499,9 @@ the three source packages they were built from live in a GitHub release, and
   `build_ami.py --deps-release OWNER/REPO@TAG`, such as a copy in your own repository;
   `--deps-dir DIR` takes the files from a directory instead. Without a GitHub `origin` and
   without `--deps-release`, the build stops before anything is created in AWS and says so.
-- **Not on the public repository yet.** The public zab repository holds neither this release
-  nor PARI's (below), so a build from a public checkout, whose `origin` is that repository,
-  stops at the fetch, before anything is created in AWS. Name a repository that holds them,
-  `--deps-release OWNER/REPO@deps/macaulay2-1.26.06+ds-5` and
+- **The public zab repository has it too,** and PARI's (below), since December 27, 2026 (#1326): a
+  build from a public checkout, whose `origin` is that repository, finds both by itself. For
+  another repository's copy, name it, `--deps-release OWNER/REPO@deps/macaulay2-1.26.06+ds-5` and
   `--pari-data-release OWNER/REPO@deps/pari-data-20261107`, or pass the files with `--deps-dir`
   and `--pari-data-dir` (each checked against its manifest).
 - **The build** fetches them on the building machine with your `gh` (`gh release download`), so
@@ -567,7 +566,7 @@ keeps equal to `build.sh`'s pins, lists them:
   another release, `--pari-data-dir DIR` a directory. The build needs one of them before
   anything is created in AWS: without access to such a release, download the five files from
   PARI's site into a directory and pass it with `--pari-data-dir`, which checks them against the
-  pins. The public zab repository holds no such release yet (*Macaulay2's packages*, above).
+  pins. The public zab repository has this release too (*Macaulay2's packages*, above).
 - `build.sh` puts each where its download would go, and downloads from PARI's site only a package
   that is missing there or doesn't match its pin; by hand, without `PARI_DATA`, it downloads them
   all, as before.
@@ -629,8 +628,10 @@ image, before and after a reboot:
   builder's;
 - every `bin/` entry that the Codex package's `codex-package.json` names, such as 0.169.1's
   `bin/codex-exec-server`, is an executable file in the installed package;
-- `codex-code-mode-host --help` runs next to the real `codex`; `claude mcp get lean-lsp` reports
-  Connected; both instruction files exist; `latexmk -pdf`
+- `codex-code-mode-host --help` runs next to the real `codex`; `claude mcp get lean-lsp`, asked
+  from the agent's home, reports Connected (in a folder that isn't trusted, such as `/`, where
+  these scripts run, Claude Code 2.1.358 doesn't start the server and says `Not checked`); both
+  instruction files exist; `latexmk -pdf`
   builds the smoke file (amsart, tikz-cd, xy, biblatex, cleveref); `lake env lean` runs the
   Mathlib smoke file from `~/lean/workspace`; `comparator-run` accepts the smoke challenge; and
   `python3`, `lean`, `lake`, `latexmk` and `comparator-run` resolve on the services' `PATH`;
@@ -659,10 +660,11 @@ image, before and after a reboot:
   (`files/bin/ca_env.py`, #882): either adds roots to the system store's. With either, Codex
   0.157.1's HTTPS client also trusted reqwest's built-in roots, G3 among them (probed for #859;
   its WebSocket client took the system store and the file only). With either, the HTTPS clients
-  of 0.169.1, the pin from v0.2.22 to v0.2.25, and of 0.177.3, the pin since v0.2.26, add roots
-  of their own (DECISIONS' verification log: #1328's T1 and T2 row of 2026-12-07, #1532's row of
-  2026-12-24), built into their binaries, in which none of G3's forms searched was found (#859's
-  row of 2026-12-07, #1517's G3 row of 2026-12-12). It reads the login shell
+  of 0.169.1, the pin from v0.2.22 to v0.2.25, and of 0.177.3, the pin from v0.2.26 to v0.2.28,
+  add roots of their own (DECISIONS' verification log: #1328's T1 and T2 row of 2026-12-07,
+  #1532's row of 2026-12-24), built into their binaries, in which none of G3's forms searched was
+  found (#859's row of 2026-12-07, #1517's G3 row of 2026-12-12), nor in 0.180.0's, the pin since
+  (#1939's G3 row of 2026-12-27; its connections weren't probed). It reads the login shell
   (`bash -lic`, as an SSH session starts it), the user manager's environment, which
   zab.service inherits, and zab.service's own `Environment=` (none on the image: `zab service
   install` writes it, and the same lines for `codex-app-server.service`). It doesn't read

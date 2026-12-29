@@ -1,5 +1,157 @@
 # Changelog
 
+## 0.2.29
+
+What is new since 0.2.28, for a workshop's organizers first:
+- **`!model opus` is Claude Opus 5.6 now,** in a topic with Claude. New topics start on the models
+  and efforts they started on before.
+- **A rollout's result begins with what is left to do:** each command to send, with when and why, or
+  `Nothing is left to do.` The table under it needs no look any more.
+- **An install that fails in a rollout leaves the VM its old release,** and a VM with too little
+  free disk space is found before anything is changed there.
+
+**Upgrade notes.** From 0.2.28, in this order: the server, then the VMs. An answer other than the one
+given here is a reason to stop there.
+
+- **The server, in-band, at any hour** (ADMIN §1.6; BOOTSTRAP §13.4, *Each release*). Review the
+  published tag with 0.2.28's own `deploy.sh --review <commit> --since v0.2.28`, then send
+  `!upgrade-server v0.2.29 sha256=<the review's SHA-256>` to the global admin bot.
+  - **The plan** says `render_policy.py: unchanged since v0.2.28` (no IAM policy changes), `files
+    host: unchanged since v0.2.28 (…)` and `privileged files changed: 2`: `pyproject.toml` and
+    `uv.lock`, each by the version alone. No `admin.toml` key is new.
+  - **After its `✅`,** once the bots are back, `!version` starts ``zab v0.2.29+…``. Its next line
+    goes on naming the release that the files host has, `files host: zab v0.2.27+… · up to date`, and
+    that is right: that host's code is the same in 0.2.27, 0.2.28 and 0.2.29, so this release has no
+    `!upgrade-files`.
+- **The VMs: `!rollout v0.2.29 all`** in each workshop, or `!rollout v0.2.29 every-workshop` to the
+  global admin bot, **without `if-idle`, at an hour when few people work.** This release moves Codex,
+  whose daemon restarts onto the new version, and `if-idle` never restarts it: with it, the release
+  goes in on no VM that has 0.2.28's Codex, however idle (ORGANIZERS §3.5).
+  - **What it ends:** each turn that runs on a VM when the rollout gets to it, Codex's and Claude's,
+    where a message in the topic goes on from there; and, since the VM's Codex daemon restarts once,
+    a command that Codex left running, unless it is a background job (`zab job`).
+  - **It takes longer than 0.2.28's:** each VM fetches Codex 0.180.0 and Claude Code 2.1.358, some
+    500 MB. On the test rig a VM took about 40 seconds with them, 20 without, and 8 go at a time. The
+    row notes `agent CLIs: codex 0.177.3 → 0.180.0, claude 2.1.311 → 2.1.358`, and the older two stay
+    on the VM beside them.
+  - **Read the lines under the result's headline,** and send what they list, if anything. The server
+    of this release writes them; 0.2.28's has only the table. A row listed for a download that failed
+    has the release, with the older two: its command, sent once as it is, brings the new ones.
+  - **A VM still on 0.2.27,** which 0.2.28's rollout skipped, gets 0.2.28's changes too.
+  - **No row needs `restart-codex`:** the daemon restarts by itself, as its Codex moves. No default of
+    the five settings changes, and each row keeps its own (#1147).
+- **New topics start on the same models and efforts, and Codex's list of models is the same. Claude's
+  short names mean newer models:** `opus` and `best` are Opus 5.6, `sonnet` is Sonnet 5.6, and
+  `fable` is Fable 5.2. A topic set to one of them moves with it, at its next message.
+- **No step of this release needs `!trust-fix`, and none needs a new image.** A VM from an older image
+  gets this release's Codex and Claude Code at its first rollout, a spare at its adoption.
+- **A `zab` on your own machine:** upgrade it while no turn runs there. `zab doctor` then warns where
+  Codex isn't 0.180.0 or Claude Code isn't 2.1.358, a warning and not a failure.
+- **Going back to 0.2.28.** A VM: `!rollout v0.2.28 <slug>`, without `if-idle`, which brings Codex
+  0.177.3 and Claude Code 2.1.311 back, in less than a minute on the test rigs. It ends what runs
+  there again: each turn, and a command that Codex left running. Topics go on, those begun on 0.2.29
+  too. One set to a short name, such as `opus`, runs on the older model again; Opus 5.6 stays there
+  by its full name, `claude-opus-5-6`. The server's way back is by hand (BOOTSTRAP §13.4).
+
+**Changes since 0.2.28**
+
+**The bridge, on the participants' VMs and your own machines**
+
+- **After a sign-in to Claude with another account, a topic goes on** (#1939). The Claude Code of
+  this release can stop at a conversation that began on another account, and each topic from before
+  the `!login` would then fail at its next message. zab tells it to go on. The exception is an
+  organization that keeps its conversations for a limited time: there such a topic can still fail,
+  with Claude Code's reason, and a new topic goes on.
+- **A failed `!login` to Claude goes on saying why** (#1939). This release's Claude Code words the
+  reason in another way (`Couldn't log in: …`), and the bot reads both. Its sign-in link is shorter.
+- **`!model opus` is Claude Opus 5.6 now** (#1939), with `!effort` from `low` to `max` as before. By
+  its full name, `!model claude-opus-5-6`, it ran before too, on a Claude Code older than the one
+  that Anthropic names for it. New topics start as they did, on `claude-fable-5-2` at `medium` with
+  Claude and on `gpt-6.3-astra` at `high` with Codex, and a topic keeps the model and effort it has.
+  - **Claude's short names mean newer models:** `opus` is Opus 5.6 (before, Opus 5.5), `sonnet` is
+    Sonnet 5.6 (before, 5.5), `fable` is Fable 5.2 (before, 5.1), and `best` is Opus 5.6 too
+    (before, Fable 5.1). A topic set to a short name runs on the newer model from its next message;
+    one set to a full name stays on that model. On a Claude Enterprise plan, an admin of the plan
+    turns Opus 5.6 and Sonnet 5.6 on, and until then `opus` stays Opus 5.5.
+  - **Codex has no new model:** version 0.180.0 brings the same list as 0.177.3, with the same
+    efforts.
+  - **In a very long topic, Claude may summarize the conversation sooner,** near 400,000 tokens,
+    where the model could hold a million.
+  - **A question that Claude's safeguards take for an attack on widely used cryptography** can be
+    answered by an older model: Fable 5.1 for Fable 5.2, Opus 5.5 for Opus 5.6. The turn's status
+    then says so (below).
+- **A spend limit of an organization's Codex gateway reads as a usage limit** (#1939; SPEC §8.5),
+  as Codex's other spend limits do: the note says what to do, no longer `other` and the message
+  alone.
+- **When another model answers than the one you chose, the turn says so** (#1941; SPEC §4.9, §9.4).
+  When Claude's safeguards flag a question, Claude Code, the program Claude runs in, can go on with
+  an older model. The first line of the turn's status message then names that model after yours,
+  with what the question was flagged as, if Claude Code says it. An answer to `!btw` ends with a
+  note instead. The topic's next message asks for your model again. Two rare cases are left: if the
+  bridge is restarted during that very turn, the topic goes on with the other model, until `!model`
+  chooses yours again; and a `!btw` sent while that turn runs can go to the other model without a
+  note. For Codex, the status names the other model, without a reason, when Codex reports that
+  OpenAI's server answered with one.
+- **Your cloud sessions stay out of Claude's reach in a topic** (#1943; SPEC §9.1). Others than you
+  can ask your agent, so zab has kept your claude.ai connectors, such as Gmail or Drive, out of its
+  turns. The Claude Code of this release also gives it a tool that reads your cloud sessions at
+  claude.ai/code, and it already had one for your cloud scheduled tasks. zab now takes both out of
+  a turn and of `!btw`, with its `/schedule`, so a topic can't make a scheduled task any more; in a
+  terminal you can as before. From a topic Claude also can't start a sub-agent in the cloud, send
+  a message to another session of yours there or on another machine, share an onboarding guide
+  with your team, or save a plugin to your account or publish one to your organization. If Claude
+  Code answers `/schedule` with a word about an override in your settings, that is zab's: there is
+  nothing for you to remove. `claudeai_connectors = true` in the bridge's config, off by default,
+  brings all of this back but the plugins, which need your yes in a terminal.
+
+**Workshop scripts and the admin bot**
+
+- **A rollout checks a VM's free space before it changes anything** (#1934). A row with too little
+  fails at the first read on the VM: `disk: 412 MB free, and this rollout needs 1000 MB: nothing
+  was changed on this VM`. Its bridge isn't touched, and a note says what to do: `!grow-disk`, or
+  free some space, then the command to send again. A rollout needs 100 MB for the release, or
+  1000 MB where it also brings Codex or Claude Code to the release's version. With `if-idle`, a VM
+  in use with too little space fails too, and is no longer skipped. Before, such a row could fail
+  halfway, at the install or at the agents' programs.
+- **An install that fails in a rollout leaves the VM its old release** (#1934). `uv tool install
+  --force` removes the old release first. It can then stop, with `Directory not empty` when a `zab`
+  starts meanwhile, such as the admin server's status read or the sentinel, or on a full disk. That
+  left neither release in place: the bridge couldn't start, and the row said only uv's progress,
+  such as `Resolved 9 packages in 111ms`. The old release is now set aside before the install and
+  put back if uv fails, whatever the cause, and the install is tried once more. The row quotes uv's
+  own error with its causes, and says what the VM runs now and which command to send. `trust_fix.py`
+  quotes uv's errors in the same way. What the admin scripts quote is now redacted by the bots'
+  rules for an HTTP credential, a private key without its end, and a Zulip key after a user or a
+  name. ORGANIZERS §3.5 says what to do with such a row.
+- **A rollout says what is left to do** (#1938). Its result begins with how many rows the release
+  went in on, then each command to send, once for all the rows that need it, with when to send it
+  and each row's reason: a row that failed, was skipped, was updated with something undone, or whose
+  result can't be read. With none, it says `Nothing is left to do.` The last message of a rollout of
+  every workshop has this for all of them, so it is all that must be read; a rollout cut short names
+  the rows it left. `status.py`'s JSON no longer takes the table's place in the message, and each
+  workshop's part attaches its output under its own name, `P-<n>-<workshop>-apply.txt`.
+- **A rollout brings each VM to Claude Code 2.1.358 and Codex 0.180.0** (#1939; SPEC §8.3), from
+  2.1.311 and 0.177.3: Anthropic names 2.1.354 or later for Opus 5.6. The row notes `agent CLIs:
+  codex 0.177.3 → 0.180.0, claude 2.1.311 → 2.1.358`, and keeps both older versions on the VM. The
+  Codex daemon restarts onto the new version, which ends a Codex turn running then, and a command
+  that Codex left running. A new image gets both by default, and no new image is needed for them.
+
+**Images**
+
+- **An image build from the public repository finds its packages by itself** (#1326): Macaulay2's
+  and PARI's are releases there too, `deps/macaulay2-1.26.06+ds-5` and `deps/pari-data-20261107`,
+  so `--deps-release` and `--pari-data-release` are only for another repository's copy.
+- **The image build's smoke tests ask for the Lean server from the agent's home** (#1939;
+  `workshop/ami/README.md`). In `/`, where `build.sh` and `build_ami.py` asked before, Claude Code
+  2.1.358 doesn't start it, so a build with this release's versions failed there. What the image
+  holds is as it was.
+
+**Tests and CI**
+
+- **The contract tests take Codex 0.180.0's schema** (#1939; SPEC §8.3, §15.2):
+  `docs/protocol/codex-0.180.0/`, Codex's own committed schema at `rust-v0.180.0`. The fake Claude
+  prints a sign-in as 2.1.358 does, and can stop at another account's session.
+
 ## 0.2.28
 
 What is new since 0.2.27, for a workshop's organizers first:

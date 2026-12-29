@@ -95,7 +95,7 @@ async def test_two_turns_session_id_then_resume(home):
     # #1113: one `--settings`, the session's own memory directory (no zab session id: the native)
     memory = os.path.join(home["account"], cb.MEMORY_DIR, sid)
     assert argv.count("--settings") == 1 and argv[-2] == "--settings"
-    assert json.loads(argv[-1]) == {"autoMemoryDirectory": memory}
+    assert json.loads(argv[-1]) == {"autoMemoryDirectory": memory} | cb.ISOLATED
     assert first_call["stdin"] == "Reply with pong."
     assert first_call["env"]["CLAUDE_CONFIG_DIR"] == str(home["account"])
     assert "ANTHROPIC_API_KEY" not in first_call["env"]["names"]  # scrubbed (§9.1)
@@ -116,6 +116,33 @@ async def test_two_turns_session_id_then_resume(home):
     single = done.usage.total_tokens if done.usage else 0
     assert usage.usage.total_tokens == 2 * single  # running total over both turns (§9.4)
     assert usage.usage.cost_usd is not None and usage.usage.cost_usd > 0
+
+
+async def test_a_session_goes_on_after_a_sign_in_with_another_account(home, monkeypatch):
+    """#1939: Claude Code 2.1.358 stops a `-p --resume` of another account's session, unless
+    told not to. The fake's stop is shown to stop such a run without the variable, which an
+    inherited value doesn't change; a turn has it, and answers."""
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_ACCOUNT", "first")
+    monkeypatch.setenv(cb.ACCOUNT_SWITCH_ENV, "0")
+    backend = make_backend(home)
+    await backend.start()
+    await backend._events.get()
+    sid = (await backend.create_session(SessionSpec(cwd=str(home["work"]), name="t"))).native_id
+    await backend.start_turn(sid, UserInput(text="Reply with pong.", client_id="c1"))
+    assert (await drain(backend, extra=1))[-2].status is TurnStatus.COMPLETED
+
+    monkeypatch.setenv("ZAB_FAKE_CLAUDE_ACCOUNT", "second")  # `!login` with another account
+    env = cb.turn_env(str(home["account"])) | {cb.ACCOUNT_SWITCH_ENV: "0"}
+    argv = [str(FAKE), "-p", "--resume", sid]
+    stopped = await asyncio.to_thread(
+        subprocess.run, argv, env=env, cwd=home["work"], input="", capture_output=True, text=True
+    )
+    assert (stopped.returncode, stopped.stdout) == (1, "")
+    assert stopped.stderr == f"{fc.ACCOUNT_STOP_TEXT}\n"
+    await backend.start_turn(sid, UserInput(text="Again.", client_id="c2"))
+    done = (await drain(backend, extra=1))[-2]
+    assert done.status is TurnStatus.COMPLETED and done.final_text == "pong"
+    assert "--resume" in calls(home)[-1]["argv"]
 
 
 async def test_second_turn_while_running_is_refused(home, monkeypatch):

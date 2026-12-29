@@ -10,7 +10,8 @@ workshop's own `!rollout VERSION all …` or `!trust-fix all`, and posts in the 
   done in …` (`❌ … failed at …`, `⏱ … timed out …`), with its script's table and the line
   saying that its commands go to that workshop's own bot;
 - **then one line for them all:** `✅ **P-12** · `!rollout v… every-workshop`: 2 of 2 workshops
-  done in 3 min 5 s`, or `❌ …: 1 of 2 workshops done in …; <workshop>: failed`.
+  done in 3 min 5 s`, or `❌ …: 1 of 2 workshops done in …; <workshop>: failed`; under a
+  rollout's, what is left to do in each workshop (#1938, `zab.admin.rolled`; `left_to_do`).
 
 In the audit log, each part has its `apply_start` and `apply_end` under its own workshop, with
 `part`, as that workshop's own plan would, so that the ledger reads it as one (`fleet.Ledger`);
@@ -101,6 +102,41 @@ def summary_of(text: str, plan_id: str) -> Summary | None:
         return None
     mark, _, command, done, total, took, others = found.groups()
     return Summary(mark, command, int(done), int(total), took.strip(), others or "")
+
+
+def left_to_do(done: Applied, plan_id: str, rows: Mapping[str, Sequence[str]],
+               left: Mapping[str, Sequence[str]], again: str = "") -> None:  # fmt: skip
+    """An approved rollout's last message is all that must be read (#1938): how many of `rows`, by
+    workshop, the release went in on, and for the workshops of `left`, in order, the command
+    `again`, `{}` for their rows left; with none, that nothing is left to do. Each part's result
+    says so of its own rows, and attaches its output under its workshop's name, the first line
+    saying which of how many it is of. AssertionError otherwise."""
+
+    def head(mine: Sequence[str]) -> str:
+        n, need = sum(len(rows[ws]) for ws in mine), sum(len(left.get(ws, ())) for ws in mine)
+        said = "**Nothing is left to do.**"
+        if need:
+            said = f"**{need} of {n} rows need{'s' * (need == 1)} something,** listed here."
+        each = [f"{ws} {len(rows[ws]) - len(left.get(ws, ()))} of {len(rows[ws])}" for ws in mine]
+        more = f": {', '.join(each)}" * (len(mine) > 1)
+        return f"{said} The release went in on {n - need} of {n}{more}."
+
+    def sent(mine: Sequence[str]) -> list[str]:
+        return [again.replace("{}", " ".join(left[ws])) for ws in mine if left.get(ws)]
+
+    said = [("the last message", done.last, list(rows))]
+    said += [(f"{ws}'s part", done.part(ws).text, [ws]) for ws in rows]
+    for what, text, mine in said:
+        lines = text.split("\n")
+        assert lines[1].startswith(head(mine)), f"{what}: {lines[1]!r}, not {head(mine)!r}"
+        # its commands alone, in their fences: a part's output, below, begins no line with one
+        got = [line for line in lines if line.startswith("!")]
+        assert got == sent(mine), f"{what} says to send {got}, not {sent(mine)}"
+    for at, ws in enumerate(rows, 1):
+        text, name = done.part(ws).text, f"{plan_id}-{ws}-apply.txt"
+        assert f"[{name}](" in text, f"{ws}'s part attaches no {name}"
+        first = f"\n{ws}: workshop {at} of {len(rows)} of {plan_id}, `"
+        assert first in text, f"{name} doesn't begin with its workshop"
 
 
 def ended(plan_id: str) -> str:

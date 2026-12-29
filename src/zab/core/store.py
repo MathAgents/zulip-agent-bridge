@@ -354,6 +354,7 @@ _SHAPES: dict[str, Callable[[Any], bool]] = {
     "sender": _is_text,
     "session_tokens": _is_number,
     "topic_addressees": _list_of(_is_addressee_entry),
+    "turn_moved": _is_text,
     "turn_sender": _is_text,
     "turn_settings": lambda v: (
         isinstance(v, dict)

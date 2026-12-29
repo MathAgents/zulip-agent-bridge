@@ -66,16 +66,21 @@ print(json.dumps({"schema": 1, "vms": vms, "summary": {}, "ec2_error": None}, in
 """
 
 
-def push_config(site, *, fails: str = "") -> None:
+def push_config(site, *, fails: str = "", skips: str = "") -> None:
     """push_config.py, faked: its apply prints the table the real one renders, each row
-    installed and its VM started and stopped again (`pc.render`), and the line under it; the
-    apply of workshop `fails` exits 1."""
+    installed and its VM started and stopped again (`pc.render`), the line under it, and its
+    rows' own lines (`pc.auto_line`, #1938); the apply of workshop `fails` exits 1, and row
+    `skips` is skipped as in use."""
     tables = {}
     for ws, slugs in ROWS.items():
-        done = [pc.VmResult(slug=s, host=f"ws-{s}", installed=True, doctor_ok=True) for s in slugs]
+        done = [pc.VmResult(slug=s, host=f"ws-{s}", skipped="not idle (1 turn(s) running)")
+                if s == skips else pc.VmResult(slug=s, host=f"ws-{s}", installed=True,
+                                               doctor_ok=True) for s in slugs]  # fmt: skip
+        opts = pc.Options(tag="v0.2.5", if_idle=10 if skips else None)
         power = dict.fromkeys(slugs, "started, stopped again")
         again = a37.AGAIN.format(n=len(slugs))
-        tables[ws] = pc.render(done, power=power) + "\n" + again
+        lines = [pc.auto_line(r, opts, power[r.slug]) for r in done]
+        tables[ws] = "\n".join([pc.render(done, power=power), again, "", *lines])
     body = f"""\
         TABLES = {json.dumps(tables)}
         ws = next(w for w in TABLES if "workshop=" + w in sys.argv)
@@ -93,7 +98,7 @@ def whole_of(site, text: str) -> str:
 
 
 async def rolled(
-    site, server, monkeypatch, *, fails: str = "", words: str = ""
+    site, server, monkeypatch, *, fails: str = "", words: str = "", skips: str = ""
 ) -> tuple[Plan, list[str]]:
     """`!rollout v0.2.5 every-workshop` (then `words`) planned, checked as A37 checks the rig's
     (`planned`, its wheel the release's, `stopped_vms`), approved with its phrase by Drew, a
@@ -101,7 +106,7 @@ async def rolled(
     answer to the approval on."""
     monkeypatch.setattr(a37, "EVERY", ROWS)
     wheel(site)
-    push_config(site, fails=fails)
+    push_config(site, fails=fails, skips=skips)
     fake(site, "admin/status.py", STOPPED)
     stored = await ask(server, f"!rollout v0.2.5 every-workshop{words}")
     assert stored.state == "pending", stored.note
@@ -131,6 +136,7 @@ async def test_a37_reads_a_rollout_of_every_workshop_as_the_bot_posts_and_record
     plan, said = await rolled(site, server, monkeypatch)
     parts, summary = every.read(said, plan.id)
     assert [p.workshop for p in parts] == list(ROWS)
+    every.left_to_do(every.Applied("", parts, summary, said[-1]), plan.id, ROWS, {})  # #1938
     for part in parts:
         a37.ran_as(part, part.workshop, "!rollout v0.2.5 all")
         assert part.mark == "✅", part.said
@@ -186,6 +192,23 @@ async def test_each_if_idle_part_is_named_by_its_workshops_own_command(site, ser
         bare = every.Part(part.mark, part.workshop, part.command, part.said, part.said)
         with pytest.raises(AssertionError, match="no line on where commands go"):
             a37.ran_as(bare, part.workshop, "!rollout v0.2.5 all if-idle")
+
+
+async def test_a37_reads_what_a_rollout_leaves_to_do(site, server, monkeypatch):
+    """#1938: the last message and each part's, as the bot posts them, with a row skipped and with
+    none; one that names another row or command, or an attachment without its workshop, fails."""
+    monkeypatch.setattr(a37, "EVERY", ROWS)
+    again, left = "!rollout v0.2.5 {} if-idle", {"harvard-2026": ("bob",)}
+    plan, said = await rolled(site, server, monkeypatch, words=" if-idle", skips="bob")
+    done = await every.approve(
+        Talk(User(said, site.realm.uploads), GLOBAL, ADMINS_CH, "a37"), plan, within=5)  # fmt: skip
+    every.left_to_do(done, plan.id, ROWS, left, again)
+    for wrong, send in (({}, again), ({"zab-test": ("erin",)}, again), (left, again[:-8])):
+        with pytest.raises(AssertionError, match="the last message"):
+            every.left_to_do(done, plan.id, ROWS, wrong, send)
+    done.part("zab-test").text = done.part("zab-test").text.replace("-zab-test-apply", "-apply")
+    with pytest.raises(AssertionError, match="zab-test's part attaches no P-"):
+        every.left_to_do(done, plan.id, ROWS, left, again)
 
 
 class User:

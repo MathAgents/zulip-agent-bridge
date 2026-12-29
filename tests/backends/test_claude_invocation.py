@@ -8,6 +8,9 @@ import uuid
 import pytest
 
 from zab.backends.claude import (
+    ACCOUNT_SWITCH_ENV,
+    ACCOUNT_TOOLS,
+    ISOLATED,
     MCP_STARTUP_WAIT_ENV,
     MCP_STARTUP_WAIT_MS,
     MEMORY_DIR,
@@ -37,7 +40,9 @@ def test_argv_first_turn_has_documented_flags_and_only_non_empty_settings():
     assert argv[2:6] == ["--output-format", "stream-json", "--verbose", "--permission-prompts"]
     assert argv[6] == "none"
     assert argv[7:9] == ["--session-id", SID]
-    assert len(argv) == 9  # nothing else: empty settings mean the agent's defaults (§5.2)
+    # nothing else but #1943's rules: empty settings mean the agent's defaults (§5.2)
+    assert argv[9:-2] == ["--disallowedTools", *ACCOUNT_TOOLS]
+    assert argv[-2] == "--settings" and json.loads(argv[-1]) == ISOLATED
 
 
 def test_argv_resume_and_all_settings():
@@ -51,8 +56,33 @@ def test_argv_resume_and_all_settings():
     assert argv[argv.index("--effort") + 1] == "high"
     i = argv.index("--allowedTools")
     assert argv[i + 1 : i + 3] == ["Bash(git *)", "Edit"]
-    assert argv[argv.index("--disallowedTools") + 1] == "WebFetch"
-    assert argv[-2:] == ["--append-system-prompt", "CTX"]
+    assert argv[argv.index("--disallowedTools") + 1 : -2] == [
+        *ACCOUNT_TOOLS,
+        "WebFetch",
+        "--append-system-prompt",
+        "CTX",
+    ]
+
+
+def test_the_accounts_cloud_sessions_stay_out_unless_asked():
+    """#1943: what reaches the signed-in account beyond this machine is denied in a turn, unless
+    `claudeai_connectors` lets the account in. The first by its server's name alone, a rule for
+    whatever tool a later release adds there; `Agent` by the one value that leaves the machine;
+    the plugin tools, refused in any case, since their question names the account's
+    organization, which the notice and the agent's answer then show the topic; and
+    `SendMessage`, which its sub-agents need, by a setting. The skill `schedule`, whose tool is
+    gone, goes by its alias: by its name, a person's own skill of that name would go too."""
+    assert ACCOUNT_TOOLS[:2] == ("mcp__claude-code-remote", "RemoteTrigger")
+    assert ACCOUNT_TOOLS[2:4] == ("Agent(isolation:remote)", "ShareOnboardingGuide")
+    assert ACCOUNT_TOOLS[4:] == ("SavePlugin", "PublishPlugin")
+    assert ISOLATED == {"isolatePeerMachines": True, "skillOverrides": {"routines": "off"}}
+    for config, denied in (
+        (ClaudeConfig(claudeai_connectors=True), None),
+        (ClaudeConfig(claudeai_connectors=True, disallowed_tools=["WebFetch"]), ["WebFetch"]),
+    ):
+        argv = build_argv(config, SessionSettings(), session_id=SID, resume=True)
+        got = argv[argv.index("--disallowedTools") + 1 :] if "--disallowedTools" in argv else None
+        assert got == denied and "--settings" not in argv
 
 
 def test_argv_is_a_list_of_plain_strings_never_a_shell_string():
@@ -236,6 +266,13 @@ def test_turn_env_waits_for_the_mcp_servers_unless_told_not_to():
     assert MCP_STARTUP_WAIT_ENV not in turn_env("/x", base, mcp_wait=False)  # and removed
 
 
+def test_turn_env_lets_a_session_go_on_under_another_account():
+    """#1939: in every `claude -p`, whatever the bridge inherited."""
+    assert ACCOUNT_SWITCH_ENV == "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+    assert turn_env("/x", {"PATH": "/bin"}, mcp_wait=False)[ACCOUNT_SWITCH_ENV] == "1"
+    assert turn_env("/x", {"PATH": "/bin", ACCOUNT_SWITCH_ENV: "0"})[ACCOUNT_SWITCH_ENV] == "1"
+
+
 def test_the_table_steers_unless_steer_is_false():
     """Drew, Oct 15 (issue #310): an absent `steer` key means on; a `ClaudeConfig` built
     directly (the dev tools) keeps the plain invocation."""
@@ -277,7 +314,7 @@ def test_argv_turns_commit_attribution_off_only_when_asked():
     show a second author on GitHub; without one, the argv is exactly as before."""
     from zab.backends.claude import NO_COMMIT_ATTRIBUTION
 
-    config, settings = ClaudeConfig(), SessionSettings(model="haiku")
+    config, settings = ClaudeConfig(claudeai_connectors=True), SessionSettings(model="haiku")
     plain = build_argv(config, settings, session_id=SID, resume=False)
     assert "--settings" not in plain
     assert (
@@ -306,7 +343,7 @@ def test_argv_carries_one_settings_with_the_memory_directory(attribution, fork_f
         memory=MEMORY,
     )
     assert argv.count("--settings") == 1 and argv[-2] == "--settings"
-    expected = {"autoMemoryDirectory": MEMORY}
+    expected = {"autoMemoryDirectory": MEMORY} | ISOLATED
     if not attribution:
         expected |= json.loads(NO_COMMIT_ATTRIBUTION)
     assert json.loads(argv[-1]) == expected

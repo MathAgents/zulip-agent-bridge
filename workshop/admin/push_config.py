@@ -52,9 +52,10 @@ owner check, then again under the VM's admission gate (`zab gate close`, SPEC §
 bridge is stopped; the gate is opened and the bridge started again however the row ends, SIGTERM
 included. Another VM is skipped, unchanged, which is not a failure (exit 0), and so is one whose
 Codex daemon the service install would restart (`codex_stays`). A release no VM can take so is
-refused, exit 2, before any VM is reached or started (`idle_refusal`, #1435). `--auto-result`
-prints last one JSON line per row, its outcome (`auto_line`), for an automatic update of idle VMs
-by the admin server, which isn't built: nothing passes the flag.
+refused, exit 2, before any VM is reached or started (`idle_refusal`, #1435).
+`--auto-result`, which every `!rollout` passes, prints one JSON line per row as it ends
+(`auto_line`): its outcome, and what it needs from a person (`needs`), which the bot's result
+begins with (#1938).
 Before the instructions, every release rollout installs the Oct 9 image's list of its software as
 `/etc/zab/tools.json` where the image has none (`tools_list.py`, #475). Before that list, it
 replaces the Oct 9 image's `sage` link by the new images' wrapper, which puts the Sage
@@ -145,6 +146,7 @@ from admin_common import (
     start_stop,
     start_stopped_line,
     subprocess_runner,
+    uv_said,
     vm_in_use,
     work_repo,
 )
@@ -289,6 +291,7 @@ IDLE_STOP_MIN = 10
 #: `--idle-stop 0` writes this record that idle stop was turned off on purpose (#704), which
 #: `--idle-stop-default` respects; `--idle-stop N` removes it.
 IDLE_STOP_OFF_RECORD = "/etc/zab/idle-stop.off"
+IDLE_STOP_WARNING = "idle stop: WARNING: "
 #: `--idle-stop-default`'s look at a VM (#704), a fixed literal. Its state, the first that holds:
 #: a spare's idle stop (#715: `idle_stop.py --spare`, which `spare_idle_stop.py` installs), by
 #: its unit's flag, which is never the row's (spare: replaced, or removed where the row's waker
@@ -375,6 +378,67 @@ WARM_OFF_CMD = (
 #: Fixed literals (no roster text): the staging directory, and the command of README.md §2
 #: step 4, which needs the agent's runtime directory for `systemctl --user`.
 MKTEMP_CMD = 'd=$(mktemp -d /tmp/zab-push.XXXXXX) && chmod 0755 "$d" && echo "$d"'
+#: The release's install (#1934), run as agent by `bash -c`, its arguments uv's command; a fixed
+#: literal. `uv tool install --force` removes the tool's environment before it downloads
+#: the wheels. A `zab` starting from it meanwhile (the status read, the sentinel, an agent's, the
+#: bridge's own late imports) writes its byte code there, and uv stops at `Directory not empty`,
+#: neither release in place; a full disk or a lost network then does the same. So the old
+#: environment is renamed aside first, whole, on its own file system: uv finds nothing to
+#: remove, a program that still names the old path can't write into what is kept, and an install
+#: that fails is undone by renaming it back, which takes no room on the disk. Its path, which its
+#: scripts and the units name, never changes. Measured with uv 0.13.6, from 0.2.27 to 0.2.28,
+#: `zab` started in a loop by 4 or 10 processes: 94 of 240 installs failed before, each leaving no
+#: `zab`; 4 of 1360 so, each with 0.2.27 back and working (an importing `zab` makes the
+#: directories of its byte code again), which `install_release`'s second try is for.
+#: `uv-receipt.toml`, which uv writes last, marks an environment that uv finished. (uv removes one
+#: in the order its directory is listed, so a VM broken before #1934 may still have it: set aside
+#: as a whole one, and replaced by the next install that goes in.) One set aside by a run that was
+#: killed stays the one to put back, until an install goes in; `ends` doesn't put it back, as a
+#: signal that ends this script leaves uv writing there, to its end. The lock is for a run cut off
+#: by its `ssh`, whose install goes on while another rollout begins.
+INSTALL_SH = """\
+t="$HOME/.local/share/uv/tools/zulip-agent-bridge"; b="$HOME/.local/share/uv/zab-before"
+gone() { [ ! -e "$1" ] || { rm -rf "$b.gone"; mv -T "$1" "$b.gone" && rm -rf "$b.gone"; }; }
+ends() {
+  rc=$?
+  if [ $rc != 0 ]; then
+    "$HOME/.local/bin/zab" --version >/dev/null 2>&1 && echo ---ZAB-RUNS || echo ---ZAB-NONE
+  fi
+  exit $rc
+}
+mkdir -p "${b%/*}" && exec 9>>"$b.lock" || exit 1
+flock -w 120 9 || { echo "error: another install of zab is running on this VM" >&2; exit 1; }
+trap ends EXIT
+if [ -f "$t/uv-receipt.toml" ]; then gone "$b" && mv -T "$t" "$b" || exit 1; fi
+gone "$t" || exit 1
+"$@"
+rc=$?
+if [ $rc = 0 ]; then gone "$b"; exit 0; fi
+if [ -d "$b" ]; then
+  for try in 1 2 3; do gone "$t"; mv -T "$b" "$t" && break; done 2>/dev/null
+fi
+exit $rc
+"""
+#: ... printed when it failed: the VM's `zab` runs all the same, or none does. Neither: it didn't
+#: run to its end (`ssh` cut, a step before it failed, itself killed), or another install kept the
+#: lock, which may have the release aside just then: so nothing is said of `zab`
+ZAB_RUNS, ZAB_NONE = "---ZAB-RUNS", "---ZAB-NONE"
+#: The bound on both tries of it together, as on the one before #1934, but that the second has at
+#: least a minute: the restart timer's hour (`HEAL`) counts on it
+INSTALL_S = 900.0
+#: What a row whose install failed says of its VM: `{again}` is the command to send
+INSTALL_KEPT = (
+    "zab: the release this VM had is in place and runs; once the cause is gone, send {again} to "
+    "its workshop's own bot"
+)
+INSTALL_LEFT_NONE = (
+    "zab: none runs on this VM now, so its bridge can't start and its bots stop answering: send "
+    "{again}, without if-idle, to its workshop's own bot; if that fails too, call the deployer"
+)
+INSTALL_UNSEEN = (
+    "zab: the install's end wasn't seen, and it may go on there: in some minutes, send "
+    "`!status {slug}`, which shows the release it runs, then {again}, to its workshop's own bot"
+)
 #: `sudo -u agent -H` changes HOME but keeps the cwd, and `ssh ubuntu@host` starts in
 #: /home/ubuntu (0750 on Ubuntu 24.04), which agent cannot read: uv walks the cwd for its
 #: configuration and fails with EACCES (codex round 3 on PR #47; the AMI builder does the
@@ -479,6 +543,8 @@ DAEMON_KEPT = (
     "old unit, which this install would have restarted or stopped: roll this row out without "
     "if-idle at a break, which applies the Codex units' changes"
 )
+#: ... and either's reason in a rollout's summary (`needs`)
+DAEMON_KEPT_WHY = "its Codex daemon runs on under its old unit"
 #: ... and the note when the service step failed after keeping it, or its doctor's answer never
 #: came (a cut `ssh`, #1435): nothing said of the bridge
 DAEMON_KEPT_FAILED = (
@@ -650,6 +716,7 @@ SKIP_SHOWN = 400
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 #: `systemctl is-active`'s other words for the bridge, which a skip may name (`gate_check`)
 BRIDGE_STATES = frozenset({"activating", "deactivating", "inactive", "failed", "reloading"})
+BRIDGE_DOWN = ("inactive", "failed")  # ... where waiting starts none, as a rule (#1938)
 #: Prints the bridge's state ("active", "inactive", "failed", ...); exits 0 only when active.
 BRIDGE_STATE_CMD = _SERVICE_ENV + "'systemctl --user is-active zab.service'"
 #: `zab service install` starts codex-app-server.service, and the first doctor can run before
@@ -663,12 +730,26 @@ DAEMON_POLL_S = 3.0
 _STAGING_RE = re.compile(r"^/tmp/zab-push\.[A-Za-z0-9_]{6,}$")  # validates the mktemp output
 #: The VM's own record of its owner, written by the first-boot script (../ami/README.md,
 #: "First boot"): the participant JSON and the hostname, bracketed by markers so a missing file
-#: cannot shift them.
+#: cannot shift them. After the last one, for `short_of_room` (#1934): the KiB that agent can still
+#: write, and the files that the agent CLIs' links go to (agent's home is 0750, so with sudo). A
+#: read that fails prints nothing, nor does a link whose file is gone (`-e`).
 OWNER_MARK = "---ZAB-OWNER-"
 OWNER_CMD = (
     f"echo {OWNER_MARK}JSON; cat /etc/zab-participant.json 2>/dev/null; echo; "
-    f"echo {OWNER_MARK}HOST; hostname; echo {OWNER_MARK}END"
+    f"echo {OWNER_MARK}HOST; hostname; echo {OWNER_MARK}END; "
+    f"df -k --output=avail {AGENT_HOME} 2>/dev/null; "
+    f"sudo readlink -e -- {CODEX_BINARY} {CLAUDE_BINARY} 2>/dev/null; true"
 )
+#: The free space a rollout needs, in MB of 1024 KiB, by what it writes (#1934); without it, the
+#: row fails before anything is changed. The image has `/tmp`, for the staged files, on the same
+#: file system as agent's home. Measured with uv 0.13.6 on a tmpfs, from a release already there:
+#: the wheel's install goes in with 9 MB free and fails with 8, a tag's (v0.2.28) with 64 and not
+#: with 58. The agent CLIs' step holds at most 804 more, by its files' sizes (Codex 0.180.0's
+#: package, 190 and 492 unpacked, then Claude Code 2.1.358's 311 beside the 492). The margins, 40
+#: and about 140, are for larger releases and for what the VM's agents write meanwhile. Neither
+#: refuses a healthy VM: a new one has over 30 GB free, and at 85% used, where automatic growth
+#: starts (`zab.admin.autogrow`), the smallest disk, 80 GB, still has over 10.
+ROOM_MB, ROOM_CLIS_MB = 100, 1000
 #: `--adopt-spare`: rewrite the record and hostname of a spare VM for its new owner (ORGANIZERS
 #: §7.2); the JSON arrives on stdin, the hostname is appended `shlex`-quoted (the login is
 #: validated).
@@ -2399,9 +2480,64 @@ def service_error(stderr: str) -> str:
     return first_line(own[0] if own else stderr) or "failed"
 
 
+def failure(res: RunResult) -> str:
+    return first_line(res.stderr) or first_line(res.stdout) or f"exit {res.exit_code}"
+
+
 def _fail(result: VmResult, step: str, res: RunResult) -> None:
-    detail = first_line(res.stderr) or first_line(res.stdout) or f"exit {res.exit_code}"
-    result.failures.append(f"{step}: {detail}")
+    result.failures.append(f"{step}: {failure(res)}")
+
+
+def uv_error(res: RunResult) -> str:
+    """What a failed uv said (`uv_said`), not its progress, `Resolved 9 packages in 111ms`, which
+    comes first; without an `error:` line, as after ssh's own failure, the first line (#1934)."""
+    return uv_said(res.stderr) or failure(res)
+
+
+def install_argv(opts: Options, source: str) -> list[str]:
+    """`uv tool install --force <source>` as agent, the old release set aside (`INSTALL_SH`)."""
+    uv = (opts.uv, "tool", "install", "--force", source)
+    return as_agent("bash", "-c", INSTALL_SH, "zab-install", *uv)
+
+
+def rollout_again(opts: Options, slug: str, *, idle: bool = True) -> str:
+    """The command that a row names to send again: a run of idle VMs alone never names one that
+    would cut a turn, unless without `idle`. With the run's words that the bot doesn't keep for
+    the row, as it does the five settings (#1147)."""
+    placed = PLACED_NAME.fullmatch(pathlib.Path(opts.wheel or "").name)
+    words = [opts.tag or (f"v{placed[1]}" if placed else "vX.Y.Z"), slug]
+    words += ["lean-shared"] * opts.lean_shared + ["restart-codex"] * opts.restart_codex
+    words += ["if-idle"] * (idle and opts.if_idle is not None)
+    words += [f"idle-stop={opts.idle_stop}"] * (opts.idle_stop is not None)
+    return f"`!rollout {' '.join(words)}`"
+
+
+def install_release(result: VmResult, opts: Options, runner: Runner, ssh: Any, cmd: str) -> bool:
+    """The release's install, `cmd`, and once more if uv failed (#1934): not after a failure of
+    `ssh` itself or its timeout, when the first may still run there, nor after SIGTERM. A second
+    try is a note of the row. After a last failure, a note says what the VM runs, and what to
+    send."""
+    end = time.monotonic() + INSTALL_S
+    res = runner(ssh(cmd), timeout_s=INSTALL_S)
+    if 0 < res.exit_code < 255 and not TERMINATED.is_set():
+        first = uv_error(res)
+        res = runner(ssh(cmd), timeout_s=max(60.0, end - time.monotonic()))
+        went = "went in at the second try" if res.ok else "tried twice"
+        result.notes.append(f"uv tool install: {went}; the first: {first}")
+    if res.ok:
+        return True
+    result.failures.append(f"uv tool install: {uv_error(res)}")
+    said = res.stdout.split()
+    if ZAB_RUNS not in said and ZAB_NONE not in said and res.exit_code == 143:
+        return False  # not sent: SIGTERM came before it (`terminable`)
+    note = (
+        INSTALL_KEPT if ZAB_RUNS in said else INSTALL_LEFT_NONE if ZAB_NONE in said
+        else INSTALL_UNSEEN
+    )  # fmt: skip
+    # where no `zab` runs, `if-idle` would skip the VM
+    again = rollout_again(opts, result.slug, idle=note is not INSTALL_LEFT_NONE)
+    result.notes.append(note.format(again=again, slug=result.slug))
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2412,6 +2548,8 @@ class VmOwner:
     spare: str
     hostname: str
     github: str = ""  # the login whose SSH keys the first boot imported for agent ("" for none)
+    free_mb: int | None = None  # what agent can still write; None: not read
+    clis: frozenset[str] = frozenset()  # the files its agent CLIs' links go to, as far as read
 
 
 def parse_owner(stdout: str) -> VmOwner:
@@ -2436,7 +2574,10 @@ def parse_owner(stdout: str) -> VmOwner:
         spare = str(data.get("spare") or "").strip()
     host_lines = host_part.strip().splitlines()
     host = host_lines[-1].strip() if host_lines else ""
-    return VmOwner(slug=slug, spare=spare, hostname=host, github=github)
+    rest = text.partition(f"{OWNER_MARK}END")[2].split()
+    free = next((int(word) // 1024 for word in rest if re.fullmatch(r"[0-9]{1,15}", word)), None)
+    clis = frozenset(word for word in rest if word.startswith("/"))
+    return VmOwner(slug, spare, host, github, free_mb=free, clis=clis)
 
 
 def owner_problem(owner: VmOwner, slug: str, *, adopt: bool, github: str = "") -> str | None:
@@ -2472,6 +2613,37 @@ def owner_problem(owner: VmOwner, slug: str, *, adopt: bool, github: str = "") -
             + f', and set "github" to {github!r} in /etc/zab-participant.json; then rerun'
         )
     return None
+
+
+def short_of_room(result: VmResult, opts: Options, owner: VmOwner) -> bool:
+    """Whether the VM has too little free space for this rollout (`ROOM_MB`, #1934), from the
+    owner check's read: the row then fails, and a note says what to do. More is needed unless
+    both CLIs are seen at the release's pins; an unread or a dangling link is none. But under
+    `--if-idle`, a Codex seen at another version gets no CLI: its row is skipped (`codex_stays`).
+    An unseen one isn't always: a link to the pin's path whose file is gone passes there, and
+    the CLIs' step then installs Codex. A CLI at the pin's path that is another file (`agent_clis`,
+    by SHA-256) isn't seen here: that step fails by itself on a full disk, and leaves the CLIs
+    as they were. A VM whose space wasn't read isn't refused for it."""
+    pins, at = opts.agent_pins, agent_clis.Layout(AGENT_HOME)
+    need = ROOM_MB
+    if pins is not None:
+        pinned = {f"{at.lib}/codex-{pins.codex}/bin/codex", f"{at.versions}/{pins.claude}"}
+        codex = [found[1] for path in owner.clis if (found := _CODEX_LINKED.search(path))]
+        skipped = opts.if_idle is not None and codex not in ([], [pins.codex])
+        need = ROOM_MB if pinned <= owner.clis or skipped else ROOM_CLIS_MB
+    if owner.free_mb is None or owner.free_mb >= need:
+        return False
+    result.failures.append(
+        f"disk: {owner.free_mb} MB free, and this rollout needs {need} MB: nothing was changed on "
+        "this VM"
+    )
+    then = f"send {rollout_again(opts, result.slug)} to its workshop's own bot"
+    if owner.spare:  # `!rollout` refuses a VM whose record isn't rewritten yet
+        then = "go on with the hand-over from this step (ORGANIZERS §7.2)"
+    result.notes.append(
+        f"disk: grow it (`!grow-disk {result.slug} NGB`) or free some space, then {then}"
+    )
+    return True
 
 
 def rollout_vm(row: Mapping[str, str], opts: Options, runner: Runner) -> VmResult:
@@ -2545,7 +2717,9 @@ def rollout_vm(row: Mapping[str, str], opts: Options, runner: Runner) -> VmResul
     slug = result.slug
     adopting = slug in opts.adopt_spares
     owner = check_owner(result, row, runner, ssh, adopt=adopting)
-    if owner is None or (opts.if_idle is not None and not idle_check(result, opts, runner)):
+    if owner is None or short_of_room(result, opts, owner):
+        return result
+    if opts.if_idle is not None and not idle_check(result, opts, runner):
         return result
     if owner.spare and adopting:
         if not _SLUG_RE.match(slug):
@@ -2651,19 +2825,14 @@ def rollout_vm(row: Mapping[str, str], opts: Options, runner: Runner) -> VmResul
                 if wheel_name:
                     # The staging dir is 0755 and the wheel 0644 so that `agent` can read them (the
                     # same arrangement as workshop/ami/build.sh for ZAB_WHEEL).
+                    wheel = f"{staging}/{wheel_name}"
                     upgrade = remote_chain(
-                        ["sudo", "chmod", "0644", f"{staging}/{wheel_name}"],
-                        as_agent(opts.uv, "tool", "install", "--force", f"{staging}/{wheel_name}"),
+                        ["sudo", "chmod", "0644", wheel], install_argv(opts, wheel)
                     )
                 else:
-                    upgrade = remote_chain(
-                        as_agent(
-                            opts.uv, "tool", "install", "--force", f"git+{repo_url()}@{opts.tag}"
-                        ),
-                    )
-                res = runner(ssh(upgrade), timeout_s=900)
-                if not res.ok:
-                    _fail(result, "uv tool install", res)
+                    source = f"git+{repo_url()}@{opts.tag}"
+                    upgrade = remote_chain(install_argv(opts, source))
+                if not install_release(result, opts, runner, ssh, upgrade):
                     return
                 result.released = True  # its config may still fail (`--auto-result`)
                 # config.toml after the release (#996): it is written for that release, and zab
@@ -2758,7 +2927,8 @@ def rollout_vm(row: Mapping[str, str], opts: Options, runner: Runner) -> VmResul
                     # quotes first (#1350 item 10; the review of #1312, N7 d)
                     bad.sort(key=lambda c: sign_in_pending([c]))
                     result.failures.extend(
-                        f"doctor: {c.get('name', '?')}: {first_line(str(c.get('detail', '')), 80)}"
+                        f"doctor: {first_line(str(c.get('name', '?')), 80)}: "
+                        f"{first_line(str(c.get('detail', '')), 80)}"
                         for c in bad[:5]
                     )
 
@@ -2831,6 +3001,8 @@ def rollout_vm(row: Mapping[str, str], opts: Options, runner: Runner) -> VmResul
             state = runner(ssh(BRIDGE_STATE_CMD), timeout_s=60).stdout.strip().splitlines()[-1:]
             known = state and (state[0] == "active" or state[0] in BRIDGE_STATES)
             result.active = state[0] == "active" if known else None  # unread: unknown
+            if result.active is False:
+                notes_without_idle(result)
 
 
 #: The bots' keys, installed before the release; config.toml after it (#996)
@@ -2860,6 +3032,11 @@ CONFIG_NOT_INSTALLED_IDLE = (
 )
 
 
+def notes_without_idle(result: VmResult) -> None:
+    """No command of the row's notes with `if-idle`, which skips a VM whose bridge is down."""
+    result.notes[:] = [re.sub(r"(`!rollout [^`]*) if-idle", r"\1", n) for n in result.notes]
+
+
 def reopen(result: VmResult, runner: Runner, ssh: Any, gated: bool, down: bool) -> bool:
     """`--if-idle`'s undoing (#996): the gate opened, then the bridge started again, as far as
     this run closed or stopped them. The start is checked, and only after SIGTERM made without
@@ -2871,8 +3048,8 @@ def reopen(result: VmResult, runner: Runner, ssh: Any, gated: bool, down: bool) 
     failure, or a note when it has one already. Returns False: neither is this run's to undo
     any more."""
     for undo, gate, missed in (
-        (gated, True, "admission gate NOT opened again"),
-        (down, False, "bridge NOT started again"),
+        (gated, True, GATE_LEFT),
+        (down, False, BRIDGE_LEFT),
     ):
         if not undo:
             continue
@@ -2898,10 +3075,14 @@ def reopen(result: VmResult, runner: Runner, ssh: Any, gated: bool, down: bool) 
         elif not res.ok and not result.failures:
             _fail(result, "admission gate open" if gate else "bridge start", res)
         elif not res.ok:
+            if not gate:
+                notes_without_idle(result)
             result.notes.append(f"{missed}: {first_line(res.stderr) or f'exit {res.exit_code}'}")
     return False
 
 
+#: A failed row's notes when either isn't undone; a row without a failure fails with the step's
+GATE_LEFT, BRIDGE_LEFT = "admission gate NOT opened again", "bridge NOT started again"
 #: ... and the note on a row whose restart timer wasn't removed (#1203)
 HEAL_LEFT = (
     f"restart timer NOT removed: {HEAL}.timer may start the bridge within the hour, after a "
@@ -2911,6 +3092,7 @@ HEAL_LEFT = (
 #: row fails fast and runs its `finally`, which opens the gate, starts the bridge without waiting
 #: (`--no-block`: the unit is `Type=notify`), removes the staging and releases the hold.
 TERMINATED = threading.Event()
+GOT_SIGTERM = "push_config.py got SIGTERM"
 CLEANUP = frozenset({GATE_OPEN_CMD, GATE_RM_CMD, BRIDGE_START_CMD, BRIDGE_START_NB_CMD,
                      HEAL_OFF_CMD, IDLE_HOLD_OFF_CMD, SPARE_TIMER_OFF_CMD})  # fmt: skip
 #: The staging's removal, as `remote_chain` writes it: a row's cleanup too
@@ -2924,7 +3106,7 @@ def terminable(runner: Runner) -> Runner:
         remote = argv[-1] if argv[:1] == ["ssh"] else ""
         cleanup = remote in CLEANUP or remote.startswith(STAGING_RM)
         if TERMINATED.is_set() and not cleanup:
-            return RunResult(143, "", "stopped: push_config.py got SIGTERM")
+            return RunResult(143, "", f"stopped: {GOT_SIGTERM}")
         return runner(argv, **kwargs)
 
     return run
@@ -3042,7 +3224,7 @@ def idle_stop_default_step(
         )
     elif why and state == IDLE_STOP_ON:
         result.notes.append(
-            f"idle stop: WARNING: it is on, but {why}: !waker on {slug}, or !idle-stop 0 {slug}"
+            f"{IDLE_STOP_WARNING}it is on, but {why}: !waker on {slug}, or !idle-stop 0 {slug}"
         )
     elif why:
         result.notes.append(
@@ -3449,11 +3631,92 @@ def failed_kind(failure: str) -> str:
     return next((kind for start, kind in FAILED_KINDS if failure.startswith(start)), "")
 
 
-def auto_line(r: VmResult) -> str:
-    """`--auto-result`'s line for one row (#996), for an automatic update that isn't built to read
-    as data (ADMIN §1.4 item 4): every text bounded and redacted (`first_line`), the zab version
-    as `status.zab_version` takes one. `outcome` `updated`, `skipped` (in use, or `unread`: try
-    again later), `refused` (`REFUSALS`), or `failed`, its `kind` from `FAILED_KINDS`; a row
+#: When to send what a row needs (`needs`), as the summary says it (`zab.admin.rolled`)
+WHEN_IDLE = "Once nobody uses the VM: waiting helps"
+WHEN_UNSURE = (
+    "Later, as its use couldn't be read; if it says so twice, at a break and without `if-idle`"
+)
+WHEN_BREAK = "At a break, as it interrupts what runs there: waiting doesn't help"
+WHEN_FIXED = "Once the cause is fixed; call the deployer if it fails twice"
+WHEN_ROOM = "Once the disk has room: `!grow-disk` first, or free some space"
+WHEN_ROSTER = "Once the roster is fixed"
+WHEN_START = "Later, once the VM can be started or read"
+WHEN_CUT = "Now: the run ended before it was done with the row"
+WHEN_NO_ZAB = "Now: the bots there don't answer; call the deployer if it fails too"
+WHEN_UNSEEN = "In some minutes, after `!status`: the install may go on there"
+WHEN_GATE = "In 5 minutes, when the bridge has opened its gate by itself"
+WHEN_AGAIN = "At any time; call the deployer if it says so twice"
+WHEN_STOP = "Once nobody uses the VM, if its idle stop hasn't stopped it by then"
+WHEN_WAKER = "Now: idle stop may stop the VM, and no message starts it again"
+WHEN_GONE = "Now, and call the deployer: EC2 lists no such VM of the workshop's any more"
+#: A started VM's row that the run's end cut (`power.StartStop`, which a test holds this to)
+CUT_START = re.compile(r"started, .*\bthe run (?:is ending|ended)\b")
+
+
+def needs(r: VmResult, opts: Options, cell: str = "", reason: str = "") -> list[dict[str, str]]:
+    """What a row needs from a person after a rollout (#1938), decided here alone; none for a row
+    with nothing to do. Each has its reason (`why`), the admin bot's command, `{}` for the row
+    (`send`), and when to send it (`when`). At most one rollout, with `if-idle` only where the
+    run had it and it can work; `cell`, the row's `power` cell; `reason`, `auto_line`'s. Not a
+    need: a sign-in, an owner or a checkout pending, and a note that says what was done."""
+
+    def has(*starts: str) -> bool:
+        return any(x.startswith(starts) for x in (*r.failures, *r.notes))
+
+    out, idle, first = [], True, next(iter(r.failures), "")
+    why = reason if r.failures or r.skipped else ""
+    undone = (f"{TRANSCRIPTS}FAILED", "codex daemon NOT restarted", "codex daemon restart failed")
+    unseen = INSTALL_UNSEEN.partition(",")[0]
+    if r.skipped and not r.failures:
+        down = r.skipped.startswith(tuple(f"not idle (its bridge is {x}," for x in BRIDGE_DOWN))
+        unread = r.kind == "unread"
+        if unread and TERMINATED.is_set():  # SIGTERM refuses each read, which reads as a use unread
+            when = WHEN_CUT
+        elif down or r.kind in REFUSALS or r.skipped.endswith("without if-idle"):
+            idle, when = False, WHEN_NO_ZAB if down else WHEN_BREAK
+        else:
+            when = WHEN_UNSURE if unread else WHEN_IDLE
+    elif has(INSTALL_LEFT_NONE.partition(",")[0], "bridge start: ", BRIDGE_LEFT) or (
+        r.active is False
+    ):  # `if-idle` skips a VM whose zab or bridge doesn't run
+        idle, when = False, WHEN_UNSEEN if has(unseen) else WHEN_NO_ZAB
+        why = why or "its bridge doesn't run"
+    elif r.daemon_kept or has(DAEMON_KEPT_FAILED):
+        idle, when, why = False, WHEN_BREAK, f"{first}; {DAEMON_KEPT_WHY}".removeprefix("; ")
+    elif not r.ok:
+        why = why or first or "nothing was installed"
+        cut = (GOT_SIGTERM, "the run is ending", "exit -15", "Killed by signal 15.")
+        when = next((said for said, found in (
+            (WHEN_UNSEEN, has(unseen)),
+            (WHEN_CUT, any(f.endswith(cut) or CUT_START.match(f) for f in r.failures)),
+            (WHEN_ROSTER, r.refused == "roster"),
+            (WHEN_ROOM, has("disk: ")),
+            (WHEN_START, r.refused or has("not started: ")),
+            (WHEN_GATE, has("admission gate open: ", GATE_LEFT)),
+        ) if found), WHEN_FIXED)  # fmt: skip
+    elif has(*undone):
+        why = next(n for n in r.notes if n.startswith(undone))
+        when = WHEN_BREAK if opts.if_idle is None else WHEN_AGAIN
+    else:
+        when = ""
+    if when:
+        out.append((why, rollout_again(opts, "{}", idle=idle).strip("`"), when))
+    if "left running" in cell or "NOT stopped again" in cell:
+        out.append((cell, "!stop {}", WHEN_STOP))
+    elif cell.startswith("started; "):  # `power.GONE`, after its work: no `!stop` finds it
+        out.append((cell, "!status {}", WHEN_GONE))
+    if warned := next((n for n in r.notes if n.startswith(IDLE_STOP_WARNING)), ""):
+        out.append((warned, "!waker on {}", WHEN_WAKER))
+    return [{"why": first_line(w, 300), "send": send, "when": when} for w, send, when in out]
+
+
+def auto_line(r: VmResult, opts: Options | None = None, cell: str = "") -> str:
+    """`--auto-result`'s line for one row, which the admin bot reads as data (ADMIN §1.4 item 4)
+    for a rollout's summary (#1938, `zab.admin.rolled`), as an automatic update would have (#996,
+    never built): every text bounded and redacted (`first_line`), the zab version as
+    `status.zab_version` takes one. `needs`, what the row needs from a person; `pending`, whether
+    it waits for its participant. `outcome` `updated`, `skipped` (in use, or `unread`: try again
+    later), `refused` (`REFUSALS`), or `failed`, its `kind` from `FAILED_KINDS`; a row
     refused before any connection by its `refusal_kind` (#917); a row installed but for its
     Codex daemon's unit (`daemon_kept`, #1350) `refused`, `codex-kept`, `installed`; with its
     `reason`, whether the release went in (`installed`, its config or not: Codex round 1 on
@@ -3489,6 +3752,8 @@ def auto_line(r: VmResult) -> str:
         "doctor": [first_line(str(c.get("name", "?")), 80) for c in failing[:10]],
         "before": r.version,
         "later": [first_line(f, 160) for f in later[:5]],
+        "needs": needs(r, opts or Options(), cell, reason),
+        "pending": r.sign_in_pending or r.owner_pending,
     }
     return AUTO + json.dumps(data, sort_keys=True)
 
@@ -3689,9 +3954,14 @@ class DryRunner:
         return out
 
 
+_OUT = threading.Lock()  # the rows' threads print too: one line at a time
+
+
 def flushed(line: str) -> None:
-    """A line as it comes, for the admin bot's progress message (`power.StartStop`'s, #995)."""
-    print(line, flush=True)
+    """A line as it comes: `power.StartStop`'s, for the admin bot's progress message (#995), and a
+    row's own (`auto_line`), which a kill of the script then leaves whole (#1938)."""
+    with _OUT:
+        print(line, flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3839,8 +4109,9 @@ def _main(argv: list[str] | None) -> int:
     parser.add_argument(
         "--auto-result",
         action="store_true",
-        help="with --if-idle (#996): print last, for each row, `auto result: ` and its outcome as "
-        "one JSON line, bounded and redacted, for an automatic update that isn't built",
+        help="with a release: print for each row, as it ends, `auto result: ` and its outcome, "
+        "with what it needs from a person, as one JSON line, bounded and redacted, for the admin "
+        "bot's summary (#1938); none in a dry run",
     )
     parser.add_argument(
         "--lean-shared",
@@ -3890,8 +4161,8 @@ def _main(argv: list[str] | None) -> int:
         parser.error("--if-idle needs a release (--tag or --wheel)")
     if args.if_idle is not None and not 1 <= args.if_idle <= 1440:
         parser.error("--if-idle takes 1 to 1440 minutes")
-    if args.auto_result and args.if_idle is None:
-        parser.error("--auto-result needs --if-idle: its outcomes are the automatic update's")
+    if args.auto_result and (args.uninstall or not (args.tag or args.wheel)):
+        parser.error("--auto-result needs a release (--tag or --wheel)")
     if args.if_idle is not None and args.adopt_spare:
         parser.error("--if-idle can't be combined with --adopt-spare: a spare runs no bridge")
     if args.if_idle is not None and args.codex_binary != CODEX_BINARY:  # #1203
@@ -4169,12 +4440,21 @@ def _main(argv: list[str] | None) -> int:
             return done
 
         if TERMINATED.is_set():  # never a VM started that no row will stop again (#996)
-            return refused("not started: push_config.py got SIGTERM")
+            return refused(f"not started: {GOT_SIGTERM}")
         return window.around(row, work, refused)
+
+    said: set[str] = set()  # the rows whose lines are out (#1938)
+
+    def say(r: VmResult) -> VmResult:
+        if args.auto_result and not args.dry_run and r.slug not in said:
+            cell = window.cells.get(r.slug, "") if window is not None and not window.off else ""
+            flushed(auto_line(r, per_row.get(r.slug, opts), cell))
+            said.add(r.slug)
+        return r
 
     results = run_parallel(
         rows,
-        vm,
+        lambda row: say(vm(row)),  # as each row ends, its VM stopped again: its cell is final
         parallel=1 if args.dry_run else args.parallel,
         on_error=lambda row, exc: VmResult(
             slug=slug_of(row),
@@ -4213,9 +4493,9 @@ def _main(argv: list[str] | None) -> int:
     # as a use unread, which skips a row (Codex round 5)
     ended = TERMINATED.is_set()
     if ended:
-        print("\nthe run ended early: push_config.py got SIGTERM", file=sys.stderr)
-    if args.auto_result:  # last, one per row (#996)
-        print("\n" + "\n".join(auto_line(r) for r in results), flush=True)
+        print(f"\nthe run ended early: {GOT_SIGTERM}", file=sys.stderr)
+    for r in results:  # of a row that raised, say
+        say(r)
     if window is not None and window.tripped:  # #1031: a plan's later workshops start none
         return HALTED_FAILED_EXIT if bad or ended else HALTED_EXIT
     return 1 if bad or ended else 0

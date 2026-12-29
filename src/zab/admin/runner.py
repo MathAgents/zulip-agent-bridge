@@ -47,10 +47,10 @@ log and scrubber (`AdminServer`).
   failed, timed out, an error, or cancelled. Both name the plan's `targets`, which the ledger
   reads for each row's end of the workshop (stage 3, #367), and a `!rollout`'s or
   `!adopt-spare`'s `settings`, each row's five settings (#1147, `kept.record`). The
-  result shows the last lines of the scrubbed output and attaches the whole when that cuts it;
-  `runs/P-<n>/apply.txt` keeps it. Its post is tried `POSTS` times while each try surely
-  failed; the outcome is in the audit log, and the result says so when `apply_end` could not be
-  written. §2.7's reloads come
+  result shows the last lines of the scrubbed output and attaches the whole when that cuts it,
+  a rollout's below what is left to do (`rolled`, #1938); `runs/P-<n>/apply.txt` keeps it.
+  Its post is tried `POSTS` times while each try surely failed; the outcome is in the audit
+  log, and the result says so when `apply_end` could not be written. §2.7's reloads come
   before each scrub that something is posted from: each progress edit, after its snapshot of the
   output, reloads the secrets if a secret's file or `out/` changed (`watch_secrets`: a key the
   snapshot holds was written to its file before it was printed), and `_end` reloads them all
@@ -97,6 +97,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -108,11 +109,12 @@ import tempfile
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from zab.admin import actions as actions_mod
-from zab.admin import kept, monthend
+from zab.admin import kept, monthend, rolled
 from zab.admin.actions import (
     DRY_RUN,
     IDLE_STOP_DEFAULT,
@@ -516,11 +518,42 @@ def _shown(job: Job) -> str:
     return f"{job.part} · `{short(' '.join(('!' + job.action.verb, *job.action.args)))}`"
 
 
+def _stem(job: Job) -> str:
+    """How its attachments' names begin: `P-12`, or, for a part of a plan of every workshop,
+    `P-12-<workshop>`, so that one is never taken for the whole plan's (#1938)."""
+    return f"{job.plan.name}-{job.part}" if job.part else job.plan.name
+
+
+def _headed(job: Job, output: str) -> str:
+    """`output` as attached: a part's says first which workshop of how many it covers."""
+    if not job.part:
+        return output
+    every = job.plan.targets  # a server plan's: its workshops
+    return (
+        f"{job.part}: workshop {every.index(job.part) + 1} of {len(every)} of {job.plan.name}, "
+        f"`{job.plan.command}`. Each workshop's output is a file of its own.\n{output}"
+    )
+
+
 def _step_record(ran: Ran) -> dict[str, Any]:
     """A step as `apply_end` records it, with its row when it has one (review of #564)."""
     out: dict[str, Any] = {"script": ran.script, "exit": ran.code, "ended": ran.ended}
     out |= {"at": round(ran.at, 1), "s": round(ran.took, 1)}  # A17 reads them (#570)
     return out | ({"row": ran.row} if ran.row else {})
+
+
+def _rolled(
+    job: Job, plan: Plan, steps: Sequence[Ran], scrubbed: str, outcome: str
+) -> rolled.Rolled | None:  # fmt: skip
+    """What a rollout did to its rows (#1938), or None for another verb. push_config.py begins
+    none when a step before it fails, or when it refuses the run (exit 2)."""
+    if job.action.verb != rolled.VERB:
+        return None
+    push = next((r for r in steps if r.script == PUSH), None)
+    begun = push is not None and (push.ended or push.code not in (2, None))
+    why = "" if begun else f"not reached: {steps[-1] if steps else 'no step ran'}"
+    action, ws = job.action, job.part or plan.workshop
+    return rolled.read(scrubbed, ws, action.targets, action.args, outcome, why)
 
 
 #: Why a step that halted its starts with every row done fails the apply (#1031; `Ran.halted`).
@@ -533,6 +566,7 @@ HALTED_DONE = (
 #: read (`!trust-fix` has no step after its fix). Before any other, the halt stops the apply as
 #: any failure does (#1031 item 10): a change would run on a fleet whose use check is broken.
 READS_AFTER_HALT = frozenset({"admin/status.py"})
+PUSH = "admin/push_config.py"  # as `script` names a rollout's step
 
 
 def halted_done(steps: Sequence[Ran], total: int) -> bool:
@@ -1168,9 +1202,9 @@ class Runner:
         self.rosters = asyncio.Lock()  # the server's roster lock (module doc, #646)
         self.queued: list[Plan] = []  # the plans that hold it or wait for it, in order
         self._hashed: dict[int, dict[str, str]] = {}  # an apply's input digests, as rechecked
-        #: (plan, workshop) → (outcome, chain head, whether it halted its starts) of each part
-        #: of a plan of every workshop
-        self._parted: dict[tuple[int, str], tuple[str, Any, bool]] = {}
+        #: (plan, workshop) → (outcome, chain head, whether it halted its starts, its rollout's
+        #: rows) of each part of a plan of every workshop
+        self._parted: dict[tuple[int, str], tuple[str, Any, bool, rolled.Rolled | None]] = {}
         self.unread: dict[str, int] = {}  # a workshop's month-end runs whose reads failed
 
     # -------------------------------------------------------------------------- processes
@@ -1619,8 +1653,20 @@ class Runner:
         the bot's stop leaves it APPLYING, for the next start to mark INTERRUPTED. Once a part
         has halted its starts (`actions.STARTS_HALTED`: a use check broken on its VMs), each
         later part runs with `--halted-in` (`actions.halt_starts`) and starts no VM (#1031). The
-        plan is DONE when every part is; then one line for them all, which names such a halt."""
+        plan is DONE when every part is; then one line for them all, which names such a halt, and
+        under a rollout's, what is left to do in each workshop (#1938, `rolled`): every row of a
+        part cut short or never begun too, and saved for the next start when the bot stops."""
         server, started, ended = self.server, time.monotonic(), list[tuple[str, str]]()
+        sums: dict[str, rolled.Rolled | None] = {}  # of each part begun
+
+        def rows() -> list[rolled.Rolled]:
+            said = dict(ended)
+            return [sums.get(p.workshop) or rolled.read(
+                "", p.workshop, p.targets, p.args, said.get(p.workshop, "not begun"),
+                "" if p.workshop in sums else "not reached: the run ended before this workshop",
+            ) for p in job.action.parts]  # fmt: skip
+
+        whole = job.action.verb == rolled.VERB
         assert server.store is not None and server.approvals is not None
         head, halted, held = None, "", list[str]()  # the part that halted its starts, and after
         for part in job.action.parts:
@@ -1631,6 +1677,10 @@ class Runner:
                     approvers=list(server.approvals.approved_by(plan.id)), server=server.release,
                     **ApplyEnd.start_fields(part.targets), **_settings(part), **_left_out(part),
                 )  # fmt: skip
+            except asyncio.CancelledError:  # the bot stops between two parts
+                with contextlib.suppress(Exception):
+                    self._told(job, plan, rows()) if whole else None
+                raise
             except Exception as exc:  # nothing more runs without its record
                 LOG.warning("%s: apply_start not recorded (%s)", plan.name, type(exc).__name__)
                 ended.append((part.workshop, "not begun: the audit log can't be written"))
@@ -1638,15 +1688,23 @@ class Runner:
             try:
                 run = actions_mod.halt_starts(part, halted) if halted else part
                 held += [part.workshop] * bool(halted)
+                sums[part.workshop] = None
                 await self._steps(dataclasses.replace(job, action=run, part=part.workshop),
                                   plan, Rows(run, {}))  # fmt: skip
+            except asyncio.CancelledError:  # the bot stops
+                sums[part.workshop] = self._parted.pop((plan.id, part.workshop), (None,))[-1]
+                with contextlib.suppress(Exception):
+                    self._told(job, plan, rows()) if whole else None
+                raise
             except Exception as exc:  # past the part's own handling: no further part runs
                 LOG.warning("%s: %s's part failed (%s)", plan.name, part.workshop,
                             type(exc).__name__, exc_info=exc)  # fmt: skip
                 self._parted.pop((plan.id, part.workshop), None)
                 ended.append((part.workshop, f"error ({type(exc).__name__})"))
                 break
-            outcome, head, halt = self._parted.pop((plan.id, part.workshop), ("error", head, False))
+            outcome, head, halt, sums[part.workshop] = self._parted.pop(
+                (plan.id, part.workshop), ("error", head, False, None)
+            )
             ended.append((part.workshop, outcome))
             halted = halted or part.workshop * halt
         done = [ws for ws, outcome in ended if outcome == "done"]
@@ -1670,7 +1728,28 @@ class Runner:
             f"{len(done)} of {len(job.action.parts)} workshops done in "
             f"{took(time.monotonic() - started)}" + (f"; {others.lstrip('; ')}" if others else "")
         )
+        if whole:
+            title += "\n" + await self._summary(job, plan, rows(), len(title))
         await self._say(job, title, head)
+
+    def _told(self, job: Job, plan: Plan, parts: list[rolled.Rolled]) -> str:
+        """A rollout's summary (#1938), whole: scrubbed again, as its rows' lines were JSON, and,
+        but for a part's, saved, for the next start's message when the bot stops
+        (`Planning.start`)."""
+        own = not (job.part or job.action.parts)
+        said = self.server.scrub(rolled.text(parts, own=own))
+        if not job.part:
+            self._write(plan, rolled.SAVED, said)
+        return said
+
+    async def _summary(
+        self, job: Job, plan: Plan, parts: list[rolled.Rolled], taken: int
+    ) -> str:  # fmt: skip
+        """`_told`, as it fits in the message beside its other `taken` characters."""
+        said = await asyncio.to_thread(self._told, job, plan, parts)
+        most = job.bot.client.limits.get("max_message_length", 10000) - 2 * RESULT_ROOM
+        attach = partial(self._attach, job.bot, f"{_stem(job)}-summary.txt", said)
+        return await rolled.posted(said, most - taken, attach)
 
     async def month_end(
         self, plan: Plan, bot: AdminBot, where: tuple[int, str], fleet: Fleet, schedule: Plan,
@@ -2010,19 +2089,24 @@ class Runner:
             recorded = True
         except Exception as exc:  # the result says so (review of #354)
             LOG.warning("%s: apply_end not recorded (%s)", plan.name, type(exc).__name__)
-        if outcome == "interrupted":
-            return recorded  # still APPLYING: the next start marks it INTERRUPTED and says so
+        rows_ = _rolled(job, plan, steps, scrubbed, outcome)
         if job.part:  # a part of a plan of every workshop (#995): `_parts` finishes it
-            self._parted[(plan.id, job.part)] = (outcome, head, any(r.halted for r in steps))
-        else:
+            halts = any(r.halted for r in steps)
+            self._parted[(plan.id, job.part)] = (outcome, head, halts, rows_)
+        if outcome == "interrupted":
+            if rows_ and not job.part:
+                await asyncio.to_thread(self._told, job, plan, [rows_])
+            return recorded  # still APPLYING: the next start marks it INTERRUPTED and says so
+        if not job.part:
             server.store.finish(plan.id, code == 0)
-        await self._result(job, plan, outcome, steps, scrubbed, started, head, rows)
+        await self._result(job, plan, outcome, steps, scrubbed, started, head, rows, rows_)
         await server.backups.after(job, before)
         return recorded
 
     async def _result(
         self, job: Job, plan: Plan, outcome: str, steps: list[Ran], scrubbed: str,
         started: float, head: Any, rows: Rows | None = None,
+        summary: rolled.Rolled | None = None,
     ) -> None:  # fmt: skip
         n, total = len(steps), len(job.action.applied)
         where = f"step {n} of {total}: {steps[-1]}" if steps else ""
@@ -2048,18 +2132,22 @@ class Runner:
         if rows is not None and rows.cells:  # a row's failure stops that row alone
             what, table = self._rows(rows, outcome, started, what), [fence(rows.table())]
             table += self._after(job, rows)
-        inline, cut = _tail(scrubbed)
+        shown = rolled.shown(scrubbed) if summary else scrubbed
+        inline, cut = _tail(shown)
+        cut = cut or shown != scrubbed
         title = f"{what[0]} **{plan.name}** · {_shown(job)}: {what[1]}"
         most = job.bot.client.limits.get("max_message_length", 10000) if job.bot else 10000
         if table and len("\n".join([title, *table, inline])) > most - RESULT_ROOM:
             # cut to fit, as a plan is (review of #564): the whole of it attached
             whole = "\n".join([title, rows.table() if rows else "", *table[1:], scrubbed])
-            link = await self._attach(job.bot, f"{plan.name}-result.txt", whole)
+            link = await self._attach(job.bot, f"{_stem(job)}-result.txt", _headed(job, whole))
             got = f"the whole result, its table included: {link}" if link else "attachment failed"
             table = [f"*Too long to show here: {got}.*", table[-1]]  # the reminder stays
+        if summary:  # a rollout's, first (#1938)
+            title += "\n" + await self._summary(job, plan, [summary], len(title) + len(inline))
         lines = [title, *table, inline]
         if cut:
-            link = await self._attach(job.bot, f"{plan.name}-apply.txt", scrubbed)
+            link = await self._attach(job.bot, f"{_stem(job)}-apply.txt", _headed(job, scrubbed))
             whole = f"the whole output: {link}" if link else "the whole output's attachment failed"
             lines.append(f"*The last lines; {whole}.*")
         if job.part:  # its output's `!` commands are its workshop's (review of #1030, N4)
@@ -2168,7 +2256,8 @@ class Runner:
         n, total = len(steps), len(job.action.applied)
         where = f"step {n} of {total}, {steps[-1].script}" if steps else "starting"
         where += f" for {steps[-1].row}" if steps and steps[-1].row else ""
-        line = next((x for x in reversed(scrubbed.split("\n")) if x.strip()), "")
+        lines = (x for x in reversed(scrubbed.split("\n")) if not x.startswith(rolled.AUTO))
+        line = next((x for x in lines if x.strip()), "")  # a rollout's rows' own are data (#1938)
         said = f"\nlast line: {span(line[-200:])}" if line else ""
         return f"⏳ **{job.plan.name}** · {_shown(job)}: applying, {where}{said}"
 

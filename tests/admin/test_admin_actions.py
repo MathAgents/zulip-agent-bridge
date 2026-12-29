@@ -160,8 +160,9 @@ WAKER = (
 )
 NO_APPLY = "(the list without --apply)"  # push_waker.py's dry run is its run without --apply
 DEFAULTS = "--lean-shared-default --idle-stop-default 60"  # a rollout's, without the words (#704)
-#: A rollout's: a stopped VM started for its row and stopped again (#995), 8 at a time
-START = "--start-stopped 8"  # with the workshop's region and scope (`LOOKUP`, in `PUSH`)
+#: A rollout's: a stopped VM started for its row and stopped again (#995), 8 at a time, with the
+#: workshop's region and scope (`LOOKUP`, in `PUSH`); and its rows' lines (#1938)
+START = "--start-stopped 8 --auto-result"
 TRUST_START = f"--start-stopped 6 {LOOKUP}"  # #995: the trust fix's 6
 
 #: (message, [(apply, dry run or None, env)]). Each string is split on spaces.

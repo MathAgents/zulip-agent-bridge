@@ -976,6 +976,18 @@ def test_push_config_wraps_each_row_and_adds_the_column(roster, out_dir, monkeyp
     bob = next(line for line in lines if line.startswith("bob"))
     assert "FAIL" in bob and bob.count("not started: it is shutting-down") == 2
     assert lines[-1] == Window().summary()
+    # a VM left running needs a `!stop`, which its row's line says by its cell (#1938)
+    left = Window()
+    left.cells["alice"] = "started, left running: zab active since its start"
+    monkeypatch.setattr(pc, "start_stop", lambda *a, **k: left)
+    assert pc.main(push(roster, out_dir, *START, "--auto-result")) == 1
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith(pc.AUTO)]
+    rows = sorted((json.loads(line.removeprefix(pc.AUTO)) for line in lines),
+                  key=lambda row: row["slug"])  # fmt: skip
+    needs = [row["needs"] for row in rows]
+    assert [[n["send"] for n in row] for row in needs] == [
+        ["!stop {}"], ["!rollout v0.1.0rc4 {}"]]  # fmt: skip
+    assert needs[0][0]["why"] == left.cells["alice"]
 
 
 @pytest.mark.parametrize(

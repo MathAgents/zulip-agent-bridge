@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -81,6 +81,17 @@ def lost_line(kind: str) -> str:
         f"⚠️ {name} no longer has its own record of this conversation, so this turn starts "
         f"without it. {name} can read this topic's earlier messages."
     )
+
+
+def moved_to(program: str, models: Mapping[str, str | None]) -> str:
+    """What the status message adds to the turn's model when `program`, the one the agent runs in,
+    had others answer (`TurnStarted.moved`, #1941): each by name, with what a safeguard flagged
+    the conversation as, "" when that isn't said; None: `program` gave no reason, so none is."""
+    said = []
+    for model, flagged in models.items():
+        name, why = code(model[:80]), f" as {code(flagged[:40])}" if flagged else ""
+        said.append(name if flagged is None else f"{name} (flagged by safeguards{why})")
+    return f"changed by {program} to " + ", then ".join(said)
 
 
 #: What a participant can do about a failed turn, for the kinds where they can do something (SPEC
@@ -200,12 +211,13 @@ def status(
     ended: float | None = None,
     usage: TokenUsage | None = None,
     line: str = "",
+    moved: str = "",
 ) -> str:
     """The status message (SPEC §4.9, B.2). `notes` are the agent's interim texts, oldest
     first. Nothing in it changes only because time passes (#754): while the turn runs it shows
     when it started, as a Zulip time, and once it ended, how long it took, until `ended`. A
     finished turn's `usage` is a second line (`turn_tokens`), part of the summary's one edit.
-    `line` is one of the bridge's own under them (`lost_line`)."""
+    `line` is one of the bridge's own under them (`lost_line`), `moved` goes after the model."""
     heading = {
         "running": "⏳ **Working**",
         "completed": "✅ **Done**",
@@ -221,7 +233,7 @@ def status(
     else:
         when = "started <time:" + datetime.fromtimestamp(int(started), UTC).isoformat() + ">"
     lines = [f"{heading} · {when} · {len(actions)} actions"]
-    lines[0] += " · " + (code(model) if model else "model default")
+    lines[0] += " · " + (code(model) if model else "model default") + (moved and f", {moved}")
     if effort_supported is not False:
         lines[0] += " · effort " + (code(effort) if effort else "default")
     if finished and (tokens := turn_tokens(usage)):

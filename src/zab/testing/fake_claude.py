@@ -43,15 +43,21 @@ Environment:
   it starts and `{"auth_status": "end"}` when it ends normally (not when killed), and each `-p`
   run's `ZAB_FAKE_CLAUDE_LOG` record gets `auth_running`: how many had started and not ended
   when it started (#307 item 1).
-- `auth login` prints what the real CLI prints (2.1.282 to 2.1.289): the sign-in URL as an OSC 8
-  link, then `Paste code here if prompted > `, and reads one line from the terminal. The code in
+- `auth login` prints what the real CLI prints (2.1.358, by its strings and 2.1.337's code,
+  #1939; not run): the short sign-in URL as an OSC 8 link on a line of its own, then `Paste code
+  here if prompted > `, and reads one line from the terminal, then `Signing in…`. The code in
   `ZAB_FAKE_CLAUDE_LOGIN_CODE` (default `fake-code#fake-state`) succeeds and marks the config
-  directory signed in; anything else fails like the real CLI (`Login failed: … 400`, exit 1).
+  directory signed in; anything else fails like the real CLI (`Couldn't log in: … 400`, exit 1).
   `ZAB_FAKE_CLAUDE_LOGIN=nourl` prints no URL and waits; `=hang` prints the URL and never reads;
   `=split` writes the URL in two pieces, cut inside it, half a second apart.
 - `ZAB_FAKE_CLAUDE_REPORT_SESSION=<uuid>`: report that session id in every event (and write the
   transcript under it) instead of the one given in argv, the way the CLI does when it replaces
   a session (`SessionChanged`, SPEC §9.3).
+- `ZAB_FAKE_CLAUDE_ACCOUNT=<name>`: the account signed in. A session's first run under one
+  records it (`$CLAUDE_CONFIG_DIR/.fake-account-<session id>`), and a `--resume` under another
+  stops with `ACCOUNT_STOP_TEXT` on stderr and exit 1, before anything else, unless
+  `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` is 1: 2.1.358's stop by its changelog, in the words of
+  2.1.337's code (#1939; not seen on a run).
 - `ZAB_FAKE_CLAUDE_NO_TRANSCRIPT=1`: do not write the transcript side effect (below).
 - `ZAB_FAKE_CLAUDE_SIDE_FIXTURE`: the fixture a side question (`!btw`: `--resume`,
   `--fork-session` and `--no-session-persistence` together, #716) replays instead, so that it
@@ -74,6 +80,11 @@ Environment:
   up to `system/init`, then 2.1.311's answer to a model that needs usage credits (#1077): an
   API-error message (`error: "rate_limit"`) and a failed result with `api_error_status` 429 and
   `CREDITS_TEXT`, exit 1.
+- `ZAB_FAKE_CLAUDE_FLAGGED=<model>[:<category>]`: the safeguards flag the first request, and
+  Claude Code goes on with `<model>` (#1941): a `model_refusal_fallback` before the main loop's
+  first `assistant` record (by the types of 2.1.358's SDK and 2.1.337's code; not seen on a run),
+  then that model in the main loop's records, in a later loop's `init` and in the transcript.
+  With `quiet:` before the model, no such event comes.
 
 Like the real CLI, after a replay without `--no-session-persistence` it writes a minimal
 transcript to
@@ -117,7 +128,7 @@ import sys
 import time
 from typing import Any, NoReturn
 
-PINNED_VERSION = "2.1.311"
+PINNED_VERSION = "2.1.358"
 
 
 def _session_from_argv(argv: list[str]) -> str | None:
@@ -219,15 +230,71 @@ def _with_model(records: list[dict[str, Any]], fixture: str, model: str) -> list
         text = json.dumps(load_fixture(error)).replace(_RECORDED_MISSING, model.replace('"', ""))
         return json.loads(text)
     out = []
+    recorded = None
     for rec in records:
         data = rec.get("data")
         if rec.get("kind") == "stdout" and isinstance(data, dict) and data.get("subtype") == "init":
+            recorded = data.get("model")
             data = {**data, "model": resolved, "per_turn_effort_active": "haiku" not in resolved}
             rec = {**rec, "data": data}
+        elif recorded and _answer_model(rec) == recorded:  # the API names it without `[1m]`
+            rec = _answered_by(rec, resolved.removesuffix("[1m]"))
         out.append(rec)
     credits = {m for m in os.environ.get("ZAB_FAKE_CLAUDE_CREDIT_MODELS", "").split(",") if m}
     if model in credits or resolved in credits:
         return _with_error(out, CREDITS_TEXT, error="rate_limit", status=429)
+    return out
+
+
+def _answer_model(rec: dict[str, Any]) -> str | None:
+    """The model that an `assistant` record names; None for any other record."""
+    data = rec.get("data") if rec.get("kind") == "stdout" else None
+    if not isinstance(data, dict) or data.get("type") != "assistant":
+        return None
+    return (data.get("message") or {}).get("model")
+
+
+def _answered_by(rec: dict[str, Any], model: str) -> dict[str, Any]:
+    data = rec["data"]
+    return {**rec, "data": {**data, "message": {**data["message"], "model": model}}}
+
+
+def _with_flagged(records: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
+    """`records` as after `ZAB_FAKE_CLAUDE_FLAGGED` (see the module doc)."""
+    quiet = model.startswith("quiet:")
+    model, _, category = model.removeprefix("quiet:").partition(":")
+    out: list[dict[str, Any]] = []
+    asked, moved = None, False
+    for rec in records:
+        data = rec.get("data")
+        init = isinstance(data, dict) and data.get("subtype") == "init"
+        if init and not moved:
+            asked = data["model"]
+        elif init:
+            rec = {**rec, "data": {**data, "model": model}}
+        elif _answer_model(rec) and not data.get("parent_tool_use_id"):
+            if not moved and not quiet:
+                event = {
+                    "type": "system",
+                    "subtype": "model_refusal_fallback",
+                    "trigger": "refusal",
+                    "direction": "retry",
+                    "scope": "session",
+                    "original_model": asked,
+                    "fallback_model": model,
+                    "request_id": None,
+                    "api_refusal_category": category or None,
+                    "api_refusal_explanation": None,
+                    "retracted_message_uuids": [],
+                    "refused_user_message_uuid": None,
+                    "content": f"Safeguards flagged this message. Switched to {model}.",
+                    "uuid": "00000000-0000-4000-8000-000000001941",
+                    "session_id": "",
+                }
+                out.append({"kind": "stdout", "t": rec.get("t", 0.0), "data": event})
+            moved = True
+            rec = _answered_by(rec, model)
+        out.append(rec)
     return out
 
 
@@ -245,6 +312,31 @@ REFRESH_RACE_TEXT = (
     "mid-refresh. This is usually transient; retry in a minute, and if it persists close other "
     "Claude Code processes or sign in again"
 )
+
+
+ACCOUNT_STOP_TEXT = (
+    "This session belongs to another account, and this run would send its history using yours."
+)
+
+
+def _another_account(argv: list[str]) -> bool:
+    """Whether this run resumes a session of another account (`ZAB_FAKE_CLAUDE_ACCOUNT`) and
+    isn't allowed to; a session's first run records its account."""
+    account, session = os.environ.get("ZAB_FAKE_CLAUDE_ACCOUNT"), _session_from_argv(argv)
+    if not account or not session:
+        return False
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    path = os.path.join(config_dir, f".fake-account-{session}")
+    if "--resume" not in argv:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(account)
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            began = f.read()
+    except OSError:  # a session of a version that recorded none, as 2.1.311
+        return False
+    return began != account and os.environ.get("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG") != "1"
 
 
 def _refresh_race_due() -> bool:
@@ -390,10 +482,8 @@ def load_fixture(path: str) -> list[dict[str, Any]]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-LOGIN_URL = (
-    "https://claude.com/cai/oauth/authorize?code=true&client_id=fake-client&response_type=code"
-    "&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&state=fake-state"
-)
+#: The short link: a few characters for the client and the scopes, then the 43 of the challenge
+LOGIN_URL = "https://claude.ai/oauth/authorize?P-A" + "fakeChallenge" * 3 + "Fake"
 
 
 def _auth_log(event: str) -> None:
@@ -438,12 +528,12 @@ def _auth_login(args: list[str]) -> int:
         out.flush()
         _wait_for_a_signal()
     text = (
-        "If the browser didn't open, visit: "
+        "If the browser didn't open, visit:\r\n"
         f"\x1b]8;;{LOGIN_URL}\x07\x1b[94m{LOGIN_URL}\x1b[39m\x1b]8;;\x07\r\n"
         "Paste code here if prompted > "
     )
     if mode == "split":  # two writes, cut inside the URL, as a terminal read may see them
-        cut = text.index("client_id=") + len("client_id=")
+        cut = text.index("P-Afake") + len("P-Afake")
         out.write(text[:cut])
         out.flush()
         time.sleep(0.5)
@@ -453,13 +543,14 @@ def _auth_login(args: list[str]) -> int:
     if mode == "hang":
         _wait_for_a_signal()
     code = sys.stdin.readline().strip()
+    out.write("Signing in\u2026\r\n")
     if code == os.environ.get("ZAB_FAKE_CLAUDE_LOGIN_CODE", "fake-code#fake-state"):
         with open(_login_marker(), "w", encoding="utf-8") as f:
             f.write("signed in\n")
         out.write("Login successful.\r\n")
         out.flush()
         return 0
-    out.write("Login failed: Request failed with status code 400\r\n\x1b[?25h")
+    out.write("Couldn't log in: Request failed with status code 400\r\n\x1b[?25h")
     out.flush()
     return 1
 
@@ -504,12 +595,18 @@ def main(argv: list[str] | None = None) -> int:
     if not fixture_path:
         print("fake_claude: set ZAB_FAKE_CLAUDE_FIXTURE to a fixture path", file=sys.stderr)
         return 2
+    if _another_account(args):
+        print(ACCOUNT_STOP_TEXT, file=sys.stderr)
+        return 1
     saved_as: str | None = None  # the model the transcript names, once one was given
     if "--model" in args and args.index("--model") + 1 < len(args):
         records = _with_model(records, fixture_path, args[args.index("--model") + 1])
         saved_as = _resolve_model(args[args.index("--model") + 1])
     elif saved_as := _saved_model(args):
         records = _with_model(records, fixture_path, saved_as)
+    if flagged := os.environ.get("ZAB_FAKE_CLAUDE_FLAGGED"):
+        records = _with_flagged(records, flagged)
+        saved_as = flagged.removeprefix("quiet:").split(":")[0]
     if _refresh_race_due():
         records = _with_refresh_race(records)
     i = args.index("--input-format") if "--input-format" in args else -1

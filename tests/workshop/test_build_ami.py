@@ -1635,7 +1635,7 @@ def test_files_tarball_carries_the_ami_files(tmp_path):
 def test_smoke_script_checks_the_v2_additions():
     for needle in (
         "codex-code-mode-host",
-        "mcp get lean-lsp",
+        "cd ~ && claude mcp get lean-lsp",  # `/` isn't trusted
         "latexmk -pdf",
         "time first Mathlib import",
         "comparator-run config.json",

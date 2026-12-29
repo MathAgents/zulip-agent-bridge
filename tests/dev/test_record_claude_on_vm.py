@@ -253,6 +253,7 @@ def test_what_the_scrubber_may_leave_is_found(kind, text):
      "0b0efe04-1a77-4f98-88e4-" + "1645" * 3, '"orgId":"00000000-0000-4000-8000-000000000000"',
      '"cost_usd":0.' + "0113" * 3, "cacheCreationEphemeral5mInputTokens", "a task-notification",
      "named mcp__claude-in-chrome__* (also", "an enable__mcp__claude-in-chrome tool",
+     '"--disallowedTools", "mcp__claude-code-remote", "RemoteTrigger"',
      "at /tmp/claude-1001/-work-scratch/7f3bcc08-a084-4d29-b253-c566b508ba80/tasks/b0.output"],
 )  # fmt: skip
 def test_what_a_clean_recording_holds_is_not_flagged(text):

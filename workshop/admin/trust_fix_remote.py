@@ -37,13 +37,14 @@ download goes through a store already fixed:
    replaced whole. The requests that take that list then trust the system store alone, not
    also Claude Code's bundled roots, unless it is empty (step 6). On 2.1.283, by a reading of
    its bundle, a request without it, such as a plain `fetch`, got those, G3 among them (#859).
-   On 2.1.311, the pin since v0.2.22, a byte search found none of G3's forms (#859's row), and
-   what the setting does is #1328's T1 and T2 row (DECISIONS' verification log, both
-   2026-12-07). With it goes `DISABLE_UPDATES=1` (#1413), by which `claude update` and `claude
-   install` refuse, so that only a rollout moves the VM's Claude Code. The step changes only a
-   file where either key isn't so (unset, or another value), and creates one where there is none
-   (`absent`, the image's other keys missing too). A file that isn't a JSON object, or
-   whose `env` isn't one, is left as it is: `FAILED`. Nothing is downloaded, so nothing blocks it;
+   On 2.1.311, the pin from v0.2.22 to v0.2.28, a byte search found none of G3's forms (#859's
+   row), and what the setting does is #1328's T1 and T2 row (DECISIONS' verification log, both
+   2026-12-07); nor did one on 2.1.358, the pin since (#1939's G3 row). With it goes
+   `DISABLE_UPDATES=1` (#1413), by which `claude update` and `claude install` refuse, so that
+   only a rollout moves the VM's Claude Code. The step changes only a file where either key isn't
+   so (unset, or another value), and creates one where there is none (`absent`, the image's other
+   keys missing too). A file that isn't a JSON object, or whose `env` isn't one, is left as it
+   is: `FAILED`. Nothing is downloaded, so nothing blocks it;
 6. **the check:** build.sh's smoke test's stores (step 13), and uv's and uvx's versions; the
    managed settings' `CLAUDE_CODE_CERT_STORE` and `DISABLE_UPDATES`, and a certificate that
    agent reads from the system store, without which Claude Code falls back to its bundled roots.
@@ -175,10 +176,20 @@ def killed(res: subprocess.CompletedProcess[str]) -> bool:
 
 def tail(res: subprocess.CompletedProcess[str]) -> str:
     """The error to show: apt's first `E:` line, which names the cause (`Could not get lock …`),
-    or else the last line."""
-    lines = (res.stderr or res.stdout).strip().splitlines()
+    or uv's text from its first `error:` line on (#1934), or else the last line. uv's goes as it
+    came, between two marks, to `trust_fix.scrub`, which redacts it before it makes a line of it:
+    chosen or cut here, a secret could lose the label or the end it is known by. So one far past
+    uv's errors isn't quoted at all."""
+    text = (res.stderr or res.stdout).strip()
+    _, found, rest = f"\n{text}".partition("\nerror:")
+    if found:
+        said = f"error:{rest}"
+        if len(said) > 4000:
+            return f"uv's error, {len(said)} characters, is too long to show"
+        return f"\x02{said.translate({2: None, 3: None})}\x03"
+    lines = text.split("\n")
     first_e = next((line for line in lines if line.startswith("E: ")), "")
-    return (first_e or (lines[-1] if lines else f"exit {res.returncode}"))[:200]
+    return (first_e or lines[-1] or f"exit {res.returncode}")[:200]
 
 
 def numbers(text: str) -> tuple[int, ...]:

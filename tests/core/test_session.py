@@ -2307,6 +2307,29 @@ async def test_a_turn_with_no_action_gets_no_periodic_edit(actor):
     assert [round(w - start) for w, _ in sent[mid]] == [270] and "step 1" in sent[mid][0][1]
 
 
+async def test_a_model_changed_in_the_turn_gets_no_edit_of_its_own(actor):
+    """#1941: the next edit that comes anyway shows it, the turn's summary at the latest."""
+    a, fake, _backend = actor
+    clock, sent = await on_a_still_clock(a)
+    await send(a, fake, "factor this")
+    mid, start = a.turn["status_message_id"], a.turn["started_at"]
+    clock.advance(start - clock.now)
+    await later(a, clock, 1)
+    a.put(t.TurnStarted(session_id="native", turn_id="turn1", model="m", effort="high"))
+    await a.inbox.join()
+    await later(a, clock, 99)
+    a.put(t.TurnStarted(session_id="native", turn_id="turn1", moved="changed by Codex to `n`"))
+    await a.inbox.join()
+    for _ in range(14):
+        await later(a, clock, 10)  # looks to 240 s
+    assert [round(w - start) for w, _ in sent[mid]] == [1]
+    a.put(step(1))
+    await a.inbox.join()
+    await later(a, clock, 30)
+    assert [round(w - start) for w, _ in sent[mid]] == [1, 270]
+    assert "` m `, changed by Codex to `n` · effort ` high `" in sent[mid][1][1].split("\n")[0]
+
+
 async def test_an_outage_retries_a_pending_summary_at_most_once_a_gap(actor):
     """Review round 2 of #755: Zulip goes away as the turn completes, for ten minutes. Each try
     of the summary may have landed, so each counts towards the cap: the looks try it again a

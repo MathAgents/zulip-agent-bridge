@@ -9,21 +9,22 @@ doctor` warns about another version, `workshop/ami/build_ami.py` builds images w
 """
 
 #: `codex-package-x86_64-unknown-linux-musl.tar.gz` of the GitHub release `rust-v<version>`
-CODEX_VERSION = "0.177.3"
-CODEX_PACKAGE_SHA256 = "385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850"
+CODEX_VERSION = "0.180.0"
+CODEX_PACKAGE_SHA256 = "2cb8bcc392ab7d5a18e767bbd7350fbd88d499ada25d6ba7baaf33dc10b70cb2"
 #: Of the `bin/codex` in it, which a rollout holds a VM's Codex to, running nothing (#1413). At a
 #: pin's move, from the package whose own SHA-256 matched: `tar -xzOf PACKAGE bin/codex | sha256sum`
-CODEX_BIN_SHA256 = "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e"
+CODEX_BIN_SHA256 = "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b"
 #: The native build for linux-x64, its SHA-256 from that version's `manifest.json`
-CLAUDE_VERSION = "2.1.311"
-CLAUDE_SHA256 = "86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada"
+CLAUDE_VERSION = "2.1.358"
+CLAUDE_SHA256 = "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5"
 
 #: The workshops' default models, at effort high (Drew, Nov 18, #1074): `push_config.py` writes
 #: them into the config of the VMs it installs this release on (`release_models`), and only
 #: then, since a release without them names none. A new session whose agent can't use its model
-#: starts on the agent's own default (`zab.core.creation`, SPEC §7.9). Codex 0.177.3's catalog
-#: has `gpt-6.3-astra`, 0.169.1's doesn't; Claude's is the full name, since Claude Code 2.1.311
-#: resolves `fable` to `claude-fable-5-1` (DECISIONS, 2026-11-18)
+#: starts on the agent's own default (`zab.core.creation`, SPEC §7.9). Codex's catalog has
+#: `gpt-6.3-astra` from 0.177.3 on; Claude's is the full name, since what an alias means moves
+#: with Claude Code: `fable` was `claude-fable-5-1` on 2.1.311 (DECISIONS, 2026-11-18) and is
+#: `claude-fable-5-2` on 2.1.358 (#1939)
 CODEX_MODEL = "gpt-6.3-astra"
 CLAUDE_MODEL = "claude-fable-5-2"
 

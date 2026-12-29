@@ -7,13 +7,13 @@
 # (SPEC §9.1), and the VMs carry no IAM role (workshop/aws/README.md, "The VMs"; IMDSv2 only).
 #
 # Knobs (environment variables):
-#   CODEX_VERSION     Codex CLI release to install            (default 0.177.3, src/zab/pins.py, SPEC §8.3)
+#   CODEX_VERSION     Codex CLI release to install            (default 0.180.0, src/zab/pins.py, SPEC §8.3)
 #   CODEX_PKG_SHA256  sha256 of that release's package; required with any other CODEX_VERSION
-#                     (default 0.177.3's, pinned below; build_ami.py passes --codex-sha256)
-#   CLAUDE_VERSION    Claude Code version to install          (default 2.1.311, src/zab/pins.py)
+#                     (default 0.180.0's, pinned below; build_ami.py passes --codex-sha256)
+#   CLAUDE_VERSION    Claude Code version to install          (default 2.1.358, src/zab/pins.py)
 #   CLAUDE_SHA256     sha256 of that version's linux-x64 binary, which the download and the
 #                     installed one must match; required with any other CLAUDE_VERSION (default
-#                     2.1.311's, src/zab/pins.py's CLAUDE_SHA256; build_ami.py passes --claude-sha256)
+#                     2.1.358's, src/zab/pins.py's CLAUDE_SHA256; build_ami.py passes --claude-sha256)
 #   ZAB_TAG           zab git tag to install with uv; required without ZAB_WHEEL (DECISIONS D16)
 #   ZAB_WHEEL         path to a zab wheel copied to the builder; used instead of the git URL by
 #                     a private deployment, built from the tag
@@ -48,9 +48,9 @@
 set -euo pipefail
 umask 022  # agent reads what this script downloads and unpacks, under a stricter umask too (#1413)
 
-CODEX_VERSION="${CODEX_VERSION:-0.177.3}"   # src/zab/pins.py's, which a test checks (SPEC §8.3)
-CLAUDE_VERSION="${CLAUDE_VERSION:-2.1.311}"
-CLAUDE_SHA256="${CLAUDE_SHA256:-86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada}"
+CODEX_VERSION="${CODEX_VERSION:-0.180.0}"   # src/zab/pins.py's, which a test checks (SPEC §8.3)
+CLAUDE_VERSION="${CLAUDE_VERSION:-2.1.358}"
+CLAUDE_SHA256="${CLAUDE_SHA256:-b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5}"
 ZAB_TAG="${ZAB_TAG:-}"
 ZAB_WHEEL="${ZAB_WHEEL:-}"
 ZAB_REPO="${ZAB_REPO:-https://github.com/MathAgents/zulip-agent-bridge}"
@@ -98,14 +98,14 @@ declare -A PARI_DATA_SHA256=(
   [nflistdata]="2c19a3e02afd3bba2af3071a7faa80924a75b00bb9713286c886b7fb460944bc"
 )
 PARI_URL="https://pari.math.u-bordeaux.fr/pub/pari"
-# The Codex release package of rust-v0.177.3, its sha256 in src/zab/pins.py (0.169.1 before it;
-# 0.157.1, checked on 2026-10-03). In 0.157.1 its
+# The Codex release package of rust-v0.180.0, its sha256 in src/zab/pins.py (0.177.3 and 0.169.1
+# before it; 0.157.1, checked on 2026-10-03). In 0.157.1 its
 # bin/codex is byte-identical to the plain codex-x86_64-unknown-linux-musl binary v1 installed;
 # the package adds bin/codex-code-mode-host, which 0.157.1 runs every tool call through
 # (feature code_mode_host, stable and on by default) and without which no shell command runs
 # (AMI v1, PM on #36), plus codex-path/rg and codex-resources/bwrap. Another release's package
 # comes with its own hash, CODEX_PKG_SHA256 (build_ami.py --codex-sha256).
-CODEX_PKG_SHA256="${CODEX_PKG_SHA256:-385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850}"
+CODEX_PKG_SHA256="${CODEX_PKG_SHA256:-2cb8bcc392ab7d5a18e767bbd7350fbd88d499ada25d6ba7baaf33dc10b70cb2}"
 
 log() { printf '\n==> %s\n' "$*"; }
 magma_layout() {  # tarball → "nested" (one top-level directory holding magma.exe) or "flat"
@@ -573,8 +573,9 @@ as_agent grep -q '^\[mcp_servers\.lean-lsp\]' "$codexrc" \
 # ~/.local/share/claude/versions/<version>, and ~/.local/bin/claude an absolute link to it, the
 # managed launcher of Anthropic's setup page ("Restore the managed launcher"). Until #1413 the
 # installer, https://claude.ai/install.sh, ran the newest release, `latest`, as agent (who has
-# passwordless sudo) to install the pin, before any check. What 2.1.311's own `claude install
-# <version>` sets up besides the file and the link (DECISIONS, 2026-12-08): three keys of
+# passwordless sudo) to install the pin, before any check. What 2.1.311's and 2.1.358's own
+# `claude install <version>` sets up besides the file and the link (DECISIONS, 2026-12-08 and
+# #1939's row of 2026-12-27): three keys of
 # ~/.claude.json, written below before claude first runs. The rest of it finds nothing to do on a
 # clean builder (old versions, npm's and ~/.claude/local's installs, a `claude` shell alias), and
 # its shell integration only prints advice when ~/.local/bin isn't on PATH.
@@ -636,8 +637,9 @@ if ! claude_pinned; then
     "src/zab/pins.py's, or build_ami.py --claude-sha256's with another --claude-version" >&2
   exit 1
 fi
-# The keys 2.1.311's `claude install` writes when installMethod isn't "native" (its
-# installLatest): without them `claude doctor` flags the install and advises `claude install`,
+# The keys the pin's `claude install` writes when installMethod isn't "native" (2.1.311's
+# installLatest, read; 2.1.358's, run in a sandbox, #1939): without them 2.1.311's `claude
+# doctor` flags the install and advises `claude install`,
 # which DISABLE_UPDATES, below, refuses. None of the three is in the vendor's documentation: at
 # another pin, read its `claude install` again and add its verification row, which a test asks
 # for (tests/workshop/test_ami_installers.py, #1413). Merged into an existing file, every other key kept;
@@ -659,9 +661,9 @@ PY
 # it, and the CLI reads it under zab.service too. DISABLE_AUTOUPDATER stops the background check
 # alone; DISABLE_UPDATES (#1413; DECISIONS, 2026-12-22) also makes `claude update` and `claude
 # install` refuse, so that no agent moves a VM off the release's pin. A rollout still does: its
-# agent_clis.py places the pinned file itself and runs neither. Verified on 2.1.311: `claude
-# doctor` then reports "Auto-updates: disabled (set by env: DISABLE_UPDATES)", which names this
-# key when both are set. DISABLE_AUTOUPDATER stays. Same as the first boot.
+# agent_clis.py places the pinned file itself and runs neither. Verified on 2.1.311 and 2.1.358:
+# `claude doctor` then reports "Auto-updates: disabled (set by env: DISABLE_UPDATES)", which names
+# this key when both are set. DISABLE_AUTOUPDATER stays. Same as the first boot.
 sudo install -d -m 0755 /etc/claude-code
 # claude.ai connectors off as well (Drew, Sun 20:42 on #36; DECISIONS): an interactive `claude`
 # over SSH must not reach the participant's Gmail or Drive either. CLAUDE_CODE_CERT_STORE=system
@@ -669,10 +671,10 @@ sudo install -d -m 0755 /etc/claude-code
 # also its bundled roots, unless the system store is empty. On 2.1.283, the pin before v0.2.22,
 # those were seen to include the messages API and its settings fetches, and by a reading of its
 # bundle a request without that list, such as a plain `fetch`, got the bundled roots, emSign ECC
-# Root CA - G3 among them (#859). On the pin since, 2.1.311, what the setting does is in
-# DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07); a byte search found none of
-# G3's forms in it (DECISIONS 2026-12-07; its SHA-256 is there, on the CLI's own deny list,
-# #1328). cleanupPeriodDays (#1811): by default, Claude Code deletes a session's transcript 30
+# Root CA - G3 among them (#859). On 2.1.311, the pin from v0.2.22 to v0.2.28, what the setting
+# does is in DECISIONS' verification log, #1328's T1 and T2 row (2026-12-07); a byte search found
+# none of G3's forms in it, nor in 2.1.358, the pin since (DECISIONS 2026-12-07 and #1939's G3 row
+# of 2026-12-27; its SHA-256 is there, on the CLI's own deny list, #1328). cleanupPeriodDays (#1811): by default, Claude Code deletes a session's transcript 30
 # days after its last use, and a topic older than that then starts a new conversation; ten years,
 # its documentation's own example for keeping them (0 is refused). Merged into an existing file,
 # every other key kept; one that isn't a JSON object stops the build. The same lines as the first
@@ -706,8 +708,8 @@ as_agent "$AGENT_HOME/.local/bin/claude" mcp get lean-lsp >/dev/null 2>&1 \
 # those images carried, which this build doesn't remove, so it stops here (Codex rounds 1 to 4 on
 # #1306). So does any other plugin: one from a Claude marketplace, or an entry of the `plugins`
 # table of Codex's config.toml, read as TOML. Claude Code's own built-in plugins (`…@builtin`)
-# pass. The pin, 2.1.311, lists none: its list was `[]` on an instance from the Dec 7 check image
-# (#1306). 2.1.337 lists five, enabled by default, so the allow-list is for a later pin (#1328).
+# pass: the pin, 2.1.358, lists eight, enabled by default (#1939), where 2.1.311 listed none, `[]`
+# on an instance from the Dec 7 check image (#1306).
 # Claude's list and Codex's config must be readable, or the step stops too. So does a `claude
 # plugin list --json` that exits non-zero, whatever it printed: a list it didn't finish may be
 # partial, and 2.1.311's exited 0 on the clean builder of that check build, which passed this
@@ -1180,8 +1182,9 @@ codex_bins="$codex_bins"' test -f "$1/$f" && test -x "$1/$f" || exit 1; n=$((n +
 codex_bins="$codex_bins"'; test "$n" -gt 0; }'
 check as_agent bash -c "$codex_bins" _ "$CODEX_DIR"
 check as_agent grep -q '^\[mcp_servers\.lean-lsp\]' "$codexrc"
-# Claude: lean-lsp connects.
-check as_agent bash -c "$AGENT_HOME/.local/bin/claude mcp get lean-lsp 2>/dev/null | grep -q 'Status: .*Connected'"
+# Claude: lean-lsp connects. Asked from agent's home: in a folder that isn't trusted, such as `/`,
+# where this script runs, 2.1.358 doesn't start the server and shows "Not checked" (2.1.311 did).
+check as_agent bash -c "cd ~ && $AGENT_HOME/.local/bin/claude mcp get lean-lsp 2>/dev/null | grep -q 'Status: .*Connected'"
 check as_agent test -s "$AGENT_HOME/.claude/CLAUDE.md"
 check as_agent test -s "$AGENT_HOME/.codex/AGENTS.md"
 # The service PATH push_config renders (item 6): python3 from the venv, lean and lake from elan.
