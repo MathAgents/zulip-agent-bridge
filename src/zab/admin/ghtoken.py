@@ -263,11 +263,11 @@ class Watch:
         bots = self.server.bots
         return next((b for b in bots if b.workshop is None), bots[0] if bots else None)
 
-    async def post(self, text: str) -> tuple[int | None, bool]:
+    async def post(self, text: str, topic: str = TOPIC) -> tuple[int | None, bool]:
         """The warning in the bot's channel (`AdminBot.deliver`): its ID, or None and whether
-        it surely never landed."""
+        it surely never landed. `fileshost.Watch` posts its own here, in another `topic`."""
         bot = self.bot()
         if bot is None or not bot.spec.channels:
             return None, True
         channel = sorted(bot.spec.channels)[0]
-        return await bot.deliver(type="stream", to=channel, topic=TOPIC, content=text)
+        return await bot.deliver(type="stream", to=channel, topic=topic, content=text)

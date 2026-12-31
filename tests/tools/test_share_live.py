@@ -691,7 +691,7 @@ def test_the_shares_of_a_name_whose_live_ref_is_gone_are_still_revoked_by_it(liv
     [ref] = [r for r in lives(bare) if r.startswith("other/")]
     run_git(bare, "update-ref", "-d", f"refs/zab/live/{ref}")
     kept = sorted(shares(bare).values())[0]
-    server.answer = lambda method, url: 200 if method == "POST" or kept in url else 404
+    server.answer = lambda method, url: 200 if method == "POST" or kept in url else 503
     assert zab_live("--revoke", "other") == 0
     assert "but the file server still served it just now" in capsys.readouterr().out
 
@@ -716,7 +716,8 @@ def test_the_revocations_checks_and_probes_share_their_deadlines(live, capsys, m
     config = str(repo.parent / "config.toml")
     assert s.main(["--revoke", "dash", "--config", config], http=unreachable) == 0
     out = capsys.readouterr().out
-    assert "couldn't check it with GitHub just now" in out and shares(bare) == {}
+    assert "can't tell yet whether the link still opens (no answer in time). Open" in out
+    assert shares(bare) == {}
     assert sum(t for _, t in waited) <= s.WAIT_S + 40.0 + 1
     assert [m for m, _ in waited].count("HEAD") == 1  # the probes' 40 seconds, spent at once
 

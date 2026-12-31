@@ -406,6 +406,33 @@ def test_a_server_that_still_serves_after_the_revoke_says_so(vm, capsys):
     ) in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        (503, "HTTP 503, as while it is still fetching this repository from GitHub"),
+        (502, "HTTP 502"),
+        (None, "no answer in time"),
+    ],
+)
+def test_a_server_that_cant_say_isnt_said_to_serve_after_the_revoke(vm, capsys, answer, why):
+    """#2022: the link of a share the server never held answers 503 during a long fetch, and the
+    run said that the file server still served it, as for any answer but 404 and 410."""
+    _repo, bare, server, zab_share = vm
+    assert zab_share("README.md") == 0
+    [ref] = shares(bare)
+    capsys.readouterr()
+    server.answer = lambda method, url: (
+        404 if method == "POST" else answer or _no_answer(method, url)
+    )
+    assert zab_share("--revoke", ref.removeprefix("refs/zab/shares/")) == 0
+    said = capsys.readouterr().out
+    assert (
+        f"can't tell yet whether the link still opens ({why}). Open the link again in a few "
+        "minutes: if it still opens, it stops at the server's next check that reaches GitHub"
+    ) in said
+    assert "to have it removed at once, ask the organizers" in said and "served it" not in said
+
+
 def test_a_path_inside_a_symbolic_link_is_left_out_whatever_git_lists(vm, tmp_path):
     """The reviewer on #744: every component of a folder's file is checked itself."""
     repo, *_ = vm

@@ -805,9 +805,9 @@ def test_a_cut_first_run_whose_mirror_was_discarded_is_still_taken(site, monkeyp
     (site.store.cache / "alice.git").mkdir()  # its making cut short, before `git init`
     real, pinned = site.store.fetch_now, []
 
-    def watched(slug, repo, source=""):
+    def watched(slug, repo, source="", **kw):
         pinned.append(site.store.gates[slug].pins)
-        return real(slug, repo, source)
+        return real(slug, repo, source, **kw)
 
     monkeypatch.setattr(site.store, "fetch_now", watched)
     assert site.store.check_all_shares(site.api) == {}
@@ -927,8 +927,8 @@ def test_a_purge_during_the_hourly_check_retires_no_recorded_link(site, monkeypa
     cut_at_the_link(site, monkeypatch, sha)
     real = site.store.fetch_now
 
-    def then_purged(slug, repo, source=""):
-        real(slug, repo, source)
+    def then_purged(slug, repo, source="", **kw):
+        real(slug, repo, source, **kw)
         shutil.rmtree(repo)  # `server.py purge alice`, meanwhile
 
     monkeypatch.setattr(site.store, "fetch_now", then_purged)

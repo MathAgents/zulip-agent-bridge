@@ -13,8 +13,9 @@ import time
 import httpx
 import pytest
 
-from zab.admin import fileshost, planning
+from zab.admin import fileshost, ghtoken, planning
 from zab.admin.audit import verify
+from zab.admin.bot import REFUSED, AdminBot
 
 from .botkit import ADMINS_CH, DEE, DREW, GLOBAL, incoming, make_site
 from .test_admin_bot import DEPLOY, _deploys, records, replies
@@ -32,6 +33,10 @@ def status(**changes):
     found.update(changes)
     found["running"].update(running)
     return found
+
+
+def health(free, failing):
+    return {"version": 1, "free_gib": free, "failing": failing}
 
 
 # ----------------------------------------------------------------------- parse and line
@@ -81,6 +86,35 @@ def test_the_version_line(found, tree, said):
     assert said in fileshost.line(parsed, tree)
 
 
+def test_the_version_line_ends_with_the_hosts_health():
+    """#2022: its free space, and how many repositories it can't fetch, when there are any."""
+    parsed = fileshost.parse(json.dumps(DONE).encode())
+    for found, said in (
+        ((12, 0), "· up to date · 12 GiB free"),
+        ((1, 1), "· up to date · 1 GiB free · can't fetch 1 repository"),
+        ((1, 3), "· up to date · 1 GiB free · can't fetch 3 repositories"),
+    ):
+        assert fileshost.line(parsed, TREE, fileshost.Health(*found)).endswith(said)
+    assert fileshost.line(parsed, TREE, None).endswith("· up to date")
+    # the bot's warning sends the admins to `!version`, whatever the update helper's status
+    assert (
+        fileshost.line(None, TREE, fileshost.Health(1, 3))
+        == "files host: no update status · 1 GiB free · can't fetch 3 repositories"
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"", b"[]", b"\xff"]
+    + [json.dumps(health(12, 0) | odd).encode() for odd in (
+        {"version": 2}, {"version": True}, {"free_gib": "12"}, {"free_gib": -1},
+        {"failing": None}, {"failing": 1.0}, {"failing": 10**6})],
+)  # fmt: skip
+def test_what_is_not_a_health_is_none(body):
+    assert fileshost.parse_health(json.dumps(health(12, 0)).encode()) == fileshost.Health(12, 0)
+    assert fileshost.parse_health(body) is None
+
+
 def test_the_chain_keeps_a_plans_end_alone():
     def parsed(**changes):
         return fileshost.parse(json.dumps(status(**changes)).encode())
@@ -97,12 +131,14 @@ def test_the_chain_keeps_a_plans_end_alone():
 
 class Host:
     """The files host's `/_zab/update/status.json`: `answer`, a status or None (404), or
-    `raw` bytes; `redirect`, a 302 elsewhere."""
+    `raw` bytes; `redirect`, a 302 elsewhere. And its `/_zab/health.json`: `health`, (free GiB,
+    repositories failing), or None (404), a host of an earlier release's."""
 
     def __init__(self) -> None:
         self.answer: dict | None = status()
         self.raw: bytes | None = None
         self.redirect = False
+        self.health: tuple[int, int] | None = None
         host = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -111,6 +147,13 @@ class Host:
                     self.send_response(302)  # to a path that serves a good status (N1)
                     self.send_header("Location", f"{host.url}/elsewhere")
                     self.end_headers()
+                    return
+                if self.path == fileshost.HEALTH_PATH and host.health is not None:
+                    body = json.dumps(health(*host.health)).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
                 if host.answer is None or self.path not in (fileshost.STATUS_PATH, "/elsewhere"):
                     self.send_response(404)
@@ -281,12 +324,45 @@ async def test_version_names_what_the_files_host_runs(site, host):
         glob = next(bot for bot in srv.bots if bot.user_id == GLOBAL)
         await glob.on_message(incoming(DREW, "!version", stream=ADMINS_CH))
         assert "files host: zab v0.3.1+111111111111 · up to date" in replies(site, GLOBAL)[-1]
-        host.answer = status(running={"files_tree": OLD})
+        host.answer, host.health = status(running={"files_tree": OLD}), (4, 2)
         await glob.on_message(incoming(DREW, "!version", stream=ADMINS_CH, mid=9001))
-        assert "· differs" in replies(site, GLOBAL)[-1]
+        assert "· differs · 4 GiB free · can't fetch 2 repositories\n" in replies(site, GLOBAL)[-1]
+        host.answer = None
+        await glob.on_message(incoming(DREW, "!version", stream=ADMINS_CH, mid=9002))
+        said = "\nfiles host: no update status · 4 GiB free · can't fetch 2 repositories\n"
+        assert said in replies(site, GLOBAL)[-1]
     finally:
         await srv.close()
     assert [r["status"]["files_tree"] for r in records(site, "files_upgrade")] == [TREE, OLD]
+
+
+async def test_version_waits_no_longer_for_the_hosts_health_than_for_github(
+    site, host, monkeypatch
+):
+    """The host's server answers it, with all its threads taken perhaps: `!version` is quick."""
+    waits = []
+
+    async def read_health(url, within=fileshost.TIMEOUT):
+        waits.append(within)
+
+    monkeypatch.setattr(fileshost, "read_health", read_health)
+    srv = site.server()
+    await srv.start()
+    try:
+        glob = next(bot for bot in srv.bots if bot.user_id == GLOBAL)
+        await glob.on_message(incoming(DREW, "!version", stream=ADMINS_CH))
+        assert "files host: zab v0.3.1" in replies(site, GLOBAL)[-1]
+    finally:
+        await srv.close()
+    assert waits == [ghtoken.VERSION_TIMEOUT]
+
+
+async def test_the_hosts_health_is_awaited_no_longer_than_asked(monkeypatch):
+    monkeypatch.setattr(fileshost, "TIMEOUT", 60.0)
+    with serving(Drip) as url:
+        started = time.monotonic()
+        assert await fileshost.read_health(url, 0.2) is None
+        assert time.monotonic() - started < 25  # the whole body takes over 40 s
 
 
 async def test_an_upgrade_files_plans_end_copies_the_hosts_status(site, host):
@@ -342,3 +418,114 @@ async def test_the_chains_copy_names_the_unread_keys(site, host):
         await srv.close()
     (copied,) = records(site, "files_upgrade")
     assert copied["status"]["commit"] == "" and copied["status"]["unread"] == ["commit"]
+
+
+# ------------------------------------------------------------------- the warnings (#2022)
+
+
+@contextlib.asynccontextmanager
+async def looking(site, host):
+    """Each look's posts in the server's channel, topic `files host`, with the host's health so."""
+    srv = site.server()
+    await srv.start()
+
+    async def look(*found) -> list[str]:
+        host.health = found or None
+        before = len(site.realm.posts(GLOBAL))
+        await srv.fileshost.look()
+        new = site.realm.posts(GLOBAL)[before:]
+        assert all((json.loads(p["to"]), p["topic"]) == (ADMINS_CH, "files host") for p in new)
+        return [p["content"] for p in new]
+
+    try:
+        yield look
+    finally:
+        await srv.close()
+
+
+async def test_a_disk_filling_is_said_at_each_bound_until_there_is_room(site, host):
+    """The second is the moment that new links stop opening (the review of #2024)."""
+    async with looking(site, host) as look:
+        assert await look() == [] and await look(5, 0) == []  # an earlier release's host; room
+        (said,) = await look(4, 0)
+        assert said.startswith("⚠ **The files host has 4 GiB free** on its disk. With less than 2 ")
+        assert "`workshop/files/README.md`, *A full disk*" in said
+        assert await look(2, 0) == [] and await look(6, 0) == []  # said already
+        assert (await look(1, 0))[0].startswith("⚠ **The files host has 1 GiB free** on its disk")
+        for free in (0, 6, 4, 1):  # both said, and not over yet
+            assert await look(free, 0) == []
+        assert await look() == []  # no answer changes nothing
+        assert await look(7, 0) == []  # room: nothing to do, and nothing said
+        assert len(await look(3, 0)) == 1
+        assert await look(7, 0) == [] and len(await look(0, 0)) == 1 and await look(4, 0) == []
+
+
+async def test_repositories_that_cant_be_fetched_are_said_by_their_number(site, host):
+    """When there are more than at the last look, not than ever: after an outage of GitHub's, two
+    new ones would never be said (the review of #2024)."""
+    async with looking(site, host) as look:
+        (said,) = await look(12, 1)
+        assert said.startswith("⚠ **The files host can't fetch 1 repository**: every try for ten ")
+        assert "--since '1 day ago' -o cat | grep 'fetch failed'``. *What the admins are" in said
+        assert await look(12, 1) == []
+        assert "can't fetch 40 repositories**" in (await look(12, 40))[0]
+        assert await look(12, 3) == [] and await look(12, 3) == []
+        assert "can't fetch 5 repositories**" in (await look(12, 5))[0]
+        assert await look(12, 0) == [] and await look() == []
+        assert "can't fetch 1 repository**" in (await look(12, 1))[0]
+
+
+async def test_a_warning_zulip_refuses_is_said_at_the_next_look(site, host, monkeypatch):
+    real, refusals = AdminBot.delivered, [REFUSED]
+
+    async def delivered(self, **params):
+        return (None, refusals.pop()) if refusals else await real(self, **params)
+
+    monkeypatch.setattr(AdminBot, "delivered", delivered)
+    async with looking(site, host) as look:
+        assert await look(4, 0) == [] and len(await look(4, 0)) == 1
+        refusals.append(REFUSED)
+        assert await look(12, 1) == [] and len(await look(12, 1)) == 1
+        assert await look(12, 0) == []
+        site.realm.broken.add(GLOBAL)  # a 500: it may have landed, so it is never said twice
+        await look(4, 1)
+        site.realm.broken.clear()
+        assert await look(4, 1) == []
+
+
+async def test_the_bots_look_by_themselves_again_and_after_a_failure(site, host, monkeypatch):
+    """The first look fails, which ends neither the task nor the bots beside it."""
+    failures = [RuntimeError("a fault")]
+
+    async def read_health(url):
+        if failures:
+            raise failures.pop()
+        return fileshost.Health(4, 0)
+
+    monkeypatch.setattr(fileshost, "FIRST", 0.0)
+    monkeypatch.setattr(fileshost, "EVERY", 0.01)
+    monkeypatch.setattr(fileshost, "read_health", read_health)
+    task = asyncio.create_task(site.server().run())
+    try:
+        for _ in range(6000):  # its own task's, beside the bots' queues
+            if said := [p for p in site.realm.posts(GLOBAL) if p["topic"] == "files host"]:
+                break
+            await asyncio.sleep(0.01)
+        assert said and "has 4 GiB free" in said[0]["content"]
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_a_server_without_a_files_host_asks_nothing(tmp_path, monkeypatch):
+    async def never(url):
+        raise AssertionError(url)
+
+    monkeypatch.setattr(fileshost, "read_health", never)
+    srv = make_site(tmp_path).server()
+    await srv.start()
+    try:
+        await srv.fileshost.look()
+    finally:
+        await srv.close()

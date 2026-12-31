@@ -50,7 +50,8 @@ AFFECTS = {
     "files_host_url": (
         "!upgrade-files, which reads the files host's status there, and !version's files host "
         "line. Before the files host's bootstrap it serves no status: !version then reads "
-        "'files host: no answer', and !upgrade-files is refused until it answers",
+        "'files host: no answer', or 'no update status' with its free space, and !upgrade-files "
+        "is refused until it answers",
         "!upgrade-files is refused, and !version has no files host line, until it is set "
         "again. A downgrade to a release before 0.2.24 needs it removed first: that release's "
         "loader refuses the key",

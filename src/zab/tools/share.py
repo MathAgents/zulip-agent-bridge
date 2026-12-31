@@ -556,6 +556,8 @@ async def made(
         )
         answer = f"HTTP {status}" if status else "no answer"
         said = f"the file server didn't serve the new share ({answer})"
+        if status == 503:  # as the server's own page says it, whatever the reason (#2022)
+            said += ": it is still fetching this repository from GitHub, or can't fetch it just now"
         if status == 200 and days:
             try:
                 end = parsedate_to_datetime(heard[-1]).timestamp()
@@ -574,7 +576,8 @@ async def made(
         # never a commit or a token in the words, as `push` and `main` cut them (the fresh review)
         said += f" ({_HEX.sub('…', str(exc)) or type(exc).__name__})"
     if status != 200:
-        then = "so it was withdrawn and no link was made: try again in a minute"
+        soon = "in a few minutes" if status == 503 else "in a minute"
+        then = f"so it was withdrawn and no link was made: try again {soon}"
         if unended:  # the server took it, whose link no one has, until it checks it again
             cause, ask = "Until the file server is upgraded", "can upgrade the file server"
             if unended == "another":  # it does end shares, or something before it sets `Expires`
@@ -649,7 +652,7 @@ async def made(
                     f"so it was withdrawn, and the live link {label}'s ref put back on GitHub to "
                     "the version before, which the file server follows at that recheck or its "
                     "next check that reaches GitHub; this version's own URL may open until the "
-                    "server checks it: try again in a minute"
+                    f"server checks it: try again {soon}"
                 )
         failed = await withdraw(ws, top, name)
         if failed is not None:
@@ -1145,20 +1148,25 @@ async def revoke(
     )
     # the probes share 40 seconds, as one probe had (Codex round 3 on #1111): one not made in
     # them leaves the revocation unconfirmed
-    status, ended, deadline = 404, 0, time.monotonic() + 40.0
+    served, unsure, ended, deadline = False, "", 0, time.monotonic() + 40.0
     for probe in probes:
         left = deadline - time.monotonic()
         if left < 1:
-            status = 0
+            unsure = "no answer in time"
             break
         try:
             answer = await asyncio.to_thread(http, "HEAD", probe, timeout=left)
-            if answer == 410:  # past its time (#1595): the server serves its files no more
-                ended += 1
-            elif answer != 404:
-                status = answer
         except httpx.HTTPError:
-            status = 0
+            unsure = "no answer in time"
+            continue
+        if answer == 410:  # past its time (#1595): the server serves its files no more
+            ended += 1
+        elif answer < 400:  # a live link's is a redirect
+            served = True
+        elif answer != 404:  # an error of the server's says nothing of the link (#2022)
+            unsure = f"HTTP {answer}"
+            if answer == 503:
+                unsure += ", as while it is still fetching this repository from GitHub"
     said = "the link no longer opens"
     if ended == len(probes):
         said += ", since its time limit had ended it"
@@ -1172,7 +1180,7 @@ async def revoke(
     )
     # a 200 checked every share of the repository, a 404 its own alone (Codex round 1 on #1743)
     sure = 200 in answers.values() or all(answers.get(url) == 404 for url in rechecks)
-    if status == 404 and ended < len(probes) and not sure:
+    if not served and not unsure and ended < len(probes) and not sure:
         # the server can't read its copy, say: the 404 may last only as long as that (#1606)
         said = (
             "its ref is deleted on GitHub, but the file server couldn't check it just now: the "
@@ -1180,14 +1188,20 @@ async def revoke(
             "GitHub, so don't delete the repository yet; to be sure it is gone, or to have it "
             "removed at once, ask the organizers"
         )
-    elif status != 404 and checked not in (200, 404):  # 503: GitHub didn't say
+    elif served and checked not in (200, 404):  # 503: GitHub didn't say
         said = (
             "its ref is deleted on GitHub, but the file server couldn't check it with GitHub "
             f"just now: {later}"
         )
-    elif status != 404:
+    elif served:
         said = (
             f"its ref is deleted on GitHub, but the file server still served it just now: {later}"
+        )
+    elif unsure:  # never "run it again": by its name nothing is left to revoke
+        said = (
+            "its ref is deleted on GitHub, but the file server can't tell yet whether the link "
+            f"still opens ({unsure}). Open the link again in a few minutes: if it still opens, "
+            f"{later}"
         )
     return f"Revoked {revoked}: {said}. {RECALL}"
 
@@ -1215,9 +1229,10 @@ async def ask_fetch(http: Callable[..., int], base: str, names: list[str]) -> st
     under each of the repository's `names` (`served_as`), at once, so that they take one's time,
     of a commit no one has, for which the file server fetches the repository from GitHub and
     prunes the refs deleted there (`Store.fetch_now`; a known tip never fetches), or defers
-    that fetch (for a minute after a failed one). Nothing else is asked, and any other answer
+    that fetch (for a minute after a failed one, at least), a 503 since #2022, as while a long
+    fetch, begun before the refs went, is under way. Nothing else is asked, and any other answer
     tells only that there was one: a 404 can't tell whether a link still opens (the server
-    answers one for a read error, and for a commit it never fetched)."""
+    answers one for a read error, and before #2022 for a fetch it deferred)."""
 
     def ask(name: str) -> str:
         url = f"{base}/{name}/{secrets.token_hex(20)}/"
@@ -1257,7 +1272,8 @@ async def asked_again(http: Callable[..., int], base: str, repo: str) -> str:
     """What a revocation of answers' links that finds none on GitHub adds (#1606): the links may
     have been revoked before, and the fetch asked for then may have failed, so that they still
     open. The file server is asked again, for this repository alone."""
-    # it fetches nothing in the minute after a fetch that failed, and answers all the same
+    # before #2022 it fetches nothing in the minute after a fetch that failed, and answers all the
+    # same
     asked = (
         "has asked it again for one; if that link still opens in a few minutes, run the same "
         "command again"

@@ -60,6 +60,9 @@ the `[global]` one. They share the plan store, the audit log's chain, the scrubb
   never delays or fails the command, and it is sent only while the request budget keeps its
   reserve for answers (SPEC §4.10). It stays. Best effort: a command without one may still
   have been taken.
+- **The files host.** With `files_host_url`, a task of its own reads the host's free space and
+  how many repositories it can't fetch every 10 minutes, and says in the server's
+  channel when either needs a deployer (`fileshost`, #2022).
 - **Wakes.** A task of its own checks each start the starter made against the participant's
   Zulip messages, and alerts the global admins when none matches (`wakes`, #359).
 - **Disks.** A task of its own grows a filling root volume, and says so in the workshop's
@@ -666,6 +669,7 @@ class AdminServer:
         self.librestart = librestart.Rounds(self)
         self.holds = librestart.Holds(self)  # a deployer's restart (#1298)
         self.ghtoken = ghtoken.Watch(self)
+        self.fileshost = fileshost.Watch(self)
         specs = [(ws.bot, ws) for ws in config.workshops]
         specs += [(config.global_bot, None)] if config.global_bot else []
         self.bots = [AdminBot(self, spec, ws) for spec, ws in specs]
@@ -749,6 +753,7 @@ class AdminServer:
                 group.create_task(self.librestart.run())
                 group.create_task(self.holds.run())
                 group.create_task(self.ghtoken.run())
+                group.create_task(self.fileshost.run())
         finally:
             with contextlib.suppress(Exception):
                 await self.flush(every=True)

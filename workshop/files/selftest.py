@@ -141,8 +141,8 @@ def main() -> None:
             f"{snapshot}/auth.json",
             f"{snapshot}/%2e%2e/probe.txt",
         ):
-            if get(path)[0] != 404:
-                raise SystemExit("FAIL: branch SHA or denied path was served")
+            if (got := get(path)[0]) != 404:
+                raise SystemExit(f"FAIL: branch SHA or denied path answered {got}, not 404")
         for name, text in RENDERED.items():
             status, page = get(f"{snapshot}/{name}", page=True)
             expect = b'class="math inline"' if name.endswith(".md") else b'<tr id="L1">'

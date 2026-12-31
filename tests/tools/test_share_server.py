@@ -60,7 +60,7 @@ def found(name, ident):
 
 
 @pytest.fixture
-def rig(tmp_path, monkeypatch):
+def rig(tmp_path, monkeypatch, ample_disk):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -169,7 +169,11 @@ def test_without_its_repositorys_id_no_link_is_made(rig, capsys, monkeypatch):
     monkeypatch.setattr(s, "WAIT_S", 2.0)
     assert zab_share("README.md") == 1
     captured = capsys.readouterr()
-    assert base not in captured.out and "didn't serve the new share (HTTP 503)" in captured.err
+    assert base not in captured.out and (
+        "didn't serve the new share (HTTP 503): it is still fetching this repository from GitHub, "
+        "or can't fetch it just now, so it was withdrawn and no link was made: try again in a few "
+        "minutes" in captured.err
+    )
     assert run_git(repo, "for-each-ref", "refs/zab/shares/") == ""
 
 
@@ -355,6 +359,22 @@ def test_a_share_the_server_cant_read_isnt_said_to_be_revoked(rig, capsys, monke
     assert get(out[0])[0] == 200
 
 
+def test_a_share_never_held_revoked_during_a_long_fetch_isnt_said_to_be_served(rig, capsys):
+    """#2022, as the live run of its fix found it: the recheck finds no copy to revoke, and the
+    link answers 503 until the fetch ends; then it is Not found."""
+    repo, store, base, zab_share = rig
+    config = str(repo.parent / "config.toml")
+    assert s.main(["README.md", "--config", config], http=lambda *a, **kw: 200) == 0
+    out = capsys.readouterr().out.splitlines()
+    store.long_fetch = "alice"
+    assert zab_share("--revoke", out[-1].split("--revoke ")[1].split("`")[0]) == 0
+    assert "the file server can't tell yet whether the link still opens (HTTP 503, as while" in (
+        capsys.readouterr().out
+    )
+    store.long_fetch = ""
+    assert out[0].startswith(base) and get(out[0])[0] == 404
+
+
 def test_a_share_moved_to_a_turns_ref_as_its_deletion_fails_is_revoked(rig, capsys, monkeypatch):
     """The review of #1674, N1, ended: the share's ref goes by someone else's hand as the push
     fails, and its commit is at a turn's ref by then. The run goes on, and the server's recheck
@@ -415,18 +435,22 @@ def test_an_answers_link_and_its_root_stop_and_another_answer_stays(rig, capsys)
 def test_an_answer_the_server_cant_fetch_for_still_opens(rig, capsys, monkeypatch):
     """#1596: a failed fetch of the repository holds the server off for 60 seconds
     (its negative cache), so the link it already serves goes on opening after the refs are
-    deleted, and the line, the same, says only that it stops at the server's next fetch."""
+    deleted; the line says that it stops at the server's next fetch, and, since the server answers
+    503 then (#2022), to run the command again."""
     repo, store, base, zab_share = rig
     sha = answered(repo, 1, "README.md")
     link = f"{base}/alice/{sha}/README.md"
     assert get(link)[0] == 200
     with store.history_lock:  # as after a failed fetch
-        store.failed_fetch.add("alice")
+        store.failed_fetch["alice"] = False
         store.last_fetch["alice"] = time.monotonic() + 60
     monkeypatch.setattr(s, "WAIT_S", 1.0)
     assert zab_share("--revoke", link) == 0
     out = capsys.readouterr().out
-    assert "stops serving them at its next fetch of this repository: zab share has asked" in out
+    assert (
+        "stops serving them at its next fetch of this repository: zab share asked it for one, but "
+        "it didn't take the request (HTTP 503), so run the same command again in a few minutes."
+    ) in out
     assert get(link)[0] == 200 and run_git(repo, "for-each-ref", "refs/zab/turns/") == ""
 
 
@@ -442,7 +466,7 @@ def test_revoke_answers_doesnt_confirm_a_newest_answer_the_server_never_had(
     assert get(f"{base}/alice/{first}/README.md")[0] == 200
     answered(repo, 2, "paper/main.pdf")  # never opened
     with store.history_lock:  # as after a failed fetch
-        store.failed_fetch.add("alice")
+        store.failed_fetch["alice"] = False
         store.last_fetch["alice"] = time.monotonic() + 60
     monkeypatch.setattr(s, "WAIT_S", 1.0)
     assert zab_share("--revoke-answers") == 0

@@ -235,12 +235,13 @@ def test_unknown_repositories_have_bounded_expiring_history(site, monkeypatch):
     store.max_fetch_history = 2
     now = 100.0
     monkeypatch.setattr(server.time, "monotonic", lambda: now)
-    for slug in ("missing-a", "missing-b", "missing-c", "missing-a"):
-        assert get(f"/{slug}/{sha}/note.txt")[0] == 404
+    for slug, status in (("missing-a", 404), ("missing-b", 404), ("missing-c", 503)):
+        assert get(f"/{slug}/{sha}/note.txt")[0] == status  # the third's fetch put off (#2022)
+    assert get(f"/missing-a/{sha}/note.txt")[0] == 404
     assert set(store.last_fetch) == {"missing-a", "missing-b"}
     assert not list(store.cache.iterdir())
     # Do not evict an unexpired failure and accidentally bypass its throttle.
-    assert get(f"/alice/{sha}/note.txt")[0] == 404
+    assert get(f"/alice/{sha}/note.txt")[0] == 503
     now += store.negative_interval
     assert get(f"/alice/{sha}/note.txt")[0] == 200
     assert set(store.last_fetch) == {"alice"}
@@ -258,7 +259,7 @@ def test_blob_limit_and_failed_git_do_not_end_server(site, monkeypatch):
         raise subprocess.TimeoutExpired("git", 30)
 
     monkeypatch.setattr(store, "git", timeout)
-    assert get(f"/alice/{sha}/note.txt")[0] == 404
+    assert get(f"/alice/{sha}/note.txt")[0] == 503
     monkeypatch.setattr(store, "git", original)
     assert get(f"/alice/{sha}/note.txt")[0] == 200
 
@@ -417,8 +418,8 @@ def test_missing_path_does_not_fetch_and_hit_does_not_wait_for_fetch(site, monke
     seen = set()
 
     def once(repo, value):
-        if threading.get_ident() not in seen and repo.name.startswith("missing"):
-            seen.add(threading.get_ident())
+        if repo.name not in seen and repo.name.startswith("missing"):
+            seen.add(repo.name)
             return tip(repo, value)
         return original_tip(repo, value)
 
@@ -448,7 +449,7 @@ def test_new_repo_budget_logs_without_starving_existing_mirrors(site, monkeypatc
     assert get(f"/missing/{sha}/x")[0] == 404
     assert len(store.fetch_times) == 1
     assert get(f"/other/{sha}/x")[0] == 404
-    assert get(f"/third/{sha}/note.txt")[0] == 404
+    assert get(f"/third/{sha}/note.txt")[0] == 503  # put off: GitHub wasn't asked (#2022)
     assert "repo=third: new-mirror budget exhausted" in caplog.text
     assert get(f"/alice/{sha}/note.txt")[0] == 200
     # Even a new turn in an existing mirror can fetch after the small budget fills.

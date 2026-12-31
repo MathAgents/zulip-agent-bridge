@@ -33,7 +33,8 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from email.utils import formatdate
@@ -80,6 +81,43 @@ RETRY_AFTER = 300
 #: How many such repositories are remembered, and said in the log, at most: with the share stores'
 #: own directory unreadable, any name asked for is one (Codex round 1 on #1686).
 UNREADABLE_MAX = 256
+#: Every git command ends after this many seconds, but a mirror's fetch, which may take
+#: `FETCH_LIMIT` (#2022): cut off before its end it lands nothing, and the next one starts over.
+#: Past `GIT_LIMIT` it is a long one, of which there is one at a time (`Store.fetch_now`).
+GIT_LIMIT, FETCH_LIMIT = 30.0, 900.0
+#: A fetch that has written nothing into the mirror after this many seconds is cut off (#2022):
+#: GitHub, or the connection, is silent. Never by git's `http.lowSpeedLimit`: as GitHub prepares a
+#: large pack it sends 5 bytes every 5 seconds, which curl may count as less than 1 a second.
+SILENT_LIMIT = 300.0
+#: No fetch starts, and no long one goes on, with less than this many bytes free on the mirrors'
+#: disk (#2022): a full one stops every repository's new links, and whatever else the host runs.
+DISK_RESERVE = 2 << 30
+#: `GET` here answers what the admin server's bot says of the host (#2022; `Store.health`). Anyone
+#: can read it: free space in whole GiB and a count, never a repository's name. A repository counts
+#: as failing once every fetch for `FAILING_AFTER` seconds or more has failed, less those that an
+#: hourly check cut off, until one succeeds, GitHub says that it has no such repository, or none was
+#: tried for `FAILING_FORGET`.
+HEALTH_PATH = "/_zab/health.json"
+FAILING_AFTER, FAILING_FORGET = 600.0, 86400.0
+#: How many of those are remembered: far more than there are mirrors. With fewer, each that the
+#: hourly check finds failing, in the same order every hour, would drop the next one before its
+#: turn, and none would count.
+FAILING_MAX = 4096
+#: What a link answers, a 503, while the server can't tell whether GitHub has its commit: its
+#: repository's fetch is under way, was cut off, failed or was put off (#2022), or git was cut off
+#: reading its own copy. The same words for every link: they say neither that the commit exists
+#: nor what went wrong.
+BEHIND = (
+    b"This link can't be opened yet: the server is still fetching its repository from GitHub, or "
+    b"can't fetch it just now. Try again in a few minutes.\n"
+)
+BEHIND_AFTER = 60
+#: What git prints for a repository that GitHub doesn't have, or doesn't show the token, and for
+#: a path without one (the tests' remotes): the one failure of a fetch whose links are a 404.
+ABSENT = re.compile(
+    rb"^fatal: (?:repository '[^'\n]*' not found|'[^'\n]*' does not appear to be a git repository)",
+    re.M,
+)
 #: A store's lock between processes (`Store.store_lock`): the service's adoption and a
 #: deployer's `server.py unshare`. Not `*.lock`, which the stale-lock sweep removes.
 STORE_LOCK = "zab-store-flock"
@@ -364,7 +402,7 @@ def content_type(name: str, data: bytes) -> str:
 class GitError(OSError):
     def __init__(self, code: int, stderr: bytes) -> None:
         super().__init__("git operation failed")
-        self.code = code
+        self.code, self.absent = code, ABSENT.search(stderr) is not None
         first = stderr.decode("utf-8", "replace").splitlines()
         text = first[0] if first else "no stderr"
         text = re.sub(r"(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]+", "[redacted]", text)
@@ -403,20 +441,17 @@ class Unreadable(NotRecorded):
 
 
 @dataclass
-class PendingTip:
-    done: threading.Event = field(default_factory=threading.Event)
-    result: Path | None = None  # where the tip is served from: a mirror, or the share store
-    busy: bool = False
-
-
-@dataclass
 class FetchGate:
     lock: threading.Lock = field(default_factory=threading.Lock)
-    pending: dict[str, PendingTip] = field(default_factory=dict)
+    #: Each unknown tip asked for, and where it is served from once that is known (`Store.settle`):
+    #: a mirror, the share store, or None.
+    pending: dict[str, Future] = field(default_factory=dict)
     started: float = 0.0
     #: When the last fetch that succeeded began: a share is taken from the mirror only after one
     #: that began after its request (Codex round 2 on #740), never from a mirror a failed or
-    #: deferred fetch left as it was.
+    #: deferred fetch left as it was. Nor is a long one counted (#2022), whose refs are minutes old
+    #: at its end: a share revoked meanwhile, which the store never held, so that its recheck found
+    #: nothing to revoke, would be taken from them. The next request's is quick.
     succeeded: float = 0.0
     #: Finishes of a live link's move, and the checks' refreshes (`Store.refresh`, Codex round 1
     #: on #1309), holding or awaiting the gate (`Store.finish_live`): counted apart
@@ -514,14 +549,26 @@ class Store:
         self.shares = shares if shares is not None else cache.with_name(cache.name + "-shares")
         for trash in cache.glob("*.git.gone"):  # a removal cut short (`remove`)
             shutil.rmtree(trash, ignore_errors=True)
+        if org:  # the service's start: no fetch runs yet, as one may beside a deployer's command
+            for name in self.mirrors():
+                self.sweep_partial(cache / f"{name}.git")
+            with suppress(OSError):  # their directory can't be listed
+                for name in self.stores():
+                    self.sweep_store(self.shares / f"{name}.git")
         # Test injection is deliberately absent from the production CLI.
         self.test_remotes = test_remotes
         self.gates: dict[str, FetchGate] = {}
         self.gates_lock = threading.Lock()
         self.pending_tips = 0
         self.last_fetch: dict[str, float] = {}
-        self.failed_fetch: set[str] = set()
+        #: Those whose last fetch failed, and whether because GitHub doesn't have the repository.
+        self.failed_fetch: dict[str, bool] = {}
+        #: Those whose fetches have failed since the last that succeeded: when the first of them
+        #: began, and when the last ended (`health`).
+        self.failing: dict[str, tuple[float, float]] = {}
         self.fetch_capacity = threading.BoundedSemaphore(2)
+        self.long_fetch = ""  # the repository whose fetch is a long one now (`fetch_now`)
+        self.visit_wait = 35.0  # how long a request waits for what runs `aside`
         self.fetch_interval = 5.0
         self.negative_interval = 60.0
         self.fetch_window = 60.0
@@ -557,9 +604,13 @@ class Store:
             "CREDENTIALS_DIRECTORY": os.environ.get("CREDENTIALS_DIRECTORY", ""),
         }
 
-    def git(self, repo: Path, *args: str, local: bool = False, stdin: bytes | None = None) -> bytes:
+    def git(
+        self, repo: Path, *args: str, local: bool = False, stdin: bytes | None = None,
+        go_on: Callable[[], None] | None = None,
+    ) -> bytes:  # fmt: skip
         """`local`: the file protocol is allowed, for a share's copy from its own mirror.
-        `stdin`: what git reads there (`fits`), else the service's own."""
+        `stdin`: what git reads there (`fits`), else the service's own. Ended after `GIT_LIMIT`
+        seconds, or, with `go_on`, when that raises: it is asked every `GIT_LIMIT` seconds."""
         proc = subprocess.Popen(  # noqa: S603 — argument lists, validated repo/path
             [
                 "/usr/bin/git",
@@ -589,8 +640,15 @@ class Store:
             start_new_session=True,
         )
         try:
-            stdout, stderr = proc.communicate(stdin, timeout=30)
-        except subprocess.TimeoutExpired:
+            while True:
+                try:
+                    stdout, stderr = proc.communicate(stdin, timeout=GIT_LIMIT)
+                    break
+                except subprocess.TimeoutExpired:
+                    if go_on is None:
+                        raise
+                    go_on()
+        except (OSError, subprocess.TimeoutExpired):
             # Git installs SIGTERM handlers that clean its lock files. Signal
             # the whole process group so HTTPS/GC children cannot outlive it.
             with suppress(ProcessLookupError):
@@ -606,7 +664,10 @@ class Store:
             raise GitError(proc.returncode, stderr)
         return stdout
 
-    def fetch(self, slug: str, repo: Path, gate: FetchGate | None = None, source: str = "") -> None:
+    def fetch(
+        self, slug: str, repo: Path, gate: FetchGate | None = None, source: str = "",
+        *, check: bool = False,
+    ) -> None:  # fmt: skip
         """`slug`'s mirror fetched from `source` on GitHub (`fetch_now`; by default `slug`), within
         the cooldown, the negative cache and the new mirrors' budget."""
         # Caller holds the normalized repository's own gate. Waiting for cooldown
@@ -617,7 +678,7 @@ class Store:
             for name, expiry in list(self.last_fetch.items()):
                 if now >= expiry:
                     del self.last_fetch[name]
-                    self.failed_fetch.discard(name)
+                    self.failed_fetch.pop(name, None)
             while self.fetch_times and now - self.fetch_times[0] >= self.fetch_window:
                 self.fetch_times.popleft()
             reason = None
@@ -636,14 +697,14 @@ class Store:
                 # Reserve history before dropping its lock, including requests
                 # queued for the fetch pool. Other new slugs cannot overfill it.
                 self.last_fetch[slug] = now + self.negative_interval
-                self.failed_fetch.add(slug)
+                self.failed_fetch[slug] = False
         if delay:
             time.sleep(delay)
         if not self.fetch_capacity.acquire(timeout=35):
             if created:
                 with self.history_lock:
                     self.last_fetch.pop(slug, None)
-                    self.failed_fetch.discard(slug)
+                    self.failed_fetch.pop(slug, None)
                     with suppress(ValueError):
                         self.fetch_times.remove(now)
             logging.getLogger("zab.files").warning("fetch deferred repo=%s: fetch pool busy", slug)
@@ -651,8 +712,8 @@ class Store:
         if gate is not None:
             gate.started = time.monotonic()
         try:
-            self.fetch_now(slug, repo, source)
-            if gate is not None:
+            long = self.fetch_now(slug, repo, source, check=check)
+            if gate is not None and not long:
                 gate.succeeded = gate.started
         except (OSError, subprocess.TimeoutExpired):
             if created:
@@ -661,12 +722,52 @@ class Store:
         finally:
             self.fetch_capacity.release()
 
-    def fetch_now(self, slug: str, repo: Path, source: str = "") -> None:
+    def fetch_now(self, slug: str, repo: Path, source: str = "", *, check: bool = False) -> bool:
         """The atomic, pruning fetch of `slug`'s turn refs into `repo`, from `source`, the
         repository's name on GitHub now when it was renamed (by default `slug`), and its outcome
         in the cooldown and the negative cache. The caller holds the repository's gate and a
-        fetch slot."""
-        source = source or slug
+        fetch slot. It may take `FETCH_LIMIT` seconds (#2022); past `GIT_LIMIT`, only as the one
+        long fetch, `long_fetch`, so that any other holds the second slot for about `GIT_LIMIT` at
+        most, only above `DISK_RESERVE`, and past `SILENT_LIMIT` only if something came (`came`):
+        else it is cut off. What a cut or failed one leaves half written goes at its end, and
+        before the next (`sweep_partial`). A failed one puts the next off by the time it took, a
+        minute at least. True when it was a long one. `check`: an hourly check's (`refresh`), never
+        a long one, since the check goes from repository to repository: a few slow ones would put
+        off the others' revocations by an hour."""
+        source, began, long, asked = source or slug, time.monotonic(), False, 0.0
+
+        def came() -> bool:
+            """Whether git has written a file among the objects since it was started: a partial
+            pack, a pack that landed (it still checks what came with it), or loose objects, which
+            are partial for a moment only. Nothing else writes there meanwhile: a gc runs at a
+            fetch's end, under this gate, and what git only freshens is an object that came."""
+            for top, _, names in os.walk(repo / "objects"):
+                for name in names:
+                    try:
+                        if Path(top, name).lstat().st_mtime >= asked:
+                            return True
+                    except FileNotFoundError:  # renamed since it was listed: git is at work
+                        return True
+            return False
+
+        def go_on() -> None:
+            nonlocal long
+            took = time.monotonic() - began
+            if check:
+                raise FetchBusy(f"cut off after {took:.0f} s: an hourly check waits no longer")
+            if took >= FETCH_LIMIT:
+                raise FetchBusy(
+                    f"cut off after {took:.0f} s: workshop/files/README.md, *A repository too "
+                    "large to fetch*, says what to do"
+                )
+            if took >= SILENT_LIMIT and not came():
+                raise FetchBusy(f"nothing arrived in {SILENT_LIMIT:.0f} s")
+            self.room(self.cache)
+            with self.history_lock:
+                if self.long_fetch not in ("", slug):
+                    raise FetchBusy(f"cut off after {took:.0f} s: another long fetch is under way")
+                self.long_fetch, long = slug, True
+
         try:
             repo.mkdir(exist_ok=True)
             if not (repo / "HEAD").exists():
@@ -677,6 +778,9 @@ class Store:
                 with suppress(FileNotFoundError):
                     if time.time() - lock.stat().st_mtime > 35:
                         lock.unlink(missing_ok=True)
+            self.sweep_partial(repo)
+            self.room(self.cache)
+            asked = time.time() - 2  # the files' clock, which is coarser, and may be set back
             self.git(
                 repo,
                 "fetch",
@@ -688,21 +792,127 @@ class Store:
                 REFSPEC,
                 SHARE_REFSPEC,
                 LIVE_REFSPEC,
+                go_on=go_on,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
+            self.sweep_partial(repo)
             with self.history_lock:
-                self.last_fetch[slug] = time.monotonic() + self.negative_interval
-                self.failed_fetch.add(slug)
+                now = time.monotonic()
+                self.last_fetch[slug] = now + max(self.negative_interval, now - began)
+                self.failed_fetch[slug] = isinstance(exc, GitError) and exc.absent
+                # not one that the disk's reserve refused, for any name: `free_gib` says so; nor one
+                # that an hourly check cut off: a visitor's fetch, if anyone comes, may take longer
+                if asked and not (check and isinstance(exc, FetchBusy)):
+                    first, last = self.failing.pop(slug, (began, now))
+                    if not self.failed_fetch[slug]:
+                        while len(self.failing) >= FAILING_MAX:
+                            del self.failing[next(iter(self.failing))]  # tried longest ago
+                        self.failing[slug] = (first if now - last < FAILING_FORGET else began, now)
+            why = str(exc) if isinstance(exc, FetchBusy) else type(exc).__name__
             logging.getLogger("zab.files").warning(
                 "fetch failed repo=%s exit=%s: %s",
                 slug,
                 exc.code if isinstance(exc, GitError) else "timeout/error",
-                exc.detail if isinstance(exc, GitError) else type(exc).__name__,
+                exc.detail if isinstance(exc, GitError) else why,
             )
             raise
+        finally:
+            if long:
+                self.long_fetch = ""
         with self.history_lock:
             self.last_fetch[slug] = time.monotonic() + self.fetch_interval
-            self.failed_fetch.discard(slug)
+            self.failed_fetch.pop(slug, None)
+            self.failing.pop(slug, None)
+        return long
+
+    def room(self, folder: Path) -> None:
+        """`FetchBusy` with less than `DISK_RESERVE` free on the disk of `folder` (#2022)."""
+        if (free := shutil.disk_usage(folder).free) < DISK_RESERVE:
+            raise FetchBusy(
+                f"{free >> 20} MiB free on the disk, less than the {DISK_RESERVE >> 20} MiB kept "
+                "free: workshop/files/README.md, *A full disk*, says what to do"
+            )
+
+    def room_for_share(self, name: str) -> None:
+        """`room` for a share's copy, on the stores' disk, which may be another than the mirrors':
+        asked before anything of the share is recorded, so that a refusal leaves nothing behind.
+        The journal says it here, by the repository, since the hourly check goes on without the
+        share."""
+        self.shares.mkdir(parents=True, exist_ok=True)
+        try:
+            self.room(self.shares)
+        except FetchBusy as exc:
+            logging.getLogger("zab.files").warning("share not taken repo=%s: %s", name, exc)
+            raise
+
+    def health(self) -> dict[str, int]:
+        """What `HEALTH_PATH` answers: the free space of the mirrors' disk, and how many
+        repositories' fetches keep failing."""
+        now = time.monotonic()
+        with self.history_lock:
+            spans = list(self.failing.values())
+        failing = sum(
+            last - first >= FAILING_AFTER and now - last < FAILING_FORGET for first, last in spans
+        )
+        free = shutil.disk_usage(self.cache).free >> 30
+        return {"version": 1, "free_gib": free, "failing": failing}
+
+    def sweep_partial(self, repo: Path) -> None:
+        """What an ended git left half written among `repo`'s objects (#2022): a cut fetch's
+        download, `tmp_pack_*` or `tmp_obj_*`, as large as what it had got, and a cut gc's
+        `.tmp-*`. git removes neither at the next fetch. Only while no git writes there: the caller
+        holds the mirror's gate, or the store's lock, or the service hasn't begun to serve."""
+        size = 0
+        for top, _, names in os.walk(repo / "objects"):
+            for name in names:
+                if name.startswith(("tmp_", ".tmp-")):
+                    with suppress(OSError):
+                        path = Path(top, name)
+                        size += path.lstat().st_size
+                        path.unlink()
+        if size:
+            logging.getLogger("zab.files").warning(
+                "partial downloads removed repo=%s: %d MiB", repo.name.removesuffix(".git"),
+                size >> 20,
+            )  # fmt: skip
+
+    def sweep_store(self, share: Path) -> None:
+        """At the service's start, what a killed one's copy left in a share store (Codex round 4
+        on #2030): under the reserve no later copy would start, whose end removes it. Not in a
+        store whose lock another process holds, a deployer's `unshare` with its gc, nor in one that
+        can't be read or locked: neither stops or delays the start. A copy makes the lock's file
+        first, so a store without one has nothing to remove, and gets none."""
+        with suppress(OSError):
+            if (share / STORE_LOCK).exists():
+                with self.store_lock(share, wait=0):
+                    self.sweep_partial(share)
+
+    def aside(self, work: Callable[[], Any]) -> Future:
+        """`work()`'s outcome, from a thread of its own, which goes on when the request that asked
+        no longer waits for it (`outcome`), as a long fetch outlasts it (#2022)."""
+        done: Future = Future()
+
+        def run() -> None:
+            try:
+                result = work()
+            except BaseException as exc:
+                done.set_exception(exc)
+            else:
+                done.set_result(result)
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:  # no more threads (the unit's `TasksMax`)
+            raise FetchBusy("no thread to fetch in") from exc
+        return done
+
+    def outcome(self, asked: Future) -> Any:
+        """What came of a work `aside`, for the request that asked: its result or its error, or
+        `FetchBusy`, a 503, when there is none within `visit_wait` seconds: the work goes on."""
+        try:
+            return asked.result(self.visit_wait)
+        except TimeoutError as exc:
+            raise FetchBusy(f"no outcome after {self.visit_wait:.0f} s: it goes on") from exc
 
     def remote(self, name: str) -> str:
         """`org/name` on GitHub, which git fetches from; in the tests, the bare repository
@@ -852,7 +1062,9 @@ class Store:
 
     def locate(self, slug: str, sha: str) -> Path | None:
         """`prepare`'s: where the tip `sha` of `slug`, both lowercase, is served from, after a
-        fetch when it is unknown."""
+        fetch when it is unknown (`settle`). None, a 404, only once GitHub was asked: `FetchBusy`,
+        a 503, while its fetch is under way, and when it failed or was put off (#2022). While the
+        repository's fetch is a long one, no request waits for it."""
         arrived = time.monotonic()
         repo = self.cache / f"{slug}.git"
         share = self.shares / f"{slug}.git"
@@ -869,37 +1081,40 @@ class Store:
         except GitError:
             pass  # A concurrent git init may have written HEAD but not the full mirror.
         with self.gates_lock:
+            if self.long_fetch == slug:
+                raise FetchBusy("the repository's long fetch is under way")
             gate = self.gates.setdefault(slug, FetchGate())
-            pending = gate.pending.get(sha)
-            leader = pending is None
-            if leader:
-                if len(gate.pending) >= 8 or self.pending_tips >= 32:
+            asked = gate.pending.get(sha)
+            if asked is None:
+                try:
+                    if len(gate.pending) >= 8 or self.pending_tips >= 32:
+                        raise FetchBusy("unknown snapshot waiter limit")
+                    asked = self.aside(lambda: self.settle(slug, sha, gate, arrived))
+                except FetchBusy:
                     if not (gate.pending or gate.pins) and not repo.exists():
                         self.gates.pop(slug, None)
-                    raise FetchBusy("unknown snapshot waiter limit")
-                pending = gate.pending[sha] = PendingTip()
+                    raise
+                gate.pending[sha] = asked
                 self.pending_tips += 1
-        if not leader:
-            if not pending.done.wait(35) or pending.busy:
-                raise FetchBusy("snapshot wait timeout")
-            return pending.result
+        return self.outcome(asked)
+
+    def settle(self, slug: str, sha: str, gate: FetchGate, arrived: float) -> Path | None:
+        """`locate`'s, `aside`: under the repository's gate, the fetch of an unknown tip asked for
+        at `arrived`, unless one began since, and where the tip is served from then."""
+        repo, share = self.cache / f"{slug}.git", self.shares / f"{slug}.git"
         try:
             if not gate.lock.acquire(timeout=35):
                 raise FetchBusy("repository wait timeout")
             try:
                 if not self.known_tip(repo, sha) and gate.started <= arrived:
-                    self.fetch(slug, repo, gate)
+                    with suppress(OSError, subprocess.TimeoutExpired):  # logged; `found` decides
+                        self.fetch(slug, repo, gate)
                 fresh = gate.succeeded > arrived  # this request's own fetch, or a later one's
-                pending.result = self.found(slug, repo, share, sha, fresh=fresh)
-                return pending.result
+                return self.found(slug, repo, share, sha, fresh=fresh)
             finally:
                 gate.lock.release()
-        except FetchBusy:
-            pending.busy = True
-            raise
         finally:
             with self.gates_lock:
-                pending.done.set()
                 del gate.pending[sha]
                 self.pending_tips -= 1
                 if not (gate.pending or gate.pins) and not repo.exists():
@@ -909,7 +1124,9 @@ class Store:
         """Where `sha` is served from, under its gate: the mirror for a turn; the share store
         for a share, which takes it from the mirror first, but only when `fresh`, after a fetch
         that began after the request and succeeded, so that the share is on GitHub now. Then
-        too, each live link whose fetched ref names the share moves to it (`move_live`, #1112)."""
+        too, each live link whose fetched ref names the share moves to it (`move_live`, #1112).
+        None when `fresh`, or when GitHub doesn't have the repository; else `FetchBusy`: nothing
+        says that GitHub doesn't have the commit (#2022)."""
         if sha in self.revoked(share):  # before a turn that names it (Codex round 1 on #1332)
             return None
         if self.known_tip(repo, sha):
@@ -918,6 +1135,8 @@ class Store:
             self.move_live(slug, repo, share, sha)
         if sha in self.share_refs(share) or (fresh and self.adopt(slug, repo, share, sha)):
             return share
+        if not fresh and not self.failed_fetch.get(slug):
+            raise FetchBusy("no fetch of the repository now")
         return None
 
     def move_live(self, name: str, repo: Path, share: Path, sha: str) -> None:
@@ -962,7 +1181,7 @@ class Store:
         nor one for a live link `token` revoked (`take_live`'s): both are read under the store's
         lock, so a deployer's `unshare` of a recorded link just before is never undone (Codex
         round 6 on #1309, #1287 item 12). `ident`: the ID a caller under the same gate looked
-        up just now (`move_live`)."""
+        up just now (`move_live`). `FetchBusy` too without room for the copy (`room_for_share`)."""
         refs = self.share_refs(repo).get(sha)
         if not refs:
             return False
@@ -973,6 +1192,7 @@ class Store:
                 return False  # gone since its fetch
             if state != EXISTS or ident is None:
                 raise FetchBusy("the repository's GitHub ID can't be read now")
+        self.room_for_share(slug)
         share.mkdir(parents=True, exist_ok=True)
         with self.store_lock(share):  # a deployer's `unshare` may run its gc meanwhile
             if sha in (revoked := self.revoked(share)) or token in revoked:
@@ -987,7 +1207,10 @@ class Store:
             only = ["--no-tags", "--no-write-fetch-head"]
             if not self.whole(share):  # nor the gc that git runs by itself after a fetch
                 only.append("--no-auto-gc")
-            self.git(share, "fetch", *only, str(repo), mapped, local=True)
+            try:
+                self.git(share, "fetch", *only, str(repo), mapped, local=True)
+            finally:  # a cut copy's, which could fill the disk; and a killed service's, before it
+                self.sweep_partial(share)
         return sha in self.share_refs(share)
 
     def sweep_locks(self, share: Path, *only: Path) -> None:
@@ -1124,8 +1347,9 @@ class Store:
         return known != str(ident)
 
     def refresh(self, name: str, source: str = "", then: Any = None, *, make: bool = False) -> bool:
-        """`name`'s mirror fetched now, from `source` on GitHub (`fetch_now`), under its gate
-        and a fetch slot, as a request's fetch is: True when it was, and then `then()` called,
+        """`name`'s mirror fetched now for an hourly check, from `source` on GitHub (`fetch_now`),
+        under its gate and a fetch slot, as a request's fetch is, but cut off after `GIT_LIMIT`,
+        since the other repositories wait (#2022): True when it was, and then `then()` called,
         still under the gate (#1109: a live link taken from the fresh mirror). Requests waiting
         for that gate take this fetch for theirs. Only a mirror there is, unless `make`
         (`sync_live`, #1287); a mirror made whose fetch fails is removed again, as `fetch`'s. The
@@ -1156,7 +1380,7 @@ class Store:
                         return False
                     asked = time.monotonic()
                     try:
-                        self.fetch(name, repo, gate, source)
+                        self.fetch(name, repo, gate, source, check=True)
                     except (OSError, subprocess.TimeoutExpired):
                         return False
                     if gate.succeeded < asked:  # deferred, past a limit: the next check's
@@ -1166,7 +1390,7 @@ class Store:
                         return False
                     try:
                         gate.started = time.monotonic()
-                        self.fetch_now(name, repo, source)
+                        self.fetch_now(name, repo, source, check=True)
                         gate.succeeded = gate.started
                     except (OSError, subprocess.TimeoutExpired):
                         return False
@@ -1260,7 +1484,8 @@ class Store:
             shutil.rmtree(trash, ignore_errors=True)
             with self.history_lock:
                 self.last_fetch.pop(name, None)
-                self.failed_fetch.discard(name)
+                self.failed_fetch.pop(name, None)
+                self.failing.pop(name, None)
         finally:
             gate.lock.release()
             with self.gates_lock:
@@ -1281,15 +1506,15 @@ class Store:
         return sorted(name for name in names if SLUG.fullmatch(name) and name == name.lower())
 
     @contextmanager
-    def store_lock(self, share: Path) -> Iterator[None]:
+    def store_lock(self, share: Path, *, wait: float | None = None) -> Iterator[None]:
         """The store's lock between processes (`flock` on `STORE_LOCK`), around what writes its
         objects or refs: an adoption's fetch, and a revocation with its gc, which could otherwise
         prune the objects of a fetch that hasn't installed its ref yet (Codex round 3 on #740).
-        The repository's gate already orders them within the service. `FetchBusy` after
-        `store_wait` seconds."""
+        The repository's gate already orders them within the service. `FetchBusy` after `wait`
+        seconds, `store_wait` unless given."""
         fd = os.open(share / STORE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            deadline = time.monotonic() + self.store_wait
+            deadline = time.monotonic() + (self.store_wait if wait is None else wait)
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1618,8 +1843,15 @@ class Store:
         share, done, new, kept = self.shares / f"{name}.git", [], [], 0
         with self.gates_lock:
             gate = self.gates.setdefault(name, FetchGate())
-        if not gate.lock.acquire(timeout=self.store_wait):
-            raise FetchBusy("the repository's gate is busy")
+        # a long fetch writes the mirror alone, and nothing is taken from it (`succeeded`): no
+        # revocation waits for one (#2022). The store's lock orders it with whoever comes next, as
+        # it does a deployer's `unshare`, in a process of its own
+        deadline = time.monotonic() + self.store_wait
+        while gated := self.long_fetch != name:  # asked again: a fetch may become long meanwhile
+            if gate.lock.acquire(timeout=min(1.0, self.store_wait)):
+                break
+            if time.monotonic() >= deadline:
+                raise FetchBusy("the repository's gate is busy")
         try:
             mirror = self.cache / f"{name}.git"
             # without HEAD, a pending link's store may be
@@ -1669,7 +1901,8 @@ class Store:
                     with suppress(OSError, subprocess.TimeoutExpired):
                         self.git(share, "gc", "--prune=now", "--quiet")
         finally:
-            gate.lock.release()
+            if gated:
+                gate.lock.release()
         for _ in new:
             logging.getLogger("zab.files").warning("share revoked repo=%s: %s", name, why)
         if kept:
@@ -1909,11 +2142,11 @@ class Store:
         the name), and its ID must be the link's and the share's; the share must be a share of
         the mirror too, on GitHub now. A link revoked, or found in another repository (a new one
         under the name), or whose share can't be taken, stays as it was; `FetchBusy` when the
-        repository's ID can't be read now. The caller holds the repository's gate, after a fetch
-        that began after the request and succeeded. True when the store's link names the
-        mirror's share. `ident`: the repository's ID, looked up just now under the same gate
-        (`move_live`), for a lookup of its own. `held_only`: only to a share the store holds
-        already (`finish_live`), which only an opening takes."""
+        repository's ID can't be read now, or without room for a share not held yet. The caller
+        holds the repository's gate, after a fetch that began after the request and succeeded.
+        True when the store's link names the mirror's share. `ident`: the repository's ID, looked
+        up just now under the same gate (`move_live`), for a lookup of its own. `held_only`: only
+        to a share the store holds already (`finish_live`), which only an opening takes."""
         repo, share = self.cache / f"{name}.git", self.shares / f"{name}.git"
         named = self.live_refs(repo).get(token)
         if named is None or token in self.revoked(share):
@@ -1930,6 +2163,8 @@ class Store:
                 return False
             if state != EXISTS or ident is None:
                 raise FetchBusy("the repository's GitHub ID can't be read now")
+        if sha not in self.share_refs(share):  # `adopt`'s, before the link is recorded
+            self.room_for_share(name)
         if self.live_store(share).get(token) is None and token not in self.share_ids(share):
             # a link not held yet, recorded before its share is taken (Codex round 5 on #1282,
             # #1287): a move cut after that, the mirror that alone named the token discarded
@@ -1983,7 +2218,7 @@ class Store:
         def take() -> None:
             held = set(self.live_store(share)) | set(self.live_refs(repo))
             for token in sorted(held - self.revoked(share)):
-                with suppress(FetchBusy):  # its repository's ID not readable now
+                with suppress(FetchBusy):  # its repository's ID not readable now, or no room
                     self.take_live(name, token)
             # a recorded link whose ref GitHub no longer has, as this fetch shows, its run's
             # failed opening deleted: retired, as a held link whose ref is gone is revoked, so
@@ -2056,7 +2291,7 @@ class Store:
                 and target not in revoked
                 and target in self.share_refs(share)
             ):
-                return self.finish_live(name, token)
+                return self.outcome(self.aside(lambda: self.finish_live(name, token)))
             if held is None:
                 # a first run's link whose move failed, or one a server before #1112 opened, to a
                 # share not taken yet: the hourly check takes it while its ref names a share, so
@@ -2086,6 +2321,8 @@ class Store:
         names the mirror's share then, "kept" when not; `FetchBusy` when it can't be done now, a
         git error's included, never the 404 that the client takes for a revocation (Codex round 1
         on #1282)."""
+        if self.long_fetch == name:
+            raise FetchBusy("the repository's long fetch is under way")
         self.spend_recheck(name, token)
         moved: list[bool] = []
 
@@ -2391,6 +2628,10 @@ class Handler(BaseHTTPRequestHandler):
             if target.path.startswith(STATIC_PREFIX) and not target.netloc:
                 self.serve_static(unquote(target.path[len(STATIC_PREFIX) :], errors="strict"))
                 return
+            if target.path == HEALTH_PATH and not target.netloc:
+                body = json.dumps(self.server.store.health()).encode() + b"\n"
+                self.reply(200, body, "application/json", transient=True)
+                return
             try:
                 parts = unquote(target.path, errors="strict").split("/", 3)
             except UnicodeDecodeError:
@@ -2441,12 +2682,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         except FetchBusy as exc:
             logging.getLogger("zab.files").warning("load shed status=503: %s", exc)
-            self.reply(503, b"Busy; retry shortly\n", "text/plain; charset=utf-8")
+            self.reply(503, BEHIND, "text/plain; charset=utf-8", retry_after=BEHIND_AFTER)
             return
         except Ended as ended:  # its own page, uncached; nothing of what it held (#1595)
             self.reply(410, ended.page, "text/html; charset=utf-8")
             return
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:  # a git cut off says nothing of the commit (#2022)
+            if not self.response_started:
+                self.reply(503, BEHIND, "text/plain; charset=utf-8", retry_after=BEHIND_AFTER)
+            return
+        except (OSError, ValueError):
             if self.response_started:
                 return  # A partial response cannot be replaced by a second HTTP response.
         self.reply(404, b"Not found\n", "text/plain; charset=utf-8")

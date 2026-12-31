@@ -1,5 +1,88 @@
 # Changelog
 
+## 0.2.30
+
+What is new since 0.2.29, for a workshop's organizers first:
+- **New file links of a repository with a lot of data open again.** One may say for some minutes that
+  the file server is still fetching the repository, and then it opens, where it could answer `Not
+  found` for good.
+- **The server's bot says when the files host's disk fills,** and when that host can't fetch some
+  repositories.
+
+**Upgrade notes.** From 0.2.29, in this order: the server, then the files host. **The VMs need no
+rollout.** An answer other than the one given here is a reason to stop there.
+
+- **The server, in-band, at any hour** (ADMIN §1.6; BOOTSTRAP §13.4, *Each release*). Review the
+  published tag with 0.2.29's own `deploy.sh --review <commit> --since v0.2.29`, then send
+  `!upgrade-server v0.2.30 sha256=<the review's SHA-256>` to the global admin bot.
+  - **The plan** says `render_policy.py: unchanged since v0.2.29` (no IAM policy changes), `files
+    host: its code changes since v0.2.29 (…)` and `privileged files changed: 2`: `pyproject.toml` and
+    `uv.lock`, each by the version alone. No `admin.toml` key is new.
+- **The files host: `!upgrade-files v0.2.30`** to the global admin bot, once the bots are back after
+  the server's `✅` (ADMIN §1.6). It takes some 10 minutes, and links open meanwhile, but for a
+  second or two as the service restarts. A host that takes no update from Zulip gets this one by hand
+  (`workshop/files/README.md`, *Updating a running server*).
+  - **When:** on a host bootstrapped with a release before 0.2.27, which has no needrestart drop-in,
+    not from 05:45 to 07:30 of its clock (UTC), nor in the first 90 minutes after a boot (the same
+    file, *Library updates*).
+  - **It needs 2 GiB free on the host's disk,** and finds that out by itself: with less, the release
+    it tests fetches nothing, the result ends `refused: …`, and the release before goes on serving.
+    *A full disk*, in the same file, says how to look and what to do.
+  - **A fetch under way as the service restarts is cut off,** and the next visit of that repository's
+    links starts it anew. What earlier fetches left on the disk is removed at that start.
+  - **After its `✅`,** `!version` goes on with `files host: zab v0.2.30+… · up to date · <n> GiB
+    free`, and with `· can't fetch <n> repositories` where that is so. Before it, the line reads `zab
+    v0.2.27+… · differs`, and the bot has no numbers to warn of.
+- **The VMs: nothing to do.** Of what this release changes, a VM runs `zab share` alone, and only its
+  words change. One on 0.2.29 shares files as before. Until some later rollout, where the file server
+  is still fetching the repository, its `zab share` says `HTTP 503` and `try again in a minute`, and
+  its `zab share --revoke` may say that the server still serves a link, when the server only can't
+  tell yet.
+  - **A VM launched from now on** gets this release at its workshop's first rollout, `!rollout v0.2.30
+    all`. An image made for 0.2.29 is right for it: Codex, Claude Code and all else that the image
+    holds are the same.
+  - **No step of this release needs `!trust-fix` or `restart-codex`,** and none needs a new image.
+- **Going back to 0.2.29** is by hand, for each of the two, since neither command installs an older
+  release: the server by BOOTSTRAP §13.4, the files host by *Rollback* in `workshop/files/README.md`.
+  The older files host reads all that this one wrote.
+
+**Changes since 0.2.29**
+
+**The admin server**
+
+- The server's bot says in its channel, topic `files host`, when the files host has less than 5 GiB
+  free, again when it has less than 2, where new file links stop opening, and when it can't fetch
+  some repositories; `!version` shows both numbers, also when the host serves no update status
+  (#2022). Nobody was told before new file links stopped opening. It needs `files_host_url` in
+  admin.toml, and a files host of this release.
+
+**The files host**
+
+- `/_zab/health.json` answers the disk's free space, in whole GiB, and how many repositories the
+  server hasn't been able to fetch for ten minutes or more (#2022). Anyone can read it, so it names
+  no repository: the journal does.
+- A repository whose fetch takes more than 30 seconds is served (#2022). After about a gigabyte of
+  data was pushed to one repository, every new link of it answered 404 for good: its fetch was cut
+  off after 30 seconds, landed nothing, and started over at each visit, and each try left its
+  partial download on the disk, until a full disk would have stopped every repository's new links.
+  A fetch may now take 15 minutes, or 5 when nothing has come by then, and goes on without its
+  visitors, one such fetch at a time, so that the other repositories' go on beside it. What a cut
+  fetch had downloaded is removed at its end, before the next one, and when the service starts. With
+  less than 2 GiB free on the disk no fetch starts and no new share is taken, and the journal says
+  so; the links the host has go on opening.
+- A new link answers 503, with `Retry-After` and a sentence that says so, while the server is still
+  fetching the repository, or can't just now, where it answered 404. A 404 now says that GitHub was
+  asked, or that the server couldn't read its own copy. `workshop/files/README.md` says what to do
+  about a full disk and about a repository too large to fetch.
+
+**The bridge, on the participants' VMs and your own machines**
+
+- `zab share` says that the file server is still fetching the repository, or can't just now, and to
+  try again in a few minutes, when that is why it made no link (#2022): it said `HTTP 503` alone.
+- `zab share --revoke` says that the file server can't tell yet whether the link still opens, and to
+  open the link again in a few minutes, when the server answers an error or nothing (#2022): it said
+  that the server still served the link.
+
 ## 0.2.29
 
 What is new since 0.2.28, for a workshop's organizers first:

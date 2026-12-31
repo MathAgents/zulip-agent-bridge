@@ -121,8 +121,11 @@ async def version(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _
     async def nothing() -> None:
         return None
 
-    status, expiry = await asyncio.gather(  # side by side: 10 s at most, and GitHub's 4 s
+    status, health, expiry = await asyncio.gather(  # side by side: 10 s at most, the others 4 s
         fileshost.read(cfg.files_host_url) if cfg.files_host_url else nothing(),
+        fileshost.read_health(cfg.files_host_url, ghtoken.VERSION_TIMEOUT)
+        if cfg.files_host_url
+        else nothing(),
         # on the bot that warns of it, the server's: the token's expiry, as GitHub says (#1238)
         ghtoken.read(server.paths.github_token, ghtoken.VERSION_TIMEOUT)
         if bot is server.ghtoken.bot()
@@ -132,7 +135,7 @@ async def version(server: AdminServer, bot: AdminBot, m: Incoming, c: Command, _
     if cfg.files_host_url:  # #993: the host's status, and its copy
         if status is not None:  # None asks copy_files_host to read again (#1127's Codex, round 2)
             await server.copy_files_host(status)
-        lines.append(fileshost.line(status, server.ledger.files_tree))
+        lines.append(fileshost.line(status, server.ledger.files_tree, health))
     if expiry is not None:
         lines.append(ghtoken.line(expiry, server.clock()))
     return "\n".join([*lines, *rows])

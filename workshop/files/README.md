@@ -342,7 +342,7 @@ are refused; 404 permits the authenticated git push. A missing repository also
 returns 404, but its push then fails. Thus a successful push and snapshot read
 exercise the server's access to a repository unavailable anonymously.
 New snapshots wait out the five-second success cooldown; 60-second failed-repo
-backoff or the new-mirror budget can still return 404. The test makes at most 12
+backoff or the new-mirror budget can still return 503. The test makes at most 12
 HTTP attempts, with six-second retry delays and a 40-second timeout per request.
 To remove the synthetic ref later, use its printed name:
 `git push git@github.com:<org>/YOUR_SCRATCH_REPO_SLUG.git :refs/zab/turns/selftest/PRINTED_NUMBER`.
@@ -375,19 +375,20 @@ turn's files here. Check one real file link from a completed bot turn, after the
   lowercase names key the cache, throttle and repository gate. Filename deny rules
   apply to blobs' full paths; directories use only the directory deny rules.
 - Successful fetches wait out a 5-second per-repo cooldown before fetching a new
-  tip; failures are cached for 60 seconds. Failed first fetches remove the new
-  mirror. New mirrors have a separate 60-attempt rolling-minute budget (enough
+  tip; a failed one puts the next off for a minute, or for as long as it took. Failed
+  first fetches remove the new mirror. New mirrors have a separate 60-attempt rolling-minute budget (enough
   for an initial 35-person burst); existing mirrors have no global fetch cap.
   New mirrors are refused if expiring fetch history has reached 256 entries;
   existing mirrors can still refresh. Budget, history, negative-cache and fetch
-  queue refusals log the repo and reason, never the SHA. They return retryable
-  404s; cached files remain usable.
+  queue refusals log the repo and reason, never the SHA. They return 503 (*A repository the
+  server is behind on*, below); cached files remain usable.
 - Cached tips prune on the next successful fetch for an unknown SHA. Deleted
   remote refs and cached browser content are not revoked immediately. `zab share --revoke` of
   an answer's link (#1596) relies on it: it deletes the turn refs at the link's commit on
   GitHub, then requests `/<repo>/<random 40 hex>/`, an unknown SHA, whose fetch prunes them,
-  and the link answers 404 from then on. Within a failed fetch's 60 seconds that fetch is
-  deferred, and the link opens until the next one.
+  and the link answers 404 from then on. While that fetch is put off after a failed one, or a long
+  one is under way, the request answers 503, which `zab share` says, and the link opens until the
+  next one.
 - **What one repository's fetch or folder listing takes isn't bounded** (decided Dec 23, #1599; the
   figures are in `docs/DECISIONS.md`). A fetch reads whole each commit at a ref it brings, so enough
   very large ones would pass the unit's `MemoryMax=1G`, and a listing is as long as its folder. Only
@@ -424,7 +425,8 @@ turn's files here. Check one real file link from a completed bot turn, after the
   of `Alice.git` whatever is left.
   It is safe while the service runs. Run it once the repository is deleted
   or transferred: before that, the next request for one of its snapshots fetches the repository
-  again. Its outcome goes to the journal too (`journalctl -t zab-files`), and sudo's own log
+  again, unless it was renamed on GitHub since, which is fetched by its new name alone.
+  Its outcome goes to the journal too (`journalctl -t zab-files`), and sudo's own log
   records the command (`journalctl _COMM=sudo`). Then check that a link of it answers `Not
   found`, which doesn't say that every file is gone from the disk. When some couldn't be deleted,
   `purge`'s line ends with `; still on the disk: <paths>`, and it exits 1 (#1606): they are in
@@ -447,15 +449,17 @@ turn's files here. Check one real file link from a completed bot turn, after the
   to 35 seconds before creating a thread, with a 64-connection listen backlog to
   absorb bursts; only timeout returns 503. Response-slot waits also time out at
   35 seconds; load-shedding 503s are logged without request URLs. Unknown-tip
-  repository gates cap distinct unknown-tip groups at eight per repo and 32 globally.
+  repository gates cap distinct unknown-tip groups at eight per repo and 32 globally; each group has
+  a thread of its own, beside the handlers', which fetches for it.
   Any number of admitted HTTP requests for the same tip share that group's result,
   so a room can open a new snapshot together. Groups wait up to 35 seconds through
-  a slow fetch or cooldown; the 32-handler cap still bounds actual HTTP requests. Excess requests and wait exhaustion
+  a slow fetch or cooldown, which goes on without them; the 32-handler cap still bounds actual HTTP requests. Excess requests and wait exhaustion
   return logged 503s, not false missing-file responses. New-mirror fetch-pool timeouts undo their history/backoff/budget reservation. Git subprocesses fit below
   the service task limit. Responses write 256 KiB chunks, each with a 40-second
   socket timeout and a progress deadline of max(40 seconds, bytes already sent / 64 KiB per second).
   A write failure closes the partial response; it never appends a second 404.
-  Git gets SIGTERM after 30 seconds and a 5-second grace before group SIGKILL;
+  Git gets SIGTERM after 30 seconds, but for a mirror's fetch (next item), and a 5-second
+  grace before group SIGKILL;
   stale Git lock files older than 35 seconds are cleaned before the next fetch.
   Automatic GC stays attached. The maximum blob is 32 MiB (larger returns 404). A commit read
   before a response slot, for a snapshot's date or a share's limit, is 256 KiB at most, its
@@ -464,10 +468,188 @@ turn's files here. Check one real file link from a completed bot turn, after the
   and the limit are kept in memory for the last 4,096 commits read, about a megabyte, and read
   again after a restart (#1599, #1600). Whether a commit is served is never kept: each request
   reads the refs and the record of revocations.
-  The mirrors are never evicted: check `df -h /var/cache/zab-files` regularly.
+  The mirrors are never evicted: *A full disk*, below.
+- **A repository the server is behind on** (#2022). git keeps nothing of a fetch that is cut off,
+  and the next one starts over, so a mirror's fetch may take 15 minutes. Its visitors wait 35
+  seconds at most, then get a 503 with `Retry-After: 60`: `This link can't be opened yet: the server
+  is still fetching its repository from GitHub, or can't fetch it just now. Try again in a few
+  minutes.` The fetch goes on without them. Once it is past 30 seconds, the repository's new links
+  answer that at once; the links it has go on opening, and shares are revoked as at any time.
+  - **The same 503** answers a new link whenever the server hasn't been able to ask GitHub: the
+    fetch failed (GitHub out of reach, the token expired), was cut off, or was put off by a limit
+    above; and when git was cut off reading the server's own copy. The plain 404 says that GitHub
+    was asked: it doesn't have the commit at a ref served here, or it answered `not found` for the
+    repository; or that the server couldn't read its own copy.
+  - **One fetch at a time may take more than 30 seconds.** Another repository's that needs more is
+    cut off then (`another long fetch is under way`), and starts over at a visit a minute later at
+    the earliest. So any other fetch holds the second of the two places for about 30 seconds at
+    most. With several slow repositories at once, a visitor of a small one may still get the 503.
+  - **A fetch that has brought nothing in 5 minutes** is cut off (`nothing arrived in 300 s`), since
+    GitHub, or the connection, is silent; one that goes silent in the middle of a download still has
+    its 15 minutes.
+  - **What a long fetch brings is minutes old:** an answer's link opens from it, but a share is
+    taken only after the next request's own fetch, which is quick. An answer's link revoked
+    meanwhile (`zab share --revoke`) opens until the fetch after it, for which `zab share` says to
+    run it again. A deployer's `unshare-answer` (*An answer's link*, below) stops at once an answer
+    that the mirror has; for one that a fetch is still bringing, run it after that fetch has ended.
+  - **An hourly check's own fetch is cut off after 30 seconds** (`an hourly check waits no longer`),
+    since the check goes from repository to repository. A slow repository is caught up by the fetch
+    that a visitor to a new link starts; until then a live link moved on GitHub alone stays where it
+    is. A check keeps, until the next one, the mirror of a gone repository whose fetch is under way
+    (`mirror kept repo=<repo>: its fetch is busy`).
+  - **What a cut fetch had downloaded is removed** at its end, before the next one, and when the
+    service starts: `partial downloads removed repo=<repo>: <n> MiB`. So is what a cut copy of a share
+    left in its store, at the copy's end and at the service's start.
+- **What the admins are told** (#2022). `https://<host>/_zab/health.json` answers anyone `{"version":
+  1, "free_gib": <n>, "failing": <n>}`: the disk's free space in whole GiB, and how many
+  repositories' fetches have all failed for ten minutes or more (until one succeeds, or a day
+  passes with none tried; forgotten at a restart). It names no repository: the journal does. An
+  admin server whose `files_host_url` is this host reads it every 10 minutes: its bot says in its
+  channel, topic `files host`, when less than 5 GiB is free, again when less than 2 is, and when
+  more repositories can't be fetched than 10 minutes before, and `!version` ends the host's line
+  with both numbers (ADMIN §2.2). The journal's `fetch failed repo=<repo> exit=<…>: <why>` says
+  what to do:
+  - `less than the 2048 MiB kept free`: *A full disk*, below.
+  - `cut off after 900 s`: *A repository too large to fetch*, below.
+  - `another long fetch is under way`: a visit after that one ends fetches it.
+  - `nothing arrived in 300 s`: GitHub or the connection was silent: a visit after a few minutes
+    tries again.
+  - `Could not resolve host`, or another error of the connection: the host's network or GitHub: wait.
+  - Every repository at once while GitHub is up: the token, §3, *To rotate*.
+
+  A repository that GitHub answers `not found` for isn't counted. Nor is a fetch that ends with
+  `an hourly check waits no longer`: nothing is to be done, since a visitor's fetch may take longer.
+  The number falls once a link of the repository is opened and fetched.
+- **A full disk** (#2022). With less than 2 GiB free, no fetch starts, and one past its 30 seconds is
+  cut off, nor is a new share copied from the mirror into its store: every repository's new links
+  answer the 503 above, the links the host has go on opening, and the journal says, at each try:
+
+  ```text
+  fetch failed repo=<repo> exit=timeout/error: 1130 MiB free on the disk, less than the 2048 MiB kept free: …
+  share not taken repo=<repo>: 1130 MiB free on the disk, less than the 2048 MiB kept free: …
+  ```
+
+  An update of the host stops too, while it tests the staged server, which fetches as this one does.
+  On the host (*SSH to the files host*, below), see what takes the space:
+
+  ```bash
+  df -h /var/cache/zab-files
+  # Filesystem      Size  Used Avail Use% Mounted on
+  # /dev/root        29G   28G  1.2G  97% /
+  sudo sh -c 'du -sh /var/cache/zab-files/*.git /var/lib/zab-files/shares/*.git | sort -h | tail -5'
+  # 2.9G    /var/cache/zab-files/<repo>.git     (the largest last)
+  sudo journalctl --disk-usage
+  # Archived and active journals take up 1.4G in the file system.
+  ```
+
+  Then, in this order, until `df -h` shows 8G free or more (the admins' bot warns of the disk again
+  only once 7 GiB are free, and `df -h` rounds up):
+
+  1. **What cut fetches left** needs nothing by hand on this release: the service removes it at a
+     fetch's end, before the next one, and at its start. Never remove it by its age here, since the
+     fetch that writes it may go on for 15 minutes. On a host of a release before #2022's change,
+     nothing removes it, and no fetch runs for more than 35 seconds: remove what is older than 5
+     minutes. The service runs on, and the links it has go on opening:
+
+     ```bash
+     [ "$(grep -c DISK_RESERVE /opt/zab-files/workshop/files/server.py)" = 0 ] &&
+       sudo find /var/cache/zab-files -xdev -type f -path '*.git/objects/*' \
+         \( -name 'tmp_pack_*' -o -name 'tmp_obj_*' -o -name 'tmp_idx_*' \) -mmin +5 \
+         -printf '%s\n' -delete |
+       awk '{n++; s+=$1} END {printf "deleted: %d partial files, %.2f GB\n", n, s/1e9}'
+     # deleted: 49 partial files, 10.55 GB     (nothing at all: this release)
+     df -h --output=size,used,avail,pcent /
+     #  Size  Used Avail Use%
+     #   29G   19G  9.8G  66%
+     ```
+
+  2. **`sudo journalctl --vacuum-size=200M`** shortens the system's journal.
+     `# Vacuuming done, freed 1.2G of archived journals from /var/log/journal/….`
+
+  **Don't `purge` a mirror to make room.** Its links would open again only once one fetch had brought
+  all of it back, within 15 minutes and with its own size and 2 GiB more free, and never for a
+  repository renamed on GitHub since, which is fetched by its new name alone. Never remove anything
+  of `/var/lib/zab-files/shares` by hand: it is the only copy of the share links' files.
+
+  3. **Grow the disk.** The service runs on: rehearsed on a test host, it took 14 seconds, and links
+     opened throughout. A disk can't be made smaller again. On your laptop, in the shell of *Find the
+     host's group* (*SSH to the files host*, below), with the new size in GiB, 60 say:
+
+     ```bash
+     N=<size>
+     FV=$(aws ec2 describe-volumes --profile "$P" --region "$FR" \
+       --filters Name=attachment.instance-id,Values="$FI" --query 'Volumes[].VolumeId' --output text)
+     [[ $FV =~ ^vol-[0-9a-f]+$ ]] && AWS_PAGER= aws ec2 modify-volume --profile "$P" --region "$FR" \
+       --volume-id "$FV" --size "$N" --output text \
+       --query 'VolumeModification.[OriginalSize,TargetSize]' &&
+       for i in $(seq 60); do
+         S=$(aws ec2 describe-volumes-modifications --profile "$P" --region "$FR" \
+           --volume-ids "$FV" --query 'VolumesModifications[0].ModificationState' --output text)
+         case $S in optimizing|completed) break ;; esac; sleep 5
+       done && echo "$S"
+     # 30      60
+     # optimizing     (or completed; anything else: not grown, and nothing below to do yet)
+     ```
+
+     Then on the host. It finds the partition of `/`, waits until the host sees the new size, and
+     changes nothing unless it does and the file system is ext4. It may be run again:
+
+     ```bash
+     N=<size>
+     part=$(readlink -f "/sys/dev/block/$(findmnt -no MAJ:MIN / | tr -d ' ')"); disk=$(dirname "$part")
+     seen() { [ $(($(cat "$disk/size") / 2097152)) -ge "$N" ]; }
+     for i in $(seq 30); do seen && break; sleep 2; done
+     seen && [ "$(findmnt -no FSTYPE /)" = ext4 ] && {
+       sudo env TMPDIR=/run growpart "/dev/$(basename "$disk")" "$(cat "$part/partition")"
+       [ $? -le 1 ]     # 1: the partition has the size already
+     } && sudo resize2fs "/dev/$(basename "$part")" ||
+       echo "not grown: the host doesn't see $N GiB, or a step above failed"
+     # CHANGED: partition=1 start=… old: size=… end=… new: size=… end=…
+     # … The filesystem on /dev/… is now … (4k) blocks long.
+     df -h --output=size,used,avail,pcent /; systemctl is-active zab-files caddy
+     #  Size  Used Avail Use%
+     #   58G   19G   39G  33%
+     # active
+     # active
+     ```
+- **A repository too large to fetch** (#2022): one whose fetch doesn't end in 15 minutes. Its new
+  links go on answering the 503, and the journal says, at each try:
+
+  ```text
+  fetch failed repo=<repo> exit=timeout/error: cut off after 900 s: …
+  ```
+
+  1. **Look whether it is that repository or the network:** `sudo journalctl -u zab-files --since
+     '1 hour ago' -o cat | grep 'fetch failed'`. Several repositories cut off, `Could not resolve
+     host`, or `nothing arrived in 300 s`, is the host's network or GitHub: wait (for one repository
+     alone, each time: GitHub needs longer than that to prepare it, so go on with step 2).
+  2. **Find the answers whose snapshots are large,** on a machine whose `gh` reads the repository:
+
+     ```bash
+     R=<org>/<repo>
+     gh api "repos/$R/git/matching-refs/zab/turns/" --paginate --jq '.[]|.object.sha+" "+.ref' |
+       while read -r sha ref; do
+         gh api "repos/$R/git/trees/$sha?recursive=1" --jq \
+           "\"\([.tree[].size // 0] | add / 1048576 | floor) MiB $sha $ref\"" </dev/null
+       done | sort -n | tail -3
+     # 412 MiB <commit> refs/zab/turns/<session>/<turn>     (the largest last)
+     ```
+
+  3. **Have the participant's agent save what those answers alone hold.** An answer's snapshot can
+     hold untracked files and uncommitted changes, which are on no branch, and revoking its link
+     deletes its only refs, on GitHub and in the topic's checkout: that can remove the last copy.
+     There, `git diff --name-status --no-renames --diff-filter=AMT HEAD <commit>` lists the snapshot's
+     files that the branch hasn't (`A`), or has otherwise (`M`, `T`); the agent commits or copies
+     those still wanted. (`bad object`: that checkout hasn't the snapshot; `git fetch origin <its
+     ref, from step 2>` first.)
+  4. **Then have it revoke those answers' links,** with `zab share --revoke '<link>'` for each, whose
+     link is `https://<host>/<repo>/<commit>/`, or `zab share --revoke-answers` for every answer's
+     (then step 3 for every answer). The next fetch leaves their files out (up to 15 minutes after
+     the last one was cut off, or at the next visit after `sudo systemctl restart zab-files`).
 - Troubleshoot with `sudo journalctl -u zab-files -u caddy --since '10 minutes ago'`.
   Failed GitHub fetches identify the repo, exit code and first stderr line with
-  known token formats and SHA strings scrubbed. HTTP errors still return 404;
+  known token formats and SHA strings scrubbed. GitHub's `not found` returns 404, any other
+  failure 503 (*A repository the server is behind on*, above);
   examine token approval/expiry with your admin access, never print the token.
 - Update the code, its libraries and the unit with *Updating a running server* (below), never
   in place; on a host bootstrapped for in-band updates, with `!upgrade-files`, and by hand only
@@ -678,7 +860,8 @@ its commit recorded in the store's `zab-revoked`, so that no later fetch takes i
   `chown` or `chmod` of a link changes the file it leads to. A link to a file that can be read
   refuses nothing: the host reads that file as the record. **Once the record reads again, have the
   host fetch the repository:** open `https://<host>/<repo>/<40 hex digits of your own>/`, a commit
-  nobody has, which answers `Not found`. A participant's `zab share --revoke` of an answer's link
+  nobody has, which answers `Not found` (`This link can't be opened yet`: not fetched, open it again
+  in a few minutes). A participant's `zab share --revoke` of an answer's link
   asks the host for that fetch, which it refused meanwhile, so an answer revoked then opens again
   until the next one; step 3 of *Removing a version for good* (*Live links*, below) says how to
   look that it is gone from the mirror. A share or a live link revoked meanwhile opens again until
@@ -827,7 +1010,9 @@ sudo -u zab-files env PYTHONPATH=/opt/zab-files/src /opt/zab-files/venv/bin/pyth
 An answer the host hasn't fetched isn't there to revoke: `no such answer of <repo>: the files
 host has fetched none at that commit`, exit 1, and nothing is recorded. Opening its link once
 makes the host fetch the repository's answers, within its limits (*Operations and bounds*); then
-run the command again. Either command exits 1, with `not revoked: answer (…) of <repo>: <why>`
+run the command again. While the link answers 503 that fetch may still be under way, for 15 minutes
+at most, and the answer opens once it ends (#2022), so run the command after that, then check that
+the link answers 404. Either command exits 1, with `not revoked: answer (…) of <repo>: <why>`
 (`answers of <repo>` for the second), when the store is busy for 35 seconds (try again), its
 record can't be written, or the mirror or the store can't be read, and nothing is recorded. Run as
 another user than `zab-files`, root included, either command is refused, exit 2 (*The record*,
@@ -1039,8 +1224,9 @@ GitHub. In this order (#1386):
 3. **Have the host fetch the repository, which drops those refs from its mirror:** open
    `https://<host>/<repo>/<40 hex digits of your own>/`, a commit nobody has, which answers `Not
    found`. Then, on the host, `sudo -u zab-files git -C /var/cache/zab-files/<repo>.git
-   for-each-ref --points-at <the version's commit>` must print nothing. If it prints a ref, that
-   fetch failed or was put off: open such a link again after a minute.
+   for-each-ref --points-at <the version's commit>` must print nothing. If it prints a ref, or the
+   link answered `This link can't be opened yet`, that fetch is under way, failed or was put off:
+   open such a link again after a minute.
 4. **`shares <repo>`,** on the host, until no line of it names the version's commit. If a live
    link's line does (`<repo>  <name>  live  …`), the store still keeps that link, and the
    version's files with it. A link deleted in step 1: run `unshare <repo> '<the live link>'`,
@@ -1754,9 +1940,10 @@ cd ~/zab-files-update &&
 
 Then the known snapshot, through the staged server. Its first request fetches that whole
 repository with the read-only token: if it prints nothing, try again after a minute. If it
-fails again, `sudo journalctl -u zab-files-staged` in A says why. A `fetch failed` timeout on a
-large repository doesn't stop the update: the selftest covered the rest, and step 7 checks this
-link on the running service, whose mirror of it exists.
+fails again, `sudo journalctl -u zab-files-staged` in A says why. A large repository, whose fetch
+goes on for minutes with nothing in the journal (*Operations and bounds*), or is cut off (`fetch
+failed`), doesn't stop the update: the selftest covered the rest, and step 7 checks this link on the
+running service, whose mirror of it exists.
 
 ```bash
 curl -sS -H 'Sec-Fetch-Dest: document' "http://127.0.0.1:8081/${URL#https://$FILES_HOST/}" |

@@ -217,7 +217,7 @@ def files_server():
 
 
 @pytest.fixture
-def host(tmp_path: Path, fake_github):
+def host(tmp_path: Path, fake_github, ample_disk):
     """The files host as merged, serving `fake_github`'s repositories of MathAgents (its own
     fetch from them, its header check of #1602): `host(path)` gives the status, the content
     type and the body of a GET."""

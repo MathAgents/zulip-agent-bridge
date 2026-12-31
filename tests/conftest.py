@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable
 from typing import Any
 
@@ -194,6 +195,29 @@ def _vm_cpu_sample_off(monkeypatch):
 
     monkeypatch.setattr(vm, "SAMPLE_S", 0.0)
     monkeypatch.setattr(vm, "USAGE_SAMPLE_S", 0.0)
+
+
+@pytest.fixture
+def ample_disk():
+    """For a test that runs the files host's server in its own process: its disk has 1 TiB free.
+    The server fetches nothing with less than 2 GiB (`DISK_RESERVE`, #2022), and the temporary
+    folder may be a smaller tmpfs, with room enough for the test (Codex on #2033). A test of the
+    reserve gives numbers of its own over this one, by `shutil.disk_usage`. So this one is what
+    that reads: the test's `monkeypatch`, which began before this fixture and ends after it, would
+    put a stand-in of `disk_usage` itself back for good. Nor is it set by that `monkeypatch`, whose
+    `undo` would take it back."""
+    real = os.statvfs
+
+    def ample(path):
+        of = real(path)
+        return types.SimpleNamespace(
+            f_frsize=of.f_frsize, f_blocks=of.f_blocks, f_bfree=of.f_bfree,
+            f_bavail=(1 << 40) // of.f_frsize,
+        )  # fmt: skip
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "statvfs", ample)
+        yield
 
 
 def _cpu(call: Callable[[Any], object], arg: Any, repeat: int = 1) -> float:

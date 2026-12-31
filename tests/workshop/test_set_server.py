@@ -34,7 +34,8 @@ def test_the_dry_run_shows_the_line_old_and_new_and_changes_nothing(server, caps
     out = capsys.readouterr().out
     assert out.startswith("A change of admin.toml's own keys, before its first table:\n\n")
     assert f'- files_host_url: none\n+ files_host_url = "{URL}"\n  affects: !upgrade-files' in out
-    assert "'files host: no answer'" in out and "the bots restart" in out
+    assert "'files host: no answer', or 'no update status' with its free space" in out
+    assert "the bots restart" in out
     assert ss.main(argv(server, "--was", URL, "--remove", "--dry-run")) == 0
     out = capsys.readouterr().out
     assert f'- files_host_url = "{URL}"\n+ files_host_url: none\n' in out

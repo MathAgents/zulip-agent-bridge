@@ -1,6 +1,6 @@
 # zab — Zulip Agent Bridge: specification
 
-Status: describes v0.2.29.
+Status: describes v0.2.30.
 
 This document is the source of truth for the bridge. Section numbers are stable: cite them in commits and pull requests ("SPEC §7.4"). `#NNN` is an issue or pull request of the private repository where zab is developed (CONTRIBUTING.md; D37). The words *must*, *should* and *may* are used in the RFC 2119 sense. *Phase 1* is the bridge as first built, for a workshop in October 2026, with the amendments since folded in; §18 lists what is deferred, and §16 the history.
 
@@ -2846,6 +2846,12 @@ revoked, or a share link made for a time until then. When there is no GitHub ori
 that owner, when the push fails, or on any other failure, the provider returns None and
 rendering is exactly as without the file server.
 
+**While the file server is behind** (#2022). A link whose commit it hasn't fetched yet answers 503,
+with `Retry-After` and one sentence that says so, until the server has asked GitHub: while its
+fetch of the repository goes on, which may take minutes, and when it failed or was put off. A 404
+says that GitHub doesn't have the commit at a ref served here, or not the repository, or that the
+server couldn't read its own copy.
+
 **Revoking an answer's link** (#1596). When the participant asks, the agent runs `zab share
 --revoke <the link>` in the topic's checkout. It reads the repository's `refs/zab/turns/*` on
 GitHub, deletes every one at the link's commit in one atomic push, each only while GitHub still
@@ -2869,15 +2875,17 @@ more, under that name alone, says whether the server took the request, and exits
 nothing else, and says nothing of what the server serves then, which a 404 can't tell. `zab share --revoke-answers` does so for every turn
 ref of the repository, whichever VM pushed it. Share links and live links are unchanged. The
 file server needs no change for it: it serves a turn's commit only while it is a tip of the refs
-it fetched. Its next fetch can be held off (60 seconds after a failed fetch), and the link opens
-until then. A browser keeps what it opened; another answer's link to the same file is another
+it fetched. Its next fetch can be held off (a minute after a failed fetch, or as long as that one
+took) or a long one be under way (15 minutes at most), which it answers with a 503, and the link
+opens until then (#2022). A browser keeps what it opened; another answer's link to the same file is another
 link, and keeps working. The agent's argument is matched against fixed patterns, and only its
 40-hex commit and, for a link on the file server, its repository's name are used: the request
 goes to `[render] refserve_url` alone, and the refs deleted are this repository's. After the VM
 has ended, a deployer revokes an answer's link on the file server: `server.py unshare-answer <repo>
 '<link>'`, the whole link or the 40 hex digits that follow `/<repo>/` in it, or `server.py
 unshare-answers <repo>` for every answer the file server has fetched
-(`workshop/files/README.md`, *Share links*). Each commit is recorded in the share store's
+(`workshop/files/README.md`, *Share links*); for an answer that a long fetch is still bringing, once
+that fetch has ended (#2022). Each commit is recorded in the share store's
 `zab-revoked`, which every request reads first, and nothing is deleted, there or on GitHub.
 Otherwise the link ends 30 days after its answer, or once the file server has removed its copy
 of the deleted repository (`workshop/files/README.md`, *Deleted and transferred repositories*).
@@ -2896,7 +2904,8 @@ snapshot is pushed. A folder holds what a snapshot would of it; a path named tha
 would leave out (the §11.4 denylist, the caps, a symbolic link, a submodule, anything outside the
 repository) is refused, and nothing is pushed. Its link is the snapshot's form,
 `{refserve_url}/{repo}/{sha}/` and the path for one file or folder. `zab share` opens the link
-once, and withdraws the share if the server doesn't serve it; `zab share --live` first puts the
+once, and withdraws the share if the server doesn't serve it, saying, at a 503, that the server
+is still fetching the repository, or can't just now (#2022); `zab share --live` first puts the
 live link's refs back where they were, since the server may have moved the link at an opening
 whose answer never came, and asks the server to follow them (issue #1219). It moves and puts
 back each ref only from the value it read, so a concurrent run's update is never overwritten,
